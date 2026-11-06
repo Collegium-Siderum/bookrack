@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{MethodContext, require_yes, run_write};
+use super::{MethodContext, require_yes, run_dry_run, run_write};
 use crate::cmd::papers_corpus;
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
@@ -31,9 +31,8 @@ pub struct PapersCorpusRebuildParams {
     /// execute; the call returns INVALID_PARAMS when this is absent.
     #[serde(default)]
     plan_id: Option<String>,
-    /// The library this call acts on. Absent means the registry's
-    /// current default, the pointer `library.set_default` moves at run
-    /// time.
+    /// The library this call acts on. Absent means the library a call
+    /// naming none is routed to: `select_library`'s rule.
     #[serde(default)]
     library: Option<String>,
 }
@@ -58,7 +57,7 @@ pub async fn rebuild(params: &Option<Value>, ctx: &MethodContext) -> Result<Valu
     require_yes("papers.corpus_rebuild", parsed.yes, parsed.dry_run)?;
 
     if parsed.dry_run {
-        return run_dry_run(parsed, ctx).await;
+        return rebuild_dry_run(parsed, ctx).await;
     }
     match parsed.plan_id.as_deref() {
         Some(id) => run_execute_from_plan(id.to_string(), parsed.library.as_deref(), ctx).await,
@@ -70,7 +69,7 @@ pub async fn rebuild(params: &Option<Value>, ctx: &MethodContext) -> Result<Valu
     }
 }
 
-async fn run_dry_run(
+async fn rebuild_dry_run(
     parsed: PapersCorpusRebuildParams,
     ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
@@ -84,7 +83,7 @@ async fn run_dry_run(
     let include_vectors = parsed.include_vectors;
     let paper = parsed.paper;
     let stale_only = parsed.stale_only;
-    run_write(ctx, handle.name(), move || async move {
+    run_dry_run(ctx, handle.name(), move || async move {
         let report = papers_corpus::plan_rebuild(&cfg, paper, stale_only)
             .map_err(|e| handler_err("papers.corpus_rebuild", e))?;
         let registered = RegisteredPapersRebuildPlan {

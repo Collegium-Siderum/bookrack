@@ -23,13 +23,33 @@ use bookrack_cli::error::BookrackCliError;
 use bookrack_config::{LibrarySelection, LogConfig};
 use bookrack_core::Explain;
 use bookrack_ops::Caller;
+use bookrack_ops::registry::UnmountedLibrary;
 use bookrack_runtime::backend_probe::PreflightRefusal;
 use bookrack_runtime::control::HealthProbe;
 use bookrack_runtime::mcp_endpoint::McpBindRefusal;
 use bookrack_runtime::queue::QueueLoadError;
 use bookrack_runtime::rerank_supervisor::RerankerModelRefusal;
+use bookrack_runtime::unmounted::NoServableLibrary;
 use bookrack_runtime::{DaemonRuntime, RuntimeOpts};
 use eyre::{Context, Result};
+
+/// The lines that follow the ready line when bring-up skipped a
+/// library: each skipped library with its reason's summary, then where
+/// the full reason and the mount command are. `None` when every
+/// registered library came up.
+fn not_mounted_lines(unmounted: &[UnmountedLibrary]) -> Option<String> {
+    if unmounted.is_empty() {
+        return None;
+    }
+    let skipped: Vec<String> = unmounted
+        .iter()
+        .map(|library| format!("{} ({})", library.name(), library.reason().summary))
+        .collect();
+    Some(format!(
+        "not mounted: {}\nsee `bookrack libraries list` for each reason and the mount command",
+        skipped.join("; ")
+    ))
+}
 
 /// CLI inputs for [`run_daemon`]. Parsed from the `Run` clap variant.
 pub struct RunOpts {
@@ -100,6 +120,15 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
                 }
                 .into());
             }
+            // No registered library could be served, and there was
+            // more than one to try: each is named with its reason, and
+            // each reason carries its own next step.
+            if let Some(refusal) = err.downcast_ref::<NoServableLibrary>() {
+                return Err(BookrackCliError::PreflightRefused {
+                    problem: refusal.explain(),
+                }
+                .into());
+            }
             // A queue document this binary will not read is the third:
             // the state is intact and the version that wrote it still
             // reads it, so the operator has a next step and the failure
@@ -123,6 +152,11 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
         runtime.mcp_label,
         runtime.control_sock.path.display(),
     );
+    // The libraries bring-up did not mount, after the ready line and
+    // never in it: tooling matches the first line as it always has.
+    if let Some(lines) = not_mounted_lines(&runtime.registry.unmounted().unwrap_or_default()) {
+        println!("{lines}");
+    }
     println!("stop with Ctrl-C or `bookrack quit`");
 
     let mcp_handle = bookrack_mcp::spawn_listener(&mut runtime);
@@ -143,7 +177,7 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
 /// Resolve a session-lock conflict by probing the running daemon. A
 /// healthy daemon prints the recorded pid and control socket and
 /// returns `Ok` so a second `bookrack run` invocation is a no-op. A
-/// lock pointing at a dead daemon returns
+/// held lock whose recorded daemon does not answer returns
 /// [`BookrackCliError::StaleSessionLock`] (exit 3); an unprobeable
 /// lock returns [`BookrackCliError::SessionLockUnreadable`] (exit 1).
 async fn handle_lock_conflict(err: eyre::Report, lock_path: &Path) -> Result<()> {

@@ -93,6 +93,7 @@ pub mod papers_vectors;
 pub mod queue_writes;
 pub mod reads;
 pub mod reads_library;
+pub mod reads_reference;
 pub mod remove;
 pub mod stamps;
 pub mod vectors;
@@ -136,7 +137,7 @@ pub struct MethodContext {
     /// snapshot a subscriber receives on connect; per-library status
     /// surfaces are a later milestone. It is not a routing fallback:
     /// a call that names no library resolves through
-    /// [`select_library`] to the registry's current default pointer.
+    /// [`select_library`], whose rule never consults this field.
     /// A `library.changed` published *by a write* names the library
     /// that write touched instead — [`run_write`] takes it from the
     /// handler's own handle.
@@ -150,8 +151,8 @@ pub struct MethodContext {
     /// `bookrack_mcp::list_tools()`. Empty in entry points that do
     /// not bring up the MCP listener.
     pub mcp_tools: Arc<Vec<meta::McpToolInfo>>,
-    /// `true` when the runtime spawned a queue worker. Headless
-    /// `bookrack-mcp` entries leave it `false`, in which case the
+    /// `true` when the runtime spawned a queue worker. A host that
+    /// spawns none leaves it `false`, in which case the
     /// dispatch routes queue-bound write methods to a
     /// `-32002 not_ready` response without invoking the handler.
     pub queue_worker_enabled: bool,
@@ -228,6 +229,7 @@ use reads_library::{
     PageParams, PaperAuditReadParams, ReadContextParams, ReadSpanParams, SearchInBookParams,
     SearchInPaperParams, SearchParams, ShowTocParams,
 };
+use reads_reference::ReferenceLookupParams;
 use remove::RemoveParams;
 use stamps::ReconcileParams as BookStampsReconcileParams;
 use vectors::{VectorsDropParams, VectorsRebuildParams, VectorsReembedParams, VectorsResetParams};
@@ -240,9 +242,8 @@ use verify::VerifyParams;
 /// 1. `kind` — `read`, `write`, or `stream`; reflected in
 ///    `daemon.methods` so clients can pick the right call surface.
 /// 2. `queue` — `queue` if the runtime routes the call through the
-///    persistent queue worker (and so a headless `bookrack-mcp`
-///    without `--with-queue-worker` must short-circuit it); otherwise
-///    `no_queue`.
+///    persistent queue worker (and so a host that spawns no queue
+///    worker must short-circuit it); otherwise `no_queue`.
 /// 3. `shape` — handler signature: `sync` for `fn(_, _) -> Result`,
 ///    `async` for `async fn(_, _) -> Result`, `sidebar` for methods
 ///    intercepted before `dispatch_normal` (the handler is left to a
@@ -422,6 +423,10 @@ methods! {
     read  no_queue async   routed(LibraryOnlyParams)
         "library.vectors_status" => reads_library::vectors_status,
 
+    // reference reads
+    read  no_queue sync    routed(ReferenceLookupParams)
+        "reference.lookup" => reads_reference::lookup,
+
     // events
     stream no_queue sidebar process                    "events.subscribe",
     read  no_queue sync    unrouted                   "events.snapshot" => reads::events_snapshot,
@@ -564,9 +569,8 @@ fn unknown_method_message(method: &str, mcp_tools: &[meta::McpToolInfo]) -> Stri
 
 /// JSON-RPC application code returned when the daemon cannot honour a
 /// queue-bound write because the queue worker was not spawned.
-/// Stable: callers (`bookrack-mcp` clients, the CLI) match on it to
-/// distinguish a misconfigured headless entry from a transient busy
-/// state.
+/// Stable: callers (MCP clients, the CLI) match on it to distinguish
+/// a host that spawned no queue worker from a transient busy state.
 // setting: internal -- a JSON-RPC application code callers match on, not a value to tune
 pub const QUEUE_WORKER_DISABLED: i32 = -32002;
 
@@ -609,11 +613,14 @@ pub fn refuses_library(method: &str) -> bool {
         .any(|sig| sig.name == method && sig.selection == "unrouted")
 }
 
-/// The handle a routed method acts on: the library `name` names, or
-/// the registry's current default when the caller named none. One
-/// lookup shared by every library-level method, so "unnamed means the
-/// current default pointer" is decided in one place; a name the
-/// registry does not hold is `-32010`.
+/// The handle a routed method acts on: the library `name` names, or,
+/// when the caller named none, the one the registry routes an unnamed
+/// call to — the registry default while it is mounted, the only
+/// mounted library when no default is declared, and otherwise a
+/// refusal. One lookup shared by every library-level method, so the
+/// unnamed route is decided in one place, at the registry; a name the
+/// registry does not hold and an unnamed call it cannot route are
+/// both `-32010`.
 pub fn select_library(
     ctx: &MethodContext,
     name: Option<&str>,
@@ -625,10 +632,11 @@ pub fn select_library(
 
 /// The registry name a queue-submitting method writes into its job:
 /// [`select_library`]'s answer for `name`, so an unnamed submit is
-/// pinned to the registry's current default at enqueue time and a
-/// name the registry does not hold is `-32010` before any row exists.
-/// The job carries the resolved name from then on; moving the default
-/// pointer later does not move a queued job.
+/// pinned to the library the registry routes it to at enqueue time,
+/// and a name the registry does not hold or an unnamed submit it
+/// cannot route is `-32010` before any row exists. The job carries the
+/// resolved name from then on; moving the default pointer later does
+/// not move a queued job.
 pub fn resolve_submit_target(ctx: &MethodContext, name: Option<&str>) -> Result<String, RpcError> {
     Ok(select_library(ctx, name)?.name().to_string())
 }
@@ -656,6 +664,48 @@ impl Drop for WriteSession {
     }
 }
 
+/// Whether a write session ends with a `library.changed` broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Announce {
+    /// The session may have changed the library: announce it.
+    Changed,
+    /// The session left every library as it found it: a dry run.
+    Nothing,
+}
+
+/// Run a write command: a write session (see [`run_write_session`])
+/// that announces `library.changed` on success, so every subscriber
+/// refreshes what it believes about `library`.
+pub(crate) async fn run_write<F, Fut>(
+    ctx: &MethodContext,
+    library: &str,
+    op: F,
+) -> Result<Value, RpcError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Value, RpcError>>,
+{
+    run_write_session(ctx, library, Announce::Changed, op).await
+}
+
+/// Run a dry-run leg: a write session (see [`run_write_session`]) that
+/// publishes no `library.changed`. The leg takes the write mutex like
+/// the write it previews — the plan it registers is a snapshot nothing
+/// may move under, and `mcp.availability` pauses and resumes around it
+/// as around any holder of the mutex — but it leaves every library as
+/// it found it, so there is nothing for a subscriber to refresh.
+pub(crate) async fn run_dry_run<F, Fut>(
+    ctx: &MethodContext,
+    library: &str,
+    op: F,
+) -> Result<Value, RpcError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Value, RpcError>>,
+{
+    run_write_session(ctx, library, Announce::Nothing, op).await
+}
+
 /// Acquire the runtime-wide write mutex, raise the RPC write source
 /// (the daemon reads [`super::events::DaemonState::Writing`] for the
 /// session's duration), broadcast `mcp.availability { paused: true }`,
@@ -681,9 +731,13 @@ impl Drop for WriteSession {
 /// acted on: `library` is set to `library` unless `op` already put a
 /// `library` key there. A reply of any other shape, and every error,
 /// passes through unchanged.
-pub(crate) async fn run_write<F, Fut>(
+///
+/// `announce` decides whether a successful `op` ends with
+/// `library.changed { library }`.
+async fn run_write_session<F, Fut>(
     ctx: &MethodContext,
     library: &str,
+    announce: Announce,
     op: F,
 ) -> Result<Value, RpcError>
 where
@@ -713,7 +767,7 @@ where
             }
             value
         });
-        if result.is_ok() {
+        if result.is_ok() && announce == Announce::Changed {
             event_stream.publish(Event::LibraryChanged {
                 library: library_name,
             });
@@ -788,24 +842,9 @@ pub(crate) fn test_method_context(
     dir: &std::path::Path,
     library_name: Option<&str>,
 ) -> MethodContext {
-    use bookrack_ops::registry::LibraryHandle;
-    use bookrack_ops::{Caller, Ops};
-
     use crate::control::events::{DaemonState, DaemonStateFlag};
 
-    let ops = Ops::<OllamaEmbedClient>::catalog_only(
-        dir.join("corpus.db"),
-        dir.join("catalog.db"),
-        &dir.join("lancedb"),
-        dir.join("books"),
-        dir.join("backup"),
-        Caller::cli(),
-    );
-    let cfg = Arc::new(Config::new(
-        dir.to_path_buf(),
-        "http://127.0.0.1:11434".to_string(),
-    ));
-    let handle = LibraryHandle::new(library_name.unwrap_or("default"), Arc::clone(&cfg), ops);
+    let handle = test_library_handle(dir, library_name.unwrap_or("default"));
     let state = Arc::new(DaemonStateFlag::new(DaemonState::Idle));
     let (shutdown_tx, _) = broadcast::channel(8);
     MethodContext {
@@ -840,10 +879,37 @@ pub(crate) fn test_method_context(
     }
 }
 
+/// A catalog-only library handle named `name` and rooted at `dir`, the
+/// shape [`test_method_context`] serves; a test mounts a second one
+/// beside it to put two libraries in the registry.
+#[cfg(test)]
+pub(crate) fn test_library_handle(
+    dir: &std::path::Path,
+    name: &str,
+) -> Arc<bookrack_ops::registry::LibraryHandle<OllamaEmbedClient>> {
+    use bookrack_ops::registry::LibraryHandle;
+    use bookrack_ops::{Caller, Ops};
+
+    let ops = Ops::<OllamaEmbedClient>::catalog_only(
+        dir.join("corpus.db"),
+        dir.join("catalog.db"),
+        &dir.join("lancedb"),
+        dir.join("books"),
+        dir.join("backup"),
+        Caller::cli(),
+    );
+    let cfg = Arc::new(Config::new(
+        dir.to_path_buf(),
+        "http://127.0.0.1:11434".to_string(),
+    ));
+    LibraryHandle::new(name, cfg, ops)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::control::events::{DaemonState, DaemonStateFlag};
+    use serde_json::json;
 
     #[tokio::test]
     async fn write_session_drop_resets_state_and_releases_mutex() {
@@ -902,6 +968,62 @@ mod tests {
         let ctx = test_method_context(dir.path(), served);
         let handle = select_library(&ctx, name).expect("the served library resolves");
         run_write(&ctx, handle.name(), move || async move { reply }).await
+    }
+
+    /// Every event a session published, in order, as `channel` plus its
+    /// serialized value, with the daemon state transitions left out.
+    fn session_events(rx: &mut broadcast::Receiver<Event>) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if !matches!(event, Event::DaemonState(_)) {
+                seen.push(format!("{} {}", event.channel(), event.value()));
+            }
+        }
+        seen
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_pauses_mcp_and_announces_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_method_context(dir.path(), Some("alpha"));
+        let mut rx = ctx.event_stream.subscribe();
+
+        run_write(&ctx, "alpha", move || async move { Ok(json!({})) })
+            .await
+            .unwrap();
+
+        let events = session_events(&mut rx);
+        assert_eq!(
+            events,
+            vec![
+                r#"mcp.availability {"paused":true}"#,
+                r#"library.changed {"library":"alpha"}"#,
+                r#"mcp.availability {"paused":false}"#,
+            ],
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dry_run_pauses_mcp_and_announces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_method_context(dir.path(), Some("alpha"));
+        let mut rx = ctx.event_stream.subscribe();
+
+        let reply = run_dry_run(&ctx, "alpha", move || async move { Ok(json!({})) })
+            .await
+            .unwrap();
+        assert_eq!(reply["library"], json!("alpha"), "{reply}");
+
+        let events = session_events(&mut rx);
+        assert_eq!(
+            events,
+            vec![
+                r#"mcp.availability {"paused":true}"#,
+                r#"mcp.availability {"paused":false}"#,
+            ],
+            "{events:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

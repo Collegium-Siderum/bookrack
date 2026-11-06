@@ -1,15 +1,19 @@
 //! `bookrack ingest <path>` — submit a file (or a recursive walk's
 //! worth of files) to the daemon's ingest queue, then stay attached
-//! until every enqueued job lands in a terminal state.
+//! until every enqueued job lands in a terminal state. The wait is the
+//! one `queue wait` makes, judged the same way once the ids are known.
 
 use std::path::PathBuf;
 
+use bookrack_cli::daemon_call::DEFAULT_AWAIT_STALL_TIMEOUT;
 use bookrack_cli::render::human::basename_or_dash;
+use bookrack_cli::render::progress::SurfaceKind;
 use bookrack_cli_grammar::IngestArgs;
 use eyre::Result;
 use serde_json::json;
 
 use super::helpers;
+use super::job_wait::{self, Daemon};
 
 pub async fn run(
     args: IngestArgs,
@@ -41,13 +45,20 @@ pub async fn run(
     }
     let response = helpers::dispatch(&client, "ingest.submit", params).await?;
     let job_ids = helpers::extract_job_ids(&response);
+    let label = basename_or_dash(args.path.to_str());
 
     if args.no_wait || job_ids.is_empty() {
-        helpers::print_value(&response);
+        helpers::emit_outcome(&response, helpers::queued_sentence(&job_ids, label));
         return Ok(());
     }
 
-    let report = helpers::await_jobs(rx, &job_ids).await?;
-    let label = basename_or_dash(args.path.to_str());
-    helpers::finalize_job_batch(&report, "ingest", "Ingested", label)
+    let end = job_wait::wait_on_ids(
+        &Daemon(&client),
+        rx,
+        &job_ids,
+        SurfaceKind::from_context().build(),
+        DEFAULT_AWAIT_STALL_TIMEOUT,
+    )
+    .await?;
+    job_wait::finalize(end, "ingest", "Ingested", label)
 }

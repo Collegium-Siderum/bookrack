@@ -352,10 +352,9 @@ enum Command {
     Ingest(IngestArgs),
     /// Submit one or more papers for ingest.
     ///
-    /// The paper-side pipeline verb, equivalent to `papers ingest` and
-    /// symmetric with the book-side `ingest`. Requires a running
-    /// bookrack daemon; the command exits with code 2 if no daemon is
-    /// found.
+    /// The paper-side pipeline verb, symmetric with the book-side
+    /// `ingest`. Requires a running bookrack daemon; the command exits
+    /// with code 2 if no daemon is found.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "glean /path/to/paper.pdf",
         "glean /path/to/papers-dir/ --recursive",
@@ -410,12 +409,12 @@ enum Command {
         "remove --sha a1b2c3d4 --yes",
     ])]
     Remove(RemoveArgs),
-    /// Ingest, browse, and export papers on the paper-side surface.
+    /// Browse, curate, and export papers on the paper-side surface.
     ///
-    /// Ingest a paper file, browse the paper catalog, or export one
-    /// paper's bibliographic record as CSL-JSON. The book-side
-    /// counterparts are `ingest`, `metadata`, `corpus`, `vectors`,
-    /// and `stamps`.
+    /// Browse the paper catalog, curate its metadata, or export one
+    /// paper's bibliographic record as CSL-JSON; `glean` submits a
+    /// paper. The book-side counterparts are `metadata`, `corpus`,
+    /// `vectors`, and `stamps`.
     Papers {
         #[command(subcommand)]
         action: PapersAction,
@@ -644,8 +643,8 @@ pub(crate) enum LibrariesAction {
         "libraries info --name demo",
     ])]
     Info {
-        /// Library short name. When omitted, the daemon picks the
-        /// registry's current default.
+        /// Library short name. When omitted, the daemon routes the
+        /// call as it does one naming no library.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
     },
@@ -680,8 +679,10 @@ pub(crate) enum LibrariesAction {
     ///
     /// The daemon stops serving the library and lets go of its root
     /// lock, so an offline command can touch that root. Refused for the
-    /// registry default, for the library the daemon came up under, and
-    /// for a library with queued work.
+    /// library the daemon came up under, for the last mounted library,
+    /// and for a library with queued work. The registry default can be
+    /// unmounted; a command naming no library is then refused until one
+    /// is named or the default is mounted again.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "libraries unmount demo",
         "libraries unmount demo --json",
@@ -966,6 +967,10 @@ fn natural_name_hint(typed: &str) -> Option<String> {
             "`bookrack list --scope book`",
             "`bookrack search --scope book`",
         ],
+        // Submission is top-level on both sides: a paper goes through
+        // `glean`, a book through `ingest`. Only a namespaced `ingest`
+        // reaches this table, since the top-level one parses.
+        "ingest" => &["`bookrack glean`", "`bookrack ingest`"],
         _ => return None,
     };
     Some(suggestions.join(" or "))
@@ -1129,6 +1134,11 @@ async fn run() -> Result<()> {
         }
         bookrack_cli::render::init(RenderCtx::new(output, color));
     }
+    // Printed ahead of every check, so a deprecated command that then
+    // fails still says what replaces it.
+    if let Some(notice) = deprecation_notice(&cli.command) {
+        eprintln!("{notice}");
+    }
     // A locally resolving command keeps its selection to itself: a path
     // is a switch into that root, a name is resolved through the
     // config crate, and nothing goes on a wire. A daemon-routed one
@@ -1234,6 +1244,7 @@ async fn run() -> Result<()> {
         // would move the resolve ahead of the lock it is supposed to
         // follow, and would put a `Config` in the runtime's options for
         // no behaviour that differs.
+        // root identity: read-only; a probe whose result is discarded, the daemon resolves again
         if let Err(err) = Config::resolve(&selection) {
             match err {
                 ConfigError::MissingDataDir | ConfigError::DataDirNotFound(_) => {
@@ -1315,11 +1326,12 @@ async fn run() -> Result<()> {
                         // Quiet suppresses the listing but still reads
                         // the registry, so a malformed file is reported
                         // through the exit code.
+                        // root identity: registry
                         bookrack_config::list_libraries()?;
                         Ok(())
                     } else {
-                        let served = cmd::cli_client::helpers::served_library_names(None).await;
-                        bookrack_runtime::cmd::libraries::list(json, served.as_deref())
+                        let daemon = cmd::cli_client::helpers::daemon_library_view(None).await;
+                        bookrack_runtime::cmd::libraries::list(json, daemon.as_ref())
                     }
                 }
                 LibrariesAction::Default { name } => {
@@ -1411,6 +1423,7 @@ async fn run() -> Result<()> {
                     // BOOKRACK_DATA_DIR outranks the registry default on
                     // the next resolve. Warn at the moment the mistaken
                     // expectation forms — CLI-local, no daemon involved.
+                    // root identity: registry
                     let default_root = bookrack_config::find_library(&registry_path, &name)?
                         .map(|entry| entry.data_dir);
                     if !bookrack_cli::render::ctx().is_quiet()
@@ -1503,9 +1516,7 @@ async fn run() -> Result<()> {
         Command::List(args) => cmd::cli_client::listing::list(args, None).await,
         Command::Search(args) => cmd::cli_client::listing::search(args, None).await,
         Command::Show { id } => cmd::cli_client::show::run(id, None).await,
-        Command::Glean(args) => {
-            cmd::cli_client::papers::run(PapersAction::Ingest(args), None, audit_profile).await
-        }
+        Command::Glean(args) => cmd::cli_client::papers::glean(args, None).await,
         Command::Dryrun(args) => cmd::cli_client::dryrun::run(args, None, audit_profile).await,
         Command::Distill { action } => bookrack_cli::distill_cmd::run(&selection, action).await,
         Command::Runs { action } => bookrack_cli::runs_cmd::run(&selection, action),
@@ -1573,6 +1584,14 @@ fn accepts_audit_profile(command: &Command) -> bool {
         | Command::Run { .. }
         | Command::Rpc { .. } => false,
     }
+}
+
+/// The warning a deprecated command prints on stderr before it runs,
+/// naming the command that replaces it; `None` for every other command.
+/// No command is in its deprecation period, so every command gets
+/// `None`.
+fn deprecation_notice(_command: &Command) -> Option<&'static str> {
+    None
 }
 
 /// Whether a set `BOOKRACK_DATA_DIR` will shadow a freshly written
@@ -1836,13 +1855,6 @@ mod tests {
                 "validate",
                 "qwen3-0.6b-default",
             ],
-            vec![
-                "bookrack",
-                "index-profile",
-                "validate",
-                "x",
-                "--allow-unknown-model",
-            ],
         ] {
             Cli::try_parse_from(argv.iter().copied())
                 .unwrap_or_else(|_| panic!("argv must parse: {argv:?}"));
@@ -1850,13 +1862,22 @@ mod tests {
     }
 
     #[test]
-    fn index_profile_allow_unknown_model_is_only_on_validate() {
-        let Err(err) =
-            Cli::try_parse_from(["bookrack", "index-profile", "list", "--allow-unknown-model"])
-        else {
-            panic!("--allow-unknown-model must not attach to list");
-        };
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    fn index_profile_refuses_allow_unknown_model() {
+        for verb in [vec!["list"], vec!["validate", "x"]] {
+            let argv: Vec<&str> = ["bookrack", "index-profile"]
+                .into_iter()
+                .chain(verb.iter().copied())
+                .chain(["--allow-unknown-model"])
+                .collect();
+            let Err(err) = Cli::try_parse_from(&argv) else {
+                panic!("--allow-unknown-model must not parse: {argv:?}");
+            };
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "argv: {argv:?}"
+            );
+        }
     }
 
     /// The library selectors on the two library-selecting verbs are the
@@ -2275,6 +2296,8 @@ mod tests {
                 "books",
                 "`bookrack list --scope book` or `bookrack search --scope book`",
             ),
+            // A namespaced `ingest`: both submission verbs are top-level.
+            ("ingest", "`bookrack glean` or `bookrack ingest`"),
         ] {
             assert_eq!(natural_name_hint(typed).as_deref(), Some(expected));
         }
@@ -2331,34 +2354,42 @@ mod tests {
         assert!(rendered.contains("list"), "{rendered}");
     }
 
-    /// The top-level alias is the same grammar as the namespaced verb,
-    /// so the two parse into equal argument bundles. Comparing the
-    /// parse products — rather than asserting both dispatch to the same
-    /// function — is what keeps the flags from drifting apart.
+    /// The `papers` namespace has no `ingest` leaf: clap refuses
+    /// `papers ingest` as an unknown subcommand rather than routing it
+    /// anywhere.
     #[test]
-    fn glean_parses_into_the_same_args_as_papers_ingest() {
-        let Command::Glean(direct) =
-            Cli::try_parse_from(["bookrack", "glean", "/x/paper.pdf", "--recursive"])
-                .expect("the alias parses")
-                .command
-        else {
-            panic!("`glean` must parse into Command::Glean");
+    fn papers_ingest_does_not_parse() {
+        let argv = ["bookrack", "papers", "ingest", "/x/paper.pdf"];
+        let Err(err) = Cli::try_parse_from(argv) else {
+            panic!("`papers ingest` must not parse: {argv:?}");
         };
-        let Command::Papers {
-            action: PapersAction::Ingest(namespaced),
-        } = Cli::try_parse_from([
-            "bookrack",
-            "papers",
-            "ingest",
-            "/x/paper.pdf",
-            "--recursive",
-        ])
-        .expect("the namespaced verb parses")
-        .command
-        else {
-            panic!("`papers ingest` must parse into PapersAction::Ingest");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    /// Each `glean` flag lands in its own field of the argument bundle,
+    /// and an unpassed flag stays off.
+    #[test]
+    fn glean_carries_path_and_flags() {
+        let glean = |argv: &[&str]| {
+            let full: Vec<&str> = ["bookrack", "glean"].iter().chain(argv).copied().collect();
+            match Cli::try_parse_from(&full).expect("glean parses").command {
+                Command::Glean(args) => args,
+                _ => panic!("`glean` must parse into Command::Glean: {full:?}"),
+            }
         };
-        assert_eq!(direct, namespaced);
+
+        let args = glean(&["/x/paper.pdf", "--force", "--priority", "high"]);
+        assert_eq!(args.path, Path::new("/x/paper.pdf"));
+        assert!(args.force);
+        assert_eq!(args.priority.as_deref(), Some("high"));
+        assert!(!args.recursive);
+        assert!(!args.no_wait);
+
+        let args = glean(&["/x/papers/", "--recursive", "--no-wait"]);
+        assert_eq!(args.path, Path::new("/x/papers/"));
+        assert!(args.recursive && args.no_wait);
+        assert!(!args.force);
+        assert_eq!(args.priority, None);
     }
 
     #[test]
@@ -2591,7 +2622,7 @@ mod tests {
         ("bookrack intake", 2),
         ("bookrack libraries", 12),
         ("bookrack metadata", 10),
-        ("bookrack papers", 13),
+        ("bookrack papers", 12),
         ("bookrack papers corpus", 1),
         ("bookrack papers metadata", 10),
         ("bookrack papers stamps", 1),
@@ -2667,6 +2698,97 @@ mod tests {
              into TOP_LEVEL_BY_ACCRETION when it does not, and record the change \
              in CHANGELOG.md. Added: {added:?}; no longer present: {removed:?}"
         );
+    }
+
+    /// Commands kept on the surface through their deprecation period: the
+    /// invocation path, the command that replaces it, and arguments both
+    /// accept. Each is removed in the minor release after the one that
+    /// deprecates it.
+    const DEPRECATED: &[(&str, &str, &[&str])] = &[];
+
+    /// Collects `(invocation path, summary)` for every command in the
+    /// tree, clap's generated `help` pseudo-subcommand excepted.
+    fn summaries(cmd: &clap::Command, path: &str, out: &mut BTreeMap<String, String>) {
+        for sub in cmd.get_subcommands().filter(|sub| sub.get_name() != "help") {
+            let sub_path = if path.is_empty() {
+                sub.get_name().to_string()
+            } else {
+                format!("{path} {}", sub.get_name())
+            };
+            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+            out.insert(sub_path.clone(), about);
+            summaries(sub, &sub_path, out);
+        }
+    }
+
+    /// A deprecated command is recorded in two places that have to agree:
+    /// `DEPRECATED` here, and a summary starting `Deprecated:` that points
+    /// at its replacement, which is what `--help` shows wherever the
+    /// command is listed.
+    #[test]
+    fn the_deprecated_commands_are_exactly_those_whose_summary_says_so() {
+        use clap::CommandFactory;
+
+        let mut by_path = BTreeMap::new();
+        summaries(&Cli::command(), "", &mut by_path);
+        let recorded: BTreeSet<&str> = DEPRECATED.iter().map(|(path, _, _)| *path).collect();
+        assert_eq!(
+            recorded.len(),
+            DEPRECATED.len(),
+            "DEPRECATED holds a duplicate path"
+        );
+        let marked: BTreeSet<&str> = by_path
+            .iter()
+            .filter(|(_, about)| about.to_ascii_lowercase().starts_with("deprecated"))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert_eq!(
+            marked, recorded,
+            "the commands whose summary says they are deprecated differ from \
+             DEPRECATED; a deprecated command carries both"
+        );
+        for (path, replacement, _) in DEPRECATED {
+            let about = &by_path[*path];
+            let wanted = format!("Deprecated: use `bookrack {replacement}`");
+            assert!(
+                about.starts_with(&wanted),
+                "the summary of `{path}` is {about:?}; it starts with {wanted:?}"
+            );
+            assert!(
+                by_path.contains_key(*replacement) && !marked.contains(replacement),
+                "`{path}` points at `{replacement}`, which is not a live command"
+            );
+        }
+    }
+
+    /// The deprecated form warns and names its replacement; the
+    /// replacement, given the same arguments, does not warn.
+    #[test]
+    fn a_deprecated_command_names_its_replacement_and_the_replacement_is_silent() {
+        for (path, replacement, args) in DEPRECATED {
+            let argv = |command: &str| -> Vec<String> {
+                std::iter::once("bookrack")
+                    .chain(command.split(' '))
+                    .chain(args.iter().copied())
+                    .map(String::from)
+                    .collect()
+            };
+            let old = Cli::try_parse_from(argv(path)).expect("the deprecated form parses");
+            let notice = deprecation_notice(&old.command)
+                .unwrap_or_else(|| panic!("`{path}` prints no deprecation warning"));
+            assert!(
+                notice.starts_with("warning: ")
+                    && notice.contains(&format!("`bookrack {path}`"))
+                    && notice.contains(&format!("`bookrack {replacement}`")),
+                "the warning names the command and its replacement: {notice:?}"
+            );
+            let new = Cli::try_parse_from(argv(replacement)).expect("the replacement parses");
+            assert_eq!(
+                deprecation_notice(&new.command),
+                None,
+                "`{replacement}` is not deprecated"
+            );
+        }
     }
 
     /// How an explicit library selection reaches a command: as a switch
@@ -2911,6 +3033,27 @@ mod tests {
             rejected.is_empty(),
             "these first steps do not parse: {rejected:?}"
         );
+    }
+
+    /// The README's install walkthrough cannot render the list, so it
+    /// carries a copy: every first step, as `./bookrack <invocation>`,
+    /// in the order the list gives.
+    #[test]
+    fn the_readme_walkthrough_carries_every_first_step_in_order() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+        let readme = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let mut rest = readme.as_str();
+        for step in bookrack_cli_grammar::FIRST_STEPS {
+            let line = format!("./bookrack {}", step.invocation);
+            let at = rest.find(&line).unwrap_or_else(|| {
+                panic!(
+                    "README.md has no `{line}` after the steps before it; \
+                     the walkthrough has drifted from FIRST_STEPS"
+                )
+            });
+            rest = &rest[at + line.len()..];
+        }
     }
 
     /// The root trailer is where an operator with nothing set up reads

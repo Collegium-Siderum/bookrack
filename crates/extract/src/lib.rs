@@ -45,13 +45,13 @@ bookrack_core::fixed_settings! {
     owner = "extract";
     "extract.paper_abstract_chars_max" = pdf_paper::MAX_BODY_CHARS,
         "characters of a paper's abstract one extraction returns",
-        acts on "papers ingest, and every abstract the catalog then holds";
+        acts on "glean, and every abstract the catalog then holds";
     "extract.paper_fallback_chars_max" = pdf_paper::MAX_FALLBACK_CHARS,
         "characters the no-anchor fallback returns when no abstract heading matches",
-        acts on "papers ingest against a PDF with no recognisable abstract";
+        acts on "glean against a PDF with no recognisable abstract";
     "extract.paper_metadata_chars_max" = pdf_paper::MAX_METADATA_CHARS,
         "characters of front matter the DOI and venue scans read",
-        acts on "the identifiers papers ingest can find on a long front matter";
+        acts on "the identifiers glean can find on a long front matter";
     "extract.pdf_toc_depth_max" = pdf::MAX_TOC_DEPTH,
         "levels of a PDF outline one table of contents keeps",
         acts on "show_toc against a book ingested from a PDF";
@@ -65,11 +65,13 @@ bookrack_core::fixed_settings! {
 /// partition stale.
 ///
 /// Bumped whenever the shape or interpretation of [`Extraction`]
-/// changes, or whenever a behaviour-sensitive dependency is upgraded.
-/// The companion test `tests/dep_hash.rs` fails until
-/// [`FROZEN_DEPS_HASH`] is refreshed, forcing a deliberate bump.
+/// changes, whenever a behaviour-sensitive dependency is upgraded, or
+/// whenever the pinned PDFium binary changes. The companion test
+/// `tests/dep_hash.rs` fails until [`FROZEN_DEPS_HASH`] is refreshed,
+/// and a test in [`pdfium_pin`] fails until the pin is restated beside
+/// this value, forcing a deliberate bump.
 // setting: internal -- a version stamp; docs/UPGRADE.md's runbook governs a bump
-pub const EXTRACTOR_VERSION: u32 = 6;
+pub const EXTRACTOR_VERSION: u32 = 8;
 
 /// Monotonic version of the OCR adapter's output. Stored on the OCR
 /// intake's `intake.extractor_version`, decoupled from
@@ -85,11 +87,12 @@ pub const EXTRACTOR_VERSION: u32 = 6;
 pub const OCR_INTAKE_VERSION: u32 = 1;
 
 /// SHA-256 of the sorted `name@version` lines of the behaviour-
-/// sensitive crates the extractor depends on. Refreshed in lockstep
-/// with [`EXTRACTOR_VERSION`]. See `tests/dep_hash.rs` for the input
-/// list and computation.
+/// sensitive crates the extractor depends on, thirteen in all: the
+/// crates the adapters call and the parsers and decoders under them.
+/// Refreshed in lockstep with [`EXTRACTOR_VERSION`]. See `tests/dep_hash.rs` for the
+/// input list and computation.
 pub const FROZEN_DEPS_HASH: &str =
-    "3df0e5610b3180e2c305469e48473395040a332e69925187f1069f95072474a4";
+    "17c102e7cd6df8f5b7f7218c81f81569f17b66f5ffd440154bdfca6b17dfa6c0";
 
 /// Extract one source file into an [`ExtractOutcome`].
 ///

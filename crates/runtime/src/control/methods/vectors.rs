@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{MethodContext, ok_reply, require_yes, run_write};
+use super::{MethodContext, ok_reply, require_yes, run_dry_run, run_write};
 use crate::cmd::{ResetInterrupted, vectors};
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
@@ -31,9 +31,8 @@ pub struct VectorsRebuildParams {
     nprobes: Option<u32>,
     #[serde(default)]
     refine_factor: Option<u32>,
-    /// The library this call acts on. Absent means the registry's
-    /// current default, the pointer `library.set_default` moves at run
-    /// time.
+    /// The library this call acts on. Absent means the library a call
+    /// naming none is routed to: `select_library`'s rule.
     #[serde(default)]
     library: Option<String>,
 }
@@ -77,9 +76,8 @@ pub struct VectorsReembedParams {
     /// execute; the call returns INVALID_PARAMS when this is absent.
     #[serde(default)]
     plan_id: Option<String>,
-    /// The library this call acts on. Absent means the registry's
-    /// current default, the pointer `library.set_default` moves at run
-    /// time.
+    /// The library this call acts on. Absent means the library a call
+    /// naming none is routed to: `select_library`'s rule.
     #[serde(default)]
     library: Option<String>,
 }
@@ -121,7 +119,7 @@ async fn reembed_dry_run(
     let registry = ctx.plan_registry.clone();
     let book = parsed.book;
     let stale_only = parsed.stale_only;
-    run_write(ctx, handle.name(), move || async move {
+    run_dry_run(ctx, handle.name(), move || async move {
         let plans = vectors::plan_reembed(&cfg, book, stale_only)
             .await
             .map_err(|e| handler_err("vectors.reembed", e))?;
@@ -187,9 +185,8 @@ pub struct VectorsResetParams {
     yes: bool,
     #[serde(default)]
     resume: bool,
-    /// The library this call acts on. Absent means the registry's
-    /// current default, the pointer `library.set_default` moves at run
-    /// time.
+    /// The library this call acts on. Absent means the library a call
+    /// naming none is routed to: `select_library`'s rule.
     #[serde(default)]
     library: Option<String>,
 }
@@ -215,9 +212,8 @@ pub async fn reset(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
 pub struct VectorsDropParams {
     #[serde(default)]
     yes: bool,
-    /// The library this call acts on. Absent means the registry's
-    /// current default, the pointer `library.set_default` moves at run
-    /// time.
+    /// The library this call acts on. Absent means the library a call
+    /// naming none is routed to: `select_library`'s rule.
     #[serde(default)]
     library: Option<String>,
 }

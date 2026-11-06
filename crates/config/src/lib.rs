@@ -13,14 +13,13 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use bookrack_core::knob::{
     Candidate, DotenvSupply, KnobOrigin, KnobReach, Layer, ReadAt, env_layers, resolve_knob,
 };
-use fs2::FileExt;
 
 pub mod advice_record;
 mod detect;
@@ -41,15 +40,14 @@ pub use knobs::{
 };
 pub use manifest::{
     LibraryManifest, MANIFEST_FILENAME, MANIFEST_FORMAT, MANIFEST_SCHEMA_VERSION, ManifestError,
-    ManifestIdentitySeed, load_manifest, new_manifest, render_manifest_toml,
+    ManifestIdentitySeed, ManifestWriteError, load_manifest, new_manifest, render_manifest_toml,
     set_manifest_index_profile, write_manifest,
 };
 pub use profile_ref::{
     ProfileRefDrift, ProfileRefOrigin, effective_profile_reference, profile_reference_drift,
     registry_profile_ref_in,
 };
-pub use registry::LibraryKind;
-use registry::{Registry, parse_registry};
+pub use registry::{LibraryKind, RawRegistryEntry, Registry, RegistryEntryTable, parse_registry};
 
 bookrack_core::fixed_settings! {
     owner = "config";
@@ -703,6 +701,7 @@ impl Config {
     /// data root comes from the data-root variable (or the registry's
     /// default library, if one is set).
     pub fn load() -> Result<Config, ConfigError> {
+        // root identity: read-only; forwards to the resolver, each caller of load is marked
         Config::resolve(&LibrarySelection::default())
     }
 
@@ -1026,21 +1025,45 @@ pub struct LibraryEntry {
 /// is missing, malformed, or unreadable surfaces as the matching
 /// error; a missing platform-default file is simply `Ok(None)`.
 pub fn list_libraries() -> Result<Option<Vec<LibraryEntry>>, ConfigError> {
-    if let Some(entries) = list_libraries_from(std::env::var(REGISTRY_ENV).ok())? {
-        return Ok(Some(entries));
-    }
-    Ok(load_default_registry()?.map(|registry| library_entries(&registry)))
+    // root identity: registry
+    Ok(list_libraries_with_default()?.map(|(entries, _)| entries))
 }
 
-/// The [`REGISTRY_ENV`] layer of [`list_libraries`], pure so tests do
-/// not mutate the process environment. `Ok(None)` means the env var is
-/// unset or blank; the caller falls through to the platform default.
-fn list_libraries_from(env: Option<String>) -> Result<Option<Vec<LibraryEntry>>, ConfigError> {
+/// [`list_libraries`] plus the registry's `default` pointer as written,
+/// `None` when the file declares none. Both come from one read of the
+/// file, so a registry rewritten between two reads cannot hand back the
+/// entries of one version and the pointer of another. The pointer is
+/// returned as declared: a `default` naming no entry is `Some`, which
+/// no entry's `is_default` can show.
+pub fn list_libraries_with_default() -> Result<Option<RegistryListing>, ConfigError> {
+    if let Some(listing) = libraries_with_default_from(std::env::var(REGISTRY_ENV).ok())? {
+        return Ok(Some(listing));
+    }
+    Ok(load_default_registry()?.map(|registry| libraries_with_default(&registry)))
+}
+
+/// The [`REGISTRY_ENV`] layer of [`list_libraries_with_default`], pure
+/// so tests do not mutate the process environment. `Ok(None)` means the
+/// env var is unset or blank; the caller falls through to the platform
+/// default.
+fn libraries_with_default_from(
+    env: Option<String>,
+) -> Result<Option<RegistryListing>, ConfigError> {
     let Some(registry) = load_registry(env)? else {
         return Ok(None);
     };
-    Ok(Some(library_entries(&registry)))
+    Ok(Some(libraries_with_default(&registry)))
 }
+
+/// [`library_entries`] beside the registry's `default` pointer as
+/// declared.
+fn libraries_with_default(registry: &Registry) -> RegistryListing {
+    (library_entries(registry), registry.default.clone())
+}
+
+/// A registry read in full: its entries, sorted by name, and its
+/// `default` pointer as declared, `None` when it declares none.
+pub type RegistryListing = (Vec<LibraryEntry>, Option<String>);
 
 /// List the entries of the registry at an explicit `path`, bypassing
 /// [`REGISTRY_ENV`] and the platform default. A missing file resolves
@@ -2176,9 +2199,9 @@ impl LogConfig {
         (cfg, vec![directive, console_level])
     }
 
-    /// Resolve a [`LogConfig`] suitable for a headless daemon binary
-    /// whose stderr is the operator's primary log surface
-    /// (systemd / journalctl / docker logs).
+    /// Resolve a [`LogConfig`] with the console layer mirroring the
+    /// file directive: the log config of the runtime's `headless`
+    /// preset, for a daemon whose stderr is the primary log surface.
     ///
     /// Behaves like [`from_env`](Self::from_env) for the file directive
     /// and any explicit [`LOG_CONSOLE_ENV`] override, but when the
@@ -2398,17 +2421,20 @@ pub(crate) fn unrooted_backup_dir_knob(
 ///
 /// Derived from the source the resolution already recorded rather than
 /// re-walking the ladder, so this row and `bookrack info` cannot
-/// disagree about which rung won.
+/// disagree about which rung won. `env` is what the data-root variable
+/// holds; when a flag outranked it, the row reports it as a losing
+/// layer.
 pub(crate) fn data_dir_knob(
     data_dir: &Path,
     source: ResolutionSource,
+    env: Option<String>,
     dotenv: Option<DotenvSupply<'_>>,
 ) -> KnobOrigin {
     resolve_knob(
         "data_dir",
         KnobReach::Process,
         ReadAt::DuringResolution,
-        data_dir_candidates(Some((data_dir, source)), None, dotenv),
+        data_dir_candidates(Some((data_dir, source)), env_trimmed(env), dotenv),
     )
 }
 
@@ -2435,33 +2461,33 @@ pub(crate) fn unresolved_data_dir_knob(
 /// one that won.
 ///
 /// The whole ladder rather than just the winner, so the row names the
-/// places a root can be selected from even when one already was. The
-/// rungs below the winner offer nothing: resolution short-circuits, so
-/// what they would have produced was never computed and must not be
-/// guessed at here.
+/// places a root can be selected from even when one already was. A
+/// rung below the winner whose value would have to be computed — the
+/// directory beside the executable, a registry's default — offers
+/// nothing: resolution short-circuits, so what it would have produced
+/// was never computed and must not be guessed at here.
 ///
-/// One rung of that ladder is an environment variable, and a variable
-/// the dotenv file supplied is the file's value wearing the
-/// environment's clothes — indistinguishable to whoever reads it. That
+/// The environment rung is read, not computed: the variable holds what
+/// it holds whichever rung won. `env_read` carries that text, trimmed,
+/// on every path, so a root a flag outranked is reported as the losing
+/// layer it is; with the variable itself the winner, the resolved root
+/// is the rung's value instead.
+///
+/// A variable the dotenv file supplied is the file's value wearing the
+/// environment's clothes — the loader wrote it into the process
+/// environment, so it is indistinguishable to whoever reads it. The
 /// rung therefore draws its layers through [`env_layers`], the same
 /// call every other variable's row goes through, so a root set in the
-/// file is credited to the file and a file line the real environment
-/// beat is reported as the losing layer it is. `env_read` carries what
-/// the variable held when resolution reached no root at all; with a
-/// root resolved the winning rung already carries it.
+/// file is credited to the file whether it won or lost, and a file
+/// line the real environment beat is reported as the losing layer it
+/// is.
 ///
-/// The layering applies only to a rung that speaks. A variable that
-/// lost to a flag offers nothing for the file to have supplied, and
-/// splitting silence into two silent layers would name a file that
-/// decided nothing.
-///
-/// A line the file wrote and the real environment eclipsed is the one
-/// exception. The loader recorded that discard when it read the file,
-/// and it holds whichever rung the ladder stopped at, so a silent rung
-/// still carries it — as a [`Candidate::discarded`], which is reported
-/// and can never be taken. What the file *supplied* has no such
-/// record: a load keeps the key, not the value, so a supplied root
-/// some rung above outranked stays unreported.
+/// A rung whose variable is unset or blank offers nothing, and is not
+/// split into two silent layers that would name a file that decided
+/// nothing. A line the file wrote and the real environment eclipsed is
+/// still reported there: the loader recorded that discard when it read
+/// the file, so the silent rung carries it as a
+/// [`Candidate::discarded`], which is reported and can never be taken.
 fn data_dir_candidates(
     resolved: Option<(&Path, ResolutionSource)>,
     env_read: Option<String>,
@@ -3560,10 +3586,11 @@ impl RegistryWriteLock {
                 path: lock_path.clone(),
                 source,
             })?;
-        FileExt::lock_exclusive(&file).map_err(|source| ConfigError::RegistryUnreadable {
-            path: lock_path,
-            source,
-        })?;
+        file.lock()
+            .map_err(|source| ConfigError::RegistryUnreadable {
+                path: lock_path,
+                source,
+            })?;
         Ok(Self { _file: file })
     }
 }
@@ -3979,16 +4006,33 @@ pub fn pdfium_library_filename() -> &'static str {
 }
 
 /// Per-user directory where an operator-initiated install places the
-/// pinned PDFium library; the last stop in the [`locate_pdfium`] search
-/// chain. `None` when the platform data directory cannot be located.
-pub fn pdfium_managed_dir() -> Option<PathBuf> {
-    pdfium_managed_dir_from(dirs::data_dir())
+/// PDFium library of the build `tag` names; the last stop in the
+/// [`locate_pdfium`] search chain.
+///
+/// `tag` is the upstream release tag (`chromium/7881`). Its segments
+/// are path segments, so each pinned build has a directory of its own
+/// under `<platform data dir>/bookrack/pdfium/`. `None` when the
+/// platform data directory cannot be located, or when `tag` is empty
+/// or has a segment that is not one plain path component — such a tag
+/// would resolve to a directory another build shares, or outside the
+/// managed tree.
+pub fn pdfium_managed_dir(tag: &str) -> Option<PathBuf> {
+    pdfium_managed_dir_from(dirs::data_dir(), tag)
 }
 
 /// Pure form of [`pdfium_managed_dir`], factored out so the join shape
 /// can be tested without depending on the host's data directory.
-fn pdfium_managed_dir_from(data_dir: Option<PathBuf>) -> Option<PathBuf> {
-    data_dir.map(|d| d.join("bookrack").join("pdfium"))
+fn pdfium_managed_dir_from(data_dir: Option<PathBuf>, tag: &str) -> Option<PathBuf> {
+    let plain_segment = |segment: &str| {
+        let mut components = Path::new(segment).components();
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+    };
+    if !tag.split('/').all(plain_segment) {
+        return None;
+    }
+    let mut dir = data_dir?.join("bookrack").join("pdfium");
+    dir.extend(tag.split('/'));
+    Some(dir)
 }
 
 /// Outcome of the PDFium library search.
@@ -4006,19 +4050,21 @@ pub struct PdfiumLocation {
 /// directory is checked, so a typo in the override surfaces as a miss
 /// instead of being papered over by a fallback. When unset, the running
 /// executable's own directory (the release-archive layout) is checked
-/// first, then the per-user managed directory installs land in.
+/// first, then the managed directory of the build `tag` names (see
+/// [`pdfium_managed_dir`]); a tag with no managed directory leaves the
+/// executable's directory as the only stop.
 ///
 /// This is a free function, not a [`Config`] method: the PDF adapter
 /// needs the directory but takes no `Config`, and threading one through
 /// only to reach this would widen its signature for nothing.
-pub fn locate_pdfium() -> PdfiumLocation {
+pub fn locate_pdfium(tag: &str) -> PdfiumLocation {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     locate_pdfium_from(
         std::env::var(PDFIUM_LIB_ENV).ok(),
         exe_dir,
-        pdfium_managed_dir(),
+        pdfium_managed_dir(tag),
         &|dir| dir.join(pdfium_library_filename()).is_file(),
     )
 }
@@ -5437,12 +5483,25 @@ mod tests {
     }
 
     #[test]
-    fn list_libraries_from_returns_none_when_unset_or_blank() {
-        assert!(matches!(list_libraries_from(None), Ok(None)));
+    fn libraries_with_default_from_returns_none_when_unset_or_blank() {
+        assert!(matches!(libraries_with_default_from(None), Ok(None)));
         assert!(matches!(
-            list_libraries_from(Some("   ".to_string())),
+            libraries_with_default_from(Some("   ".to_string())),
             Ok(None)
         ));
+    }
+
+    /// The pointer travels as written: a `default` naming no entry is
+    /// `Some`, which the entries' `is_default` flags cannot show.
+    #[test]
+    fn libraries_with_default_keeps_a_dangling_pointer() {
+        let registry: Registry =
+            toml::from_str("default = \"ghost\"\n\n[libraries.beta]\ndata_dir = \"/roots/beta\"\n")
+                .expect("parse");
+        let (entries, default) = libraries_with_default(&registry);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_default);
+        assert_eq!(default.as_deref(), Some("ghost"));
     }
 
     #[test]
@@ -5462,7 +5521,7 @@ mod tests {
         // The impure entry point must always have at least the running
         // executable's own directory to probe; an empty candidate list
         // would make the not-found report useless.
-        assert!(!locate_pdfium().probed.is_empty());
+        assert!(!locate_pdfium("chromium/7881").probed.is_empty());
     }
 
     #[test]
@@ -5509,12 +5568,65 @@ mod tests {
             default_data_root_from(Some(base.clone())),
             Some(base.join("bookrack").join("library"))
         );
-        assert_eq!(
-            default_data_root_from(Some(base.clone()))
-                .expect("some")
-                .parent(),
-            pdfium_managed_dir_from(Some(base)).expect("some").parent(),
+        let root = default_data_root_from(Some(base.clone())).expect("some");
+        let shared = root.parent().expect("a parent");
+        let pdfium = pdfium_managed_dir_from(Some(base), "chromium/7881").expect("some");
+        assert!(
+            pdfium.starts_with(shared),
+            "{} is not under {}",
+            pdfium.display(),
+            shared.display()
         );
+    }
+
+    /// The layout `PDFIUM_VERSION.md` and `docs/UPGRADE.md` give the
+    /// operator: one directory per pinned build, the release tag's
+    /// segments as path segments.
+    #[test]
+    fn each_pinned_build_has_a_managed_directory_of_its_own() {
+        let root = PathBuf::from("/opt/state");
+        let current = pdfium_managed_dir_from(Some(root.clone()), "chromium/7881");
+        let previous = pdfium_managed_dir_from(Some(root.clone()), "chromium/7763");
+
+        assert_eq!(
+            current,
+            Some(
+                root.join("bookrack")
+                    .join("pdfium")
+                    .join("chromium")
+                    .join("7881")
+            )
+        );
+        assert_ne!(current, previous, "two builds share one managed directory");
+        let shared = root.join("bookrack").join("pdfium");
+        for dir in [&current, &previous] {
+            assert_ne!(
+                dir.as_deref(),
+                Some(shared.as_path()),
+                "a build resolves to the directory every build shares"
+            );
+        }
+    }
+
+    /// A tag that would not land in a directory of its own — empty,
+    /// absolute, or with an empty or non-plain segment — has no managed
+    /// directory rather than a shared or escaped one.
+    #[test]
+    fn a_tag_that_is_not_a_plain_relative_path_has_no_managed_directory() {
+        let root = PathBuf::from("/opt/state");
+        for tag in [
+            "",
+            "chromium//7881",
+            "/chromium/7881",
+            "../7881",
+            "chromium/..",
+        ] {
+            assert_eq!(
+                pdfium_managed_dir_from(Some(root.clone()), tag),
+                None,
+                "tag {tag:?} must have no managed directory"
+            );
+        }
     }
 
     #[test]
@@ -6280,7 +6392,7 @@ mod tests {
             .truncate(false)
             .open(&lock_path)
             .expect("open lock file");
-        FileExt::try_lock_exclusive(&probe).expect("lock is not held after a write");
+        probe.try_lock().expect("lock is not held after a write");
     }
 
     #[test]

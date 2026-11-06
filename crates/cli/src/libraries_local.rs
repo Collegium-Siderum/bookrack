@@ -17,6 +17,8 @@ use bookrack_config::{
     root_config_env_override, scan_for_libraries, set_manifest_index_profile,
     set_root_config_values, upsert_library_entry,
 };
+use bookrack_core::Explain;
+use bookrack_runtime::identity_check::{OfflineWriteRefusal, refuse_offline_write_to};
 use bookrack_session::{RootLock, is_root_lock_conflict};
 use eyre::{Context, Report, Result};
 use serde::Serialize;
@@ -189,6 +191,7 @@ fn scan_register(outcome: &ScanOutcome, kind: Option<LibraryKind>) -> Result<()>
         // registry that still has no default is named here rather than
         // discovered by the next unqualified command.
         if registered > 0
+            // root identity: registry
             && let Ok(entries) = bookrack_config::list_libraries_at(&registry_path)
             && !entries.iter().any(|e| e.is_default)
         {
@@ -337,6 +340,7 @@ pub fn remove(name: String, purge: bool, yes: bool) -> Result<()> {
         // Read the entry before removing it: the detect gate refuses to
         // delete a path that no longer looks like a data root, so an
         // entry pointing at the wrong directory cannot delete it.
+        // root identity: gated; refuse_offline_write_to below, before the root lock
         let entry = find_library(&registry_path, &name)
             .map_err(config_error)?
             .ok_or_else(|| {
@@ -344,6 +348,10 @@ pub fn remove(name: String, purge: bool, yes: bool) -> Result<()> {
                     message: format!("no library named '{name}' in the registry"),
                 })
             })?;
+        // The identity check comes first: the lock file is created
+        // inside the root, so a root that is not this library's must
+        // be refused before it is touched at all.
+        refuse_offline_write_to(&entry).map_err(root_identity_refused)?;
         // Take the data root's exclusive lock before the detect gate
         // and the confirmation: a root in use is refused before the
         // operator types the name, and the lock closes the window in
@@ -422,6 +430,7 @@ pub fn remove(name: String, purge: bool, yes: bool) -> Result<()> {
 /// down the same path `index-profile apply` uses.
 pub fn config(name: String, sets: Vec<(String, String)>, unset: Vec<String>) -> Result<()> {
     let registry_path = registry_path()?;
+    // root identity: gated; an edit passes refuse_offline_write_to below, a print only reads
     let entry = find_library(&registry_path, &name)
         .map_err(config_error)?
         .ok_or_else(|| {
@@ -429,11 +438,15 @@ pub fn config(name: String, sets: Vec<(String, String)>, unset: Vec<String>) -> 
                 message: format!("no library named '{name}' in the registry"),
             })
         })?;
-    let data_dir = entry.data_dir;
+    let data_dir = entry.data_dir.clone();
 
     if sets.is_empty() && unset.is_empty() {
         return print_root_config(&name, &data_dir);
     }
+
+    // Every edit writes into the root, and a missing root would be
+    // created by the first one: judge the root's identity before any.
+    refuse_offline_write_to(&entry).map_err(root_identity_refused)?;
 
     // An `index_profile` reference must resolve and pass static
     // validation before it is written; stamp consistency is not checked
@@ -493,6 +506,7 @@ pub fn config(name: String, sets: Vec<(String, String)>, unset: Vec<String>) -> 
             name: &name,
             kind: entry.kind,
             description: entry.description.as_deref(),
+            registered_uuid: entry.uuid.as_deref(),
         };
         set_manifest_index_profile(&data_dir, profile_set.as_deref(), seed).map_err(|e| {
             Report::new(BookrackCliError::LocalUserError {
@@ -835,6 +849,13 @@ fn op_error(err: LibraryOpError) -> Report {
 
 /// Map a bare [`ConfigError`] the same way: an unknown-library fault is
 /// operator input (user-error exit), everything else is generic.
+/// An identity refusal as the three-part operator error it is.
+fn root_identity_refused(refusal: OfflineWriteRefusal) -> Report {
+    Report::new(BookrackCliError::RootIdentityRefused {
+        problem: refusal.explain(),
+    })
+}
+
 fn config_error(err: ConfigError) -> Report {
     match &err {
         ConfigError::UnknownLibrary { .. } => Report::new(BookrackCliError::LocalUserError {

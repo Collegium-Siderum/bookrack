@@ -56,11 +56,14 @@ else
   echo "note: $denylist absent, rule 3 skipped"
 fi
 
-# 4. Test binaries must not name the bookrack executable. The only way
-#    to reach it is `bookrack_test_support::bookrack_cmd!`, which
-#    returns a builder whose environment is already redirected.
-if git grep -nE 'CARGO_BIN_EXE_bookrack' -- 'crates/*/tests/*'; then
-  echo "LEAK: a test names the bookrack binary directly; use bookrack_cmd!"
+# 4. Test binaries must not name the bookrack executable. The two ways
+#    to reach it are `bookrack_test_support::bookrack_cmd!`, which
+#    returns a builder whose environment is already redirected, and
+#    `bookrack_bin!`, which returns a handle only the sandbox tool can
+#    run. The match is exact: `CARGO_BIN_EXE_bookrack-sandbox` is the
+#    tool's own binary, which its tests name directly.
+if git grep -nE 'CARGO_BIN_EXE_bookrack([^-_[:alnum:]]|$)' -- 'crates/*/tests/*'; then
+  echo "LEAK: a test names the bookrack binary directly; use bookrack_cmd! or bookrack_bin!"
   fail=1
 fi
 
@@ -143,6 +146,27 @@ if git grep -nE '/(Volumes|mnt|media)/[A-Za-z0-9._-]' -- \
   echo "      \`/Volumes/<seg>/\`"
   fail=1
 fi
+
+# 11. Integration test layout. In the crates named here, a file at
+#     `tests/<name>.rs` is its own binary, and every binary relinks the
+#     whole dependency tree, so the suites are grouped one binary per
+#     process-environment spec under `tests/<group>/main.rs`, each
+#     guarded by `bookrack_test_support::test_group!`. A flat file is
+#     allowed only as the sole file of its spec, and those are listed
+#     below, so a new one is a review rather than a habit.
+grouped_crates='runtime cli'
+flat_ok='crates/runtime/tests/wizard_registry_env.rs crates/cli/tests/doctor_library_routing.rs'
+for crate in $grouped_crates; do
+  for file in $(git ls-files "crates/$crate/tests/*.rs" | grep -vE "^crates/$crate/tests/[^/]+/"); do
+    case " $flat_ok " in
+      *" $file "*) ;;
+      *)
+        echo "$file: a flat test file in a grouped crate; move it under tests/<group>/ or list it in leak-check.sh"
+        fail=1
+        ;;
+    esac
+  done
+done
 
 # 10. The escape hatch, closed. Rules 2 and 8 let a source file carry a
 #     CJK character or a section mark as `\u{...}` / `\uXXXX`, which is

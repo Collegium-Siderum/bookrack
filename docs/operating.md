@@ -16,27 +16,45 @@ where the one-shot write subcommands arrive.
 
 When its root is selected through the registry (`--library`, or the
 registry's `default`), the daemon mounts **every** registered library
-at bring-up: each one answers reads, and queue jobs route to their
-target library by name. A root selected directly by path that the
-registry does not know is served alone, as before. The set is not
-fixed at bring-up: `bookrack libraries mount <name>` adds a registered
-library to it and `bookrack libraries unmount <name>` takes one back
-out, both without a restart. `libraries unmount` refuses the registry
-default and the library the daemon came up under — the first is where
-every unqualified command goes, the second is what `bookrack status`
-reports the daemon as — and refuses a library with queue jobs still to
-run. `bookrack libraries fork` mounts the clone it creates, so a forked
+it can bring up: each one answers reads, and queue jobs route to their
+target library by name. A library that cannot come up — its root
+missing or on a volume that is not connected, its lock held by another
+process, its stores unreadable by this build, its embed backend
+unusable, or its index profile disagreeing with the rest on the
+reranker — does not stop the daemon: it is skipped with the reason, its
+queued jobs are marked failed with that reason, and a command naming it
+is refused with the reason and `bookrack libraries mount <name>`, which
+brings it in once it is repaired. Two failures still stop the daemon:
+the library it was started under cannot be resolved (for example, its
+data root is missing), or the reranker cannot start. When no library
+comes up at all, the daemon refuses: with that library's own error when
+there was one to try, naming each library with its reason when there
+were several. A root selected directly by path that the registry does
+not know is served alone, as before. The set is not fixed at bring-up:
+`bookrack libraries mount <name>` adds a registered library to it and
+`bookrack libraries unmount <name>` takes one back out, both without a
+restart. `libraries unmount` refuses the library
+the daemon came up under — what `bookrack status` reports the daemon
+as — the last mounted library, and a library with queue jobs still to
+run. The registry default can be taken out; every unqualified command
+is then refused, naming the mounted libraries and `--library`, until
+it is mounted again. `bookrack libraries fork` mounts the clone it creates, so a forked
 library is served on the same command.
 
 `bookrack libraries list` reads the registry file, so it works with no
 daemon and always shows every registered library. When a daemon does
-answer, a `served` column marks the ones it holds — the two differ
+answer, a `served` column marks the ones it holds — `yes` — and the
+ones it tried and could not bring up — `skipped`, with each one's
+reason and next step listed under the table (`--json` carries the
+reason as `unmounted` on the entry). The two differ from the registry
 whenever the daemon came up on a root the registry does not name, since
 such a daemon serves that root alone. With no daemon the column is
 absent rather than empty: nobody was asked, which is not the same
-answer as nobody serving them. `bookrack status` reports the same set
-from the other side, with each library's root and which one an
-unqualified command reaches.
+answer as nobody serving them. `bookrack status` reports the same sets
+from the other side, with each library's root, which one an unqualified
+command reaches, and the skipped libraries with their reasons. The
+`bookrack run` ready output names what was skipped on the lines after
+the ready line.
 
 It takes the session lock plus one data-root lock per mounted library
 for its lifetime, and they answer different questions. The session lock
@@ -47,23 +65,15 @@ library: a second daemon pointed at a served root — even from a
 different `BOOKRACK_RUNTIME_DIR` — fails to start and names the holder.
 Offline commands that would destroy data take it too, so `bookrack
 libraries remove --purge` refuses a root a daemon is serving rather
-than deleting it underneath. An eager daemon holds the lock on every
-registered library's root, so a purge always meets a held one: give
-that root back with `bookrack libraries unmount <name>` first, or —
-for the registry default and the library the daemon came up under,
+than deleting it underneath. An eager daemon holds the lock on the
+root of every registered library it serves, so a purge of a served
+root always meets a held lock — a library skipped at bring-up holds
+none: give that root back with `bookrack libraries unmount <name>`
+first, or —
+for the library the daemon came up under and the last mounted library,
 which unmounting refuses — `bookrack quit`. The root is released once
 any call still using that library finishes, so a purge racing a long
 read may need a second attempt. Read-only commands take neither.
-
-For a headless deployment, run `bookrack-mcp` instead: a foreground
-process bookrack ships no service definition for, so running it under
-systemd, launchd or a Windows service is the operator's setup. It
-serves the same MCP endpoint, and takes
-`--with-queue-worker` when it should also process ingest jobs; without
-that flag the queue-bound write methods short-circuit rather than
-enqueue work no one will run. `bookrack run` and `bookrack-mcp` are
-mutually exclusive against one library — each takes both locks — so stop
-one before starting the other.
 
 `bookrack quit` stops a running daemon. `bookrack logs` streams or
 snapshots its log ring (see [Observability](#observability)).
@@ -72,16 +82,13 @@ snapshots its log ring (see [Observability](#observability)).
 
 `bookrack ingest <path>` submits one or more files (or a directory
 with `--recursive`) to the daemon and streams the queue worker's
-progress until the batch reaches a terminal state. `bookrack papers
-ingest <path>` is the parallel entry point for academic papers, which
-live in a second cluster under the same data root. `bookrack glean` is
-the same verb at the top level — same arguments, same pipeline — so the
-paper side reads symmetrically with `bookrack ingest`.
+progress until the batch reaches a terminal state. `bookrack glean
+<path>` is the parallel entry point for academic papers, which live in
+a second cluster under the same data root.
 
 ```
 bookrack ingest /path/to/book.epub
 bookrack ingest --recursive /path/to/books-dir/
-bookrack papers ingest --recursive /path/to/papers-dir/
 bookrack glean --recursive /path/to/papers-dir/
 ```
 
@@ -95,6 +102,13 @@ always exits `0`.
 `needs_work` at the metadata gate instead of embedding it; a curator
 drives it past the gate with `bookrack metadata advance` (or
 `approve`) once the record is corrected.
+
+PDFium parses every PDF source, book or paper, inside the process that
+ingests it, with no sandbox around it. Advisories still open against
+the pinned build are listed under *Known issues* in
+[crates/extract/PDFIUM_VERSION.md](../crates/extract/PDFIUM_VERSION.md).
+While any is listed there, a crafted PDF can corrupt the ingesting
+process's memory, so ingest PDF files only from sources you trust.
 
 ### Long ingestions
 
@@ -152,17 +166,29 @@ bookrack queue wait                     # wait on every pending or running job
 bookrack queue wait --job <id>          # or on named jobs, finished ones included
 ```
 
+`queue retry` leaves a job whose library is not mounted as it is, with
+the error it ended on: it lists such jobs under their library with the
+mount to run, and `--job` naming one is refused the same way. Mount the
+library, then retry again.
+
 `queue wait` reads the queue once, when it attaches, and refuses up
 front when a selected job is pending on a paused queue or the daemon has
-no queue worker. After that it learns only what the event stream tells
-it: a pause, a `queue cancel` or `queue clear`, or a completion dropped
-because the client or the daemon fell behind on the stream goes
-unnoticed, and the wait then stops with an error after a minute without
-events — or keeps waiting while the daemon is still logging. A job that
-another client retries while the wait is attaching may be reported with
-the outcome of its previous run. Once a job has finished, running
-`queue wait --job <id>` again reads its outcome straight from the queue;
-a job still pending on a paused queue is refused again until
+no queue worker; `ingest`, `glean` and `intake ocr` make the same
+read, and the same refusal, once they have submitted. A refused wait
+still prints what the read showed: the jobs that had ended, and the rest
+by id. After that the wait follows the event stream, and whatever the
+stream does not tell it — a pause, a `queue cancel` or `queue clear`, a
+completion dropped because the client or the daemon fell behind — it
+learns by reading the queue again: about a minute after the last event
+about one of its jobs, at once when the stream reports it dropped
+events, and at once when the daemon reports itself degraded, as it does
+when the worker pauses the queue after a process-level failure. A job
+that ended meanwhile is counted as it ended; a queue found paused with
+jobs still pending ends the wait with exit `2` and the report so far.
+A job that another client retries while the wait is attaching may be
+reported with the outcome of its previous run. Once a job has finished,
+running `queue wait --job <id>` again reads its outcome straight from the
+queue; a job still pending on a paused queue is refused again until
 `queue resume`.
 
 ### The OCR worklist
@@ -238,6 +264,7 @@ takes one directly:
 ```
 bookrack show book:12
 bookrack show paper:101
+bookrack show 'reference:names/Ashgrove, Wren'
 ```
 
 `bookrack show paper:101` and `bookrack papers show 101` are the same
@@ -245,13 +272,26 @@ read; both stay. Under the card is the library the record came from —
 the one `--library` named, or the one an unnamed call resolves to. If
 no daemon can be asked, the line is absent rather than guessed.
 
+A keyed `reference:` id reads one entry of a reference book: the key
+is everything after the first `/`, tried as written and then in its
+latin form (lower case, letters and digits only), so a headword as it
+appears in the book finds the entry stored under its normalised key.
+The card then carries a `matched as` row with the key that matched,
+and a `redirected from` row when the entry was reached through a
+redirect. The read is the control plane's `reference.lookup`, the same
+call the MCP tool of that name makes.
+
+An id the library does not hold exits `2` with a three-part message
+that names the id, the library and the listing command for the kind;
+nothing is printed to stdout, in `--json` and `--quiet` as well.
+
 `--json` prints the response as it came off the control plane, and
 `--quiet` prints nothing; both skip the card and its library line.
 
-`reference:` ids parse but have no read path on the command line yet:
-the reference tools are published to MCP clients, and the control plane
-carries no matching method. The refusal says so and names the surface
-that does have it.
+A `reference:` id without a key names a whole reference book, which
+`show` does not read: the verb reads one item, and a reference book's
+card belongs to the reference query model. The refusal names the keyed
+form and `bookrack distill list`, which lists the reference books.
 
 
 ### Browsing and searching both catalogs
@@ -319,7 +359,13 @@ deliberately skips (embedder and reranker reachability involve network
 round-trips; status stays fast). The identity rows come from the
 daemon over RPC, so they name what is actually served, not what a lock
 file once recorded. `library.name` is empty when the served data root
-was selected directly by path — a normal state, not a fault.
+was selected directly by path — a normal state, not a fault. When
+bring-up skipped a registered library, the card carries a
+`library.unmounted` section — one line per skipped library, its root
+and the reason — and the hint names the `libraries mount` command that
+brings it in once repaired; when the skipped library is the one the
+daemon was started under, the card keeps its identity rows and shows no
+counts for it.
 
 The short card answers one thing the full card has no use for: the
 `registry.default` row names the library a `bookrack run` here would
@@ -333,20 +379,25 @@ The card distinguishes four verdicts:
 
 | Verdict | How it is decided | Output | Exit |
 | --- | --- | --- | --- |
-| running | session lock held, control plane answers within 2s | full card | 0 |
+| running | session lock held, control plane answers the probe | full card | 0 |
 | not running | no lock, or a leftover lock nobody holds | short card pointing at `bookrack run`, with the library a restart would serve | 0 |
-| stale | lock held, control plane silent for 2s | error, with the steps to check the process before removing the lock | 3 |
+| stale | lock held, the daemon it records does not answer the probe | error naming the recorded pid, with the steps to find the holder | 3 |
 | unprobeable | lock held but records no control socket | short card with the recorded pid | 0 |
 
 "Not running" is an answer, not an error, so it exits 0; a daemon
 killed outright releases its flock and lands here, no cleanup needed.
-"Stale" means a process still holds the flock but its control plane
-has stopped answering — the same exit-3 contract as `bookrack run`
-against a stale lock. A suspended process looks exactly like this from
-outside, so the message walks the pid it recorded: check the process is
-there (`kill -0`), resume or end it if it is, and remove the lock only
-once it is gone. Deleting the lock under a live daemon leaves two
-processes believing they own the same session. "Unprobeable" means the lock names no control
+"Stale" means a process still holds the flock but the control plane
+the lock records has not answered — the same exit-3 contract as
+`bookrack run` against a stale lock. That daemon may still be starting,
+so the first step is to retry in a moment. Otherwise `lsof <lock>`
+lists the processes that have the lock file open, and the holder is
+among them: check a candidate with `ps`, then resume or end it if it
+is a bookrack daemon, or stop it if it is something else. Nothing
+listed means the holder has already exited and the lock is released;
+retry. The lock is released when its holder exits, never by deleting
+the file: a held lock stays held when its file is unlinked, and the
+next daemon then locks a new file and runs beside the holder.
+"Unprobeable" means the lock names no control
 address (a daemon started without a control listener, or a hand-edited
 lock): the probe made no verdict that the daemon is dead, so status
 does not either — but note that under `--quiet`, where the exit code

@@ -174,6 +174,7 @@ pub enum Reporter<'a> {
 /// there is no in-process cache to invalidate between successive calls.
 pub async fn gather(selection: &LibrarySelection, runtime_dir: Option<&Path>) -> Report {
     gather_with(
+        // root identity: read-only; the report probes and writes nothing
         Config::resolve(selection).map(Arc::new),
         Reporter::InProcess { runtime_dir },
     )
@@ -212,6 +213,7 @@ pub async fn gather_with(
     push_daemon_state_rows(&mut rows);
     // One resolution feeds both registry-backed sections, so they can
     // never disagree about what the registry says.
+    // root identity: registry
     let registry = probe_registry(list_libraries());
     push_registry_consistency_rows(&mut rows, &registry);
     push_index_profile_coherence_rows(&mut rows, &registry);
@@ -272,6 +274,7 @@ pub struct RenameFailure {
 /// With `dry_run = true` the plan is computed and returned without
 /// touching the disk.
 pub async fn rename_envelopes(selection: &LibrarySelection, dry_run: bool) -> Result<RenameReport> {
+    // root identity: gated; the CLI doctor::run judges the root before calling this
     let cfg = Config::resolve(selection).context("resolve config for envelope rename")?;
     Ok(rename_envelopes_in(
         &cfg.books_dir(),
@@ -465,6 +468,7 @@ pub async fn backfill_ocr_derivation(
     selection: &LibrarySelection,
     dry_run: bool,
 ) -> Result<BackfillReport> {
+    // root identity: gated; the CLI doctor::run judges the root before calling this
     let cfg = Config::resolve(selection).context("resolve config for OCR derivation backfill")?;
     // A dry run must not touch the database: the read-only open neither
     // migrates nor writes. The real run opens read-write, which also
@@ -662,7 +666,7 @@ fn data_root_status(
 
 fn push_pdfium_row(rows: &mut Vec<Row>) {
     let filename = pdfium_library_filename();
-    let location = locate_pdfium();
+    let location = locate_pdfium(bookrack_extract::pdfium_pin::PDFIUM_RELEASE_TAG);
     match location.dir {
         Some(dir) => rows.push(Row {
             label: "PDFium library".to_string(),
@@ -1051,8 +1055,7 @@ enum Absent {
 /// while both absent is a library that pipeline was never used for.
 fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
     const BOOKS_ABSENT: &str = "no books ingested yet; the first `bookrack ingest` creates it";
-    const PAPERS_ABSENT: &str =
-        "no papers ingested yet; the first `bookrack papers ingest` creates it";
+    const PAPERS_ABSENT: &str = "no papers ingested yet; the first `bookrack glean` creates it";
 
     let books_index = if cfg.corpus_db().exists() {
         Absent::Expected(
@@ -1245,7 +1248,9 @@ fn registry_entry_issue(entry: &LibraryEntry, probe: &ManifestProbe) -> Option<S
         )),
         ManifestProbe::NoManifest => entry.uuid.as_ref().map(|_| {
             format!(
-                "'{}' has a cached uuid but {root} carries no manifest; re-register to refresh",
+                "'{}' has a cached uuid but {root} carries no manifest, so the daemon refuses to \
+                 serve it; if the root sits on an external volume, reconnect the volume first, \
+                 and re-register only once the manifest is confirmed gone",
                 entry.name
             )
         }),
@@ -2380,9 +2385,18 @@ mod tests {
         // A legacy bare root with no cached uuid is consistent; one that
         // caches a uuid but has lost its manifest is not.
         assert!(registry_entry_issue(&entry("legacy", None), &ManifestProbe::NoManifest).is_none());
-        assert!(
-            registry_entry_issue(&entry("cached", Some("u")), &ManifestProbe::NoManifest).is_some()
-        );
+        let note = registry_entry_issue(&entry("cached", Some("u")), &ManifestProbe::NoManifest)
+            .expect("a cached uuid without a manifest is flagged");
+        // Reconnecting an unmounted volume comes before re-registering:
+        // re-registering against an empty mount point mints a new
+        // identity for a root that is not the library.
+        let reconnect = note
+            .find("reconnect")
+            .expect("the note says to reconnect the volume");
+        let reregister = note
+            .find("re-register")
+            .expect("the note says when to re-register");
+        assert!(reconnect < reregister, "{note}");
     }
 
     #[test]
@@ -2437,6 +2451,7 @@ mod tests {
                 name: "declared",
                 kind: bookrack_config::LibraryKind::Test,
                 description: None,
+                registered_uuid: None,
             },
         )
         .expect("seed a manifest declaring a profile");
@@ -2880,6 +2895,7 @@ mod tests {
                 name: "stamped",
                 kind: bookrack_config::LibraryKind::Test,
                 description: None,
+                registered_uuid: None,
             },
         )
         .expect("seed a manifest declaring a profile");

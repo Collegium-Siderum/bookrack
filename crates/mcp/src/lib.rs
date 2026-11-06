@@ -5,17 +5,19 @@
 //!
 //! The server is a thin shell. It holds the warm [`LibraryRegistry`]
 //! behind an `Arc` and routes every tool call through it — the
-//! tool's `library` selector picks the target handle, or falls back
-//! to the registry's current default when absent. The library read and
-//! write tools reach the stores through `bookrack-ops`; the reference
-//! and translation tools open their own stores read-only per call.
+//! tool's `library` selector picks the target handle; absent, the
+//! registry routes the call as it does one naming no library — the
+//! default when it is mounted, else the only mounted library, else a
+//! refusal. The library read and write tools reach the stores through
+//! `bookrack-ops`; the reference and translation tools open their own
+//! stores per call.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::response::sse::{Event, KeepAlive, Sse};
 use bookrack_core::queue::{JobState, QueueState};
-use bookrack_core::{ItemKind, KindedNodeId, NodeId};
+use bookrack_core::{ItemKind, KindedNodeId, NodeId, Problem};
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::{LogEvent, LogStreamHandle};
 use bookrack_ops::dto::{
@@ -41,8 +43,8 @@ mod translate_tm;
 mod translate_write;
 use error_map::{
     internal_message, invalid_params_err, invalid_params_message, ops_error_to_mcp,
-    reference_error_to_mcp, report_to_mcp, respond_with, translate_error_to_mcp,
-    unknown_filter_value_to_mcp,
+    reference_error_to_mcp, reference_lookup_error_to_mcp, registry_err, report_to_mcp,
+    respond_with, translate_error_to_mcp, unknown_filter_value_to_mcp,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -70,8 +72,9 @@ pub struct SearchArgs {
     /// The persisted meta default applies when omitted.
     #[serde(default)]
     pub refine_factor: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
     /// Which side of the library to search: `"book"` (the default —
@@ -113,8 +116,9 @@ pub struct SearchInBookArgs {
     /// Override the IVF-PQ refinement multiplier for this query only.
     #[serde(default)]
     pub refine_factor: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -172,8 +176,9 @@ pub struct ListBooksArgs {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -222,8 +227,9 @@ pub struct FindBooksArgs {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -233,8 +239,9 @@ pub struct FindBooksArgs {
 pub struct BookIdArgs {
     /// Catalog intake id of the book.
     pub intake_id: i64,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -268,8 +275,9 @@ pub struct ShowTocArgs {
     /// section by name.
     #[serde(default)]
     pub title_substring: Option<String>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -297,8 +305,9 @@ pub struct ListPapersArgs {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -349,8 +358,9 @@ pub struct FindPapersArgs {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -360,8 +370,9 @@ pub struct FindPapersArgs {
 pub struct PaperIdArgs {
     /// Catalog intake id of the paper.
     pub intake_id: i64,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -384,8 +395,9 @@ pub struct SearchInPaperArgs {
     /// Override the IVF-PQ refinement multiplier for this query only.
     #[serde(default)]
     pub refine_factor: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -425,8 +437,9 @@ pub struct ReadContextArgs {
     /// clamped server-side.
     #[serde(default)]
     pub after: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library. Unrelated to `kind`.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused. Unrelated to `kind`.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -448,8 +461,9 @@ pub struct ReadSpanArgs {
     /// read from the span's start.
     #[serde(default)]
     pub start_after: Option<i64>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library. Unrelated to `kind`.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused. Unrelated to `kind`.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -482,8 +496,9 @@ pub struct MetadataPageArgs {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -492,8 +507,9 @@ pub struct MetadataPageArgs {
 /// the library selector; the tools themselves accept no other inputs.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 pub struct LibraryOnlyArgs {
-    /// Library short name from the registry. Omit to target the
-    /// session's default library.
+    /// Library short name from the registry. Omit to let the daemon
+    /// route the call: the registry default when it is mounted, else
+    /// the only mounted library; otherwise the call is refused.
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -517,6 +533,11 @@ pub struct SessionInfoResult {
     /// tool call without a `library` selector resolves to — or empty
     /// when no row carries the mark.
     pub default_library: String,
+    /// The registered libraries bring-up did not mount, one row each,
+    /// sorted by name, each with its root and the reason; empty when
+    /// every registered library came up. Read in the same instant as
+    /// `libraries`, so no name appears in both.
+    pub unmounted: Vec<SessionUnmounted>,
     /// MCP listener address (`host:port`), or `disabled` when the
     /// daemon is running without `/mcp`.
     pub mcp_addr: String,
@@ -538,6 +559,35 @@ pub struct SessionLibrary {
     /// Whether this is the library a tool call without a `library`
     /// selector resolves to.
     pub default: bool,
+}
+
+/// One registered library the daemon did not mount, as `session.info`
+/// reports it.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SessionUnmounted {
+    /// The library's registered short name.
+    pub name: String,
+    /// The data root the registry records for it (rendered).
+    pub data_dir: String,
+    /// Why bring-up did not mount it.
+    pub reason: SessionProblem,
+}
+
+/// A three-part diagnostic as `session.info` carries it: the same four
+/// fields a `Problem` serializes to, mirrored so the tool's schema can
+/// describe them.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SessionProblem {
+    /// One line stating what failed.
+    pub summary: String,
+    /// Implementation-level evidence for the summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// What the operator should do next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Whether the same action, repeated unchanged, may succeed.
+    pub retryable: bool,
 }
 
 /// Arguments for `session.logs_tail`.
@@ -597,6 +647,11 @@ pub struct QueueJobSummary {
     /// ([`bookrack_core::redact_source_paths`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The failure as the daemon classified it — summary, detail, hint,
+    /// `retryable` — when it did; absent otherwise. Its strings are
+    /// redacted as `error` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Problem>,
 }
 
 /// Response shape returned by `session.queue_status`: counts by state
@@ -827,13 +882,12 @@ impl BookrackServer {
     /// `session.info` can report uptime. `log_stream` is the shared
     /// in-process log fan-out the `session.logs_tail` tool reads its
     /// ring-buffer snapshot from. `queue_state` is the shared snapshot
-    /// of the ingest queue the daemon-REPL drives; the headless mcp
-    /// binary passes an inert default since it does not run a queue
-    /// worker. `shutdown_tx` carries the session-wide graceful-shutdown
+    /// of the ingest queue the daemon-REPL drives; a host that spawns
+    /// no queue worker passes an inert default. `shutdown_tx` carries the session-wide graceful-shutdown
     /// signal so the `session.shutdown` tool can ask the daemon to
-    /// stop. Tools route each call through the registry, scoped to
-    /// either an explicit `library` selector or the current default
-    /// when the selector is absent.
+    /// stop. Tools route each call through the registry, scoped to an
+    /// explicit `library` selector or, when the selector is absent, to
+    /// the library the registry routes an unnamed call to.
     pub fn new(
         registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
         info_context: LibraryInfoContext,
@@ -858,16 +912,14 @@ impl BookrackServer {
     /// front (their args carry `library: String`, not `Option`) so the
     /// resolution never falls back silently.
     ///
-    /// An unknown name produces an MCP `InvalidParams` error carrying
-    /// the registry's listed available names — the same diagnostic
-    /// shape the CLI surface uses for `--library` typos.
+    /// An unknown name produces an MCP `InvalidParams` error whose
+    /// hint lists the registry's names — the same three parts the
+    /// control plane puts on its `-32010` envelope.
     fn resolve_handle(
         &self,
         library: Option<&str>,
     ) -> Result<Arc<LibraryHandle<OllamaEmbedClient>>, ErrorData> {
-        self.registry
-            .get(library)
-            .map_err(|e| invalid_params_err(&e))
+        self.registry.get(library).map_err(|e| registry_err(&e))
     }
 
     /// Search the library and return cited passages as a JSON array.
@@ -1650,25 +1702,43 @@ impl BookrackServer {
         name = "session.info",
         description = "Daemon runtime summary: bookrack version, uptime, the libraries \
                        this session has mounted (each with its data root and whether \
-                       it is the default), the default library, MCP listener address, \
-                       and Ollama endpoint."
+                       it is the default), the registered libraries it did not mount \
+                       (each with its data root and the reason), the default library, \
+                       MCP listener address, and Ollama endpoint."
     )]
     async fn session_info(
         &self,
         Parameters(_): Parameters<SessionInfoArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        // One registry read yields both the rows and the default name,
-        // so a default pointer moved mid-call cannot leave the card
-        // naming one default and marking another.
-        let libraries: Vec<SessionLibrary> = self
+        // One registry read yields the mounted rows, the default name,
+        // and the unmounted rows, so a default pointer moved mid-call
+        // cannot leave the card naming one default and marking another,
+        // and a mount landing mid-call cannot list one name twice.
+        let snapshot = self
             .registry
-            .list()
-            .map_err(|e| internal_message(format!("read library registry: {e}")))?
+            .snapshot()
+            .map_err(|e| internal_message(format!("read library registry: {e}")))?;
+        let libraries: Vec<SessionLibrary> = snapshot
+            .mounted
             .into_iter()
             .map(|s| SessionLibrary {
                 name: s.name,
                 data_dir: s.data_dir.display().to_string(),
                 default: s.is_default,
+            })
+            .collect();
+        let unmounted: Vec<SessionUnmounted> = snapshot
+            .unmounted
+            .iter()
+            .map(|library| SessionUnmounted {
+                name: library.name().to_string(),
+                data_dir: library.data_dir().display().to_string(),
+                reason: SessionProblem {
+                    summary: library.reason().summary.clone(),
+                    detail: library.reason().data.detail.clone(),
+                    hint: library.reason().data.hint.clone(),
+                    retryable: library.reason().data.retryable,
+                },
             })
             .collect();
         let default_library = libraries
@@ -1681,6 +1751,7 @@ impl BookrackServer {
             uptime_seconds: self.started_at.elapsed().as_secs(),
             libraries,
             default_library,
+            unmounted,
             mcp_addr: self.info_context.mcp_addr.clone(),
             ollama_url: self.info_context.ollama_url.clone(),
         };
@@ -1714,16 +1785,18 @@ impl BookrackServer {
     /// state. The filter applies before the cap, so an early failure in
     /// a long batch stays reachable.
     ///
-    /// The headless `bookrack-mcp` binary does not drive a queue
-    /// worker; against it this tool reports an inert empty state.
+    /// Against a host that spawns no queue worker this tool reports
+    /// an inert empty state.
     #[tool(
         name = "session.queue_status",
         description = "Snapshot of the ingest queue: counts by lifecycle state across the \
                        whole queue, plus the most recently enqueued jobs (newest first, \
                        capped at 10). `state` lists only jobs in that state, so \
                        `{\"state\": \"failed\"}` finds failures however early they were \
-                       enqueued; a failed job carries its `error`. Returns an empty \
-                       snapshot when run against a daemon that does not host a queue worker."
+                       enqueued; a failed job carries its `error` and, when the daemon \
+                       classified the failure, a `problem` with summary, detail, hint and \
+                       retryable. Returns an empty snapshot when run against a daemon that \
+                       does not host a queue worker."
     )]
     async fn session_queue_status(
         &self,
@@ -1771,6 +1844,7 @@ impl BookrackServer {
                     .error
                     .as_deref()
                     .map(|text| bookrack_core::redact_source_paths(text).into_owned()),
+                problem: j.problem.clone().map(Problem::redacted),
             })
             .collect();
         let result = SessionQueueStatusResult {
@@ -2075,12 +2149,13 @@ impl BookrackServer {
         Parameters(args): Parameters<reference::ReferenceLookupArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let handle = self.resolve_handle(args.library.as_deref())?;
-        let refs_path = handle.ops().reference_db_path();
-        let refs = bookrack_refs::Refs::open_read_only(&refs_path)
-            .map_err(|e| internal_message(format!("open reference.db: {e}")))?;
-        let catalogs = reference::catalogs().map_err(reference_error_to_mcp)?;
-        let result = reference::reference_lookup_logic(&refs, catalogs, &args)
-            .map_err(reference_error_to_mcp)?;
+        let catalogs = reads::reference::catalogs().map_err(reference_lookup_error_to_mcp)?;
+        let result = reads::reference::lookup_at(
+            &handle.ops().reference_db_path(),
+            catalogs,
+            &args.to_lookup(),
+        )
+        .map_err(reference_lookup_error_to_mcp)?;
         respond_with(&result)
     }
 
@@ -2100,6 +2175,20 @@ impl BookrackServer {
     ) -> Result<CallToolResult, ErrorData> {
         let handle = self.resolve_handle(Some(args.library.as_str()))?;
         let refs_path = handle.ops().reference_db_path();
+        // A store at a schema newer than this build is refused the way
+        // the lookup refuses it, before the writable open would try to
+        // migrate it.
+        if refs_path.exists()
+            && let Err(source @ bookrack_refs::RefsError::SchemaTooNew { .. }) =
+                bookrack_refs::Refs::open_read_only(&refs_path)
+        {
+            return Err(reference_lookup_error_to_mcp(
+                reads::reference::ReferenceLookupError::Open {
+                    path: refs_path,
+                    source,
+                },
+            ));
+        }
         let refs = bookrack_refs::Refs::open(&refs_path)
             .map_err(|e| internal_message(format!("open reference.db: {e}")))?;
         let edited_at = chrono::Utc::now().to_rfc3339();
@@ -2531,7 +2620,7 @@ impl ServerHandler for BookrackServer {
 /// * `/mcp` — the MCP streamable-HTTP service. Connect an MCP client
 ///   to `http://<addr>/mcp`. Every tool resolves its target library
 ///   through the registry — by the `library` selector when present,
-///   by the registry's current default when absent. Write tools
+///   by the registry's rule for an unnamed call when absent. Write tools
 ///   require an explicit `library` name in their input; read tools
 ///   accept `library` as optional.
 /// * `/session/logs` — a Server-Sent Events endpoint that streams
@@ -2552,8 +2641,8 @@ impl ServerHandler for BookrackServer {
 /// to its broadcast channel.
 ///
 /// `queue_state` is the shared snapshot of the ingest queue the
-/// daemon-REPL drives; the headless `bookrack-mcp` binary passes an
-/// inert default since it does not run a queue worker.
+/// daemon-REPL drives; a host that spawns no queue worker passes an
+/// inert default.
 ///
 /// `shutdown_tx` is the session-wide graceful-shutdown broadcaster
 /// that the signal listener, REPL, queue worker, and this listener

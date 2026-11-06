@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use eyre::{Context, Result, eyre};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -180,7 +180,24 @@ pub fn load(path: &Path) -> std::result::Result<QueueState, QueueLoadError> {
 /// and fsynced, then renamed over the destination. A crash mid-write
 /// leaves either the previous document or no document at all, never a
 /// truncated one.
-pub fn save_atomic(state: &QueueState, path: &Path) -> Result<()> {
+///
+/// The document is written at this binary's schema version. A document
+/// an earlier binary wrote keeps its own version through [`load`] and
+/// is relabelled by the first write that follows, so a binary older
+/// than this one refuses it from then on instead of loading it and
+/// dropping the fields it has no field for. A failed write undoes the
+/// relabel, so the version `state` reports stays the one on disk.
+pub fn save_atomic(state: &mut QueueState, path: &Path) -> Result<()> {
+    let loaded = state.schema_version;
+    state.schema_version = QUEUE_SCHEMA_VERSION;
+    let written = write_atomic(state, path);
+    if written.is_err() {
+        state.schema_version = loaded;
+    }
+    written
+}
+
+fn write_atomic(state: &QueueState, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -294,15 +311,59 @@ pub fn crash_recovery_reset(state: &mut QueueState) {
     }
 }
 
+/// Give every job that names no library the name `target`, and return
+/// how many were changed. A row with an empty `library` predates the
+/// field; the worker refuses such a row, so bring-up pins it to the
+/// library the row would have been routed to when it was written.
+/// Only rows that can still run are pinned — pending, running, and
+/// the retryable terminals — since a retry does not fill the name in;
+/// a finished row keeps its history. Nothing but `library` changes.
+pub fn pin_unnamed_jobs(state: &mut QueueState, target: &str) -> usize {
+    let mut pinned = 0;
+    for job in state.jobs.iter_mut() {
+        if !job.library.is_empty() {
+            continue;
+        }
+        let runnable = matches!(job.state, JobState::Pending | JobState::Running)
+            || RETRYABLE_STATES.contains(&job.state);
+        if !runnable {
+            continue;
+        }
+        job.library = target.to_string();
+        pinned += 1;
+    }
+    pinned
+}
+
+/// Fail every pending or running job against `library` with `failure`,
+/// through [`apply_outcome`], and return how many were failed. Bring-up
+/// calls this for a library it did not mount, so the rows read as
+/// failed with the reason instead of burning on the worker's next pull.
+pub fn fail_jobs_against(state: &mut QueueState, library: &str, failure: &JobFailure) -> usize {
+    let ids: Vec<String> = state
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.library == library && matches!(job.state, JobState::Pending | JobState::Running)
+        })
+        .map(|job| job.id.clone())
+        .collect();
+    for id in &ids {
+        apply_outcome(state, id, JobOutcome::Failed(failure.clone()));
+    }
+    ids.len()
+}
+
 /// Return a terminal row to `Pending` as a fresh submission: the state
-/// flips and the four fields a run writes — `started_at`,
-/// `finished_at`, `error`, `merged_into` — are cleared. The id,
+/// flips and the five fields a run writes — `started_at`,
+/// `finished_at`, `error`, `problem`, `merged_into` — are cleared. The id,
 /// position, `queued_at`, and every submit-time flag stay.
 fn reset_for_retry(job: &mut QueueJob) {
     job.state = JobState::Pending;
     job.started_at = None;
     job.finished_at = None;
     job.error = None;
+    job.problem = None;
     job.merged_into = None;
 }
 
@@ -374,9 +435,32 @@ pub enum JobOutcome {
     /// intake id points at that anchor. A non-failure terminal: no book
     /// content was written, but the job did what it could.
     NeedsOcr { intake_id: i64 },
-    /// The ingest call returned an error; the message is folded into
-    /// `QueueJob::error`.
-    Failed(String),
+    /// The ingest call returned an error; the failure's text is folded
+    /// into `QueueJob::error` and its diagnostic, when it has one, into
+    /// `QueueJob::problem`.
+    Failed(JobFailure),
+}
+
+/// What a failed run records: the flattened text every failure has,
+/// and the classified diagnostic the failures the control plane
+/// recognises also have.
+#[derive(Debug, Clone)]
+pub struct JobFailure {
+    /// The flattened cause chain, framed by the pipeline that ran.
+    pub message: String,
+    /// The diagnostic the control plane's classifier renders for the
+    /// same error, when it knows the error's type.
+    pub problem: Option<Problem>,
+}
+
+impl JobFailure {
+    /// A failure written by hand, with no typed error behind it.
+    pub fn text(message: impl Into<String>) -> Self {
+        JobFailure {
+            message: message.into(),
+            problem: None,
+        }
+    }
 }
 
 /// Error returned by the worker's injected runner, classified by
@@ -385,18 +469,18 @@ pub enum JobOutcome {
 pub enum JobError {
     /// The book itself failed; the worker records the failure and
     /// moves on to the next pending job.
-    Book(String),
+    Book(JobFailure),
     /// The daemon process cannot currently serve any job (e.g. its
     /// file descriptors are exhausted); the worker records the
     /// failure and pauses the queue instead of burning the remaining
     /// pending jobs against a store that fails every open.
-    Process(String),
+    Process(JobFailure),
 }
 
 impl JobError {
-    fn into_message(self) -> String {
+    fn into_failure(self) -> JobFailure {
         match self {
-            JobError::Book(msg) | JobError::Process(msg) => msg,
+            JobError::Book(failure) | JobError::Process(failure) => failure,
         }
     }
 }
@@ -404,12 +488,19 @@ impl JobError {
 /// Classify a failed ingest into a [`JobError`]. File-descriptor
 /// exhaustion anywhere in the chain is process-level: every later job
 /// would fail the same way until the process gets descriptors back.
+/// The failure records the control plane's diagnostic for the error
+/// when the chain carries a type the control plane classifies
+/// ([`crate::control::error_map::job_failure_problem`]); the blast
+/// radius is judged independently of it.
 pub fn classify_ingest_error(err: &eyre::Report) -> JobError {
-    let message = format!("ingest: {err:#}");
+    let failure = JobFailure {
+        message: format!("ingest: {err:#}"),
+        problem: crate::control::error_map::job_failure_problem(err),
+    };
     if is_fd_exhaustion(err) {
-        JobError::Process(message)
+        JobError::Process(failure)
     } else {
-        JobError::Book(message)
+        JobError::Book(failure)
     }
 }
 
@@ -468,21 +559,25 @@ pub fn apply_outcome(state: &mut QueueState, id: &str, outcome: JobOutcome) {
         JobOutcome::Done => {
             job.state = JobState::Done;
             job.error = None;
+            job.problem = None;
             job.merged_into = None;
         }
         JobOutcome::SkippedDuplicate { intake_id } => {
             job.state = JobState::SkippedDuplicate;
             job.error = None;
+            job.problem = None;
             job.merged_into = Some(intake_id);
         }
         JobOutcome::NeedsOcr { intake_id } => {
             job.state = JobState::NeedsOcr;
             job.error = None;
+            job.problem = None;
             job.merged_into = Some(intake_id);
         }
-        JobOutcome::Failed(msg) => {
+        JobOutcome::Failed(failure) => {
             job.state = JobState::Failed;
-            job.error = Some(msg);
+            job.error = Some(failure.message);
+            job.problem = failure.problem;
             job.merged_into = None;
         }
     }
@@ -531,6 +626,7 @@ pub fn enqueue_files(
             started_at: None,
             finished_at: None,
             error: None,
+            problem: None,
             merged_into: None,
         });
         ids.push(id);
@@ -577,6 +673,7 @@ pub fn enqueue_ocr_intake(
         started_at: None,
         finished_at: None,
         error: None,
+        problem: None,
         merged_into: None,
     });
     id
@@ -660,14 +757,36 @@ pub enum RetryRefusal {
     Ambiguous { fragment: String, count: usize },
     #[error("job {id} is {state}, not failed, needs_ocr, or cancelled")]
     NotRetryable { id: String, state: &'static str },
+    #[error("job {id} is against library {library:?}, which is not mounted")]
+    LibraryNotMounted { id: String, library: String },
+}
+
+/// A row a retry selected and left as it was, because the library it
+/// is against is not mounted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldJob {
+    pub id: String,
+    pub library: String,
+}
+
+/// What a retry did: the full ids flipped back to `Pending`, and the
+/// rows it selected but held, each in queue order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetryOutcome {
+    pub retried: Vec<String>,
+    pub held: Vec<HeldJob>,
 }
 
 /// Flip the selected terminal rows back to `Pending` in place. The row
 /// keeps its id, position, `queued_at`, and every submit-time flag;
 /// `started_at`, `finished_at`, `error`, and `merged_into` are cleared
-/// so the row reads exactly as a fresh submission. Returns the full
-/// ids of the rows flipped, in queue order. A state selection that
-/// matches no row returns an empty vector, not an error.
+/// so the row reads exactly as a fresh submission. A state selection
+/// that matches no row returns an empty outcome, not an error.
+///
+/// `mounted` says whether a row's library is served. A state selection
+/// leaves a row whose library is not served exactly as it was and
+/// reports it in [`RetryOutcome::held`]; a fragment that lands on such
+/// a row is refused as `LibraryNotMounted`, after the state check.
 ///
 /// A fragment is matched against every row, whatever its state, before
 /// the state check: a fragment that lands on one `done` row is refused
@@ -676,20 +795,26 @@ pub enum RetryRefusal {
 pub fn retry_terminal(
     state: &mut QueueState,
     selector: &RetrySelector,
-) -> std::result::Result<Vec<String>, RetryRefusal> {
+    mut mounted: impl FnMut(&str) -> bool,
+) -> std::result::Result<RetryOutcome, RetryRefusal> {
     match selector {
         RetrySelector::State(wanted) => {
             if !RETRYABLE_STATES.contains(wanted) {
                 return Err(RetryRefusal::StateNotRetryable(*wanted));
             }
-            let mut retried = Vec::new();
-            for job in state.jobs.iter_mut() {
-                if job.state == *wanted {
+            let mut outcome = RetryOutcome::default();
+            for job in state.jobs.iter_mut().filter(|job| job.state == *wanted) {
+                if mounted(&job.library) {
                     reset_for_retry(job);
-                    retried.push(job.id.clone());
+                    outcome.retried.push(job.id.clone());
+                } else {
+                    outcome.held.push(HeldJob {
+                        id: job.id.clone(),
+                        library: job.library.clone(),
+                    });
                 }
             }
-            Ok(retried)
+            Ok(outcome)
         }
         RetrySelector::IdFragment(fragment) => {
             match match_id_fragment(&state.jobs, fragment, |_| true) {
@@ -701,8 +826,17 @@ pub fn retry_terminal(
                             state: job.state.as_wire_str(),
                         });
                     }
+                    if !mounted(&job.library) {
+                        return Err(RetryRefusal::LibraryNotMounted {
+                            id: job.id.clone(),
+                            library: job.library.clone(),
+                        });
+                    }
                     reset_for_retry(job);
-                    Ok(vec![job.id.clone()])
+                    Ok(RetryOutcome {
+                        retried: vec![job.id.clone()],
+                        held: Vec::new(),
+                    })
                 }
                 Err(FragmentMiss::Empty) => Err(RetryRefusal::EmptyFragment),
                 Err(FragmentMiss::NoMatch) => Err(RetryRefusal::NoMatch {
@@ -736,7 +870,7 @@ where
     {
         let mut guard = state.lock().expect("queue state mutex poisoned");
         crash_recovery_reset(&mut guard);
-        match save_atomic(&guard, &state_path) {
+        match save_atomic(&mut guard, &state_path) {
             Ok(()) => {
                 let tick = derive_tick(&guard, None);
                 events.publish(Event::QueueTick(tick));
@@ -761,7 +895,7 @@ where
             let mut guard = state.lock().expect("queue state mutex poisoned");
             let job = pull_pending(&mut guard);
             if job.is_some() {
-                match save_atomic(&guard, &state_path) {
+                match save_atomic(&mut guard, &state_path) {
                     Ok(()) => {
                         let tick = derive_tick(&guard, None);
                         events.publish(Event::QueueTick(tick));
@@ -818,15 +952,15 @@ where
             Ok(JobSuccess { no_op: false, .. }) => (JobOutcome::Done, false),
             Err(err) => {
                 let pause = matches!(err, JobError::Process(_));
-                let message = err.into_message();
+                let failure = err.into_failure();
                 if pause {
                     tracing::error!(
                         job = %job.id,
-                        error = %message,
+                        error = %failure.message,
                         "process-level failure; pausing ingest queue",
                     );
                 }
-                (JobOutcome::Failed(message), pause)
+                (JobOutcome::Failed(failure), pause)
             }
         };
 
@@ -838,7 +972,7 @@ where
                 guard.paused = true;
             }
             apply_outcome(&mut guard, &job.id, outcome);
-            let save_result = save_atomic(&guard, &state_path);
+            let save_result = save_atomic(&mut guard, &state_path);
             if let Err(err) = &save_result {
                 tracing::error!(error = %err, "queue worker: persist after outcome");
             }
@@ -905,6 +1039,7 @@ fn summarize_outcome(job: &QueueJob) -> JobOutcomeSummary {
         kind: job.kind,
         state: job.state,
         error: job.error.clone(),
+        problem: job.problem.clone(),
         finished_at: job.finished_at.unwrap_or_else(Utc::now),
     }
 }
@@ -938,7 +1073,8 @@ fn announce_outcome(job: &QueueJob, outcome: &JobOutcome) {
                 "queue: {short} {name} needs OCR (anchor intake {intake_id})"
             )
         }
-        JobOutcome::Failed(msg) => {
+        JobOutcome::Failed(failure) => {
+            let msg = &failure.message;
             tracing::info!(job = %job.id, "queue: {short} {name} failed: {msg}")
         }
     }
@@ -968,8 +1104,97 @@ mod tests {
             started_at: None,
             finished_at: None,
             error: None,
+            problem: None,
             merged_into: None,
         }
+    }
+
+    /// Every runnable state is pinned, the two finished states are
+    /// not, and a pinned row changes in nothing but its library.
+    #[test]
+    fn pin_unnamed_jobs_pins_runnable_rows_and_leaves_finished_ones() {
+        let runnable = [
+            JobState::Pending,
+            JobState::Running,
+            JobState::Failed,
+            JobState::NeedsOcr,
+            JobState::Cancelled,
+        ];
+        for state in runnable {
+            let mut unnamed = sample_job();
+            unnamed.library = String::new();
+            unnamed.state = state;
+            unnamed.finished_at = Some(unnamed.queued_at);
+            let before = unnamed.clone();
+            let mut queue = QueueState {
+                jobs: vec![unnamed],
+                ..QueueState::default()
+            };
+            assert_eq!(pin_unnamed_jobs(&mut queue, "alpha"), 1, "{state:?}");
+            let after = &queue.jobs[0];
+            assert_eq!(after.library, "alpha", "{state:?}");
+            let mut expected = before.clone();
+            expected.library = "alpha".to_string();
+            assert_eq!(*after, expected, "{state:?}: only `library` may change");
+        }
+        for state in [JobState::Done, JobState::SkippedDuplicate] {
+            let mut finished = sample_job();
+            finished.library = String::new();
+            finished.state = state;
+            let mut queue = QueueState {
+                jobs: vec![finished],
+                ..QueueState::default()
+            };
+            assert_eq!(pin_unnamed_jobs(&mut queue, "alpha"), 0, "{state:?}");
+            assert_eq!(
+                queue.jobs[0].library, "",
+                "{state:?}: a finished row keeps its history"
+            );
+        }
+        // A row that already names a library is never moved.
+        let named = sample_job();
+        let mut queue = QueueState {
+            jobs: vec![named.clone()],
+            ..QueueState::default()
+        };
+        assert_eq!(pin_unnamed_jobs(&mut queue, "alpha"), 0);
+        assert_eq!(queue.jobs[0], named);
+    }
+
+    /// Only the pending and running rows of the named library fail;
+    /// another library's rows and finished rows are untouched.
+    #[test]
+    fn fail_jobs_against_marks_the_librarys_live_rows_only() {
+        let mut beta_pending = sample_job();
+        beta_pending.id = "b1".to_string();
+        beta_pending.library = "beta".to_string();
+        let mut beta_running = sample_job();
+        beta_running.id = "b2".to_string();
+        beta_running.library = "beta".to_string();
+        beta_running.state = JobState::Running;
+        let mut beta_done = sample_job();
+        beta_done.id = "b3".to_string();
+        beta_done.library = "beta".to_string();
+        beta_done.state = JobState::Done;
+        let mut alpha_pending = sample_job();
+        alpha_pending.id = "a1".to_string();
+        alpha_pending.library = "alpha".to_string();
+        let mut queue = QueueState {
+            jobs: vec![beta_pending, beta_running, beta_done, alpha_pending],
+            ..QueueState::default()
+        };
+        let failure = JobFailure::text("library \"beta\" was not mounted at bring-up");
+        assert_eq!(fail_jobs_against(&mut queue, "beta", &failure), 2);
+        let by_id = |id: &str| queue.jobs.iter().find(|j| j.id == id).unwrap();
+        for id in ["b1", "b2"] {
+            let job = by_id(id);
+            assert_eq!(job.state, JobState::Failed, "{id}");
+            assert!(job.finished_at.is_some(), "{id}");
+            assert_eq!(job.error.as_deref(), Some(failure.message.as_str()), "{id}");
+        }
+        assert_eq!(by_id("b3").state, JobState::Done);
+        assert_eq!(by_id("a1").state, JobState::Pending);
+        assert!(by_id("a1").error.is_none());
     }
 
     #[test]
@@ -987,7 +1212,7 @@ mod tests {
         let path = dir.path().join("queue.json");
         let mut state = QueueState::default();
         state.jobs.push(sample_job());
-        save_atomic(&state, &path).unwrap();
+        save_atomic(&mut state, &path).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded, state);
     }
@@ -1000,7 +1225,7 @@ mod tests {
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, b"file-not-dir").unwrap();
         let path = blocker.join("nested").join("queue.json");
-        let err = save_atomic(&QueueState::default(), &path);
+        let err = save_atomic(&mut QueueState::default(), &path);
         assert!(err.is_err());
         // The blocker file is still a regular file; the directory tree
         // never came into existence and no sibling temp was left.
@@ -1017,12 +1242,12 @@ mod tests {
     fn schema_version_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.json");
-        let state = QueueState {
+        let mut state = QueueState {
             schema_version: QUEUE_SCHEMA_VERSION,
             paused: true,
             jobs: vec![sample_job()],
         };
-        save_atomic(&state, &path).unwrap();
+        save_atomic(&mut state, &path).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(
             raw.contains(&format!("\"schema_version\": {QUEUE_SCHEMA_VERSION}")),
@@ -1115,7 +1340,17 @@ mod tests {
     fn a_document_from_an_earlier_binary_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.json");
-        let v5 = r#"{"schema_version": 5, "paused": false, "jobs": [{
+        std::fs::write(&path, V5_DOCUMENT).unwrap();
+
+        let state = load(&path).expect("an earlier document must still load");
+        assert_eq!(state.schema_version, 5);
+        assert_eq!(state.jobs.len(), 1);
+        assert!(state.jobs[0].merged_into.is_none());
+    }
+
+    /// A document as a version-5 binary wrote it: one finished job,
+    /// none of the fields added since.
+    const V5_DOCUMENT: &str = r#"{"schema_version": 5, "paused": false, "jobs": [{
             "id": "0",
             "library": "default",
             "path": "/tmp/example.epub",
@@ -1131,12 +1366,51 @@ mod tests {
             "finished_at": null,
             "error": null
         }]}"#;
-        std::fs::write(&path, v5).unwrap();
 
-        let state = load(&path).expect("an earlier document must still load");
+    /// Loading leaves the document's version as found; the first write
+    /// relabels it as this binary's, on disk and in the loaded state
+    /// alike, so a binary older than this one refuses the document
+    /// instead of loading it and dropping the fields it has no field
+    /// for.
+    #[test]
+    fn a_saved_document_carries_the_binarys_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        std::fs::write(&path, V5_DOCUMENT).unwrap();
+        let mut state = load(&path).unwrap();
+        assert_eq!(state.schema_version, 5, "loading does not relabel");
+
+        save_atomic(&mut state, &path).unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["schema_version"],
+            serde_json::json!(QUEUE_SCHEMA_VERSION),
+            "the written document carries the writing binary's version"
+        );
+        assert_eq!(
+            state.schema_version, QUEUE_SCHEMA_VERSION,
+            "the state reports the version it was written at"
+        );
+    }
+
+    /// A write that fails leaves the version as loaded, so the state
+    /// keeps reporting what is actually on disk.
+    #[test]
+    fn a_failed_save_leaves_the_version_as_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        std::fs::write(&path, V5_DOCUMENT).unwrap();
+        let mut state = load(&path).unwrap();
+
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"file-not-dir").unwrap();
+        let unwritable = blocker.join("nested").join("queue.json");
+        let _blocked =
+            save_atomic(&mut state, &unwritable).expect_err("a regular file blocks the parent");
+
         assert_eq!(state.schema_version, 5);
-        assert_eq!(state.jobs.len(), 1);
-        assert!(state.jobs[0].merged_into.is_none());
     }
 
     fn job(id: &str, priority: Priority, state: JobState) -> QueueJob {
@@ -1157,6 +1431,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             error: None,
+            problem: None,
             merged_into: None,
         }
     }
@@ -1342,12 +1617,116 @@ mod tests {
         state
     }
 
+    /// [`retry_terminal`] with every library served: the ids flipped,
+    /// and a failure if anything was held.
+    fn retry_every_mounted(
+        state: &mut QueueState,
+        selector: &RetrySelector,
+    ) -> std::result::Result<Vec<String>, RetryRefusal> {
+        retry_terminal(state, selector, |_| true).map(|outcome| {
+            assert_eq!(
+                outcome.held,
+                Vec::new(),
+                "nothing is held when all is served"
+            );
+            outcome.retried
+        })
+    }
+
+    /// Two failed rows against a served library around one against a
+    /// library that is not.
+    fn split_fixture() -> QueueState {
+        let mut state = QueueState {
+            schema_version: QUEUE_SCHEMA_VERSION,
+            paused: false,
+            jobs: vec![
+                job("served01", Priority::Normal, JobState::Failed),
+                job("absent01", Priority::Normal, JobState::Failed),
+                job("served02", Priority::Normal, JobState::Failed),
+            ],
+        };
+        state.jobs[1].library = "absent".to_string();
+        for row in &mut state.jobs {
+            row.error = Some("extract error: no body blocks".to_string());
+            row.problem = Some(Problem::new("no body blocks"));
+        }
+        state
+    }
+
+    #[test]
+    fn a_state_retry_holds_a_row_whose_library_is_not_mounted() {
+        let mut state = split_fixture();
+        let before = state.jobs.clone();
+
+        let outcome = retry_terminal(
+            &mut state,
+            &RetrySelector::State(JobState::Failed),
+            |library| library != "absent",
+        )
+        .unwrap();
+
+        assert_eq!(outcome.retried, vec!["served01", "served02"]);
+        assert_eq!(
+            outcome.held,
+            vec![HeldJob {
+                id: "absent01".into(),
+                library: "absent".into()
+            }]
+        );
+        assert_eq!(state.jobs[1], before[1], "a held row is left as it was");
+        assert_eq!(state.jobs[0].state, JobState::Pending);
+        assert_eq!(state.jobs[2].state, JobState::Pending);
+    }
+
+    #[test]
+    fn a_fragment_retry_refuses_a_row_whose_library_is_not_mounted() {
+        let mut state = split_fixture();
+        let before = state.jobs.clone();
+
+        let err = retry_terminal(
+            &mut state,
+            &RetrySelector::IdFragment("absent".into()),
+            |library| library != "absent",
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            RetryRefusal::LibraryNotMounted {
+                id: "absent01".into(),
+                library: "absent".into()
+            }
+        );
+        assert_eq!(state.jobs, before, "a refusal changes nothing");
+    }
+
+    /// The state check comes first: a fragment on a `done` row whose
+    /// library is not served is refused for its state.
+    #[test]
+    fn a_fragment_retry_checks_the_state_before_the_library() {
+        let mut state = split_fixture();
+        state.jobs[1].state = JobState::Done;
+
+        let err = retry_terminal(
+            &mut state,
+            &RetrySelector::IdFragment("absent".into()),
+            |_| false,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, RetryRefusal::NotRetryable { state: "done", .. }),
+            "{err}"
+        );
+    }
+
     #[test]
     fn retry_by_state_flips_only_that_state_and_clears_the_run_fields() {
         let mut state = retry_fixture();
         let before = state.jobs.clone();
 
-        let retried = retry_terminal(&mut state, &RetrySelector::State(JobState::Failed)).unwrap();
+        let retried =
+            retry_every_mounted(&mut state, &RetrySelector::State(JobState::Failed)).unwrap();
 
         assert_eq!(retried, vec!["failed01".to_string()]);
         let flipped = &state.jobs[3];
@@ -1369,7 +1748,7 @@ mod tests {
         let mut state = retry_fixture();
 
         let retried =
-            retry_terminal(&mut state, &RetrySelector::State(JobState::NeedsOcr)).unwrap();
+            retry_every_mounted(&mut state, &RetrySelector::State(JobState::NeedsOcr)).unwrap();
 
         assert_eq!(retried, vec!["needsocr".to_string()]);
         assert_eq!(state.jobs[4].state, JobState::Pending);
@@ -1384,9 +1763,10 @@ mod tests {
         let mut state = retry_fixture();
         let before = state.jobs.clone();
 
-        let err = retry_terminal(&mut state, &RetrySelector::State(JobState::Done)).unwrap_err();
+        let err =
+            retry_every_mounted(&mut state, &RetrySelector::State(JobState::Done)).unwrap_err();
         assert_eq!(err, RetryRefusal::StateNotRetryable(JobState::Done));
-        let err = retry_terminal(
+        let err = retry_every_mounted(
             &mut state,
             &RetrySelector::State(JobState::SkippedDuplicate),
         )
@@ -1405,7 +1785,7 @@ mod tests {
         let before = state.jobs.clone();
 
         let retried =
-            retry_terminal(&mut state, &RetrySelector::State(JobState::Cancelled)).unwrap();
+            retry_every_mounted(&mut state, &RetrySelector::State(JobState::Cancelled)).unwrap();
 
         assert!(retried.is_empty());
         assert_eq!(state.jobs, before);
@@ -1424,14 +1804,16 @@ mod tests {
         };
         let before = state.jobs.clone();
 
-        let err = retry_terminal(&mut state, &RetrySelector::IdFragment("zz".into())).unwrap_err();
+        let err =
+            retry_every_mounted(&mut state, &RetrySelector::IdFragment("zz".into())).unwrap_err();
         assert_eq!(
             err,
             RetryRefusal::NoMatch {
                 fragment: "zz".into()
             }
         );
-        let err = retry_terminal(&mut state, &RetrySelector::IdFragment("a".into())).unwrap_err();
+        let err =
+            retry_every_mounted(&mut state, &RetrySelector::IdFragment("a".into())).unwrap_err();
         assert_eq!(
             err,
             RetryRefusal::Ambiguous {
@@ -1439,7 +1821,8 @@ mod tests {
                 count: 3
             }
         );
-        let err = retry_terminal(&mut state, &RetrySelector::IdFragment("ba".into())).unwrap_err();
+        let err =
+            retry_every_mounted(&mut state, &RetrySelector::IdFragment("ba".into())).unwrap_err();
         assert_eq!(
             err,
             RetryRefusal::NotRetryable {
@@ -1449,11 +1832,12 @@ mod tests {
         );
         assert!(format!("{err}").contains("is done"));
         let err =
-            retry_terminal(&mut state, &RetrySelector::IdFragment(String::new())).unwrap_err();
+            retry_every_mounted(&mut state, &RetrySelector::IdFragment(String::new())).unwrap_err();
         assert_eq!(err, RetryRefusal::EmptyFragment);
         assert_eq!(state.jobs, before, "a refusal changes nothing");
 
-        let retried = retry_terminal(&mut state, &RetrySelector::IdFragment("ab".into())).unwrap();
+        let retried =
+            retry_every_mounted(&mut state, &RetrySelector::IdFragment("ab".into())).unwrap();
         assert_eq!(retried, vec!["ab222222".to_string()]);
         assert_eq!(state.jobs[1].state, JobState::Pending);
         assert_eq!(state.jobs[0].state, JobState::Failed);
@@ -1478,15 +1862,15 @@ mod tests {
                 ),
             ],
         };
-        let err =
-            retry_terminal(&mut state, &RetrySelector::IdFragment("019a1b2c".into())).unwrap_err();
+        let err = retry_every_mounted(&mut state, &RetrySelector::IdFragment("019a1b2c".into()))
+            .unwrap_err();
         assert!(
             matches!(err, RetryRefusal::Ambiguous { count: 2, .. }),
             "{err}"
         );
 
         let retried =
-            retry_terminal(&mut state, &RetrySelector::IdFragment("bbbb2222".into())).unwrap();
+            retry_every_mounted(&mut state, &RetrySelector::IdFragment("bbbb2222".into())).unwrap();
         assert_eq!(
             retried,
             vec!["019a1b2c-3d4e-7f00-8a11-0000bbbb2222".to_string()]
@@ -1510,11 +1894,11 @@ mod tests {
         apply_outcome(
             &mut state,
             "first111",
-            JobOutcome::Failed("extract error".into()),
+            JobOutcome::Failed(JobFailure::text("extract error")),
         );
 
         let retried =
-            retry_terminal(&mut state, &RetrySelector::IdFragment("first".into())).unwrap();
+            retry_every_mounted(&mut state, &RetrySelector::IdFragment("first".into())).unwrap();
         assert_eq!(retried, vec!["first111".to_string()]);
         assert_eq!(state.jobs.len(), 2, "retry flips in place, never appends");
 
@@ -1625,9 +2009,98 @@ mod tests {
             paused: false,
             jobs: vec![job("xx", Priority::Normal, JobState::Running)],
         };
-        apply_outcome(&mut state, "xx", JobOutcome::Failed("boom".to_string()));
+        let problem = Problem::new("cannot boom").hint("Do not boom.");
+        apply_outcome(
+            &mut state,
+            "xx",
+            JobOutcome::Failed(JobFailure {
+                message: "boom".to_string(),
+                problem: Some(problem.clone()),
+            }),
+        );
         assert_eq!(state.jobs[0].state, JobState::Failed);
         assert_eq!(state.jobs[0].error.as_deref(), Some("boom"));
+        assert_eq!(state.jobs[0].problem, Some(problem));
+    }
+
+    /// Every success arm clears the diagnostic a previous run left, as
+    /// it clears `error`; a retried job that then succeeds must not keep
+    /// the failure it recovered from.
+    #[test]
+    fn apply_outcome_success_arms_clear_problem() {
+        for outcome in [
+            JobOutcome::Done,
+            JobOutcome::SkippedDuplicate { intake_id: 1 },
+            JobOutcome::NeedsOcr { intake_id: 1 },
+        ] {
+            let mut state = QueueState {
+                schema_version: QUEUE_SCHEMA_VERSION,
+                paused: false,
+                jobs: vec![job("xx", Priority::Normal, JobState::Running)],
+            };
+            state.jobs[0].problem = Some(Problem::new("stale"));
+            let label = format!("{outcome:?}");
+            apply_outcome(&mut state, "xx", outcome);
+            assert!(state.jobs[0].problem.is_none(), "{label} keeps the problem");
+        }
+    }
+
+    #[test]
+    fn reset_for_retry_clears_problem() {
+        let mut row = job("xx", Priority::Normal, JobState::Failed);
+        row.error = Some("boom".to_string());
+        row.problem = Some(Problem::new("cannot boom"));
+        reset_for_retry(&mut row);
+        assert_eq!(row.state, JobState::Pending);
+        assert!(row.error.is_none());
+        assert!(row.problem.is_none());
+    }
+
+    /// A document an earlier binary wrote, written by this one after a
+    /// failure, is relabelled at this binary's version and keeps the
+    /// diagnostic through a reload.
+    #[test]
+    fn a_v6_document_written_at_v7_keeps_its_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let v6 = r#"{"schema_version": 6, "paused": false, "jobs": [{
+            "id": "0",
+            "library": "default",
+            "path": "/tmp/example.epub",
+            "kind": "book",
+            "priority": "normal",
+            "force": false,
+            "hold_for_metadata": false,
+            "intake_ocr": null,
+            "audit_profile": null,
+            "state": "running",
+            "queued_at": "2026-01-02T03:04:05Z",
+            "started_at": "2026-01-02T03:04:06Z",
+            "finished_at": null,
+            "error": null,
+            "merged_into": null
+        }]}"#;
+        std::fs::write(&path, v6).unwrap();
+        let mut state = load(&path).unwrap();
+        assert!(state.jobs[0].problem.is_none());
+
+        let problem = Problem::new("cannot embed").hint("Pull it first.");
+        apply_outcome(
+            &mut state,
+            "0",
+            JobOutcome::Failed(JobFailure {
+                message: "ingest: boom".to_string(),
+                problem: Some(problem.clone()),
+            }),
+        );
+        save_atomic(&mut state, &path).unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["schema_version"], serde_json::json!(7));
+        assert!(raw["jobs"][0]["problem"].is_object(), "{raw}");
+        let reloaded = load(&path).unwrap();
+        assert_eq!(reloaded.jobs[0].problem, Some(problem));
     }
 
     #[test]
@@ -2031,9 +2504,9 @@ mod tests {
                 state,
                 rx,
                 |_job| async {
-                    Err(JobError::Process(
-                        "vector store error: Too many open files".to_string(),
-                    ))
+                    Err(JobError::Process(JobFailure::text(
+                        "vector store error: Too many open files",
+                    )))
                 },
                 events,
                 paused,
@@ -2118,9 +2591,9 @@ mod tests {
                 state,
                 rx,
                 |_job| async {
-                    Err(JobError::Process(
-                        "vector store error: Too many open files".to_string(),
-                    ))
+                    Err(JobError::Process(JobFailure::text(
+                        "vector store error: Too many open files",
+                    )))
                 },
                 events,
                 paused,
@@ -2169,10 +2642,109 @@ mod tests {
         let err = eyre::eyre!("source needs OCR and cannot be ingested as text");
         let classified = classify_ingest_error(&err);
         assert!(matches!(classified, JobError::Book(_)));
-        let JobError::Book(message) = classified else {
+        let JobError::Book(failure) = classified else {
             unreachable!()
         };
-        assert!(message.starts_with("ingest: "), "got: {message}");
+        assert!(
+            failure.message.starts_with("ingest: "),
+            "got: {}",
+            failure.message
+        );
+    }
+
+    /// A dependency source location under a build-machine prefix.
+    const LOCATED: &str = "/disk/cache/cargo/registry/src/index.crates.io-0123456789abcdef/dep-1.0.0/src/train.rs:10:4";
+    /// What [`LOCATED`] reads as once redacted.
+    const KEPT: &str = "dep-1.0.0/src/train.rs:10:4";
+
+    /// The wrapper the ops layer puts around a typed error before the
+    /// worker sees it.
+    fn registry_wrapped(err: impl std::error::Error + Send + Sync + 'static) -> eyre::Report {
+        eyre::Report::new(err).wrap_err("registry-mediated ingest")
+    }
+
+    /// The problem a failure built from `make()` records, checked
+    /// against the envelope the same error takes on a write RPC through
+    /// the production classifier: same summary, same data.
+    fn problem_matching_the_envelope(make: impl Fn() -> eyre::Report) -> Problem {
+        let (JobError::Book(failure) | JobError::Process(failure)) = classify_ingest_error(&make());
+        assert!(
+            failure.message.starts_with("ingest: "),
+            "{}",
+            failure.message
+        );
+        let problem = failure
+            .problem
+            .expect("a failure of a type the control plane knows records its problem");
+        let rpc = crate::control::error_map::handler_err("ingest.submit", make());
+        assert_eq!(problem.summary, rpc.message);
+        let data: bookrack_core::ProblemData =
+            serde_json::from_value(rpc.data.expect("the envelope carries data"))
+                .expect("the envelope data is a ProblemData");
+        assert_eq!(problem.data, data);
+        problem
+    }
+
+    #[test]
+    fn classify_ingest_error_records_the_control_planes_problem() {
+        let problem = problem_matching_the_envelope(|| {
+            registry_wrapped(bookrack_ingest::IngestError::Embed(
+                bookrack_embed::EmbedError::ModelNotFound {
+                    model: "m".to_string(),
+                    reason: "model \"m\" not found".to_string(),
+                },
+            ))
+        });
+        assert!(problem.data.hint.is_some(), "{problem:?}");
+        assert!(problem.data.detail.is_some(), "{problem:?}");
+        assert!(!problem.data.retryable);
+    }
+
+    #[test]
+    fn classify_ingest_error_keeps_retryable() {
+        let problem = problem_matching_the_envelope(|| {
+            registry_wrapped(bookrack_ingest::IngestError::Embed(
+                bookrack_embed::EmbedError::Unreachable("connection refused".to_string()),
+            ))
+        });
+        assert!(problem.data.retryable, "{problem:?}");
+    }
+
+    /// A type the classifier knows is recorded even when its wording
+    /// has no hint: the summary is still the typed error's own, free of
+    /// the pipeline framing the flattened text carries.
+    #[test]
+    fn classify_ingest_error_records_a_known_type_without_a_hint() {
+        let problem = problem_matching_the_envelope(|| {
+            registry_wrapped(bookrack_ingest::IngestError::EmptyExtraction)
+        });
+        assert!(problem.data.hint.is_none(), "{problem:?}");
+        assert!(!problem.summary.starts_with("ingest: "), "{problem:?}");
+    }
+
+    #[test]
+    fn classify_ingest_error_records_nothing_for_an_unknown_type() {
+        let (JobError::Book(failure) | JobError::Process(failure)) =
+            classify_ingest_error(&eyre::eyre!("boom"));
+        assert_eq!(failure.message, "ingest: boom");
+        assert!(failure.problem.is_none());
+    }
+
+    /// The recorded problem is redacted where it is recorded, so a
+    /// location a typed error's own wording carries never reaches the
+    /// row — whatever the entry layers did or did not catch.
+    #[test]
+    fn classify_ingest_error_redacts_what_it_records() {
+        let (JobError::Book(failure) | JobError::Process(failure)) =
+            classify_ingest_error(&registry_wrapped(bookrack_ingest::IngestError::Io(
+                std::io::Error::other(format!("train failed at {LOCATED}")),
+            )));
+        let problem = failure.problem.expect("IngestError is a known type");
+        assert!(problem.summary.contains(KEPT), "{problem:?}");
+        assert!(
+            !problem.summary.contains("/disk/cache/cargo/"),
+            "{problem:?}"
+        );
     }
 
     #[test]

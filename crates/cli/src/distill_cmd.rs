@@ -47,6 +47,7 @@ use bookrack_cli_grammar::{
 use bookrack_config::Config;
 use bookrack_distill::{BookToml, Coverage, EntryDraft, StageReport, load_pipeline};
 use bookrack_refs::{IndexKind, IndexSpec, NewBook, NewEntry, Refs};
+use bookrack_runtime::identity_check::refuse_offline_write;
 use bookrack_runtime::pipeline_run_helpers::{RunHandle, close_run, open_run};
 use eyre::{Context as _, Result, bail, eyre};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
@@ -55,20 +56,18 @@ use crate::render::ctx;
 use crate::render::progress::{Surface, SurfaceKind};
 use crate::render::table::RowTable;
 
-/// One-shot resolver for the data root paths the distill commands
-/// share.
+/// The data root paths the distill commands share.
 struct DistillPaths {
     refs_path: PathBuf,
     catalog_path: PathBuf,
 }
 
 impl DistillPaths {
-    fn resolve(selection: &bookrack_config::LibrarySelection) -> Result<Self> {
-        let cfg = Config::resolve(selection).context("resolve configuration")?;
-        Ok(Self {
+    fn of(cfg: &Config) -> Self {
+        Self {
             refs_path: cfg.reference_db(),
             catalog_path: cfg.catalog_db(),
-        })
+        }
     }
 }
 
@@ -77,7 +76,14 @@ pub async fn run(
     selection: &bookrack_config::LibrarySelection,
     action: DistillAction,
 ) -> Result<()> {
-    let paths = DistillPaths::resolve(selection)?;
+    // root identity: gated; a build or dry run passes refuse_offline_write below
+    let cfg = Config::resolve(selection).context("resolve configuration")?;
+    // A build writes the catalog and `reference.db`, a dry run the
+    // catalog's audit rows: both judge the root's identity first.
+    if matches!(action, DistillAction::Build(_)) {
+        refuse_offline_write(&cfg)?;
+    }
+    let paths = DistillPaths::of(&cfg);
     match action {
         DistillAction::Build(args) => build(&paths, args),
         DistillAction::Verify(args) => verify(&paths, args).map(|_| ()),
@@ -1130,35 +1136,14 @@ mod tests {
         }
     }
 
-    const TINY_BOOK_TOML: &str = r#"
-book_slug      = "tiny"
-schema_name    = "name_translation"
-schema_version = 1
-parser_version = "0.1.0"
-authority_rank = 10
-
-[parser]
-writes_properties = []
-stages = [
-  "split_pages",
-  { stage = "one_block_per_page", lang = "latin" },
-  { stage = "walk_anchors",
-    anchor = "latin_headword",
-    splice_orphans_to_prev_block = false },
-  "split_headline_only",
-  { stage = "to_entry_draft",
-    key_normalizer = "normalize_latin_key" },
-]
-"#;
-
-    const TINY_SOURCE: &str = "<!-- page 1 (sheet 1) -->\nSmith\nJones\n";
+    use bookrack_test_support::fixtures::{DISTILL_TINY_BOOK_TOML, DISTILL_TINY_SOURCE};
 
     fn seed_book_dir(root: &Path, slug: &str) -> PathBuf {
         let book_dir = root.join("reference").join(slug);
         fs::create_dir_all(&book_dir).expect("mkdir");
-        let toml = TINY_BOOK_TOML.replace("\"tiny\"", &format!("\"{slug}\""));
+        let toml = DISTILL_TINY_BOOK_TOML.replace("\"tiny\"", &format!("\"{slug}\""));
         fs::write(book_dir.join("book.toml"), toml).expect("write book.toml");
-        fs::write(book_dir.join("source.md"), TINY_SOURCE).expect("write source.md");
+        fs::write(book_dir.join("source.md"), DISTILL_TINY_SOURCE).expect("write source.md");
         book_dir
     }
 
@@ -1608,7 +1593,7 @@ stages = [
     fn resolve_errors_when_md_has_no_book_toml() {
         let tmp = TempDir::new().expect("tmp");
         let lonely = tmp.path().join("lonely.md");
-        fs::write(&lonely, TINY_SOURCE).expect("write");
+        fs::write(&lonely, DISTILL_TINY_SOURCE).expect("write");
 
         let err = resolve_paths(std::slice::from_ref(&lonely), false).expect_err("must error");
         let msg = format!("{err}");
@@ -1621,8 +1606,8 @@ stages = [
         let dir = tmp.path().join("custom");
         fs::create_dir_all(&dir).expect("mkdir");
         let source = dir.join("entries.md");
-        fs::write(&source, TINY_SOURCE).expect("source");
-        let toml = TINY_BOOK_TOML.replace("\"tiny\"", "\"custom\"");
+        fs::write(&source, DISTILL_TINY_SOURCE).expect("source");
+        let toml = DISTILL_TINY_BOOK_TOML.replace("\"tiny\"", "\"custom\"");
         fs::write(dir.join("entries.book.toml"), toml).expect("toml");
 
         let resolved = resolve_paths(std::slice::from_ref(&source), false).expect("resolve");
@@ -1639,10 +1624,10 @@ stages = [
         let dir_b = tmp.path().join("b");
         fs::create_dir_all(&dir_a).expect("mkdir a");
         fs::create_dir_all(&dir_b).expect("mkdir b");
-        fs::write(dir_a.join("book.toml"), TINY_BOOK_TOML).expect("toml a");
-        fs::write(dir_a.join("source.md"), TINY_SOURCE).expect("source a");
-        fs::write(dir_b.join("book.toml"), TINY_BOOK_TOML).expect("toml b");
-        fs::write(dir_b.join("source.md"), TINY_SOURCE).expect("source b");
+        fs::write(dir_a.join("book.toml"), DISTILL_TINY_BOOK_TOML).expect("toml a");
+        fs::write(dir_a.join("source.md"), DISTILL_TINY_SOURCE).expect("source a");
+        fs::write(dir_b.join("book.toml"), DISTILL_TINY_BOOK_TOML).expect("toml b");
+        fs::write(dir_b.join("source.md"), DISTILL_TINY_SOURCE).expect("source b");
 
         let err = resolve_paths(&[dir_a, dir_b], false).expect_err("must error");
         let msg = format!("{err}");
@@ -1674,11 +1659,11 @@ stages = [
         let tmp = TempDir::new().expect("tmp");
         let book_dir = tmp.path().join("reference").join("bad");
         fs::create_dir_all(&book_dir).expect("mkdir");
-        let toml = TINY_BOOK_TOML
+        let toml = DISTILL_TINY_BOOK_TOML
             .replace("\"tiny\"", "\"bad\"")
             .replace("split_pages", "no_such_stage");
         fs::write(book_dir.join("book.toml"), toml).expect("write");
-        fs::write(book_dir.join("source.md"), TINY_SOURCE).expect("write");
+        fs::write(book_dir.join("source.md"), DISTILL_TINY_SOURCE).expect("write");
 
         let err = lint(lint_args(vec![book_dir], 16)).expect_err("must fail");
         let msg = format!("{err}");

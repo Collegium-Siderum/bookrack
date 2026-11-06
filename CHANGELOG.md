@@ -153,6 +153,343 @@ release workflow extracts the matching section verbatim from this file.
   the translation store's canonical location beside the other
   per-library databases; no new environment knob.
 
+### Removed
+
+- **`bookrack papers ingest`; use `bookrack glean`.** Deprecated in
+  0.14.0, the command is no longer part of the `papers` namespace:
+  invoking it is now a usage error (exit `2`) that names the unknown
+  subcommand, and nothing is submitted. `glean` takes the same
+  arguments and runs the same pipeline. An `ingest` typed under any
+  namespace opens its error with a tip naming the two submission
+  verbs, `bookrack glean` and `bookrack ingest`.
+
+## [0.14.0] - 2026-11-07
+
+### Known issues
+
+- **An OCR page directory of more than 999 pages is read out of page
+  order when its file names are not padded to one width.** `intake ocr`
+  reads a directory's `page_*.md` files in file-name order, and so does
+  `distill build` with its `*.md` files, so `page_1000.md` sorts between
+  `page_100.md` and `page_101.md`. Each chunk keeps the page number its
+  page marker states; only the reading order across pages is wrong, and
+  nothing reports it. Renaming the page files to one zero-padded width
+  (`page_0001.md`) before the intake avoids it.
+
+### Added
+
+- **`reference.lookup` on the control plane.** The keyed reference-book
+  read the MCP tool of that name offers is now a control-plane method
+  with the same parameters, body and error codes, reachable as
+  `bookrack rpc call reference.lookup '{"book": "<slug>", "entry_key":
+  "<key>"}'`.
+- **`bookrack show reference:<slug>/<key>` reads one reference-book
+  entry.** The key is tried as written and then in its latin form, a
+  single redirect is followed, and the card says how the key was
+  resolved; `--json` prints the `reference.lookup` body. A `reference:`
+  id without a key still refuses, now saying that `show` reads one
+  entry and naming the keyed form.
+- **Skipped libraries are reported.** `daemon.status` and the MCP
+  `session.info` tool carry `unmounted` — each registered library
+  bring-up did not mount, with its root and three-part reason — and
+  `bookrack status`, `bookrack libraries list` (a `skipped` mark, the
+  reasons under the table, `unmounted` on the JSON entry), and the
+  `bookrack run` ready output show them. A successful
+  `bookrack libraries mount` takes the library off the list.
+- **`config effective` lists the `BOOKRACK_` variables no knob reads.**
+  A misspelt variable, or one only another build reads, used to pass
+  without a trace. The report now names each one the process carries,
+  by name only, with whether the environment or `.env` set it — in a
+  section after the `.env` one, and as `unclaimed_variables` under
+  `--json`. The exit status is unchanged.
+
+### Changed
+
+- **MCP `reference.lookup` answers a library without reference books
+  with no hits**, where it used to report an internal error. A store
+  at a schema this build does not read is now `-32018` with the
+  direction of the mismatch in the hint, no longer `-32603`; and the
+  request is validated before the store is looked for, so a bad
+  argument on an unreadable store is reported as the argument error.
+  `reference.overlay_set` reports a store at a newer schema the same
+  way, `-32018` where it was `-32603`, and leaves the store unwritten.
+- **`show` and `papers show` cards name the item by its typed id.** The
+  card's first row is `id` with `book:12` or `paper:101`, the form the
+  listings print and `show` reads, where it was a bare `intake_id`
+  number. `--json` is unchanged.
+- **`show` and `papers show` exit `2` for an id the library does not
+  hold**, with a three-part message naming the id, the library and the
+  listing command for the kind, and nothing on stdout. They used to
+  print an empty card, or `null` under `--json`, and exit `0`.
+- **An unnamed call reaches the registry default only when it is
+  mounted.** A call that names no library used to go to the daemon's
+  default pointer, which was seeded from the library the daemon came
+  up under when the registry declared none. On a daemon serving the
+  registry, it now goes to the registry default when that library is
+  mounted, to the only mounted
+  library when the registry declares no default, and is otherwise
+  refused — `-32010` on the control socket, invalid params (`-32602`)
+  from the MCP tools — with the mounted names in the detail and how to
+  name one (`--library <name>` or the `library` argument) in the hint.
+  A registry default that names no registered library counts as
+  declared, so it refuses rather than falling back. A daemon started on
+  a data root no registry entry claims comes up with no default: an
+  unnamed call reaches that root while it is the only library mounted,
+  and is refused once another is mounted beside it. `served[].default`,
+  `library.list`, and `session.info` mark the library an unnamed call
+  reaches, and mark none when it is refused.
+- **`libraries unmount` takes the registry default and refuses the last
+  mounted library.** The library the daemon came up under is still
+  refused, now including a root selected by path.
+- **A library that cannot come up no longer stops the daemon.**
+  `bookrack run` used to refuse to start when any registered library
+  failed to come up. Such a library is now skipped with its reason: its
+  data-root lock is released, its queued jobs are marked failed with the
+  reason, and a call naming it is refused — `-32010` on the control
+  socket, invalid params (`-32602`) from the MCP tools — with
+  `bookrack libraries mount <name>` in the hint. The reason recorded for
+  it closes its own hint with the same command, word for word as the
+  mount answers while the library is still broken. Two failures still stop
+  bring-up: the library the daemon is started under cannot be resolved
+  (for example, its data root is missing), or the reranker cannot start.
+  When no library comes up and there was only one to try, its error
+  reads as before; when there were several, the daemon refuses (exit 2)
+  and names each one, with hints that end in starting the daemon again
+  rather than in a mount no daemon is left to take. Index profiles that
+  disagree on the reranker now skip the libraries that disagree with
+  the reference — the registry default, or the first library to pass
+  the earlier checks when the default does not — instead of refusing
+  the whole set. A queue row
+  written before jobs carried a library name is pinned at start to the
+  library it would have been routed to, and a row the worker still
+  finds unnamed fails instead of being routed.
+- **`queue retry` leaves a job whose library is not mounted as it
+  was.** A retry used to flip every selected row back to pending,
+  including rows against a library bring-up skipped or
+  `libraries unmount` removed; each failed again on its next pull, and
+  a row bring-up had failed with the mount step lost that message to a
+  registry error with no next step. Such a row is now held, its error
+  and problem untouched, and `queue.retry` lists it in a new `held`
+  field, one `{ id, library }` per row; `bookrack queue retry` lists
+  them under their library with the mount and the retry to run.
+  `--job` naming such a row is refused with `-32010`: the message names
+  the job and the library, the detail carries the bring-up reason when
+  there is one, and the hint gives the mount and the retry to run.
+- **`extractor_version` moves from 6 to 8.** The PDF, EPUB, and text
+  adapters move to PDFium `chromium/8125` with `pdfium-render` 0.9.5,
+  `rbook` 0.7.12, and `encoding_rs` 0.8.44; the PDFium and `rbook`
+  moves are listed under Security.
+  `chromium/8125` reads the weight a font descriptor declares
+  (`/FontWeight`), where earlier builds estimated it from the stem
+  width, so a PDF whose fonts declare a weight can carry different bold
+  flags on its paragraphs. Re-ingesting such a book runs the full
+  pipeline and re-embeds its chunks, although their text is unchanged.
+  Books extracted at version 6 or 7 stay searchable with the content
+  they already have; re-ingesting a book's original file refreshes it,
+  so a library can be brought up to date a few sources at a time. Run
+  with `--stale-only --dry-run`, `bookrack corpus rebuild` and
+  `bookrack vectors reembed` each list the intakes behind version 8,
+  at version 6 or 7, within their own target set, as *Re-ingesting a
+  source file* in `docs/UPGRADE.md` describes.
+- **Re-ingesting a book whose extraction has not changed only advances
+  its stamp.** A book whose `extractor_version` is behind ran the whole
+  pipeline when its original file was ingested again, re-embedding
+  every chunk even when the new extractor read the file exactly as the
+  old one had. The new extraction is now compared with the envelope the
+  intake store holds; when the two match apart from the version, the
+  envelope is rewritten and the stamp advances, and the corpus tree,
+  chunks, and vectors are kept. A book whose extraction differs, or
+  whose envelope is missing, unreadable, or older than its stamp, runs
+  the full pipeline as before, and so does any re-ingest with
+  `--force`. The job ends `done` whether the stamp alone advanced or
+  the full pipeline ran; the book's pipeline trail records an
+  `extract` / `compare` row naming which. Papers are re-gleaned in
+  full.
+
+  An ingest now advances a book's stamp and writes its envelope only
+  once the corpus tree has been built. A re-ingest that fails while
+  building the tree leaves the stamp and the envelope as they were, so
+  a stale book stays on the `--stale-only` lists; a new book that fails
+  there is listed too, since it has no stamp yet. Writing an envelope
+  also removes the copy under the unprefixed name that
+  `doctor --rename-envelopes` migrates from. When the envelope cannot
+  be written, the one it would have replaced is removed instead of
+  being left to describe an older extraction, so `corpus rebuild`
+  reports that book's envelope as missing rather than rebuilding it
+  from stale content.
+- **EPUB files are opened more strictly.** A package document holding a
+  byte that is not valid UTF-8, even inside an XML comment, is now
+  rejected as a corrupt file, and an archive entry larger than the
+  uncompressed size its headers declare is rejected as a malformed
+  package. Both used to be read as they were.
+- **A PDFium library of the previous build no longer loads, and each
+  build keeps its own managed copy.** The binaries bind the
+  `chromium/8125` API. The release archives ship the matching library
+  beside the executables, which is searched first.
+  `bookrack doctor --install-pdfium` now installs into a directory named
+  for the pinned build, `<platform data dir>/bookrack/pdfium/chromium/8125/`,
+  and the search reads that directory only, so two builds on one
+  machine no longer replace each other's library. The copy an earlier
+  release installed is not read: run `doctor --install-pdfium` once
+  after upgrading. A `BOOKRACK_PDFIUM_LIB` directory holding the
+  previous build has to point at the new one; the daemon then needs a
+  restart. *A moved PDFium build* in `docs/UPGRADE.md` covers each case.
+- **The extractor's version stamp covers every parser under it.**
+  `extractor_version` was tied to `rbook`, `scraper`, `encoding_rs`,
+  and `pdfium-render`. It now also moves with the crates under them
+  that parse or decode (`quick-xml`, `zip`, `percent-encoding`,
+  `html5ever`, `markup5ever`, `tendril`, `web_atoms`, `selectors`,
+  `cssparser`) and with the PDFium binary, by release tag and archive
+  digest.
+- **A command that needs the daemon, run while none is, says so in
+  three parts.** The summary is `no daemon is running` and a `hint:`
+  line names `bookrack run`, where a single line used to fold the
+  remedy into the summary; `--json` carries the hint in the problem
+  object. The exit code is still `2`.
+- **`--no-wait` reports the submission in one line.** `bookrack
+  ingest`, `glean` and `intake ocr` print `Queued <file> as <id>` for
+  one job, with the short id the `queue` commands accept, or `Queued <n>
+  jobs for <name>` for several, where they used to print the daemon's
+  JSON reply. `--json` still prints the reply, and `--quiet` prints
+  nothing.
+
+### Deprecated
+
+- **`bookrack papers ingest`; use `bookrack glean`.** The two take the
+  same arguments and run the same pipeline. `papers ingest` keeps
+  working through this release: its summary in `--help` starts with
+  `Deprecated:`, and it prints a warning naming `glean` on stderr before
+  it runs. It is removed in the next minor release. The documentation,
+  the `papers` summary, and the `bookrack doctor` row for a library
+  with no papers name `glean` instead.
+
+### Removed
+
+- **`index-profile validate --allow-unknown-model`.** The flag has had
+  no effect since 0.13.0, when a model outside the registry stopped
+  being a validation error; passing it is now a usage error (exit `2`).
+
+### Fixed
+
+- **`daemon.status` marks the root a daemon was started on by path as
+  `primary`.** A daemon brought up on a data root no registry entry
+  claims serves it as `default`, and that row of `served` carried
+  `primary: false`, so no row named the library the daemon came up
+  under.
+- **`config effective` shows the `BOOKRACK_DATA_DIR` a flag outranked.**
+  With `--data-dir` or `--library` deciding the root, the `data_dir` row
+  said nothing about the variable, whether the shell or `.env` set it,
+  so a root an operator had configured looked unset. The row now lists
+  it as a layer that lost, with the value it held and the environment or
+  the `.env` file as its site. The resolved root is unchanged.
+- **`libraries mount` of a library that is still broken explains
+  itself.** A registered library whose data root is not there, or
+  whose stores this build cannot read, used to be refused with an
+  internal error and no hint. The mount now answers with the reason
+  and hint bring-up records when it skips the same library — `-32018`
+  for a missing root or an unreadable store, the classified code for
+  any other failure to open it — so repairing and remounting follow one
+  set of instructions.
+- **A submit racing `libraries unmount` no longer queues work against
+  the library being unmounted.** The unmount refuses a library with
+  queued jobs, but it counted them and removed the library in two
+  separate steps, and a submit resolved its library before writing the
+  row; an `ingest`, `glean`, or `intake ocr` landing in between
+  was accepted and its job failed on the next pull. The submit now
+  confirms the library again as it writes the row, and the unmount
+  counts and removes in one step, so one of the two is refused: the
+  submit with `-32010` when the unmount landed first, the unmount for
+  queued work when the row did.
+- **Commands that write to a library without a daemon refuse a root that
+  does not carry its identity.** The daemon already refused to serve a
+  registered library whose root holds no identity manifest, or one
+  recording another uuid; the commands that write from the CLI process
+  did not check. With the volume disconnected they wrote into the empty
+  mount point, and with another library's volume mounted there they
+  changed that library under this one's name. `distill build`,
+  `index-profile apply`, `libraries config` with an edit, the three
+  `doctor` repairs, and `libraries remove --purge` now refuse such a root
+  before they read or write anything in it, dry runs included (exit 2),
+  whether the library is selected by name or its root by path, with the
+  hint the daemon gives, ending in running the command again.
+  `libraries remove --purge` no longer deletes another library's data
+  root, `libraries config` no longer creates a missing one, and setting
+  an index profile no longer mints a new identity for a library the
+  registry already knows.
+- **`bookrack logs` stops following once the daemon goes away**, after
+  printing the events that arrived before it did, and exits `0`. It
+  used to keep waiting on a connection nothing would write to again.
+- **A wait whose daemon goes away says so, at once.** `bookrack
+  ingest`, `glean` and `intake ocr` while they wait, and `bookrack
+  queue wait`, print what the wait had seen — the jobs that had ended,
+  and the rest as still queued — then `the daemon disconnected while N
+  jobs were still awaited`, with the cause in the detail and a hint to
+  start the daemon again and run `bookrack queue wait`; the exit code
+  is `2`. The wait used to sit until its stall timeout ran out and then
+  print an unclassified cause chain, exiting `1`.
+
+### Security
+
+- **PDFium moves from `chromium/7763` to `chromium/8125`, fixing
+  CVE-2026-9957 and CVE-2026-9958 (High, use-after-free in the page
+  tree and the name tree), CVE-2026-121113 (High, buffer overflow in
+  the JPEG scanline decoder, reached while a page's content stream is
+  parsed), and CVE-2026-17875 (use-after-free in the name tree).**
+  PDFium parses every PDF source, book or paper, inside the ingesting
+  process, so any PDF could reach all four. The fixes apply to every
+  PDF parsed after the upgrade, without re-ingesting. Chromium rates
+  CVE-2026-17875 Medium, counting on the sandbox Chrome runs PDFium
+  in; bookrack parses PDFs with no sandbox around them. The same move
+  clears eleven more advisories, none of which bookrack reaches. CVE-2026-18012, CVE-2026-121166, and
+  CVE-2026-113022 belong to the JavaScript and XFA layers, which the
+  non-V8 archives do not compile or leave as empty stubs, as does
+  CVE-2026-10002 (`cjs_field`). CVE-2026-87585, CVE-2026-93381,
+  CVE-2026-93382, CVE-2026-95338, CVE-2026-110155, CVE-2026-118345, and
+  CVE-2026-121179 sit on the rendering, bitmap, printing, and
+  form-event paths, which bookrack does not drive.
+- **deps: `rbook` 0.7.12 brings `quick-xml` 0.42, clearing
+  RUSTSEC-2026-0194.** rbook iterates start-tag attributes, so a crafted
+  EPUB could slow its own ingest. The same move clears
+  RUSTSEC-2026-0195, in the `NsReader` that rbook never constructs, and
+  `zip` 9 clears RUSTSEC-2026-0367, -0368, and -0369, in archive
+  extraction APIs that rbook never calls.
+- **deps: `zstd-sys` moves from 2.0.16 to 2.1.2, clearing
+  RUSTSEC-2026-0410.** The advisory covers the allocator shim on
+  `wasm32`, a target bookrack does not build, so this clears a lockfile
+  advisory rather than fixing anything that reaches a binary. The
+  lockfile moves alone. Three advisories against `zstd` 0.13 and
+  `zstd-safe` 7, which LanceDB's Arrow IPC and Lance encoding paths
+  pull in, stay excepted in `deny.toml`: none of the affected APIs is
+  called or compiled, and the fixed releases arrive only with a LanceDB
+  on Arrow 60.
+
+## [0.13.0] - 2026-10-24
+
+### Added
+
+- **An error the control plane could not classify is logged on the
+  daemon side.** A handler failure matching no known error type, and
+  an ops error wrapping an untyped report, were answered as `-32603`
+  and recorded nowhere but in the client's reply. The daemon now emits
+  one warning for each — `unclassified handler error` with the method
+  name and the flattened chain, `unclassified ops error` with the chain
+  — so it reaches the rolling log, `bookrack logs`, the `log` event
+  channel and the diagnose bundle. The reply is unchanged, and a
+  failure the classifier judged a fault is not logged.
+- **A failed queue job records why, in parts.** The queue worker runs
+  the failure through the classifier the control plane uses for a write
+  RPC, and keeps the result on the row as `problem`: summary, detail,
+  hint, and `retryable`, the same four parts the error envelope carries.
+  `queue.list`, the `last_finished` of `queue.tick`, and the `recent`
+  rows of MCP `session.queue_status` carry it; `error` stays as it was.
+  The queue document moves to schema 7; a document from an earlier build
+  loads unchanged, and an earlier build refuses one this build has
+  written, naming both versions. On the command line, `ingest --wait`,
+  `papers ingest --wait`, `intake ocr --wait` and `queue wait` name a
+  failed job by the recorded summary instead of the whole chain and
+  print each distinct hint under the summary line; `queue list --state
+  failed` prints the hints under each cause header. Under `--json`, a
+  record whose failure was classified carries `problem`.
 - **MCP `session.queue_status` says why a job failed, and can list one
   state.** A `recent` row carries `finished_at` once the job has ended
   and `error` when it failed, with a dependency source location
@@ -223,6 +560,106 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **Book-side reads on a library that has not ingested yet answer
+  instead of failing.** The book catalog is created by `init` or the
+  first ingest, so a root that `libraries add` registered and nothing
+  wrote to has none; the book reads opened it read-only and surfaced
+  the SQLite open failure as an internal error. That took down
+  `bookrack list`, `find`, `stats`, `categories`, `ocr-pending`, the
+  per-book `show` family, the metadata listings and the audit trails,
+  and the matching control-plane methods and MCP tools, while
+  `search` and `doctor` on the same root already read it as empty.
+  Those reads now probe for the catalog first, the way the paper-side
+  reads have since 0.12: listings return an empty page, stats and
+  categories count zero, and a per-book read reports the intake as
+  unknown. Nothing is created on disk by looking.
+
+- **A registered library whose root carries no identity manifest is
+  refused, not served empty.** With a library's root on a volume that
+  was not connected, the mount point was an empty directory that
+  passed the existence check, and the daemon came up serving it as an
+  empty library: searches answered nothing, `status` showed no counts,
+  and an ingest wrote a second catalog, corpus, and vector store into
+  the mount point, where the volume covered them the moment it came
+  back. A registry entry that caches a `uuid` is now served only from
+  a root whose `bookrack-library.toml` records that uuid. A root with
+  no manifest is refused at bring-up and by `libraries mount`, with
+  the hint to reconnect the volume first or re-register the library
+  where it now is; a manifest recording another uuid is refused naming
+  both. Nothing is locked or written to a refused root. An entry with
+  no cached uuid is served as before, and `doctor`'s `registry` row for
+  a cached uuid without a manifest now says to reconnect the volume
+  before re-registering, since re-registering against an empty mount
+  point would mint a new identity for a directory that is not the
+  library.
+- **An unknown library name is refused with the names that would
+  resolve as the hint.** `-32010 invalid library` carried the
+  registry's names inside the message, `no library named "x"
+  (available: a, b)`, and nothing in `error.data`. The message now
+  states only the failure, and `error.data.hint` reads `Use one of: a,
+  b.`; against an empty registry it names `bookrack libraries
+  register`. The command line prints the hint under the summary line,
+  so the names are still shown. The MCP tools' refusal of an unknown
+  `library` argument carries the same parts.
+- **A dry run no longer announces a library change.** `dryrun`,
+  `papers.dryrun`, and the `dry_run` legs of `remove`, `papers.remove`,
+  `corpus.rebuild`, `papers.corpus_rebuild`, `vectors.reembed` and
+  `papers.vectors_reembed` ended with a `library.changed` event, so a
+  subscriber refreshed a library that had not changed. They still take
+  the write mutex for the length of the preview — `daemon.state` reads
+  `writing`, `mcp.availability` pauses and resumes, and a concurrent
+  write sees `-32001 busy` — but the event is published only by the
+  writes themselves.
+- **A session or data-root lock that the filesystem refuses is no
+  longer reported as held by another process.** `bookrack run` and the
+  daemon's data-root lock read every failure of the non-blocking lock
+  call as a conflict: on a filesystem whose `flock` fails for some other
+  reason (a network mount, some FUSE drivers) the error said `bookrack
+  session already running` or `bookrack data root already in use`,
+  quoted whatever pid the lock file last recorded, and the callers that
+  branch on that verdict — the second-instance handoff, the daemon's
+  "serve the root unlocked" fallback, `libraries remove --purge` — took
+  the conflict branch. Only a lock held elsewhere is a conflict now; any
+  other failure surfaces as an I/O error naming the lock file and its
+  cause. The conflict message itself no longer ends with the operating
+  system's own text for a contended lock.
+- **The queue document is written at the binary's schema version.** A
+  document an earlier build wrote kept its own `schema_version` through
+  every write: the daemon loaded it, added the fields it knows, and
+  saved it still labelled as the older version, so an earlier build then
+  loaded it and dropped those fields without the refusal the version
+  gate exists for. Every write now records the writing binary's version,
+  and `queue.list` reports the two versions as equal from the first
+  write on — with a queue worker, from the worker's start-up save.
+- **A wait no longer reports a daemon that stopped answering when the
+  queue merely stopped.** `bookrack ingest`, `papers ingest`,
+  `intake ocr` and `queue wait` took a minute without events for a
+  daemon that had gone unresponsive and exited `1` with an internal
+  error — after `queue pause`, after the worker paused the queue on a
+  process-level failure, after `queue cancel` or `queue clear` ended
+  one of their jobs without an outcome event, or after a completion was
+  dropped because one side fell behind on the stream; and while the
+  daemon kept logging they waited forever. A wait now reads the queue
+  again about a minute after the last event about one of its own jobs
+  (other jobs' events no longer postpone it), at once when either side
+  reports dropped events, and at once when the daemon reports itself
+  degraded: jobs that ended meanwhile are counted as they ended, and a
+  queue found paused with jobs still pending ends the wait with exit
+  `2`, the report so far on stdout and the hint to resume on stderr.
+  Only a `queue.list` that fails ends a wait as an error now, classified
+  as that failure is.
+- **The stale-session-lock message no longer tells you to delete the
+  lock.** `bookrack run`, `bookrack status` and the offline `doctor`
+  repairs ended their advice with `rm <lock>` once the recorded pid
+  was gone — but the recorded pid is only the last writer's word, a
+  lock still held stays held whoever holds it, and deleting the file
+  releases nothing: the next daemon locks a new file and runs beside
+  the holder. The message now says the daemon may still be starting,
+  points at `lsof <lock>` to list the processes that have the lock
+  open, and prints in three parts with a shell-quoted path; `--json`
+  carries the detail, the hint and `retryable: true`. The "within 2s"
+  it quoted is gone too: the probe allows up to twice that. Exit code
+  3 is unchanged.
 - **An event subscription no longer drops what arrives as it starts.**
   `events.subscribe` answered before the daemon registered the
   connection for events, and the control client registered its
@@ -324,7 +761,8 @@ release workflow extracts the matching section verbatim from this file.
   and nothing else: the per-job outcome line that carries the error
   is printed only for a batch of several, and the one-job summary
   named the state alone, so the reason was reachable only through
-  `--json` or `queue list`. The summary now reads `(failed: <error>)`.
+  `--json` or `queue list`. The summary now names the reason:
+  `(failed: <reason>)`.
 - **`--audit-profile` is refused on `doctor`, `init`, `run`, and
   `rpc`.** The gate that rejects the global flag on a subcommand that
   does not consume it ran after those four had already dispatched, so
@@ -379,6 +817,18 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **A refused wait reports what it saw, and a submission's wait is
+  judged like `queue wait`.** `bookrack ingest`, `papers ingest` and
+  `intake ocr` now read the queue once their jobs are submitted and
+  refuse to wait up front, with exit `2`, when the queue is paused
+  with their jobs pending or the daemon has no queue worker — instead
+  of waiting a minute for the event stream to stall and exiting `1`.
+  The jobs stay queued. Every refused wait, `queue wait` included,
+  still prints its report: the jobs that had ended as records, and
+  the rest by id under a new `unfinished` array in the `--json` shape,
+  which a completed wait leaves out. The human summary of a wait cut
+  short reads `Ingested 0 of 1 sample.epub in 0.2s (1 still queued)`.
+  The hint after a paused refusal now points at `bookrack queue wait`.
 - **Re-ingesting a book or paper keeps its review verdict.** An item
   that is `approved`, `acknowledged`, or `rejected` keeps that status,
   its reviewer, and its review time through `ingest` and `papers
@@ -565,6 +1015,18 @@ release workflow extracts the matching section verbatim from this file.
   launch_mode` and `LaunchMode` leave the runtime API, and the `gui`
   caller is retired, so no new audit row carries
   `actor_detail = "gui"`; rows already recorded keep the value.
+- **The `bookrack-mcp` binary.** It served the same MCP endpoint as
+  `bookrack run` from a second entry point with no tests of its own,
+  and it had drifted from the first: it did not exit after
+  `bookrack quit` or the `session.shutdown` tool, reported three of
+  the four bring-up refusals as a one-line `Error:` at exit 1, and
+  exited 1 with the raw lock error when started beside a running
+  session, although the 0.4.0 notes said it shared `bookrack run`'s
+  re-entry behaviour. `bookrack run` is the one daemon entry point;
+  it always runs the queue worker, so `--with-queue-worker` has no
+  counterpart. Release tarballs bundle `bookrack` alone. A host that
+  embeds the runtime without a queue worker still receives `-32002`
+  on queue-bound writes.
 
 ### Security
 
@@ -5484,7 +5946,9 @@ is finalised; small-batch testing precedes a stable v0.1.0 cut.
   per-platform SHA-256 checksums (Linux x86_64, Windows x86_64, macOS
   arm64, macOS x86_64).
 
-[Unreleased]: https://github.com/Collegium-Siderum/bookrack/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Collegium-Siderum/bookrack/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/Collegium-Siderum/bookrack/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/Collegium-Siderum/bookrack/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Collegium-Siderum/bookrack/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Collegium-Siderum/bookrack/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Collegium-Siderum/bookrack/compare/v0.9.0...v0.10.0

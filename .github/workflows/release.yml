@@ -36,16 +36,20 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            runs-on: macos-14
+            # Pinned image, so a tag-time build does not move when
+            # `macos-latest` is redirected. rustc's default deployment
+            # target for this triple (11.0) keeps the binary's minimum
+            # macOS at LSMinimumSystemVersion whatever SDK the image has.
+            runs-on: macos-26
             pdfium_archive: pdfium-mac-arm64.tgz
-            pdfium_sha: 9acf49e46c68992cd40810e88264b1ad171805d02fd41c4cca336aad6653b333
+            pdfium_sha: 4939bd935ac83ddc09a3a4f038bc43a19cea1660316a3667f26cb07a070e139d
             pdfium_path_in_archive: lib/libpdfium.dylib
             pdfium_lib_name: libpdfium.dylib
             archive_kind: tar.gz
           - target: x86_64-unknown-linux-gnu
             runs-on: ubuntu-latest
             pdfium_archive: pdfium-linux-x64.tgz
-            pdfium_sha: e3f0c66b2daad710cb6c8edd4a8c45c8902995e359dc0775917fc16e2e56349d
+            pdfium_sha: e1c3ce6e270cb5e0c20816b379ad9f2c1309972697c505f508de92bf5e7d6659
             pdfium_path_in_archive: lib/libpdfium.so
             pdfium_lib_name: libpdfium.so
             archive_kind: tar.gz
@@ -55,7 +59,7 @@ jobs:
             # keeps tag-time builds reproducible across that transition.
             runs-on: windows-2025-vs2026
             pdfium_archive: pdfium-win-x64.tgz
-            pdfium_sha: 45c4cc5d052ef8ec6380b946b548a76100f4675e38362000a4c732e16d5e8eda
+            pdfium_sha: 9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b
             pdfium_path_in_archive: bin/pdfium.dll
             pdfium_lib_name: pdfium.dll
             archive_kind: zip
@@ -104,14 +108,14 @@ jobs:
         uses: actions/cache@v5
         with:
           path: pdfium-extracted
-          key: pdfium-chromium-7763-${{ matrix.target }}
+          key: pdfium-chromium-8125-${{ matrix.target }}
 
       - name: Fetch and verify PDFium
         if: steps.pdfium-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           curl -L -o pdfium.tgz \
-            "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7763/${{ matrix.pdfium_archive }}"
+            "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8125/${{ matrix.pdfium_archive }}"
           # macOS ships shasum (Perl); Linux and Git Bash on Windows ship
           # sha256sum (coreutils). Pick whichever is on PATH.
           if command -v sha256sum >/dev/null 2>&1; then
@@ -128,7 +132,7 @@ jobs:
           tar -xzf pdfium.tgz -C pdfium-extracted
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} -p bookrack-cli -p bookrack-mcp
+        run: cargo build --release --target ${{ matrix.target }} -p bookrack-cli
 
       - name: Assemble release archive
         shell: bash
@@ -153,11 +157,10 @@ jobs:
           bin_suffix=""
           if [ "${{ runner.os }}" = "Windows" ]; then bin_suffix=".exe"; fi
           cp "target/${{ matrix.target }}/release/bookrack${bin_suffix}" "${payload_dir}/"
-          cp "target/${{ matrix.target }}/release/bookrack-mcp${bin_suffix}" "${payload_dir}/"
 
           # PDFium loaded by the adapter from the binary's own directory
           # when BOOKRACK_PDFIUM_LIB is unset, so place it beside the
-          # binaries inside the tarball.
+          # binary inside the tarball.
           cp "pdfium-extracted/${{ matrix.pdfium_path_in_archive }}" \
              "${payload_dir}/${{ matrix.pdfium_lib_name }}"
 
@@ -183,8 +186,7 @@ jobs:
               cp packaging/macos/bookrack-run.command "${payload_dir}/"
               chmod 755 "${macos_dir}/bookrack-launcher" \
                 "${payload_dir}/bookrack-run.command" \
-                "${payload_dir}/bookrack" \
-                "${payload_dir}/bookrack-mcp"
+                "${payload_dir}/bookrack"
               # Ad-hoc sign so Gatekeeper sees a signature on the
               # bundle. No paid Developer ID and no notarization; a
               # quarantined copy still needs one-time approval in
@@ -213,6 +215,20 @@ jobs:
             tar -czf "${stage}.tar.gz" "${stage}"
             $sha_cmd "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
           fi
+
+      # Unpacks the archive just built into an empty directory and runs
+      # the bundled binary there, with no BOOKRACK_* variable and an
+      # empty home: the version must match the tag and the bundled
+      # PDFium must be the library the binary finds. A failure here
+      # stops the upload, so no release is created from this archive.
+      - name: Smoke-test the release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          stage="bookrack-${version}-${{ matrix.target }}"
+          ./scripts/release-smoke.sh "dist/${stage}.${{ matrix.archive_kind }}" \
+            "${version}" "${{ matrix.pdfium_lib_name }}"
 
       - uses: actions/upload-artifact@v7
         with:

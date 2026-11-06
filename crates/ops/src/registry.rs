@@ -15,7 +15,7 @@
 //!
 //! [`get`]: LibraryRegistry::get
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -28,6 +28,8 @@ use bookrack_ingest::ocr::{OcrIngestParams, OcrIngestReport, ingest_ocr_intake_w
 use bookrack_ingest::{IngestParams, IngestReport, OnEmbedBatch};
 use eyre::WrapErr;
 use tokio::sync::Mutex as AsyncMutex;
+
+use bookrack_core::{Explain, Problem};
 
 use crate::Ops;
 use crate::OpsError;
@@ -62,6 +64,37 @@ pub enum RegistryError {
         name: String,
     },
 
+    /// A call naming no library has no single library to go to: the
+    /// registry default is not mounted, or none is declared and more
+    /// than one library is. `mounted` lists the names an explicit call
+    /// would reach, sorted; `default` is the registry's pointer as
+    /// declared, `None` when it declares none.
+    #[error(
+        "cannot tell which library a call naming none is for (mounted: {}; {})",
+        mounted.join(", "),
+        match default {
+            Some(name) => format!("the registry default {name:?} is not mounted"),
+            None => "the registry names no default".to_string(),
+        }
+    )]
+    UnnamedAmbiguous {
+        /// Names the registry currently carries, sorted.
+        mounted: Vec<String>,
+        /// The registry's `default` pointer as declared.
+        default: Option<String>,
+    },
+
+    /// The named library is registered but the host decided not to
+    /// serve it; `reason` is why, as recorded at that decision.
+    #[error("library {name:?} is registered but not mounted: {}", .reason.summary)]
+    LibraryUnmounted {
+        /// The name the caller asked for.
+        name: String,
+        /// Why the host does not serve it. Boxed to keep the error
+        /// small on every `Result` that carries it.
+        reason: Box<Problem>,
+    },
+
     /// The internal `RwLock` guarding the default-library name was
     /// poisoned. Indicates a bug — a panic while a writer held the lock
     /// — rather than a misuse path the caller can recover from.
@@ -73,6 +106,64 @@ pub enum RegistryError {
     /// — rather than a misuse path the caller can recover from.
     #[error("internal: mounted-library lock poisoned")]
     LibsLockPoisoned,
+}
+
+impl Explain for RegistryError {
+    fn explain(&self) -> Problem {
+        match self {
+            // The summary names the name that did not resolve; the
+            // names that would are the caller's next step, so they go
+            // in the hint rather than beside the failure.
+            Self::LibraryUnknown { name, available } => {
+                let problem = Problem::new(format!("no library named {name:?}"));
+                if available.is_empty() {
+                    problem.hint("Register one with `bookrack libraries register`.")
+                } else {
+                    problem.hint(format!("Use one of: {}.", available.join(", ")))
+                }
+            }
+            Self::Empty => Problem::new(self.to_string())
+                .hint("Register a library with `bookrack libraries register`."),
+            Self::AlreadyMounted { .. } => Problem::new(self.to_string())
+                .hint("It is already being served, so there is nothing to mount."),
+            // The summary states the fact; which libraries are mounted
+            // and why none of them is the route are the evidence, and
+            // naming one is the next step.
+            // The record's own detail and hint travel with it. The
+            // record already closes its hint with the step that clears
+            // it; one without a hint gets that step alone.
+            Self::LibraryUnmounted { name, reason } => {
+                Problem::new(format!("library {name:?} is registered but not mounted"))
+                    .detail(match &reason.data.detail {
+                        Some(detail) => {
+                            format!("Bring-up skipped it: {}. {detail}", reason.summary)
+                        }
+                        None => format!("Bring-up skipped it: {}.", reason.summary),
+                    })
+                    .hint(match &reason.data.hint {
+                        Some(hint) => hint.clone(),
+                        None => format!("Run `bookrack libraries mount {name}`."),
+                    })
+            }
+            Self::UnnamedAmbiguous { mounted, default } => {
+                let pointer = match default {
+                    Some(name) => format!("The registry default {name:?} is not mounted."),
+                    None => "The registry names no default.".to_string(),
+                };
+                Problem::new("cannot tell which library a call naming none is for")
+                    .detail(format!(
+                        "Mounted libraries: {}. {pointer}",
+                        mounted.join(", ")
+                    ))
+                    .hint(
+                        "Name one with `--library <name>` on the command line, or pass the \
+                         `library` argument over MCP.",
+                    )
+            }
+            // A poisoned lock is a bug: there is no next step to write.
+            Self::DefaultLockPoisoned | Self::LibsLockPoisoned => Problem::from_error_chain(self),
+        }
+    }
 }
 
 /// A fallible registry operation.
@@ -487,16 +578,86 @@ pub struct LibrarySummary {
     pub is_default: bool,
 }
 
+/// A registered library the host decided not to serve, and why.
+///
+/// Built only through [`UnmountedLibrary::new`], which runs every part
+/// of the reason through [`redact_source_paths`]: the reason reaches
+/// status cards and queue rows as plain text, so it is cleaned where
+/// it is made rather than at each surface that shows it.
+///
+/// The host closes the reason's hint, when it has one, with the step
+/// that serves the library again before it records the reason; a call
+/// naming the library carries that hint as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmountedLibrary {
+    name: String,
+    data_dir: PathBuf,
+    reason: Problem,
+}
+
+impl UnmountedLibrary {
+    /// Record that `name`, registered at `data_dir`, is not served
+    /// because of `reason`.
+    pub fn new(name: impl Into<String>, data_dir: impl Into<PathBuf>, reason: Problem) -> Self {
+        UnmountedLibrary {
+            name: name.into(),
+            data_dir: data_dir.into(),
+            reason: reason.redacted(),
+        }
+    }
+
+    /// The library's registered short name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The data root the registry records for the library.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Why the library is not served.
+    pub fn reason(&self) -> &Problem {
+        &self.reason
+    }
+}
+
+/// Both of a registry's tables, read under one lock: the libraries it
+/// serves and the ones it recorded as not served.
+#[derive(Debug, Clone)]
+pub struct RegistrySnapshot {
+    /// The served libraries, sorted by name, with the unnamed route
+    /// marked as [`LibraryRegistry::list`] marks it.
+    pub mounted: Vec<LibrarySummary>,
+    /// The libraries recorded as not served, sorted by name.
+    pub unmounted: Vec<UnmountedLibrary>,
+}
+
+/// The two tables behind one lock: a name is in at most one of them,
+/// and a reader sees both at the same instant.
+struct Sets<E: Embedder> {
+    mounted: HashMap<String, Arc<LibraryHandle<E>>>,
+    unmounted: BTreeMap<String, UnmountedLibrary>,
+}
+
 /// The in-process scheduler: a map of registered libraries keyed by
-/// short name, plus a mutable pointer to the default library used when
-/// a caller does not name one.
+/// short name, plus a mutable pointer to the default library a caller
+/// that names none is routed to.
 ///
 /// The default pointer is a cache of the on-disk registry's `default`
 /// selection, not a second source of truth: it is seeded from the
 /// registry at bring-up and re-synced whenever `library.set_default`
 /// writes the registry, so the two agree after every write the daemon
 /// performs. An external write to the registry does not push into this
-/// cache; a restart re-seeds it.
+/// cache; a restart re-seeds it. The pointer may name a library that is
+/// not mounted, or nothing at all; where an unnamed call then goes is
+/// [`get`]'s rule.
+///
+/// Beside the mounted set the registry keeps the libraries the host
+/// decided not to serve, each with its reason
+/// ([`record_unmounted`]). A call naming one of them is refused with
+/// that reason, and [`mount`] clears the record when the library comes
+/// up after all.
 ///
 /// Held behind an `Arc` and shared across the REPL task, the MCP
 /// server, and the queue worker. Routing in this phase is "look up
@@ -509,38 +670,40 @@ pub struct LibrarySummary {
 /// and keeps that handle's [`MountGuard`] alive — after the name has
 /// left the map.
 ///
+/// [`get`]: LibraryRegistry::get
 /// [`mount`]: LibraryRegistry::mount
 /// [`unmount`]: LibraryRegistry::unmount
+/// [`record_unmounted`]: LibraryRegistry::record_unmounted
 pub struct LibraryRegistry<E: Embedder> {
-    libs: RwLock<HashMap<String, Arc<LibraryHandle<E>>>>,
-    default: RwLock<String>,
+    sets: RwLock<Sets<E>>,
+    default: RwLock<Option<String>>,
 }
 
 impl<E: Embedder> LibraryRegistry<E> {
-    /// Build a registry from an iterator of [`LibraryHandle`]s and a
-    /// chosen default name. Returns [`RegistryError::Empty`] if the
-    /// iterator yields no handle, and [`RegistryError::LibraryUnknown`]
-    /// if the default name is not among the handles' names.
+    /// Build a registry from an iterator of [`LibraryHandle`]s and the
+    /// registry's `default` pointer as declared, `None` when it declares
+    /// none. The pointer need not name a handle: a default the mounted
+    /// set lacks is kept, and [`get`] refuses the unnamed call for as
+    /// long as that is so. Returns [`RegistryError::Empty`] if the
+    /// iterator yields no handle.
+    ///
+    /// [`get`]: LibraryRegistry::get
     pub fn from_handles(
         handles: impl IntoIterator<Item = Arc<LibraryHandle<E>>>,
-        default: impl Into<String>,
+        default: Option<String>,
     ) -> Result<Arc<LibraryRegistry<E>>> {
-        let mut libs: HashMap<String, Arc<LibraryHandle<E>>> = HashMap::new();
+        let mut mounted: HashMap<String, Arc<LibraryHandle<E>>> = HashMap::new();
         for handle in handles {
-            libs.insert(handle.name().to_string(), handle);
+            mounted.insert(handle.name().to_string(), handle);
         }
-        if libs.is_empty() {
+        if mounted.is_empty() {
             return Err(RegistryError::Empty);
         }
-        let default = default.into();
-        if !libs.contains_key(&default) {
-            return Err(RegistryError::LibraryUnknown {
-                name: default,
-                available: sorted_names(&libs),
-            });
-        }
         Ok(Arc::new(LibraryRegistry {
-            libs: RwLock::new(libs),
+            sets: RwLock::new(Sets {
+                mounted,
+                unmounted: BTreeMap::new(),
+            }),
             default: RwLock::new(default),
         }))
     }
@@ -553,34 +716,64 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// [`get`]: LibraryRegistry::get
     pub fn single(handle: Arc<LibraryHandle<E>>) -> Arc<LibraryRegistry<E>> {
         let name = handle.name().to_string();
-        let mut libs: HashMap<String, Arc<LibraryHandle<E>>> = HashMap::new();
-        libs.insert(name.clone(), handle);
+        let mut mounted: HashMap<String, Arc<LibraryHandle<E>>> = HashMap::new();
+        mounted.insert(name.clone(), handle);
         Arc::new(LibraryRegistry {
-            libs: RwLock::new(libs),
-            default: RwLock::new(name),
+            sets: RwLock::new(Sets {
+                mounted,
+                unmounted: BTreeMap::new(),
+            }),
+            default: RwLock::new(Some(name)),
         })
     }
 
-    /// Look up a handle. `None` means "use the current default".
-    pub fn get(&self, name: Option<&str>) -> Result<Arc<LibraryHandle<E>>> {
-        let key = match name {
-            Some(n) => n.to_string(),
-            None => self
-                .default
-                .read()
-                .map_err(|_| RegistryError::DefaultLockPoisoned)?
-                .clone(),
-        };
-        let libs = self
-            .libs
+    fn read_sets(&self) -> Result<std::sync::RwLockReadGuard<'_, Sets<E>>> {
+        self.sets
             .read()
-            .map_err(|_| RegistryError::LibsLockPoisoned)?;
-        libs.get(&key)
-            .cloned()
-            .ok_or_else(|| RegistryError::LibraryUnknown {
-                name: key,
-                available: sorted_names(&libs),
-            })
+            .map_err(|_| RegistryError::LibsLockPoisoned)
+    }
+
+    fn write_sets(&self) -> Result<std::sync::RwLockWriteGuard<'_, Sets<E>>> {
+        self.sets
+            .write()
+            .map_err(|_| RegistryError::LibsLockPoisoned)
+    }
+
+    fn read_default(&self) -> Result<Option<String>> {
+        self.default
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_| RegistryError::DefaultLockPoisoned)
+    }
+
+    /// Look up a handle. `None` is a call that names no library, routed
+    /// by `unnamed_route`: the default pointer when it is mounted, the
+    /// only mounted library when no default is declared, and otherwise
+    /// [`RegistryError::UnnamedAmbiguous`] — a declared default that is
+    /// not mounted refuses rather than falling back to whatever is.
+    ///
+    /// A name recorded as not served is
+    /// [`RegistryError::LibraryUnmounted`], carrying the reason; a name
+    /// in neither table is [`RegistryError::LibraryUnknown`].
+    pub fn get(&self, name: Option<&str>) -> Result<Arc<LibraryHandle<E>>> {
+        let default = self.read_default()?;
+        let sets = self.read_sets()?;
+        match name {
+            Some(key) => match sets.mounted.get(key) {
+                Some(handle) => Ok(Arc::clone(handle)),
+                None => match sets.unmounted.get(key) {
+                    Some(record) => Err(RegistryError::LibraryUnmounted {
+                        name: key.to_string(),
+                        reason: Box::new(record.reason.clone()),
+                    }),
+                    None => Err(RegistryError::LibraryUnknown {
+                        name: key.to_string(),
+                        available: sorted_names(&sets.mounted),
+                    }),
+                },
+            },
+            None => unnamed_route(&sets.mounted, default.as_deref()).cloned(),
+        }
     }
 
     /// Move the default-library pointer to `name`. Returns
@@ -588,14 +781,11 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// no state is changed in that case.
     pub fn set_default(&self, name: &str) -> Result<()> {
         {
-            let libs = self
-                .libs
-                .read()
-                .map_err(|_| RegistryError::LibsLockPoisoned)?;
-            if !libs.contains_key(name) {
+            let sets = self.read_sets()?;
+            if !sets.mounted.contains_key(name) {
                 return Err(RegistryError::LibraryUnknown {
                     name: name.to_string(),
-                    available: sorted_names(&libs),
+                    available: sorted_names(&sets.mounted),
                 });
             }
         }
@@ -603,25 +793,36 @@ impl<E: Embedder> LibraryRegistry<E> {
             .default
             .write()
             .map_err(|_| RegistryError::DefaultLockPoisoned)?;
-        *guard = name.to_string();
+        *guard = Some(name.to_string());
         Ok(())
     }
 
-    /// Add a library to the mounted set. Returns
-    /// [`RegistryError::AlreadyMounted`] when the name is already
-    /// served; the caller's handle is dropped in that case and nothing
-    /// changes.
+    /// Add a library to the mounted set, clearing any record of it as
+    /// not served. Returns [`RegistryError::AlreadyMounted`] when the
+    /// name is already served; the caller's handle is dropped in that
+    /// case and nothing changes.
     pub fn mount(&self, handle: Arc<LibraryHandle<E>>) -> Result<()> {
-        let mut libs = self
-            .libs
-            .write()
-            .map_err(|_| RegistryError::LibsLockPoisoned)?;
-        if libs.contains_key(handle.name()) {
+        let mut sets = self.write_sets()?;
+        if sets.mounted.contains_key(handle.name()) {
             return Err(RegistryError::AlreadyMounted {
                 name: handle.name().to_string(),
             });
         }
-        libs.insert(handle.name().to_string(), handle);
+        sets.unmounted.remove(handle.name());
+        sets.mounted.insert(handle.name().to_string(), handle);
+        Ok(())
+    }
+
+    /// Record a library the host decided not to serve. Returns
+    /// [`RegistryError::AlreadyMounted`] when the name is served, since
+    /// a library cannot be both; a record under the same name is
+    /// replaced.
+    pub fn record_unmounted(&self, library: UnmountedLibrary) -> Result<()> {
+        let mut sets = self.write_sets()?;
+        if sets.mounted.contains_key(&library.name) {
+            return Err(RegistryError::AlreadyMounted { name: library.name });
+        }
+        sets.unmounted.insert(library.name.clone(), library);
         Ok(())
     }
 
@@ -636,54 +837,61 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// therefore a request to release, not a guarantee that the release
     /// has happened.
     pub fn unmount(&self, name: &str) -> Result<Arc<LibraryHandle<E>>> {
-        let mut libs = self
-            .libs
-            .write()
-            .map_err(|_| RegistryError::LibsLockPoisoned)?;
-        libs.remove(name)
-            .ok_or_else(|| RegistryError::LibraryUnknown {
+        let mut sets = self.write_sets()?;
+        match sets.mounted.remove(name) {
+            Some(handle) => Ok(handle),
+            None => Err(RegistryError::LibraryUnknown {
                 name: name.to_string(),
-                available: sorted_names(&libs),
-            })
+                available: sorted_names(&sets.mounted),
+            }),
+        }
     }
 
-    /// Read the current default-library name.
-    pub fn default_name(&self) -> Result<String> {
-        self.default
-            .read()
-            .map(|guard| guard.clone())
-            .map_err(|_| RegistryError::DefaultLockPoisoned)
+    /// Read the current default-library name; `None` when the registry
+    /// declares none.
+    pub fn default_name(&self) -> Result<Option<String>> {
+        self.read_default()
     }
 
     /// Project every registered library to a [`LibrarySummary`], sorted
-    /// by name. The current default is flagged in `is_default`.
+    /// by name. `is_default` marks the library an unnamed call reaches,
+    /// by the same rule [`get`] routes with; when that rule refuses, no
+    /// row is marked and the listing still carries every row — the
+    /// listing is what the shutdown path walks to release each root,
+    /// and a route with nowhere to go is not a reason to skip one.
+    ///
+    /// [`get`]: LibraryRegistry::get
     pub fn list(&self) -> Result<Vec<LibrarySummary>> {
-        let default = self
-            .default
-            .read()
-            .map_err(|_| RegistryError::DefaultLockPoisoned)?
-            .clone();
-        let libs = self
-            .libs
-            .read()
-            .map_err(|_| RegistryError::LibsLockPoisoned)?;
-        let mut out: Vec<LibrarySummary> = libs
-            .values()
-            .map(|h| LibrarySummary {
-                name: h.name().to_string(),
-                data_dir: h.cfg().data_dir().to_path_buf(),
-                dimension: h.ops().dimension(),
-                is_default: h.name() == default,
-            })
-            .collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
+        let default = self.read_default()?;
+        let sets = self.read_sets()?;
+        Ok(summaries(&sets.mounted, default.as_deref()))
+    }
+
+    /// The libraries recorded as not served, sorted by name.
+    pub fn unmounted(&self) -> Result<Vec<UnmountedLibrary>> {
+        Ok(self.read_sets()?.unmounted.values().cloned().collect())
+    }
+
+    /// Both tables at one instant. A surface that reports the served
+    /// and the unserved libraries side by side reads them here rather
+    /// than through [`list`] and [`unmounted`] in turn: a mount landing
+    /// between those two reads would show one name in both lists.
+    ///
+    /// [`list`]: LibraryRegistry::list
+    /// [`unmounted`]: LibraryRegistry::unmounted
+    pub fn snapshot(&self) -> Result<RegistrySnapshot> {
+        let default = self.read_default()?;
+        let sets = self.read_sets()?;
+        Ok(RegistrySnapshot {
+            mounted: summaries(&sets.mounted, default.as_deref()),
+            unmounted: sets.unmounted.values().cloned().collect(),
+        })
     }
 
     /// Number of mounted libraries. A poisoned map reads as zero, the
     /// same shape a caller already handles for an empty registry.
     pub fn len(&self) -> usize {
-        self.libs.read().map(|libs| libs.len()).unwrap_or(0)
+        self.sets.read().map(|sets| sets.mounted.len()).unwrap_or(0)
     }
 
     /// Whether the registry holds no libraries. `false` for registries
@@ -695,6 +903,59 @@ impl<E: Embedder> LibraryRegistry<E> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// The mounted set as sorted summaries, with the unnamed route marked.
+fn summaries<E: Embedder>(
+    mounted: &HashMap<String, Arc<LibraryHandle<E>>>,
+    default: Option<&str>,
+) -> Vec<LibrarySummary> {
+    let route = unnamed_route(mounted, default)
+        .ok()
+        .map(|h| h.name().to_string());
+    let mut out: Vec<LibrarySummary> = mounted
+        .values()
+        .map(|h| LibrarySummary {
+            name: h.name().to_string(),
+            data_dir: h.cfg().data_dir().to_path_buf(),
+            dimension: h.ops().dimension(),
+            is_default: Some(h.name()) == route.as_deref(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+/// Where a call that names no library goes, from the mounted set and
+/// the default pointer as declared:
+///
+/// 1. the default, when it names a mounted library;
+/// 2. the only mounted library, when no default is declared;
+/// 3. [`RegistryError::Empty`] when nothing is mounted;
+/// 4. [`RegistryError::UnnamedAmbiguous`] otherwise — several
+///    libraries and no default, or a declared default that is not
+///    mounted, which refuses rather than landing on whatever is.
+fn unnamed_route<'a, E: Embedder>(
+    libs: &'a HashMap<String, Arc<LibraryHandle<E>>>,
+    default: Option<&str>,
+) -> Result<&'a Arc<LibraryHandle<E>>> {
+    if let Some(name) = default
+        && let Some(handle) = libs.get(name)
+    {
+        return Ok(handle);
+    }
+    if libs.is_empty() {
+        return Err(RegistryError::Empty);
+    }
+    if default.is_none()
+        && libs.len() == 1
+        && let Some(only) = libs.values().next()
+    {
+        return Ok(only);
+    }
+    Err(RegistryError::UnnamedAmbiguous {
+        mounted: sorted_names(libs),
+        default: default.map(str::to_string),
+    })
 }
 
 /// Open a `pipeline_runs` row on the paper catalog for one glean
@@ -876,7 +1137,7 @@ mod tests {
     #[test]
     fn single_registers_one_default() {
         let reg = LibraryRegistry::single(handle("prod"));
-        assert_eq!(reg.default_name().unwrap(), "prod");
+        assert_eq!(reg.default_name().unwrap().as_deref(), Some("prod"));
         assert!(reg.get(None).is_ok());
         assert_eq!(reg.get(None).unwrap().name(), "prod");
         assert_eq!(reg.len(), 1);
@@ -885,7 +1146,8 @@ mod tests {
 
     #[test]
     fn get_named_returns_named_handle() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], "a").unwrap();
+        let reg =
+            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into())).unwrap();
         assert_eq!(reg.get(Some("b")).unwrap().name(), "b");
         assert_eq!(reg.get(None).unwrap().name(), "a");
     }
@@ -893,7 +1155,8 @@ mod tests {
     #[test]
     fn get_unknown_lists_available_sorted() {
         let reg =
-            LibraryRegistry::from_handles([handle("paper"), handle("books")], "paper").unwrap();
+            LibraryRegistry::from_handles([handle("paper"), handle("books")], Some("paper".into()))
+                .unwrap();
         match reg.get(Some("missing")) {
             Err(RegistryError::LibraryUnknown { name, available }) => {
                 assert_eq!(name, "missing");
@@ -906,41 +1169,157 @@ mod tests {
 
     #[test]
     fn set_default_moves_pointer_and_get_none_follows() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], "a").unwrap();
+        let reg =
+            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into())).unwrap();
         reg.set_default("b").unwrap();
-        assert_eq!(reg.default_name().unwrap(), "b");
+        assert_eq!(reg.default_name().unwrap().as_deref(), Some("b"));
         assert_eq!(reg.get(None).unwrap().name(), "b");
     }
 
     #[test]
     fn set_default_unknown_rejects_without_mutation() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], "a").unwrap();
+        let reg =
+            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into())).unwrap();
         assert!(matches!(
             reg.set_default("zzz"),
             Err(RegistryError::LibraryUnknown { .. })
         ));
-        assert_eq!(reg.default_name().unwrap(), "a");
+        assert_eq!(reg.default_name().unwrap().as_deref(), Some("a"));
     }
 
     #[test]
     fn from_handles_rejects_empty() {
         let empty: [std::sync::Arc<LibraryHandle<FakeEmbedder>>; 0] = [];
         assert!(matches!(
-            LibraryRegistry::from_handles(empty, "anything"),
+            LibraryRegistry::from_handles(empty, Some("anything".into())),
             Err(RegistryError::Empty)
         ));
     }
 
-    #[test]
-    fn from_handles_rejects_unknown_default() {
-        match LibraryRegistry::from_handles([handle("a")], "ghost") {
-            Err(RegistryError::LibraryUnknown { name, available }) => {
-                assert_eq!(name, "ghost");
-                assert_eq!(available, vec!["a".to_string()]);
-            }
-            Err(other) => panic!("expected LibraryUnknown, got {other:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
+    fn expect_unnamed_ambiguous<T>(result: super::Result<T>) -> (Vec<String>, Option<String>) {
+        match result {
+            Err(RegistryError::UnnamedAmbiguous { mounted, default }) => (mounted, default),
+            Err(other) => panic!("expected UnnamedAmbiguous, got {other:?}"),
+            Ok(_) => panic!("expected UnnamedAmbiguous, got Ok"),
         }
+    }
+
+    /// A default the mounted set lacks is a routing fact, not a build
+    /// error: the registry comes up and refuses the unnamed call.
+    #[test]
+    fn from_handles_keeps_an_unmounted_default() {
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("ghost".into()))
+            .expect("an unmounted default is kept, not refused");
+        let (mounted, default) = expect_unnamed_ambiguous(reg.get(None));
+        assert_eq!(mounted, vec!["a".to_string()]);
+        assert_eq!(default.as_deref(), Some("ghost"));
+    }
+
+    #[test]
+    fn get_none_refuses_when_the_declared_default_is_not_mounted() {
+        let reg = LibraryRegistry::from_handles(
+            [handle("a"), handle("b"), handle("c")],
+            Some("a".into()),
+        )
+        .unwrap();
+        reg.unmount("a").unwrap();
+        let (mounted, default) = expect_unnamed_ambiguous(reg.get(None));
+        assert_eq!(mounted, vec!["b".to_string(), "c".to_string()]);
+        assert_eq!(default.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn get_none_routes_the_only_library_when_no_default_is_declared() {
+        let reg = LibraryRegistry::from_handles([handle("only")], None).unwrap();
+        assert_eq!(reg.get(None).unwrap().name(), "only");
+        assert_eq!(reg.default_name().unwrap(), None);
+    }
+
+    #[test]
+    fn get_none_refuses_two_libraries_without_a_default() {
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], None).unwrap();
+        let (mounted, default) = expect_unnamed_ambiguous(reg.get(None));
+        assert_eq!(mounted, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(default, None);
+    }
+
+    /// `is_default` is where an unnamed call lands. When it lands
+    /// nowhere the listing still succeeds and carries every row, with
+    /// no row marked: the listing is read by the shutdown path, which
+    /// has to walk every library whether or not one of them is the
+    /// route.
+    #[test]
+    fn list_marks_the_unnamed_route_without_failing() {
+        let two_no_default =
+            LibraryRegistry::from_handles([handle("a"), handle("b")], None).unwrap();
+        let rows = two_no_default.list().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.is_default), "{rows:?}");
+
+        let default_not_mounted =
+            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("ghost".into()))
+                .unwrap();
+        let rows = default_not_mounted.list().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.is_default), "{rows:?}");
+
+        let one_no_default = LibraryRegistry::from_handles([handle("a")], None).unwrap();
+        let rows = one_no_default.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_default, "{rows:?}");
+    }
+
+    /// The unnamed route is refused with the mounted set as evidence
+    /// and a way to name a library as the next step; the summary
+    /// carries neither.
+    #[test]
+    fn unnamed_ambiguous_explains_the_mounted_set_and_the_pointer() {
+        use bookrack_core::Explain;
+        let problem = RegistryError::UnnamedAmbiguous {
+            mounted: vec!["alpha".into(), "beta".into()],
+            default: Some("gamma".into()),
+        }
+        .explain();
+        assert_eq!(
+            problem.summary,
+            "cannot tell which library a call naming none is for"
+        );
+        let detail = problem.data.detail.expect("detail");
+        assert!(detail.contains("alpha, beta"), "{detail}");
+        assert!(detail.contains("\"gamma\" is not mounted"), "{detail}");
+        let hint = problem.data.hint.expect("hint");
+        assert!(hint.contains("--library <name>"), "{hint}");
+        assert!(hint.contains("`library` argument"), "{hint}");
+
+        let undeclared = RegistryError::UnnamedAmbiguous {
+            mounted: vec!["alpha".into(), "beta".into()],
+            default: None,
+        }
+        .explain();
+        let detail = undeclared.data.detail.expect("detail");
+        assert!(detail.contains("names no default"), "{detail}");
+    }
+
+    /// Compile-time registration: every variant is named here, so a
+    /// variant added to the `#[non_exhaustive]` enum stops its author
+    /// at a same-crate `match` and sends them to the wire mappings in
+    /// the runtime and MCP crates, where a downstream `match` cannot
+    /// be exhaustive and a new variant would otherwise take a default
+    /// code.
+    #[test]
+    fn every_registry_error_variant_is_registered_for_wire_mapping() {
+        fn assert_classified(e: &RegistryError) {
+            match e {
+                RegistryError::LibraryUnknown { .. }
+                | RegistryError::Empty
+                | RegistryError::AlreadyMounted { .. }
+                | RegistryError::UnnamedAmbiguous { .. }
+                | RegistryError::LibraryUnmounted { .. }
+                | RegistryError::DefaultLockPoisoned
+                | RegistryError::LibsLockPoisoned => {}
+            }
+        }
+        assert_classified(&RegistryError::Empty);
     }
 
     #[tokio::test]
@@ -1012,7 +1391,7 @@ mod tests {
 
     #[test]
     fn mount_adds_a_name_to_the_listing() {
-        let reg = LibraryRegistry::from_handles([handle("a")], "a").unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
         reg.mount(handle("b")).unwrap();
         let names: Vec<String> = reg.list().unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
@@ -1023,7 +1402,7 @@ mod tests {
     #[test]
     fn unmount_removes_it_and_drops_the_guard() {
         let (b, flag) = guarded_handle("b");
-        let reg = LibraryRegistry::from_handles([handle("a")], "a").unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
         reg.mount(b).unwrap();
         assert!(
             !released(&flag),
@@ -1053,7 +1432,7 @@ mod tests {
     #[test]
     fn unmount_keeps_the_guard_alive_while_a_handle_clone_lives() {
         let (b, flag) = guarded_handle("b");
-        let reg = LibraryRegistry::from_handles([handle("a")], "a").unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
         reg.mount(b).unwrap();
 
         let in_flight = reg.get(Some("b")).unwrap();
@@ -1072,7 +1451,7 @@ mod tests {
 
     #[test]
     fn mount_refuses_a_name_already_mounted() {
-        let reg = LibraryRegistry::from_handles([handle("a")], "a").unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
         match reg.mount(handle("a")) {
             Err(RegistryError::AlreadyMounted { name }) => assert_eq!(name, "a"),
             Err(other) => panic!("expected AlreadyMounted, got {other:?}"),
@@ -1083,7 +1462,7 @@ mod tests {
 
     #[test]
     fn unmount_refuses_a_name_that_is_not_mounted() {
-        let reg = LibraryRegistry::from_handles([handle("a")], "a").unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
         match reg.unmount("ghost") {
             Err(RegistryError::LibraryUnknown { name, available }) => {
                 assert_eq!(name, "ghost");
@@ -1098,7 +1477,7 @@ mod tests {
     fn list_returns_sorted_entries_with_default_flagged() {
         let reg = LibraryRegistry::from_handles(
             [handle("paper"), handle("books"), handle("journals")],
-            "books",
+            Some("books".into()),
         )
         .unwrap();
         let summaries = reg.list().unwrap();
@@ -1112,5 +1491,170 @@ mod tests {
         for summary in summaries {
             assert!(summary.dimension.is_none());
         }
+    }
+
+    /// With no library to offer, the hint names the registering step
+    /// instead of an empty list.
+    #[test]
+    fn unknown_library_against_an_empty_registry_hints_at_registering() {
+        use bookrack_core::Explain;
+        let problem = RegistryError::LibraryUnknown {
+            name: "ghost".into(),
+            available: Vec::new(),
+        }
+        .explain();
+        assert_eq!(problem.summary, "no library named \"ghost\"");
+        assert!(problem.data.detail.is_none(), "{:?}", problem.data.detail);
+        let hint = problem.data.hint.expect("hint");
+        assert!(hint.contains("libraries register"), "{hint}");
+    }
+
+    /// A poisoned lock is a bug: it has no next step to write.
+    #[test]
+    fn a_poisoned_lock_explains_without_a_hint() {
+        use bookrack_core::Explain;
+        for err in [
+            RegistryError::DefaultLockPoisoned,
+            RegistryError::LibsLockPoisoned,
+        ] {
+            let problem = err.explain();
+            assert_eq!(problem.summary, err.to_string());
+            assert!(problem.data.hint.is_none(), "{:?}", problem.data.hint);
+        }
+    }
+
+    /// A library recorded as not served is refused by name with its
+    /// reason, listed as unmounted, and both end when it is mounted.
+    #[test]
+    fn a_recorded_unmounted_library_is_refused_with_its_reason_until_mounted() {
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        reg.record_unmounted(super::UnmountedLibrary::new(
+            "b",
+            "/disk/library/b",
+            bookrack_core::Problem::new("cannot read the catalog").hint("Upgrade bookrack."),
+        ))
+        .unwrap();
+        match reg.get(Some("b")) {
+            Err(RegistryError::LibraryUnmounted { name, reason }) => {
+                assert_eq!(name, "b");
+                assert_eq!(reason.summary, "cannot read the catalog");
+            }
+            Err(other) => panic!("expected LibraryUnmounted, got {other:?}"),
+            Ok(_) => panic!("a recorded library must not resolve to a handle"),
+        }
+        let unmounted = reg.unmounted().unwrap();
+        assert_eq!(unmounted.len(), 1);
+        assert_eq!(unmounted[0].name(), "b");
+        assert_eq!(unmounted[0].data_dir(), Path::new("/disk/library/b"));
+        assert_eq!(reg.len(), 1, "a recorded library is not counted as mounted");
+
+        reg.mount(handle("b")).unwrap();
+        assert!(
+            reg.unmounted().unwrap().is_empty(),
+            "mounting clears the record"
+        );
+        assert_eq!(reg.get(Some("b")).unwrap().name(), "b");
+    }
+
+    /// A call naming a library bring-up skipped carries the record's
+    /// hint as it is, since the record already closes it with the mount;
+    /// a record without a hint gets the mount alone.
+    #[test]
+    fn an_unmounted_librarys_hint_is_the_records_own() {
+        use bookrack_core::Explain;
+        let closed = "Reconnect it. Then run `bookrack libraries mount b`.";
+        let err = RegistryError::LibraryUnmounted {
+            name: "b".into(),
+            reason: Box::new(bookrack_core::Problem::new("cannot serve library 'b'").hint(closed)),
+        };
+        let hint = err.explain().data.hint.expect("hint");
+        assert_eq!(hint, closed, "the record's hint travels unchanged");
+        assert_eq!(
+            hint.matches("`bookrack libraries mount b`").count(),
+            1,
+            "{hint}"
+        );
+
+        let bare = RegistryError::LibraryUnmounted {
+            name: "b".into(),
+            reason: Box::new(bookrack_core::Problem::new("b failed: disk on fire")),
+        };
+        assert_eq!(
+            bare.explain().data.hint.as_deref(),
+            Some("Run `bookrack libraries mount b`.")
+        );
+    }
+
+    #[test]
+    fn recording_a_mounted_name_as_unmounted_is_refused() {
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        let err = reg
+            .record_unmounted(super::UnmountedLibrary::new(
+                "a",
+                "/disk/library/a",
+                bookrack_core::Problem::new("root locked"),
+            ))
+            .expect_err("a served library cannot also be unmounted");
+        assert!(matches!(err, RegistryError::AlreadyMounted { name } if name == "a"));
+        assert!(reg.unmounted().unwrap().is_empty());
+    }
+
+    /// The snapshot reads both tables under one lock and marks the
+    /// unnamed route as the listing does.
+    #[test]
+    fn snapshot_reads_both_tables_at_once() {
+        let reg =
+            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("b".into())).unwrap();
+        reg.record_unmounted(super::UnmountedLibrary::new(
+            "c",
+            "/disk/library/c",
+            bookrack_core::Problem::new("root locked"),
+        ))
+        .unwrap();
+        let snapshot = reg.snapshot().unwrap();
+        let mounted: Vec<(&str, bool)> = snapshot
+            .mounted
+            .iter()
+            .map(|row| (row.name.as_str(), row.is_default))
+            .collect();
+        assert_eq!(mounted, vec![("a", false), ("b", true)]);
+        assert_eq!(snapshot.unmounted.len(), 1);
+        assert_eq!(snapshot.unmounted[0].name(), "c");
+    }
+
+    /// The reason is cleaned where the record is made: a dependency
+    /// source location loses its build-machine prefix in every part,
+    /// while a data path, which names the operator's own file, stays.
+    #[test]
+    fn skip_reason_is_redacted_at_construction() {
+        let located = "/disk/cache/cargo/registry/src/index.crates.io-0123456789abcdef/dep-1.0.0/src/io.rs:7:3";
+        let record = super::UnmountedLibrary::new(
+            "beta",
+            "/disk/library/beta",
+            bookrack_core::Problem::new(format!("cannot open the store, {located}"))
+                .detail(format!("read failed at {located} under /disk/library/beta"))
+                .hint(format!("See {located}.")),
+        );
+        let reason = record.reason();
+        for text in [
+            reason.summary.as_str(),
+            reason.data.detail.as_deref().unwrap_or(""),
+            reason.data.hint.as_deref().unwrap_or(""),
+        ] {
+            assert!(!text.contains("/disk/cache/cargo"), "{text}");
+            assert!(
+                text.contains("io.rs:7:3"),
+                "the crate-relative tail stays: {text}"
+            );
+        }
+        assert!(
+            reason
+                .data
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("/disk/library/beta")),
+            "a data path is not a source location: {:?}",
+            reason.data.detail
+        );
     }
 }

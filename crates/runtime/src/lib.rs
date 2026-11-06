@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #![recursion_limit = "256"]
 
-//! Daemon-side runtime primitives shared by `bookrack run` and the
-//! headless `bookrack-mcp` binary.
+//! Daemon-side runtime primitives behind `bookrack run`, and the
+//! in-process hosts the tests build.
 //!
 //! Holds the business commands the CLI invokes (`cmd::*`), the
 //! persistent ingest queue and worker (`queue`), the operator health
@@ -21,6 +21,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod embed_helpers;
 pub mod fixed;
+pub mod identity_check;
 pub mod mcp_endpoint;
 pub mod mount;
 pub mod open_runs;
@@ -33,6 +34,7 @@ pub mod render;
 pub mod rerank_supervisor;
 pub mod reranker_install;
 pub mod rlimit;
+pub mod unmounted;
 pub mod wizard;
 
 pub use daemon::{DaemonRuntime, RuntimeOpts};

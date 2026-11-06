@@ -14,7 +14,6 @@ bookrack-obs = { path = "../obs" }
 bookrack-ops = { path = "../ops" }
 bookrack-catalog = { path = "../catalog" }
 bookrack-runtime = { path = "../runtime" }
-bookrack-session = { path = "../session" }
 # The reference-book read store opened on every `reference.lookup`
 # / `reference.overlay_set` call; phase 9 of the v2 distill rollout.
 bookrack-refs.workspace = true
@@ -42,7 +41,6 @@ axum.workspace = true
 # Re-exports the `Stream` trait so no separate `futures` dep is needed
 # at the listener layer.
 tokio-stream.workspace = true
-clap.workspace = true
 tokio.workspace = true
 eyre.workspace = true
 serde.workspace = true
@@ -50,6 +48,10 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Stamp a `user_version` the build does not read onto a fixture
+# reference store, so the schema-mismatch mapping is exercised end to
+# end.
+bookrack-dbkit = { path = "../dbkit" }
 # Tempdir-backed catalog fixtures for the handler-level tool-call
 # tests, which drive `serve` through a real streamable-HTTP client.
 tempfile.workspace = true

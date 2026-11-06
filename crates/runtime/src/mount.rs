@@ -6,6 +6,7 @@
 //! Bring-up decides its mount set once, in [`crate::daemon`], and this
 //! module runs the same sequence one library at a time afterwards:
 //! resolve the library's configuration through the registry, refuse a
+//! root that does not carry the identity the entry cached, refuse a
 //! root another mount already claims, refuse a set that would disagree
 //! on the reranker stage, probe the embed backend, take the root's
 //! exclusive lock, open the handle, and put it in the registry.
@@ -39,8 +40,14 @@ use crate::backend_probe::PreflightRefusal;
 pub enum MountRefusal {
     /// The name is not in the on-disk registry, or its entry cannot be
     /// resolved to a data root.
-    #[error(transparent)]
-    Unresolvable(#[from] bookrack_config::ConfigError),
+    #[error("library '{library}': {source}")]
+    Unresolvable {
+        /// The library the caller asked to mount.
+        library: String,
+        /// Why the registry entry did not resolve. Boxed to keep the
+        /// refusal small on every `Result` that carries it.
+        source: Box<bookrack_config::ConfigError>,
+    },
 
     /// The registry refused the operation — already mounted, or not
     /// mounted at all.
@@ -165,7 +172,10 @@ impl Mounter {
     ///
     /// Runs bring-up's checks in bring-up's order, so a library that
     /// starts cleanly also mounts cleanly and the two paths refuse the
-    /// same inputs with the same wording. `name` must already be in the
+    /// same inputs with the same wording. A refusal's reason names the
+    /// repair and no retry, as bring-up's does before it records a
+    /// skip; the control plane closes it with the mount command when it
+    /// maps the refusal. `name` must already be in the
     /// on-disk registry: resolution goes through
     /// [`Config::resolve`]'s named-selection branch, which outranks
     /// `BOOKRACK_DATA_DIR`, so the root is the one the registry
@@ -178,10 +188,22 @@ impl Mounter {
             .into());
         }
 
-        let cfg = Arc::new(Config::resolve(&LibrarySelection {
-            data_dir: None,
-            library: Some(name.to_string()),
-        })?);
+        let unresolvable = |source| MountRefusal::Unresolvable {
+            library: name.to_string(),
+            source: Box::new(source),
+        };
+        let cfg = Arc::new(
+            // root identity: mount-checked; verify_registered_identity below
+            Config::resolve(&LibrarySelection {
+                data_dir: None,
+                library: Some(name.to_string()),
+            })
+            .map_err(unresolvable)?,
+        );
+        if let Some(entry) = crate::identity_check::registry_entry(name).map_err(unresolvable)? {
+            crate::identity_check::verify_registered_identity(&entry, cfg.data_dir())
+                .map_err(|fault| fault.refusal())?;
+        }
 
         self.claim_root(name, &cfg)?;
         let mounts = [(name.to_string(), Arc::clone(&cfg))];
@@ -214,19 +236,17 @@ impl Mounter {
     /// Three libraries are refused, each because unmounting it would
     /// leave the daemon describing something it no longer serves:
     ///
-    /// * the **registry default** — the no-name route would resolve to
-    ///   a key the mounted set no longer has, taking every unnamed call
-    ///   down with it;
     /// * the **primary** — the daemon's identity is a bring-up fact, so
     ///   the `status` card would go on naming a library that left;
+    /// * the **last mounted library** — a daemon serves at least one;
     /// * a library with **queued work** — a pending or running job
     ///   against it would burn on the next pull, and the operator would
     ///   see a failed ingest rather than a refused unmount.
     ///
-    /// "The last library" needs no rule of its own: the registry's
-    /// default is always inside the mounted set, so a one-library
-    /// daemon's only library is its default and the first rule catches
-    /// it.
+    /// The registry default is not protected: the registry routes an
+    /// unnamed call by what is mounted, and refuses it while the
+    /// declared default is not, so taking the default out costs the
+    /// unnamed route rather than breaking it.
     pub fn unmount(
         &self,
         name: &str,
@@ -238,28 +258,6 @@ impl Mounter {
         self.registry
             .get(Some(name))
             .map_err(MountRefusal::Registry)?;
-
-        if self
-            .registry
-            .default_name()
-            .map_err(MountRefusal::Registry)?
-            == name
-        {
-            return Err(MountRefusal::Refused {
-                library: name.to_string(),
-                problem: Problem::new("cannot unmount the registry's default library")
-                    .detail(
-                        "A call that names no library resolves to the default, so unmounting \
-                         it would leave every unnamed call with nothing to route to."
-                            .to_string(),
-                    )
-                    .hint(format!(
-                        "Move the pointer to another served library first — \
-                         `bookrack libraries default <other>` — then `bookrack libraries \
-                         unmount {name}`.",
-                    )),
-            });
-        }
 
         if facts.primary == Some(name) {
             return Err(MountRefusal::Refused {
@@ -276,6 +274,23 @@ impl Mounter {
                         "Stop the daemon with `bookrack quit` and start it under another \
                          library; changing which library a daemon is identified by means \
                          changing the daemon."
+                            .to_string(),
+                    ),
+            });
+        }
+
+        if self.registry.len() == 1 {
+            return Err(MountRefusal::Refused {
+                library: name.to_string(),
+                problem: Problem::new("cannot unmount the last mounted library")
+                    .detail(
+                        "A daemon serves at least one library; with this one gone it would \
+                         answer for none."
+                            .to_string(),
+                    )
+                    .hint(
+                        "Use `bookrack quit` to stop the daemon, or mount another library \
+                         first with `bookrack libraries mount <name>`."
                             .to_string(),
                     ),
             });
@@ -320,16 +335,7 @@ impl Mounter {
         if let Some(previous) = mounted.get(&root) {
             return Err(MountRefusal::Refused {
                 library: name.to_string(),
-                problem: Problem::new("cannot mount two libraries on one data root")
-                    .detail(format!(
-                        "Library {previous:?} is already served from {}.",
-                        cfg.data_dir().display(),
-                    ))
-                    .hint(
-                        "Registry entries have to name distinct roots. Run \
-                         `bookrack libraries list` to see what each entry points at, \
-                         then repoint or remove one of them.",
-                    ),
+                problem: duplicate_root_problem(previous, cfg.data_dir()),
             });
         }
         Ok(())
@@ -373,12 +379,7 @@ impl Mounter {
             }
             Err(err) if is_root_lock_conflict(&err) => Err(MountRefusal::RootLocked {
                 library: name.to_string(),
-                problem: Problem::new("cannot lock the data root of the library being mounted")
-                    .detail(format!("{err:#}"))
-                    .hint(
-                        "Another process holds the root. Stop whatever is using it — \
-                         a second daemon, or an offline destructive command — then mount again.",
-                    ),
+                problem: root_locked_problem(&err),
             }),
             Err(err) => {
                 tracing::warn!(
@@ -393,9 +394,115 @@ impl Mounter {
     }
 }
 
+/// The refusal for a root another served library already claims:
+/// bring-up and a runtime mount read it out alike.
+pub(crate) fn duplicate_root_problem(previous: &str, root: &std::path::Path) -> Problem {
+    Problem::new("cannot mount two libraries on one data root")
+        .detail(format!(
+            "Library {previous:?} is already served from {}.",
+            root.display(),
+        ))
+        .hint(
+            "Registry entries have to name distinct roots. Run `bookrack libraries list` to \
+             see what each entry points at, then repoint or remove one of them.",
+        )
+}
+
+/// The refusal for a root another process holds the lock on; `err` is
+/// the lock conflict, whose chain names the holder.
+pub(crate) fn root_locked_problem(err: &eyre::Report) -> Problem {
+    Problem::new("cannot lock the library's data root")
+        .detail(format!("{err:#}"))
+        .hint(
+            "Another process holds the root. Stop whatever is using it — a second daemon, \
+             or an offline destructive command.",
+        )
+}
+
 /// A path compared by identity where the filesystem can answer, by
 /// spelling where it cannot — the same fallback bring-up's duplicate
 /// check uses.
 fn canonical(root: &std::path::Path) -> PathBuf {
     std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bookrack_ops::registry::JobTemplates;
+    use bookrack_ops::{Caller, Ops};
+
+    /// A catalog-only handle whose mount guard is the real root lock
+    /// on `dir`, so releasing it is observable as the lock becoming
+    /// takeable again.
+    fn locked_handle(name: &str, dir: &std::path::Path) -> Arc<LibraryHandle<OllamaEmbedClient>> {
+        let ops = Ops::<OllamaEmbedClient>::catalog_only(
+            dir.join("corpus.db"),
+            dir.join("catalog.db"),
+            &dir.join("lancedb"),
+            dir.join("books"),
+            dir.join("backup"),
+            Caller::cli(),
+        );
+        let cfg = Arc::new(Config::new(
+            dir.to_path_buf(),
+            "http://127.0.0.1:11434".to_string(),
+        ));
+        let lock =
+            RootLock::acquire(dir, std::process::id(), "daemon").expect("take the root lock");
+        let guard: MountGuard = Arc::new(lock);
+        LibraryHandle::with_templates(name, cfg, ops, JobTemplates::default(), Some(guard))
+    }
+
+    /// `Drop` walks the registry's listing. A listing that treated an
+    /// unroutable unnamed call as its own failure would return early on
+    /// a two-library set with no default and leave both roots locked.
+    #[test]
+    fn dropping_the_mounted_set_unmounts_every_library_without_a_default() {
+        let a = tempfile::tempdir().expect("tempdir");
+        let b = tempfile::tempdir().expect("tempdir");
+        let registry = LibraryRegistry::from_handles(
+            [locked_handle("a", a.path()), locked_handle("b", b.path())],
+            None,
+        )
+        .expect("two libraries, no default");
+        let observer = Arc::clone(&registry);
+
+        drop(MountedSet::new(registry));
+
+        assert!(
+            observer.is_empty(),
+            "every library leaves the registry on drop"
+        );
+        for root in [a.path(), b.path()] {
+            RootLock::acquire(root, std::process::id(), "daemon")
+                .expect("the root lock is released once its library is unmounted");
+        }
+    }
+
+    /// A one-library daemon keeps its library: with no default rule to
+    /// catch it, the last mounted library has a refusal of its own.
+    #[test]
+    fn unmount_refuses_the_last_mounted_library() {
+        let only = tempfile::tempdir().expect("tempdir");
+        let registry = LibraryRegistry::from_handles([locked_handle("only", only.path())], None)
+            .expect("one library");
+        let mounter = Mounter::new(Arc::clone(&registry), None, Caller::cli());
+        let facts = UnmountFacts {
+            primary: None,
+            queued_jobs: 0,
+        };
+        match mounter.unmount("only", facts) {
+            Err(MountRefusal::Refused { library, problem }) => {
+                assert_eq!(library, "only");
+                assert!(problem.summary.contains("last"), "{}", problem.summary);
+                let hint = problem.data.hint.expect("hint");
+                assert!(hint.contains("bookrack quit"), "{hint}");
+                assert!(hint.contains("libraries mount"), "{hint}");
+            }
+            Err(other) => panic!("expected a refusal, got {other:?}"),
+            Ok(_) => panic!("the last mounted library must not unmount"),
+        }
+        assert_eq!(registry.len(), 1, "a refused unmount changes nothing");
+    }
 }

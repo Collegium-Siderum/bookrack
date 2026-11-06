@@ -19,6 +19,15 @@
 //! shape, e.g. [`INVALID_LIBRARY`]). Anything that does not match a
 //! known user-input variant falls through to [`INTERNAL_ERROR`].
 //!
+//! Two of those fall-throughs are exits nothing has judged: the chain
+//! that matched no known type at all, and an `OpsError::Other` whose
+//! report the `match` cannot see into. Each leaves a `warn` event on
+//! the daemon side — `unclassified handler error` with the method and
+//! the flattened chain, `unclassified ops error` with the chain — so a
+//! failure the reply alone would otherwise record reaches the daemon
+//! log. A variant a `from_*` judged a fault is a verdict, and is not
+//! logged.
+//!
 //! The walk recognises two tiers of type. The pipeline wrappers —
 //! [`OpsError`], [`IngestError`], [`GleanError`], [`QueryError`] — are
 //! raised by the layers below `cmd::*` and carry their own caller-input
@@ -58,15 +67,17 @@
 
 use bookrack_catalog::CatalogError;
 use bookrack_config::ConfigError;
-use bookrack_core::{Explain, Problem};
+use bookrack_core::{Explain, Problem, ProblemData};
 use bookrack_corpus::CorpusError;
 use bookrack_embed::EmbedError;
 use bookrack_glean::GleanError;
 use bookrack_ingest::IngestError;
 use bookrack_ops::OpsError;
 use bookrack_ops::dto::UnknownFilterValue;
+use bookrack_ops::reads::reference::ReferenceLookupError;
 use bookrack_ops::registry::RegistryError;
 use bookrack_query::QueryError;
+use bookrack_refs::RefsError;
 use bookrack_vectors::{TrainingLimit, VectorsError};
 use eyre::Report;
 
@@ -77,6 +88,7 @@ use super::jsonrpc::{
 use super::plan_registry::PlanLookupError;
 use crate::cmd::input_error::CmdInputError;
 use crate::mount::MountRefusal;
+use crate::unmounted::MountOccasion;
 
 /// Map a handler's `eyre::Report` onto a JSON-RPC error envelope.
 ///
@@ -91,43 +103,118 @@ use crate::mount::MountRefusal;
 /// An error the walk recognises no type in still leaves through
 /// [`rpc_from_problem`], so `data` is on the envelope unconditionally:
 /// `retryable` alone, since such an error has neither evidence nor a
-/// next step to name.
+/// next step to name. It is also the one exit no classifier has
+/// judged, so it leaves a `warn` event on the daemon side carrying the
+/// method and the flattened chain; the reply alone would otherwise be
+/// the only record of it.
 pub fn handler_err(method: &str, err: Report) -> RpcError {
+    classify(&err).unwrap_or_else(|| {
+        let chain = format!("{err:#}");
+        tracing::warn!(method, error = %chain, "unclassified handler error");
+        rpc_from_problem(
+            INTERNAL_ERROR,
+            Problem::new(format!("{method} failed: {chain}")),
+        )
+    })
+}
+
+/// The three-part reading of `err` for a surface that is not an RPC
+/// reply: the classified wording when the chain carries a type this
+/// map knows — the inverse of [`rpc_from_problem`], so the two
+/// surfaces word one failure alike — and the flattened chain otherwise.
+pub(crate) fn report_problem(err: &Report) -> Problem {
+    match classify(err) {
+        Some(rpc) => {
+            let data = rpc
+                .data
+                .and_then(|data| serde_json::from_value::<bookrack_core::ProblemData>(data).ok())
+                .unwrap_or(bookrack_core::ProblemData {
+                    detail: None,
+                    hint: None,
+                    retryable: false,
+                });
+            Problem {
+                summary: rpc.message,
+                data,
+            }
+        }
+        None => Problem::from_error_chain(err.as_ref()),
+    }
+}
+
+/// The envelope `err` takes when its chain carries a type this map
+/// knows, or `None` when it does not and the caller falls back to the
+/// residual `INTERNAL_ERROR`.
+fn classify(err: &Report) -> Option<RpcError> {
     for cause in err.chain() {
         if let Some(e) = cause.downcast_ref::<OpsError>() {
-            return from_ops(e);
+            return Some(from_ops(e));
         }
         if let Some(e) = cause.downcast_ref::<IngestError>() {
-            return from_ingest(e);
+            return Some(from_ingest(e));
         }
         if let Some(e) = cause.downcast_ref::<GleanError>() {
-            return from_glean(e);
+            return Some(from_glean(e));
         }
         if let Some(e) = cause.downcast_ref::<RegistryError>() {
-            return from_registry(e);
+            return Some(from_registry(e));
         }
         if let Some(e) = cause.downcast_ref::<CmdInputError>() {
-            return from_cmd_input(e);
+            return Some(from_cmd_input(e));
         }
         if let Some(e) = cause.downcast_ref::<EmbedError>() {
-            return from_embed(e);
+            return Some(from_embed(e));
         }
         if let Some(e) = cause.downcast_ref::<QueryError>() {
-            return from_query(e);
+            return Some(from_query(e));
         }
         if let Some(e) = cause.downcast_ref::<VectorsError>() {
-            return from_vectors(e);
+            return Some(from_vectors(e));
         }
         if let Some(e) = cause.downcast_ref::<CatalogError>() {
-            return from_catalog(e);
+            return Some(from_catalog(e));
         }
         if let Some(e) = cause.downcast_ref::<CorpusError>() {
-            return from_corpus(e);
+            return Some(from_corpus(e));
         }
     }
-    rpc_from_problem(
-        INTERNAL_ERROR,
-        Problem::new(format!("{method} failed: {err:#}")),
+    None
+}
+
+/// The diagnostic a failed queue job records: the summary and data of
+/// the envelope [`handler_err`] would build for the same error, read
+/// back as one [`Problem`] and redacted as an envelope is on its way
+/// out. `None` when no type on the chain is known; the job then keeps
+/// only its flattened text.
+pub fn job_failure_problem(err: &Report) -> Option<Problem> {
+    let rpc = classify(err)?;
+    let data = match rpc.data {
+        Some(data) => match serde_json::from_value::<ProblemData>(data) {
+            Ok(data) => data,
+            Err(e) => {
+                // `rpc_from_problem` wrote this value from a `ProblemData`;
+                // failing to read it back is a contract break worth a
+                // line in the log, not a reason to drop the summary.
+                tracing::warn!(error = %e, "queue: envelope data is not a ProblemData");
+                ProblemData {
+                    detail: None,
+                    hint: None,
+                    retryable: false,
+                }
+            }
+        },
+        None => ProblemData {
+            detail: None,
+            hint: None,
+            retryable: false,
+        },
+    };
+    Some(
+        Problem {
+            summary: rpc.message,
+            data,
+        }
+        .redacted(),
     )
 }
 
@@ -139,6 +226,60 @@ pub fn handler_err(method: &str, err: Report) -> RpcError {
 /// code, so one typed error takes one code on both surfaces.
 pub fn ops_err(e: OpsError) -> RpcError {
     from_ops(&e)
+}
+
+/// Map a reference lookup failure onto its wire code. The control
+/// plane's `reference.lookup` and the MCP tool of the same name both
+/// come here, so one failure takes one code on both surfaces.
+///
+/// A request field outside what the lookup accepts is caller input
+/// (`-32602`); its message already names the field. A store whose
+/// schema this build does not read is a state the operator has to
+/// change (`-32018`), with the direction of the mismatch deciding the
+/// hint. Everything else — a path that could not be inspected, a
+/// damaged store, a query fault, a catalog that did not parse — is an
+/// internal error carrying its full cause chain.
+pub fn reference_lookup_err(e: ReferenceLookupError) -> RpcError {
+    match &e {
+        ReferenceLookupError::InvalidArgument(message) => {
+            rpc_from_problem(INVALID_PARAMS, Problem::new(message.as_str()))
+        }
+        ReferenceLookupError::Open {
+            path,
+            source: RefsError::SchemaTooNew { found, supported },
+        } => rpc_from_problem(
+            STATE_UNUSABLE,
+            reference_schema_problem(path, *found, *supported).hint(
+                "This build is older than the store. Run the build that wrote the store, \
+                 or a newer one.",
+            ),
+        ),
+        ReferenceLookupError::Open {
+            path,
+            source: RefsError::SchemaTooOld { found, supported },
+        } => rpc_from_problem(
+            STATE_UNUSABLE,
+            reference_schema_problem(path, *found, *supported).hint(
+                "Run `bookrack distill build` with this build to rewrite the store at \
+                 its schema.",
+            ),
+        ),
+        ReferenceLookupError::Open { .. }
+        | ReferenceLookupError::Store(_)
+        | ReferenceLookupError::Io { .. }
+        | ReferenceLookupError::Catalog(_) => {
+            rpc_from_problem(INTERNAL_ERROR, Problem::from_error_chain(&e))
+        }
+    }
+}
+
+/// The summary and detail of a reference store at a schema this build
+/// does not read; the caller adds the hint its direction calls for.
+fn reference_schema_problem(path: &std::path::Path, found: i64, supported: i64) -> Problem {
+    Problem::new("cannot read the reference store").detail(format!(
+        "The store at {} is at schema {found}; this build reads schema {supported}.",
+        path.display()
+    ))
 }
 
 /// Map a directly-held [`RegistryError`] without an `anyhow` round-trip.
@@ -154,23 +295,61 @@ pub(crate) fn config_err(e: ConfigError) -> RpcError {
     from_config(&e)
 }
 
-/// Map a change to the mounted set onto the corresponding wire code.
+/// Map a refused runtime mount of `name` onto the corresponding wire
+/// code.
+///
+/// Every reason a mount refuses with names the repair and no retry, as
+/// the reason bring-up skips a library for does; this closes each hint
+/// with the mount command, as bring-up closes the record it keeps, so a
+/// mount after a skip reads the skip's hint word for word. A reason
+/// without a hint — an unclassified fault, a name the registry does not
+/// carry — names no repair for the mount to follow and stays as it is.
+pub(crate) fn mount_err(name: &str, e: MountRefusal) -> RpcError {
+    refusal_rpc(e, |problem| MountOccasion::Serving.close(name, problem))
+}
+
+/// Map a refused unmount onto the corresponding wire code, each reason
+/// as it is: none of them is repaired by a mount.
+pub(crate) fn unmount_err(e: MountRefusal) -> RpcError {
+    refusal_rpc(e, |problem| problem)
+}
+
+/// The envelope a change to the mounted set is refused with, `close`
+/// applied to every reason the mounter worded.
 ///
 /// The `match` is exhaustive: each variant already knows whether it is
 /// caller input, a refusal the caller can repair, or a fault, so the
 /// only decision a new one carries is which code it takes — and that
 /// decision should not have a silent default. The refusals carry their
-/// own three-part [`Problem`], so nothing is worded here.
-pub(crate) fn mount_err(e: MountRefusal) -> RpcError {
+/// own three-part [`Problem`]; an entry that does not resolve and a
+/// library that fails to open are worded as bring-up words the same
+/// failure when it skips the library. The registry's own refusals —
+/// already mounted, not mounted — are worded by the registry and left
+/// as they are.
+fn refusal_rpc(e: MountRefusal, close: impl Fn(Problem) -> Problem) -> RpcError {
     match e {
-        MountRefusal::Unresolvable(e) => from_config(&e),
+        MountRefusal::Unresolvable { library, source } => {
+            let code = match source.as_ref() {
+                ConfigError::UnknownLibrary { .. } => INVALID_LIBRARY,
+                // The root is not there: the next step is the
+                // operator's, and the same call resent will not help.
+                ConfigError::DataDirNotFound(_) => STATE_UNUSABLE,
+                _ => INTERNAL_ERROR,
+            };
+            rpc_from_problem(
+                code,
+                close(crate::unmounted::resolve_problem(&library, &source)),
+            )
+        }
         MountRefusal::Registry(e) => from_registry(&e),
-        MountRefusal::Refused { problem, .. } => rpc_from_problem(INVALID_PARAMS, problem),
-        MountRefusal::RootLocked { problem, .. } => rpc_from_problem(BACKEND_UNAVAILABLE, problem),
-        MountRefusal::BringUp(err) => rpc_from_problem(
-            INTERNAL_ERROR,
-            Problem::from_error_chain(err.as_ref() as &dyn std::error::Error),
-        ),
+        MountRefusal::Refused { problem, .. } => rpc_from_problem(INVALID_PARAMS, close(problem)),
+        MountRefusal::RootLocked { problem, .. } => {
+            rpc_from_problem(BACKEND_UNAVAILABLE, close(problem))
+        }
+        MountRefusal::BringUp(err) => {
+            let code = classify(&err).map_or(INTERNAL_ERROR, |rpc| rpc.code);
+            rpc_from_problem(code, close(report_problem(&err)))
+        }
     }
 }
 
@@ -278,6 +457,14 @@ fn from_ops(e: &OpsError) -> RpcError {
         Catalog(e) => return from_catalog(e),
         Corpus(e) => return from_corpus(e),
         Vectors(e) => return from_vectors(e),
+        // The report inside is opaque to this `match`, so nothing has
+        // judged what it holds: the fault code is a fallback, not a
+        // verdict, and the daemon side keeps a record of it.
+        Other(_) => {
+            let problem = e.explain();
+            tracing::warn!(error = %problem.summary, "unclassified ops error");
+            return rpc_from_problem(INTERNAL_ERROR, problem);
+        }
         _ => {}
     }
     let code = match e {
@@ -539,15 +726,22 @@ fn from_corpus(e: &CorpusError) -> RpcError {
     }
 }
 
+/// Map a registry refusal. Every variant has its own arm because the
+/// enum is `#[non_exhaustive]`: the `_` arm is there for the compiler,
+/// and a variant that reached it would be an internal error without a
+/// hint, so a new variant is named here before it ships.
 fn from_registry(e: &RegistryError) -> RpcError {
     let code = match e {
-        RegistryError::LibraryUnknown { .. } => INVALID_LIBRARY,
+        RegistryError::LibraryUnknown { .. }
+        | RegistryError::UnnamedAmbiguous { .. }
+        | RegistryError::LibraryUnmounted { .. } => INVALID_LIBRARY,
         RegistryError::Empty => INVALID_PARAMS,
+        RegistryError::AlreadyMounted { .. }
+        | RegistryError::DefaultLockPoisoned
+        | RegistryError::LibsLockPoisoned => INTERNAL_ERROR,
         _ => INTERNAL_ERROR,
     };
-    // No `Explain` impl on the registry errors yet, so the fallback
-    // applies: a flattened summary and no hint.
-    rpc_from_problem(code, Problem::from_error_chain(e))
+    rpc_from_problem(code, e.explain())
 }
 
 /// Map a refusal a write command raised on its own input.
@@ -624,15 +818,120 @@ mod tests {
         assert!(rpc.message.contains("no text layer"));
     }
 
+    /// The summary names only the name that did not resolve; the names
+    /// that would are the next step, so they travel in the hint.
     #[test]
     fn registry_library_unknown_is_invalid_library() {
         let err: Report = RegistryError::LibraryUnknown {
             name: "ghost".into(),
-            available: vec!["main".into()],
+            available: vec!["alpha".into(), "beta".into()],
         }
         .into();
         let rpc = handler_err("library.set_default", err);
         assert_eq!(rpc.code, INVALID_LIBRARY);
+        assert_eq!(rpc.message, "no library named \"ghost\"");
+        let data: bookrack_core::ProblemData =
+            serde_json::from_value(rpc.data.expect("data")).expect("ProblemData");
+        let hint = data.hint.expect("the available names are the next step");
+        for available in ["alpha", "beta"] {
+            assert!(hint.contains(available), "{hint}");
+        }
+        assert!(!data.retryable);
+    }
+
+    /// `RegistryError` is `#[non_exhaustive]`, so a variant the mapping
+    /// does not name falls through to `-32603` without a hint. The
+    /// unnamed-route refusal is caller input with a next step and takes
+    /// the library code.
+    #[test]
+    fn unnamed_ambiguous_is_invalid_library_with_a_hint() {
+        let err: Report = RegistryError::UnnamedAmbiguous {
+            mounted: vec!["alpha".into(), "beta".into()],
+            default: None,
+        }
+        .into();
+        let rpc = handler_err("library.stats", err);
+        assert_eq!(rpc.code, INVALID_LIBRARY, "{}", rpc.message);
+        assert_eq!(
+            rpc.message,
+            "cannot tell which library a call naming none is for"
+        );
+        let data: bookrack_core::ProblemData =
+            serde_json::from_value(rpc.data.expect("data")).expect("ProblemData");
+        let hint = data.hint.expect("naming a library is the next step");
+        assert!(hint.contains("--library"), "{hint}");
+        assert!(!data.retryable);
+    }
+
+    /// A library bring-up skipped is caller input to fix: the library
+    /// code, with the skip's reason in the data and its hint, which
+    /// already closes with the mount command, as it is.
+    #[test]
+    fn registry_library_unmounted_is_invalid_library_with_the_mount_hint() {
+        let err: Report = RegistryError::LibraryUnmounted {
+            name: "beta".into(),
+            reason: Box::new(
+                Problem::new("cannot read the catalog")
+                    .hint("Upgrade bookrack. Then run `bookrack libraries mount beta`."),
+            ),
+        }
+        .into();
+        let rpc = handler_err("library.stats", err);
+        assert_eq!(rpc.code, INVALID_LIBRARY, "{}", rpc.message);
+        let data: bookrack_core::ProblemData =
+            serde_json::from_value(rpc.data.expect("data")).expect("ProblemData");
+        let detail = data.detail.expect("the skip's reason is the evidence");
+        assert!(detail.contains("cannot read the catalog"), "{detail}");
+        let hint = data.hint.expect("the mount command is the next step");
+        assert_eq!(
+            hint,
+            "Upgrade bookrack. Then run `bookrack libraries mount beta`."
+        );
+    }
+
+    /// `report_problem` is `rpc_from_problem`'s inverse on a classified
+    /// chain, and the flattened chain on one the map does not know.
+    #[test]
+    fn report_problem_round_trips_a_classified_chain() {
+        let err: Report = RegistryError::LibraryUnknown {
+            name: "ghost".into(),
+            available: vec!["alpha".into()],
+        }
+        .into();
+        let direct = RegistryError::LibraryUnknown {
+            name: "ghost".into(),
+            available: vec!["alpha".into()],
+        }
+        .explain();
+        let err = err.wrap_err("bring up library 'ghost'");
+        assert_eq!(report_problem(&err), direct);
+
+        let unknown: Report = eyre::eyre!("a cause this map does not know");
+        let unknown = unknown.wrap_err("resolve configuration for library 'beta'");
+        let problem = report_problem(&unknown);
+        assert!(
+            problem.summary.contains("resolve configuration"),
+            "{}",
+            problem.summary
+        );
+        assert!(
+            problem.summary.contains("does not know"),
+            "{}",
+            problem.summary
+        );
+        assert!(problem.data.hint.is_none());
+    }
+
+    /// An empty registry has one next step, and it is not a name.
+    #[test]
+    fn registry_empty_hints_at_registering() {
+        let err: Report = RegistryError::Empty.into();
+        let rpc = handler_err("library.set_default", err);
+        assert_eq!(rpc.code, INVALID_PARAMS);
+        let data: bookrack_core::ProblemData =
+            serde_json::from_value(rpc.data.expect("data")).expect("ProblemData");
+        let hint = data.hint.expect("an empty registry has a next step");
+        assert!(hint.contains("libraries register"), "{hint}");
     }
 
     #[test]
@@ -1315,5 +1614,112 @@ mod tests {
             data.detail.is_none() && data.hint.is_none(),
             "an unclassified error has no evidence and no next step to offer"
         );
+    }
+
+    /// Run `f` under a subscriber that captures every event it emits,
+    /// and return the captured events.
+    fn captured(f: impl FnOnce()) -> Vec<bookrack_obs::LogEvent> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let handle = bookrack_obs::LogStreamHandle::new(16, 16);
+        let subscriber = tracing_subscriber::Registry::default()
+            .with(bookrack_obs::BroadcastLayer::new(handle.clone()));
+        tracing::subscriber::with_default(subscriber, f);
+        handle.tail(16)
+    }
+
+    /// An error the walk recognises no type in is a `-32603` nobody has
+    /// judged, so it leaves a record on the daemon side: one warning
+    /// naming the method and the flattened chain. The envelope is the
+    /// same as before.
+    #[test]
+    fn the_residual_tail_warns_on_the_daemon_side() {
+        let mut rpc = None;
+        let events = captured(|| {
+            let err: Report = eyre::eyre!("disk on fire").wrap_err("rebuild step");
+            rpc = Some(handler_err("vectors.rebuild", err));
+        });
+        let rpc = rpc.expect("handler_err ran");
+        assert_eq!(rpc.code, INTERNAL_ERROR);
+        assert_eq!(
+            rpc.message,
+            "vectors.rebuild failed: rebuild step: disk on fire"
+        );
+        let [event] = events.as_slice() else {
+            panic!("one warning, got {events:?}");
+        };
+        assert_eq!(event.level, "WARN");
+        assert_eq!(event.message, "unclassified handler error");
+        assert_eq!(
+            event.fields.get("method").and_then(|v| v.as_str()),
+            Some("vectors.rebuild")
+        );
+        let chain = event
+            .fields
+            .get("error")
+            .and_then(|v| v.as_str())
+            .expect("error field");
+        assert!(
+            chain.contains("rebuild step") && chain.contains("disk on fire"),
+            "{chain}"
+        );
+    }
+
+    /// `OpsError::Other` is the one shape the recursion cannot see
+    /// into, so what it holds has not been judged either; it leaves
+    /// the same kind of record, on the read path the MCP server also
+    /// takes.
+    #[test]
+    fn an_untyped_ops_report_warns_on_the_daemon_side() {
+        let mut rpc = None;
+        let events = captured(|| {
+            rpc = Some(ops_err(OpsError::Other(eyre::eyre!("boom"))));
+        });
+        let rpc = rpc.expect("ops_err ran");
+        assert_eq!(rpc.code, INTERNAL_ERROR);
+        let [event] = events.as_slice() else {
+            panic!("one warning, got {events:?}");
+        };
+        assert_eq!(event.level, "WARN");
+        assert_eq!(event.message, "unclassified ops error");
+        let chain = event
+            .fields
+            .get("error")
+            .and_then(|v| v.as_str())
+            .expect("error field");
+        assert!(chain.contains("boom"), "{chain}");
+    }
+
+    /// A variant a `from_*` judged — as caller input or as a fault — is
+    /// a verdict, not a fall-through, and leaves no record: the warning
+    /// counts only the errors nothing has judged.
+    #[test]
+    fn a_judged_error_leaves_no_warning() {
+        let judged: [(&str, Report); 3] = [
+            (
+                "a fault",
+                EmbedError::UnusableVector {
+                    index: 1,
+                    defect: bookrack_core::VectorDefect::NonFinite,
+                }
+                .into(),
+            ),
+            (
+                "caller input",
+                OpsError::IntakeNotFound { intake_id: 42 }.into(),
+            ),
+            (
+                "a wrapped fault",
+                OpsError::Query(bookrack_query::QueryError::Embed(
+                    EmbedError::MalformedResponse("no vectors".into()),
+                ))
+                .into(),
+            ),
+        ];
+        for (label, err) in judged {
+            let events = captured(|| {
+                handler_err("vectors.rebuild", err);
+            });
+            assert!(events.is_empty(), "{label}: {events:?}");
+        }
     }
 }

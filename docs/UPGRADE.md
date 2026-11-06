@@ -36,6 +36,35 @@ directory, and an MCP client holds a URL — so none of them move.
    data, and `bookrack libraries register <new path>` records the new
    one under the name in its manifest.
 
+### A moved PDFium build
+
+A release that moves the pinned PDFium build cannot load a library of
+the previous build. What to do depends on where the binary finds the
+library; `bookrack doctor` reports the library it found, or every
+directory it searched.
+
+- **Beside the executable.** The release archive ships the matching
+  library there, and it is searched before the per-user copy, so
+  nothing needs to change.
+- **The per-user managed copy.** Each build installs into, and
+  searches, a directory named for its own PDFium release under the
+  platform data directory — `bookrack/pdfium/chromium/8125/` for this
+  one. Run `bookrack doctor --install-pdfium` from the new build: it
+  installs beside the previous build's copy instead of replacing it, so
+  a binary of the previous build still on the machine keeps loading its
+  own. Builds before 0.14.0 installed the library file directly into
+  `bookrack/pdfium/`; only they read that file, and it can be deleted
+  once none is left. Delete the file alone, not the directory: the
+  directories the newer builds install into sit inside it.
+- **`BOOKRACK_PDFIUM_LIB`.** When set, it is the only directory
+  searched: point it at a directory holding the pinned build. Unsetting
+  it sends the search to the executable's directory and then to the
+  managed copy, so make sure one of those holds the pinned build first,
+  running `doctor --install-pdfium` if neither does.
+
+Restart the daemon afterwards. Once a load has failed, a running daemon
+does not try again.
+
 ## Compatibility model in one paragraph
 
 Each on-disk store records the build parameters of the data it holds:
@@ -49,9 +78,14 @@ memory derived from it, checked by every MCP translate tool that reads
 or extends that memory. Every store
 also carries a `min_reader_version` value the writer last stamped;
 opening a store whose stamp exceeds this binary's `READER_VERSION`
-fails with `ReaderTooOld`. A binary that bumps a behaviour-sensitive
-dependency or a stamp const reads the old stamps as stale and refuses
-to serve until the affected derived layer is rebuilt.
+fails with `ReaderTooOld`. A binary whose `index_meta` stamps differ
+from the stored ones — after a chunking or normalization bump, or when
+configured with another embedding model or vector width — refuses to
+serve until the affected derived layer is rebuilt. `extractor_version`
+does not gate serving: a book extracted by an older extractor stays
+searchable with the content it already has, the `--stale-only` listings
+name it, and re-ingesting its source refreshes it, so a library can be
+brought up to date a few sources at a time.
 
 ## Bump-to-refresh matrix
 
@@ -62,10 +96,12 @@ earlier ones already happened.
 
 | Dependency or constant bumped | Stamp it advances | Layers that go stale | Refresh command |
 |---|---|---|---|
-| `rbook`, `scraper`, `encoding_rs`, `pdfium-render` | `extractor_version` | extract → structure → chunks → vectors | re-ingest the affected sources |
-| `bookrack_extract::EXTRACTOR_VERSION` (manual bump) | `extractor_version` | same as above | re-ingest the affected sources: `bookrack ingest` (books), `bookrack papers ingest` (papers) — see *Re-ingesting a source file* below |
+| `rbook`, `scraper`, `encoding_rs`, `pdfium-render`, and the crates under them that parse or decode (`quick-xml`, `zip`, `percent-encoding`, `html5ever`, `markup5ever`, `tendril`, `web_atoms`, `selectors`, `cssparser`); the PDFium binary (`PDFIUM_RELEASE_TAG` and its archive digests) | `extractor_version` | extract → structure → chunks → vectors | re-ingest the affected sources |
+| `bookrack_extract::EXTRACTOR_VERSION` (manual bump) | `extractor_version` | same as above | re-ingest the affected sources: `bookrack ingest` (books), `bookrack glean` (papers) — see *Re-ingesting a source file* below |
 | Externalised extract-side knobs (HTML block / skip tags, PDF quality thresholds, language codes / ratios) — bumped 3 → 4 | `extractor_version` | same as above | re-ingest the affected sources |
 | `Block` carries per-paragraph `BlockStyle` geometry on the PDF path (font-size median / p90, bold-majority flag, line count, first-line left, normalized above-gap) — bumped 5 → 6 | `extractor_version` | same as above | re-ingest the affected PDF sources (book-side TXT / EPUB / OCR partitions read fine without a refresh, as their `style` is `None` on both old and new envelopes) |
+| PDFium `chromium/7763` → `chromium/7881` with `pdfium-render` 0.9.4, `rbook` 0.7.12 (bringing `quick-xml` 0.42 and `zip` 9), `encoding_rs` 0.8.44, `tendril` 0.5.1, `web_atoms` 0.2.6 — bumped 6 → 7 | `extractor_version` | same as above | re-ingest the affected sources; a book the new extractor reads as the old one did only has its stamp advanced, see *Re-ingesting a source file*. Books extracted at version 6 keep serving meanwhile, so the refresh can run a few sources at a time. The PDFium fixes apply to every PDF parsed after the upgrade, without a refresh. A library of the previous PDFium build no longer loads — see *A moved PDFium build* above |
+| PDFium `chromium/7881` → `chromium/8125` with `pdfium-render` 0.9.5 — bumped 7 → 8 | `extractor_version` | same as above | re-ingest the affected sources; a book the new extractor reads as the old one did only has its stamp advanced, see *Re-ingesting a source file*. `chromium/8125` takes a font's weight from the `/FontWeight` its descriptor declares, where earlier builds estimated it from the stem width, so a PDF whose fonts declare a weight can read with different bold flags on its paragraphs: re-ingesting such a book runs the full pipeline and re-embeds its chunks, although their text is unchanged. EPUB and TXT books only have their stamp advanced. Books extracted at version 6 or 7 keep serving meanwhile, so the refresh can run a few sources at a time; coming from version 6, one re-ingest covers this row and the one above. The PDFium fixes apply to every PDF parsed after the upgrade, without a refresh. A library of the previous PDFium build no longer loads — see *A moved PDFium build* above |
 | `bookrack_extract::OCR_INTAKE_VERSION` (manual bump) | `extractor_version` on OCR rows only | OCR extract → structure → chunks → vectors | re-run `bookrack intake ocr` against each affected OCR product |
 | `text-splitter`, `icu_*`, `bookrack_ingest::CHUNK_VERSION` | `chunk_version` | chunks → vectors | `bookrack vectors reembed` (books); `bookrack papers vectors reembed` (papers) |
 | `text-splitter`, `icu_*`, `bookrack_glean::CHUNK_VERSION` | `chunk_version` on the papers store | papers chunks → papers vectors | `bookrack papers vectors reset` |
@@ -104,13 +140,18 @@ it.
 Some version dimensions move without invalidating anything on disk, so
 they carry no runbook step:
 
-- **Queue document schema** (`QUEUE_SCHEMA_VERSION`, now `6`) — the
+- **Queue document schema** (`QUEUE_SCHEMA_VERSION`, now `7`) — the
   persistent ingest queue is versioned on its own track. An older
-  document loads unchanged in a newer binary. The bump is one-way: a
-  binary reading a document above its own version refuses it and starts
-  nothing, naming both versions. The document is left exactly as it was
-  found, so the version that wrote it still reads every job in it. See
-  *Downgrading* below for what that means in practice.
+  document loads in a newer binary, and the first write (with a queue
+  worker, the worker's start-up save) rewrites it at the newer version.
+  Version 7 adds `problem` to every job row, the classified diagnostic
+  of a failed job; a version 6 document loads with the field absent and
+  nothing else changes.
+  The bump is one-way: a binary reading a document above its own
+  version refuses it and starts nothing, naming both versions. A refused
+  document is left exactly as it was found, so the version that wrote
+  it still reads every job in it. See *Downgrading* below for what that
+  means in practice.
 - **Corpus fingerprint** — a 16-hex digest of the five corpus stamps
   (`embed_model` / `vector_dim` / `chunk_version` / `normalize_version`
   / ANN kind) recorded per search in `retrieval_calls`. It is a
@@ -167,17 +208,35 @@ themselves are not touched.
 
 Re-ingesting a source file — the only path that refreshes
 `extractor_version`. Run `bookrack ingest <path>` for a book, or
-`bookrack papers ingest <path>` for a paper, against the original
+`bookrack glean <path>` for a paper, against the original
 file. No `--force` is needed and no catalog state has to be cleared
 first: ingest skips a source already on file only when it is
 `Embedded` and its stored stamps match this binary's, so a row whose
-`extractor_version` is behind runs the full pipeline. The source is
-extracted again, its envelope in the intake store is replaced, and the
-corpus tree, chunks, and vectors are derived afresh. Pointing
-`--recursive` at the original source directory therefore refreshes
-every stale file under it: the files whose stamps are current finish
-as `skipped_duplicate` jobs without doing any work. `--force` runs the
-full pipeline for the current files as well.
+`extractor_version` is behind is extracted again. The new extraction
+is compared with the envelope in the intake store when the extractor
+stamp is the only thing out of date: a book whose intake is `Embedded`,
+not from an OCR directory, and whose embed model, `chunk_version`, and
+`normalize_version` are current. When the two match apart from the
+version, the envelope is rewritten and the stamp advances, and the
+corpus tree, chunks, and vectors stay as they are: the refresh costs
+the extraction alone. When they differ, or the envelope is missing,
+unreadable, recorded for another source or intake, older than the
+stamp, or cannot be rewritten, the full pipeline runs and the corpus
+tree, chunks, and vectors are derived afresh. Any other stale row — a
+book in another state or with another stamp behind as well, or a
+paper — runs the full pipeline without the comparison. Pointing `--recursive` at the original source directory
+therefore refreshes every stale file under it: the files whose stamps
+are current finish as `skipped_duplicate` jobs without doing any work.
+`--force` runs the full pipeline for every file, current or stale,
+without the comparison.
+
+A stale book's job ends `done` whether the run only advanced the stamp
+or went through the full pipeline; when the comparison ran, the book's
+pipeline trail carries an `extract` / `compare` row naming which.
+`rpc` does not read the global `--library`, so the library goes in the
+params; an omitted one is routed like any call that names no library
+(see *Unnamed calls* in [control-plane.md](control-plane.md)):
+`bookrack rpc call library.show_pipeline_trail '{"intake_id":<id>,"library":"<name>"}'`.
 
 The intake is keyed on the file's SHA-256, so the refresh needs the
 bytes the library first saw. A book's intake store keeps the extraction
@@ -195,6 +254,12 @@ stands even where the new extractor changed the record that was
 reviewed — compare the refreshed report with the record to find those.
 `bookrack papers metadata reopen <id>` returns a paper to the review
 queue; the book side has no matching verb.
+
+A book whose stamp only advanced does not run the metadata step again:
+its audit report, its stored verdict, and the fields seeded from the
+file name stay as the earlier run left them. `bookrack metadata
+reaudit <id>` refreshes the stored verdict and confidence; a `--force`
+re-ingest re-seeds the fields and rewrites the report as well.
 
 `corpus rebuild --stale-only` and `vectors reembed --stale-only`, and
 their `papers` counterparts, do not refresh the stamp. Both re-derive

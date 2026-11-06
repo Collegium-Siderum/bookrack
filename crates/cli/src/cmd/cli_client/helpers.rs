@@ -3,20 +3,23 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use bookrack_cli::daemon_call::{DEFAULT_AWAIT_STALL_TIMEOUT, DEFAULT_CALL_TIMEOUT};
+use bookrack_cli::daemon_call::DEFAULT_CALL_TIMEOUT;
 use bookrack_cli::error::BookrackCliError;
-use bookrack_cli::library_param;
+use bookrack_cli::library_param::{self, Selected};
 use bookrack_cli::path_sugar::{self, Routing};
 use bookrack_cli::render::confirm::{ConfirmMode, Confirmation};
-use bookrack_cli::render::job_report::{JobOutcomeRecord, JobOutcomeReport};
+use bookrack_cli::render::human::short_id;
+use bookrack_cli::render::job_report::JobOutcomeReport;
 use bookrack_cli::render::{OutputMode, ctx};
-use bookrack_control_client::{ControlClient, ControlError, Event};
+use bookrack_control_client::{ControlClient, ControlError};
+use bookrack_runtime::cmd::libraries::DaemonLibraries;
 use eyre::{Context, Result};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use super::listing::card_library;
 use super::progress_view::ProgressView;
 
 /// Discover the daemon and open a control-plane connection. Returns
@@ -55,8 +58,9 @@ pub async fn connect(runtime_dir: Option<&Path>) -> Result<Arc<ControlClient>> {
 // exceeding it drops one annotation column, so there is nothing to tune
 const SERVED_PROBE_WINDOW: Duration = Duration::from_secs(2);
 
-/// Names of the libraries a running daemon serves, or `None` when no
-/// daemon answered.
+/// What a running daemon says about the registered libraries — the
+/// served names and the skipped ones with their reasons — or `None`
+/// when no daemon answered.
 ///
 /// Deliberately below both gates the ordinary call path goes through:
 ///
@@ -65,33 +69,54 @@ const SERVED_PROBE_WINDOW: Duration = Duration::from_secs(2);
 ///   [`connect`] would send a path-shaped selection to the daemon for
 ///   translation, so a command that only wanted to annotate a listing
 ///   could fail on a selection it never used;
-/// * **no selection injection** — `library.list` takes none, and this
+/// * **no selection injection** — `daemon.status` takes none, and this
 ///   call is the command's own rather than the operator's.
 ///
 /// Every failure collapses to `None`: no daemon, an unreachable socket,
 /// a daemon that does not answer inside [`SERVED_PROBE_WINDOW`], or a
 /// reply in an unexpected shape. A caller therefore cannot tell an
 /// unserved library from an unanswered question, and must render
-/// neither as the other.
-pub async fn served_library_names(runtime_dir: Option<&Path>) -> Option<Vec<String>> {
+/// neither as the other. A daemon that predates the `unmounted` list
+/// reports an empty one.
+pub async fn daemon_library_view(runtime_dir: Option<&Path>) -> Option<DaemonLibraries> {
     let socket = bookrack_control_client::discover(runtime_dir).ok()?;
-    let names = tokio::time::timeout(SERVED_PROBE_WINDOW, async move {
+    tokio::time::timeout(SERVED_PROBE_WINDOW, async move {
         let client =
             bookrack_control_client::connect_with_default_timeout(&socket, SERVED_PROBE_WINDOW)
                 .await
                 .ok()?;
-        let value = client.call_raw("library.list", Value::Null).await.ok()?;
-        Some(
-            value
-                .as_array()?
-                .iter()
-                .filter_map(|row| row["name"].as_str().map(String::from))
-                .collect::<Vec<String>>(),
-        )
+        let status = client.call_raw("daemon.status", Value::Null).await.ok()?;
+        daemon_libraries_from(&status)
     })
     .await
-    .ok()??;
-    Some(names)
+    .ok()?
+}
+
+/// The listing's view of a `daemon.status` reply: `None` when the reply
+/// carries no served rows, since the served column cannot then be
+/// filled.
+fn daemon_libraries_from(status: &Value) -> Option<DaemonLibraries> {
+    let served = status
+        .get("served")?
+        .as_array()?
+        .iter()
+        .filter_map(|row| row["name"].as_str().map(String::from))
+        .collect::<Vec<String>>();
+    let unmounted = status
+        .get("unmounted")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let name = row["name"].as_str()?.to_string();
+                    let reason: bookrack_core::Problem =
+                        serde_json::from_value(row["reason"].clone()).ok()?;
+                    Some((name, reason))
+                })
+                .collect::<Vec<(String, bookrack_core::Problem)>>()
+        })
+        .unwrap_or_default();
+    Some(DaemonLibraries { served, unmounted })
 }
 
 /// Decide, once a connection exists, which library name this
@@ -99,12 +124,12 @@ pub async fn served_library_names(runtime_dir: Option<&Path>) -> Option<Vec<Stri
 ///
 /// A name needs no deciding. A path does: the registry translates it
 /// into the name of the library that claims that root, and a root no
-/// entry claims has no name to send — which is ordinary, and means the
-/// daemon serving it was started on that same path. Whether *this*
-/// daemon is that one is the only thing left to ask, and only the
-/// daemon can answer it, so the question is asked here rather than at
-/// startup: a command that never connects never needed it, and one
-/// that finds no daemon has a better thing to report.
+/// entry claims is known to the daemon alone — ordinarily because the
+/// daemon was started on that same path, and serves it under a name of
+/// its own. Which name, and whether this daemon serves that root at
+/// all, is the daemon's to answer, so the question is asked here rather
+/// than at startup: a command that never connects never needed it, and
+/// one that finds no daemon has a better thing to report.
 ///
 /// The probe calls `status` directly rather than through [`dispatch`]:
 /// the selection it exists to settle is not settled yet, and `status`
@@ -113,32 +138,71 @@ pub(super) async fn settle_library_selection(client: &ControlClient) -> Result<(
     let Some(selection) = library_param::pending() else {
         return Ok(());
     };
-    let name = match path_sugar::routing_for(selection)? {
+    let selected = match path_sugar::routing_for(selection)? {
         Routing::Unselected => None,
-        Routing::Named(name) => Some(name),
+        Routing::Named(name) => Some(Selected::named(name)),
         Routing::UnclaimedRoot(asked) => {
             let status = client
                 .call_raw("status", Value::Null)
                 .await
                 .context("status rpc")?;
-            let served = status.get("data_dir").and_then(Value::as_str);
-            match served {
-                Some(served) if same_root(Path::new(served), &asked) => None,
-                Some(served) => {
-                    return Err(BookrackCliError::RootNotRoutable {
-                        problem: path_sugar::serves_another_root(&asked, Path::new(served)),
-                    }
-                    .into());
-                }
-                // A daemon that does not say which root it serves
-                // cannot be shown to be serving another one. Refusing
-                // on that would turn a missing field into an accusation.
-                None => None,
-            }
+            route_unclaimed_root(&status, &asked)?
         }
     };
-    library_param::init(name);
+    library_param::init(selected);
     Ok(())
+}
+
+/// What a selection naming a root no registry entry claims becomes,
+/// given the daemon's `status`.
+///
+/// The `served` rows decide when the daemon reports them: the row whose
+/// `data_dir` is the asked root names the call, and its `primary` bit
+/// says whether that root is the one the daemon came up under. No row
+/// at that root is a refusal naming both roots — the bring-up snapshot
+/// in `data_dir` is not consulted, because it goes on naming the
+/// bring-up root after that root has stopped being served, and a
+/// selection the operator wrote out must not turn into an unnamed call
+/// that lands on the default. Only a `status` without the rows — an
+/// older daemon — falls back to that snapshot, unnamed as before.
+pub(super) fn route_unclaimed_root(
+    status: &Value,
+    asked: &Path,
+) -> Result<Option<Selected>, BookrackCliError> {
+    let snapshot = status.get("data_dir").and_then(Value::as_str);
+    if let Some(rows) = status.get("served").and_then(Value::as_array)
+        && !rows.is_empty()
+    {
+        let at_root = rows.iter().find(|row| {
+            row["data_dir"]
+                .as_str()
+                .is_some_and(|dir| same_root(Path::new(dir), asked))
+        });
+        return match at_root.and_then(|row| row["name"].as_str().map(|name| (name, row))) {
+            Some((name, row)) => Ok(Some(Selected {
+                name: name.to_string(),
+                bring_up_root: row["primary"] == Value::Bool(true),
+            })),
+            None => {
+                let served = snapshot
+                    .or_else(|| rows.iter().find_map(|row| row["data_dir"].as_str()))
+                    .unwrap_or_default();
+                Err(BookrackCliError::RootNotRoutable {
+                    problem: path_sugar::serves_another_root(asked, Path::new(served)),
+                })
+            }
+        };
+    }
+    match snapshot {
+        Some(served) if same_root(Path::new(served), asked) => Ok(None),
+        Some(served) => Err(BookrackCliError::RootNotRoutable {
+            problem: path_sugar::serves_another_root(asked, Path::new(served)),
+        }),
+        // A daemon that does not say which root it serves cannot be
+        // shown to be serving another one. Refusing on that would turn
+        // a missing field into an accusation.
+        None => Ok(None),
+    }
 }
 
 /// Whether two paths name the same root, comparing canonicalized forms
@@ -184,8 +248,24 @@ pub(super) async fn queue_worker_enabled(client: &ControlClient) -> Result<bool>
 ///
 /// Pure RPC: no event subscription, no rendering, no printing. The
 /// building block underneath every other call helper in this module
-/// and the unit of work subcommands compose with `await_jobs` when
-/// they want to wait for queue completion.
+/// and the unit of work subcommands compose with the wait in
+/// `job_wait` when they want to wait for queue completion.
+/// The library a read's answer came from, or `None` when nobody can
+/// say.
+///
+/// A named invocation already knows: the selection is what routed the
+/// call. An unnamed one has to ask the daemon, because the library it
+/// reaches is the registry default among the served set, which is not
+/// necessarily the one the daemon came up under.
+pub(super) async fn answering_library(client: &ControlClient) -> Option<String> {
+    let selected = library_param::selected();
+    if selected.is_some() {
+        return card_library(selected, None);
+    }
+    let status = dispatch(client, "status", Value::Null).await.ok();
+    card_library(None, status.as_ref())
+}
+
 pub async fn dispatch(client: &ControlClient, method: &str, params: Value) -> Result<Value> {
     let params = library_param::apply(method, params)?;
     client
@@ -260,76 +340,6 @@ pub async fn call_with_progress_value(
     Ok(value)
 }
 
-/// Wait for every job in `job_ids` to reach a terminal queue state
-/// (`Done`, `Failed`, or `Cancelled`) and return the aggregated
-/// [`JobOutcomeReport`].
-///
-/// The caller passes in a `broadcast::Receiver` obtained from
-/// [`ControlClient::subscribe`] **before** the request that produced
-/// the job ids was issued. Subscribing first avoids the race where
-/// a `queue.tick` carrying `last_finished` fires between the RPC
-/// returning and the wait loop starting.
-///
-/// The batch's progress is drawn on stderr through a [`ProgressView`]
-/// while the wait is in flight, and cleared on every exit from it.
-///
-/// Bounded by a stall timeout equal to [`DEFAULT_AWAIT_STALL_TIMEOUT`]
-/// so a daemon that silently stops emitting events does not leave the
-/// CLI hanging forever; the timer resets on every event seen.
-pub async fn await_jobs(
-    rx: broadcast::Receiver<Event>,
-    job_ids: &[String],
-) -> Result<JobOutcomeReport> {
-    await_jobs_from_rx(
-        rx,
-        ProgressView::for_jobs(job_ids),
-        Instant::now(),
-        DEFAULT_AWAIT_STALL_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-friendly core of [`await_jobs`]: drains the receiver until
-/// every job `view` awaits has appeared in a `queue.tick`'s
-/// `last_finished`.
-///
-/// `stall_timeout` bounds the wait between consecutive events. The
-/// timer resets every time an event lands; a stretch with no events
-/// at all surfaces as an error instead of hanging the CLI.
-pub(super) async fn await_jobs_from_rx(
-    mut rx: broadcast::Receiver<Event>,
-    mut view: ProgressView,
-    started_at: Instant,
-    stall_timeout: Duration,
-) -> Result<JobOutcomeReport> {
-    let mut jobs: Vec<JobOutcomeRecord> = Vec::with_capacity(view.pending());
-    while !view.is_complete() {
-        match tokio::time::timeout(stall_timeout, rx.recv()).await {
-            Err(_elapsed) => {
-                return Err(eyre::eyre!(
-                    "control event stream stalled for {}s with {} job(s) still pending; \
-                     daemon may be unresponsive",
-                    stall_timeout.as_secs(),
-                    view.pending()
-                ));
-            }
-            Ok(Ok(event)) => {
-                if let Some(record) = view.apply(&event) {
-                    jobs.push(record);
-                }
-            }
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(broadcast::error::RecvError::Closed)) => {
-                return Err(eyre::eyre!(
-                    "control event stream closed before {} job(s) finished",
-                    view.pending()
-                ));
-            }
-        }
-    }
-    Ok(JobOutcomeReport::new(jobs, started_at.elapsed()))
-}
-
 /// Extract `job_ids` (an array of strings) or `job_id` (a single
 /// string) from an enqueue-style RPC response, returning the empty
 /// vector when neither shape is present.
@@ -365,12 +375,15 @@ pub fn emit_job_summary(report: &JobOutcomeReport, action: &str, label: &str) {
         return;
     }
     println!("{}", report.format_one_line(action, label));
+    for line in report.hint_lines() {
+        println!("  {line}");
+    }
 }
 
 /// Render the per-batch summary and translate a non-success outcome
 /// into a typed [`BookrackCliError::JobBatchPartialFailure`] so the
 /// binary exits with code `5` instead of `0`. Centralised here so
-/// every `await_jobs` caller shares the same surface; per-job
+/// every waiting command shares the same surface; per-job
 /// detail in the rendered summary is the operator-facing diagnostic.
 /// `scope` names the waiting command in the error.
 pub fn finalize_job_batch(
@@ -403,6 +416,18 @@ pub fn print_value(value: &Value) {
 
 fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// The human sentence for a submission the caller does not wait on:
+/// one job by `label` and the short id `queue` commands accept, several
+/// by count. `None` when the reply names no job, so [`emit_outcome`]
+/// prints the reply as it came.
+pub fn queued_sentence(job_ids: &[String], label: &str) -> Option<String> {
+    match job_ids {
+        [] => None,
+        [only] => Some(format!("Queued {label} as {}", short_id(only))),
+        many => Some(format!("Queued {} jobs for {label}", many.len())),
+    }
 }
 
 /// Print the outcome of one write in the mode the operator asked for.
@@ -666,12 +691,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::cli_client::progress_view::ViewState;
-    use crate::cmd::cli_client::progress_view::testing::RecordingSurface;
-    use bookrack_cli::render::job_report::JobOutcomeState;
-    use bookrack_cli::render::progress::SurfaceKind;
+    use bookrack_cli::render::job_report::{JobOutcomeRecord, JobOutcomeState};
     use bookrack_runtime::control::methods::REGISTRY;
     use serde_json::json;
+
+    /// With a `served` list to read, the row whose root is the one asked
+    /// for names the call; a daemon whose rows name other roots refuses
+    /// even when its bring-up snapshot still points at the asked root.
+    /// Only a `status` without the list falls back to that snapshot.
+    #[test]
+    fn an_unclaimed_root_is_routed_by_the_served_rows_not_the_bring_up_snapshot() {
+        let asked = Path::new("/data/anon");
+        let other = Path::new("/data/alpha");
+
+        // (1) The snapshot still says the asked root, but nothing served
+        // is at it: the daemon no longer serves that root.
+        let status = json!({
+            "data_dir": asked,
+            "served": [{ "name": "alpha", "data_dir": other, "default": true, "primary": false }],
+        });
+        match route_unclaimed_root(&status, asked) {
+            Err(BookrackCliError::RootNotRoutable { problem }) => {
+                assert!(
+                    problem.summary.contains("/data/anon"),
+                    "{}",
+                    problem.summary
+                );
+            }
+            other => panic!("a root no served row sits at must be refused, got {other:?}"),
+        }
+
+        // (2) A served row at the asked root names the call, and the
+        // row's `primary` bit says whether it is the bring-up root.
+        let status = json!({
+            "data_dir": other,
+            "served": [
+                { "name": "alpha", "data_dir": other, "default": true, "primary": true },
+                { "name": "default", "data_dir": asked, "default": false, "primary": false },
+            ],
+        });
+        let selected = route_unclaimed_root(&status, asked)
+            .expect("a served root routes")
+            .expect("a served root is named");
+        assert_eq!(selected, Selected::named("default"));
+
+        let status = json!({
+            "data_dir": asked,
+            "served": [
+                { "name": "default", "data_dir": asked, "default": true, "primary": true },
+                { "name": "beta", "data_dir": other, "default": false, "primary": false },
+            ],
+        });
+        let selected = route_unclaimed_root(&status, asked)
+            .expect("a served root routes")
+            .expect("a served root is named");
+        assert_eq!(selected, Selected::bring_up_root("default"));
+
+        // (3) No `served` list: the bring-up snapshot decides, and a
+        // match goes out unnamed as it always has.
+        let status = json!({ "data_dir": asked });
+        assert_eq!(route_unclaimed_root(&status, asked).unwrap(), None);
+        let status = json!({ "data_dir": other });
+        assert!(matches!(
+            route_unclaimed_root(&status, asked),
+            Err(BookrackCliError::RootNotRoutable { .. })
+        ));
+        assert_eq!(route_unclaimed_root(&json!({}), asked).unwrap(), None);
+    }
 
     /// Every method name this module tree sends must be one the
     /// daemon answers.
@@ -795,140 +881,6 @@ mod tests {
         sources
     }
 
-    fn tick(job_id: &str, state: &str, pending: u64, running: u64) -> Event {
-        Event {
-            channel: "queue.tick".to_string(),
-            value: json!({
-                "pending": pending,
-                "running": running,
-                "last_finished": {
-                    "job_id": job_id,
-                    "kind": "book",
-                    "state": state,
-                    "finished_at": "2026-01-01T00:00:00Z",
-                },
-            }),
-            lag: false,
-        }
-    }
-
-    fn tick_without_finished() -> Event {
-        Event {
-            channel: "queue.tick".to_string(),
-            value: json!({ "pending": 1, "running": 0 }),
-            lag: false,
-        }
-    }
-
-    /// Loose default for in-test waits: long enough that the event
-    /// loop can't race the timer in CI, short enough that the stall
-    /// test still finishes promptly.
-    const TEST_STALL_TIMEOUT: Duration = Duration::from_secs(5);
-
-    /// A view over `ids` that draws nothing.
-    fn quiet_view(ids: &[&str]) -> ProgressView {
-        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
-        ProgressView::with_surface(ViewState::for_jobs(&ids), SurfaceKind::Hidden.build())
-    }
-
-    /// A view over `ids` whose surface calls land in the returned log.
-    fn recorded_view(ids: &[&str]) -> (ProgressView, Arc<std::sync::Mutex<Vec<String>>>) {
-        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let view = ProgressView::with_surface(
-            ViewState::for_jobs(&ids),
-            Box::new(RecordingSurface(Arc::clone(&log))),
-        );
-        (view, log)
-    }
-
-    #[tokio::test]
-    async fn await_jobs_returns_immediately_when_empty() {
-        let (_tx, rx) = broadcast::channel::<Event>(4);
-        let report = await_jobs_from_rx(rx, quiet_view(&[]), Instant::now(), TEST_STALL_TIMEOUT)
-            .await
-            .unwrap();
-        assert!(report.jobs.is_empty());
-        assert_eq!(report.totals.done, 0);
-    }
-
-    #[tokio::test]
-    async fn await_jobs_collects_all_three_terminal_states() {
-        let (tx, rx) = broadcast::channel::<Event>(16);
-        let view = quiet_view(&["a", "b", "c"]);
-        let handle = tokio::spawn(async move {
-            await_jobs_from_rx(rx, view, Instant::now(), TEST_STALL_TIMEOUT).await
-        });
-        tx.send(tick("a", "done", 2, 1)).unwrap();
-        tx.send(tick("b", "failed", 1, 1)).unwrap();
-        tx.send(tick("c", "cancelled", 0, 0)).unwrap();
-        let report = handle.await.unwrap().unwrap();
-        assert_eq!(report.jobs.len(), 3);
-        assert_eq!(report.totals.done, 1);
-        assert_eq!(report.totals.failed, 1);
-        assert_eq!(report.totals.cancelled, 1);
-        assert!(!report.all_succeeded());
-    }
-
-    #[tokio::test]
-    async fn await_jobs_ignores_ticks_for_other_ids_and_empty_finished() {
-        let (tx, rx) = broadcast::channel::<Event>(16);
-        let view = quiet_view(&["target"]);
-        let handle = tokio::spawn(async move {
-            await_jobs_from_rx(rx, view, Instant::now(), TEST_STALL_TIMEOUT).await
-        });
-        tx.send(tick_without_finished()).unwrap();
-        tx.send(tick("other", "done", 1, 0)).unwrap();
-        tx.send(tick("target", "done", 0, 0)).unwrap();
-        let report = handle.await.unwrap().unwrap();
-        assert_eq!(report.jobs.len(), 1);
-        assert_eq!(report.jobs[0].job_id, "target");
-        assert!(report.all_succeeded());
-    }
-
-    /// A daemon that accepts the job but then stops emitting any
-    /// events at all must not leave the CLI hanging: the stall timer
-    /// elapses and the wait returns an actionable error.
-    #[tokio::test]
-    async fn await_jobs_errors_when_stream_stalls_with_no_events() {
-        let (tx, rx) = broadcast::channel::<Event>(4);
-        let (view, log) = recorded_view(&["a"]);
-        let started = Instant::now();
-        let err = await_jobs_from_rx(rx, view, started, Duration::from_millis(50))
-            .await
-            .unwrap_err();
-        drop(tx);
-        let msg = err.to_string();
-        assert!(msg.contains("stalled"), "error text: {msg}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "stall fired after {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            log.lock().unwrap().last().map(String::as_str),
-            Some("clear"),
-            "a stalled wait left its progress line drawn"
-        );
-    }
-
-    #[tokio::test]
-    async fn await_jobs_errors_when_stream_closes_with_pending() {
-        let (tx, rx) = broadcast::channel::<Event>(4);
-        let (view, log) = recorded_view(&["a"]);
-        let handle = tokio::spawn(async move {
-            await_jobs_from_rx(rx, view, Instant::now(), TEST_STALL_TIMEOUT).await
-        });
-        drop(tx);
-        let err = handle.await.unwrap().unwrap_err();
-        assert!(err.to_string().contains("1 job"));
-        assert_eq!(
-            log.lock().unwrap().last().map(String::as_str),
-            Some("clear"),
-            "a closed stream left the progress line drawn"
-        );
-    }
-
     #[test]
     fn destructive_decision_matrix() {
         use DestructiveConfirmation::{Prompt, Skip};
@@ -944,8 +896,24 @@ mod tests {
             kind: "book".into(),
             state,
             error: None,
+            problem: None,
             finished_at: "2026-01-01T00:00:00Z".into(),
         }
+    }
+
+    /// A reply that names no job has no sentence, so the human mode
+    /// prints the reply itself rather than claiming nothing was queued.
+    #[test]
+    fn a_submission_reply_without_jobs_has_no_queued_sentence() {
+        assert_eq!(queued_sentence(&[], "alpha.epub"), None);
+        assert_eq!(
+            outcome_line(
+                OutputMode::Human,
+                &serde_json::json!({}),
+                queued_sentence(&[], "alpha.epub"),
+            ),
+            Some("{}".to_string())
+        );
     }
 
     #[test]

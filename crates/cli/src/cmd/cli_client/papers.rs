@@ -1,6 +1,7 @@
-//! `bookrack papers <action>` — paper-side surface implemented as
-//! thin control-plane clients. Ingest submits to the glean queue
-//! (`glean.submit`, the paper-side peer of `ingest.submit`); list /
+//! `bookrack papers <action>` and `bookrack glean` — paper-side surface
+//! implemented as thin control-plane clients. `glean` submits to the
+//! glean queue (`glean.submit`, the paper-side peer of
+//! `ingest.submit`); list /
 //! find / show / toc route to the read-side `library.*` reads added
 //! alongside the book-side surface; `export-csl` calls the
 //! `papers.export_csl` read; `remove` calls the `papers.remove`
@@ -8,21 +9,26 @@
 
 use std::path::PathBuf;
 
+use bookrack_cli::daemon_call::DEFAULT_AWAIT_STALL_TIMEOUT;
+use bookrack_cli::error::BookrackCliError;
 use bookrack_cli::render::confirm::ConfirmMode;
 use bookrack_cli::render::human::truncate_to;
+use bookrack_cli::render::progress::SurfaceKind;
 use bookrack_cli::render::table::{KvTable, RowTable};
 use bookrack_cli::render::{OutputMode, ctx};
 use bookrack_cli_grammar::{
     PapersAction, PapersCorpusAction, PapersDryrunArgs, PapersFindArgs, PapersIngestArgs,
     PapersListArgs, PapersRemoveArgs, PapersStampsAction, PapersVectorsAction,
 };
-use bookrack_core::ItemKind;
+use bookrack_core::{ItemKind, TypedItemId};
 use eyre::Result;
 use serde_json::{Value, json};
 
 use super::helpers;
 use super::helpers::DestructivePrompt;
+use super::job_wait::{self, Daemon};
 use super::listing::{page_footer, row_id};
+use super::show;
 
 pub async fn run(
     action: PapersAction,
@@ -30,7 +36,6 @@ pub async fn run(
     default_audit_profile: Option<String>,
 ) -> Result<()> {
     match action {
-        PapersAction::Ingest(args) => ingest(args, runtime_dir).await,
         PapersAction::List(args) => list(args, runtime_dir).await,
         PapersAction::Find(args) => find(args, runtime_dir).await,
         PapersAction::Show { intake_id } => show(intake_id, runtime_dir).await,
@@ -476,7 +481,7 @@ async fn remove(args: PapersRemoveArgs, runtime_dir: Option<PathBuf>) -> Result<
     .await
 }
 
-async fn ingest(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
+pub async fn glean(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let label_owned = args
         .path
         .file_name()
@@ -525,12 +530,19 @@ async fn ingest(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Result<
     let job_ids = helpers::extract_job_ids(&response);
 
     if args.no_wait || job_ids.is_empty() {
-        helpers::print_value(&response);
+        helpers::emit_outcome(&response, helpers::queued_sentence(&job_ids, &label_owned));
         return Ok(());
     }
 
-    let report = helpers::await_jobs(rx, &job_ids).await?;
-    helpers::finalize_job_batch(&report, "ingest", "Ingested", &label_owned)
+    let end = job_wait::wait_on_ids(
+        &Daemon(&client),
+        rx,
+        &job_ids,
+        SurfaceKind::from_context().build(),
+        DEFAULT_AWAIT_STALL_TIMEOUT,
+    )
+    .await?;
+    job_wait::finalize(end, "ingest", "Ingested", &label_owned)
 }
 
 async fn list(args: PapersListArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
@@ -578,6 +590,13 @@ async fn show(intake_id: i64, runtime_dir: Option<PathBuf>) -> Result<()> {
         json!({ "intake_id": intake_id }),
     )
     .await?;
+    if show::is_null(&response) {
+        let library = helpers::answering_library(&client).await;
+        return Err(BookrackCliError::ItemNotFound {
+            problem: show::not_found_problem(&TypedItemId::Paper(intake_id), library.as_deref()),
+        }
+        .into());
+    }
     if ctx().is_json() {
         helpers::print_value(&response);
         return Ok(());
@@ -676,7 +695,7 @@ fn render_paper_detail(response: &Value) {
 const BIBLIO_KEYS_ROWED_SEPARATELY: [&str; 2] = ["abstract_text", "title"];
 
 /// Renders one `library.show_paper` response as a key-value card:
-/// the intake identity, the basename of the ingested file, the audit
+/// the typed id the listings print, the basename of the ingested file, the audit
 /// verdict and the profile that produced it, the effective biblio
 /// section, contributor and override counts, and the first line of the
 /// abstract. The rest of the source-side record — the recorded path,
@@ -686,7 +705,7 @@ const BIBLIO_KEYS_ROWED_SEPARATELY: [&str; 2] = ["abstract_text", "title"];
 pub(super) fn format_paper_detail(response: &Value) -> String {
     let mut t = KvTable::new();
     if let Some(id) = response.get("intake_id").and_then(Value::as_i64) {
-        t.push("intake_id", id.to_string());
+        t.push("id", TypedItemId::Paper(id).to_string());
     }
     for key in ["title", "status", "format", "source_filename"] {
         if let Some(val) = response.get(key).and_then(Value::as_str) {

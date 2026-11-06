@@ -66,10 +66,6 @@ pub enum IndexProfileAction {
     Validate {
         /// Profile name.
         name: String,
-        /// Deprecated; has no effect. A model outside the registry is
-        /// not a validation error.
-        #[arg(long)]
-        allow_unknown_model: bool,
     },
     /// Print the profile a library effectively runs under and compare it
     /// against the built stamps.
@@ -165,10 +161,7 @@ pub fn run(action: IndexProfileAction, selection: &LibrarySelection) -> Result<(
     match action {
         IndexProfileAction::List { json } => list(json),
         IndexProfileAction::Show { name } => show(&name),
-        IndexProfileAction::Validate {
-            name,
-            allow_unknown_model,
-        } => validate_cmd(&name, allow_unknown_model),
+        IndexProfileAction::Validate { name } => validate_cmd(&name),
         IndexProfileAction::Current { json } => current(selection, json),
         IndexProfileAction::Diff { a, b, json } => diff(&a, &b, json),
         // Apply connects to the daemon and confirms interactively, so
@@ -268,16 +261,10 @@ fn show(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_cmd(name: &str, allow_unknown_model: bool) -> Result<()> {
+fn validate_cmd(name: &str) -> Result<()> {
     let dir = user_profile_dir();
     let (profile, _source) = resolve(dir.as_deref(), name)?
         .ok_or_else(|| eyre::eyre!("unknown index profile '{name}'"))?;
-    if allow_unknown_model {
-        eprintln!(
-            "warning: --allow-unknown-model is deprecated and has no effect; models outside \
-             the registry are accepted"
-        );
-    }
     let findings = validate(&profile);
     render_findings(&findings);
     if has_errors(&findings) {
@@ -544,8 +531,10 @@ impl ProfileTarget {
 /// entry it was matched to by manifest uuid or by path — so a root the
 /// registry does not carry resolves without an entry instead of failing.
 fn resolve_target(selection: &LibrarySelection) -> Result<ProfileTarget> {
+    // root identity: gated; plan_apply judges the target right after, current only reads
     let config = Config::resolve(selection)?;
     let entry = match config.library() {
+        // root identity: registry
         Some(name) => list_libraries()?
             .unwrap_or_default()
             .into_iter()
@@ -825,13 +814,19 @@ impl ApplyPlan {
 /// `selection` resolves to. Offline and read-only: registry,
 /// `config.toml`, profile files, corpus stamps, and the vector-store
 /// meta — no daemon involved. Refusals that are the operator's to fix
-/// surface as [`ApplyRefusal`].
+/// surface as [`ApplyRefusal`]; a root that does not carry the
+/// identity its registry entry caches is refused first, as
+/// [`crate::identity_check::OfflineWriteRefusal`].
 pub async fn plan_apply(
     name: &str,
     selection: &LibrarySelection,
     filter: PipelineFilter,
 ) -> Result<ApplyPlan> {
     let target = resolve_target(selection)?;
+    // Deriving the plan reads the root and executing it declares the
+    // profile in the root's manifest: the root's identity is judged
+    // before either, dry run included.
+    crate::identity_check::refuse_offline_write(target.config())?;
 
     if let Some(refusal) = crate::profile::refuse_bad_profile_reference(name) {
         return Err(ApplyRefusal(refusal).into());

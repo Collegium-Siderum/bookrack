@@ -17,6 +17,8 @@
 use bookrack_core::{Explain, Problem};
 use bookrack_ops::OpsError;
 use bookrack_ops::dto::UnknownFilterValue;
+use bookrack_ops::reads::reference::ReferenceLookupError;
+use bookrack_ops::registry::RegistryError;
 use rmcp::ErrorData;
 use rmcp::model::{CallToolResult, ContentBlock, ErrorCode};
 use serde::Serialize;
@@ -79,12 +81,19 @@ fn envelope(code: ErrorCode, message: String, mut data: Option<serde_json::Value
 /// Map a validation or argument-shape error to an MCP `invalid_params`.
 ///
 /// The tool bodies reject caller input in a handful of places that hold
-/// no typed enum worth matching on (exclusion-list validation, registry
-/// lookup, single-variant arms). They all funnel here so the outbound
+/// no typed enum worth matching on (exclusion-list validation,
+/// single-variant arms). They all funnel here so the outbound
 /// message stays flattened and this file remains the crate's only
 /// unguarded exit.
 pub(crate) fn invalid_params_err<E: std::error::Error + 'static>(e: &E) -> ErrorData {
     mcp_from_problem(ErrorCode::INVALID_PARAMS, Problem::from_error_chain(e))
+}
+
+/// Map a registry refusal onto an MCP `invalid_params`, through the
+/// error's own wording: the names that would resolve reach the agent
+/// in the hint, as they do on the control plane.
+pub(crate) fn registry_err(e: &RegistryError) -> ErrorData {
+    mcp_from_problem(ErrorCode::INVALID_PARAMS, e.explain())
 }
 
 /// Map a refused filter value to an MCP `invalid_params`.
@@ -137,6 +146,17 @@ pub(crate) fn report_to_mcp(method: &str, e: eyre::Report) -> ErrorData {
     envelope(ErrorCode(rpc.code), rpc.message, rpc.data)
 }
 
+/// Map a reference lookup failure onto the MCP envelope through the
+/// control plane's classifier, as [`ops_error_to_mcp`] does: the code
+/// is decided once, in
+/// [`bookrack_runtime::control::error_map::reference_lookup_err`], so
+/// the `reference.lookup` tool and the control-plane method of the
+/// same name answer one failure with one code.
+pub(crate) fn reference_lookup_error_to_mcp(e: ReferenceLookupError) -> ErrorData {
+    let rpc = bookrack_runtime::control::error_map::reference_lookup_err(e);
+    envelope(ErrorCode(rpc.code), rpc.message, rpc.data)
+}
+
 /// Map a [`reference::ReferenceError`] to an MCP error: the
 /// catalog / argument-shape variants are caller-input problems and
 /// surface as `invalid_params`, the refs-store and catalog-load
@@ -145,7 +165,9 @@ pub(crate) fn reference_error_to_mcp(e: reference::ReferenceError) -> ErrorData 
     match e {
         reference::ReferenceError::InvalidArgument(_)
         | reference::ReferenceError::UnknownOverlayProperty { .. } => invalid_params_err(&e),
-        reference::ReferenceError::Refs(_) | reference::ReferenceError::Catalog(_) => {
+        reference::ReferenceError::Refs(_)
+        | reference::ReferenceError::Io { .. }
+        | reference::ReferenceError::Catalog(_) => {
             mcp_from_problem(ErrorCode::INTERNAL_ERROR, Problem::from_error_chain(&e))
         }
     }
@@ -288,6 +310,33 @@ mod tests {
         }
         let mapped = ops_error_to_mcp(OpsError::SearchUnavailable);
         assert_eq!(mapped.code, ErrorCode::INTERNAL_ERROR, "{}", mapped.message);
+    }
+
+    /// An unnamed tool call the daemon cannot route is the agent's
+    /// input to fix: invalid params, with the `library` argument as
+    /// the next step in the data slot.
+    #[test]
+    fn an_unroutable_unnamed_call_is_invalid_params_with_a_hint() {
+        let err = registry_err(&RegistryError::UnnamedAmbiguous {
+            mounted: vec!["alpha".into(), "beta".into()],
+            default: Some("gamma".into()),
+        });
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{}", err.message);
+        let data: bookrack_core::ProblemData =
+            serde_json::from_value(err.data.expect("data slot filled")).expect("ProblemData");
+        assert!(
+            data.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("`library` argument"),
+            "hint: {:?}",
+            data.hint
+        );
+        assert!(
+            data.detail.as_deref().unwrap_or("").contains("gamma"),
+            "detail: {:?}",
+            data.detail
+        );
     }
 
     /// A synthetic dependency location under a build-machine prefix.

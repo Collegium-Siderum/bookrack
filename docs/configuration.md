@@ -42,7 +42,10 @@ which source selected the root, and where the registry default
 points — so a default that did not decide the root is visible rather
 than silently passed over. It is a statement, not a verdict: on a
 daemon serving the registry, an unnamed call still reaches that
-default (see [operating.md](operating.md)).
+default while it is mounted (see [operating.md](operating.md)). A
+`default` naming no registered library still counts as declared: an
+unnamed call is then refused with the mounted names and `--library` in
+the reply, rather than routed to another library.
 
 A path-class root whose manifest identity the registry records at
 another path is claimed by no name: it is one library in two places,
@@ -69,16 +72,22 @@ daemon already serves its libraries, and what travels with the call is
 a library *name*.
 
 - `--library <name>` travels as itself. A daemon mounts every
-  registered library, so any of them is reachable; a name the registry
-  does not hold is refused by the daemon as caller input.
+  registered library it could bring up, so any served one is reachable;
+  a name the registry does not hold is refused by the daemon as caller
+  input, and one bring-up skipped is refused with the reason and the
+  `libraries mount` command that brings it in once repaired.
 - `--data-dir <path>` and `BOOKRACK_DATA_DIR` name a place on disk,
   which is not a name a daemon can be asked for, so the registry
   translates: the entry whose manifest identity matches the root wins,
   then the entry whose path matches.
-- A root **no entry claims** has no name to send. The daemon is asked
-  whether that is the root it serves; if it is, the call goes out
-  unnamed and lands there. If the daemon serves something else, the
-  command is refused and names both roots.
+- A root **no entry claims** has no registry name. The daemon is asked
+  which roots it serves; if that root is among them, the call goes out
+  under the name the daemon serves it as — `default` for the root a
+  daemon came up on by path — and lands there even when a registered
+  library is mounted beside it. If the daemon serves something else,
+  the command is refused and names both roots. A root the daemon came
+  up on stays the subject of `bookrack status` when selected this way:
+  the card is not refused as it would be for `--library`.
 - A root whose manifest identity belongs to an entry pointing
   **somewhere else** is refused without asking any daemon: two
   directories claim one library, and acting on either answers for the
@@ -103,6 +112,23 @@ is a regenerable cache over the manifests rather than the sole record of
 either. Editing an entry's `index_profile` by hand therefore accomplishes
 nothing durable: the manifest outranks it, and `doctor` reports the
 difference as drift.
+
+An entry that caches a `uuid` is served only from a root whose manifest
+carries that uuid. A root with no manifest — which is what an empty
+mount point looks like while its volume is not connected — is refused
+at bring-up and by `libraries mount`, with the hint to reconnect the
+volume first or, if the library really moved, to register it where it
+now is; a manifest recording another uuid is refused naming both. A
+refused root is left as it was found. An entry with no cached uuid (a
+read-only root registered without a manifest) is served as before, and
+`doctor` reports the gap.
+
+The commands that write to a library without a daemon — `distill
+build`, `index-profile apply`, `libraries config` with an edit, the
+`doctor` repairs, and `libraries remove --purge` — refuse the same roots
+the same way, before they read or write anything there, with a hint
+that ends in running the command again. A root given by path is
+checked against the entry registered at that path.
 
 Every registry verb resolves locally with no running daemon, so it
 works during a fresh install or a recovery:
@@ -131,7 +157,10 @@ into the registry — turning `scan --volumes --register` into a
 one-command rebuild after a reinstall. It records entries only: the
 `default` pointer is left for `libraries default`, as it is by every
 write that merely refreshes an entry (`index-profile apply`,
-`libraries config`).
+`libraries config`). On a running daemon the pointer routes an unnamed
+call only while the library it names is mounted; with no pointer, the
+only mounted library takes the call, and with several the call is
+refused until one is named.
 
 The daemon is a registry writer too. `bookrack run` on a path-class
 root (`--data-dir`, `BOOKRACK_DATA_DIR`, the portable layout) that
@@ -281,8 +310,8 @@ collision matters more than a stable URL.
 
 ### When `.env` is read
 
-`.env` is loaded by the binaries — `bookrack` and `bookrack-mcp` — as
-the first thing each of them does, before anything reads a variable. The search runs upward from the working directory,
+`.env` is loaded by the `bookrack` binary as the first thing it does,
+before anything reads a variable. The search runs upward from the working directory,
 so which file is found depends on where the command was started.
 
 Two consequences follow. A process that reads a variable does so after
@@ -305,13 +334,15 @@ file's line its chance back. The value in that case comes from
 line beneath it. This holds for the data root as well, on both halves:
 a `BOOKRACK_DATA_DIR` written into `.env` wins rung 3 of the ladder
 above and is credited to the file, and one the real environment already
-carried leaves the file's line reported as a layer that lost. The
-second holds whichever rung the root came from — including a
-`--data-dir` flag that stopped the walk above rung 3, which decides
-where the root comes from and not what the file says. What the file
-*supplied* is the one thing a losing rung cannot report: the loader
-records which keys it filled in, not the values, so a root the file
-supplied and a higher rung outranked is absent from the row.
+carried leaves the file's line reported as a layer that lost. Both
+hold whichever rung the root came from. A `--data-dir` or `--library`
+flag stops the walk above rung 3, which decides where the root comes
+from and not what the variable holds: a `BOOKRACK_DATA_DIR` the flag
+outranked is shown as a layer that offered a value and lost, credited
+to the environment when the shell set it and to the file when `.env`
+did. The rungs below rung 3 — the portable layout and the two registry
+defaults — are not shown once a higher rung has won: resolution never
+computed what they would have produced.
 
 ### How far `.env` reaches
 
@@ -365,6 +396,17 @@ Names only, never values: a foreign variable is as likely to carry a
 credential as it is to be `NO_COLOR`, and a report that prints one is a
 report an operator cannot paste into an issue. `--json` carries the
 same list as `dotenv_foreign`, alongside `dotenv_path`.
+
+A `BOOKRACK_` name is admitted whatever follows the prefix, so a
+misspelt variable, or a knob only another build of bookrack reads,
+reaches the process and changes nothing. `config effective` lists
+every such variable the process carries, after the section above and
+again by name only, saying whether the environment or `.env` set it;
+`--json` carries the list as `unclaimed_variables`, each entry with a
+`source` of `environment` or `dotenv`. The list is a report, not a
+refusal, and leaves the exit status alone. The variables a build does
+read are the ones `bookrack config knobs` lists, which is also the set
+`.env.example` documents.
 
 `BOOKRACK_NO_DOTENV` turns the load off. It has to come from the real
 environment, since a value written inside `.env` is only read if the
@@ -486,8 +528,7 @@ consults an offline model registry. The registry records what is known
 about the qualified models rather than which models may be used: a
 listed model must be declared at the dimension it emits, while a model
 it does not list validates on structure alone, and `index-profile
-apply` and `libraries config` accept it. `--allow-unknown-model` is
-deprecated and has no effect.
+apply` and `libraries config` accept it.
 
 What the registry does not know — an unlisted embed or cross-encoder
 model, a pairing across model families — those two write entrances say

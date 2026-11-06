@@ -9,7 +9,7 @@
 //! expose; all three places bump together.
 
 /// Upstream release tag the archives are published under.
-pub const PDFIUM_RELEASE_TAG: &str = "chromium/7763";
+pub const PDFIUM_RELEASE_TAG: &str = "chromium/8125";
 
 /// One platform's pinned archive: the asset name under the release
 /// tag, the SHA-256 of the archive, and where the dynamic library
@@ -31,7 +31,7 @@ const PINNED_BINARIES: &[(&str, &str, PdfiumBinaryPin)] = &[
         "x86_64",
         PdfiumBinaryPin {
             asset: "pdfium-win-x64.tgz",
-            sha256: "45c4cc5d052ef8ec6380b946b548a76100f4675e38362000a4c732e16d5e8eda",
+            sha256: "9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b",
             path_in_archive: "bin/pdfium.dll",
         },
     ),
@@ -40,7 +40,7 @@ const PINNED_BINARIES: &[(&str, &str, PdfiumBinaryPin)] = &[
         "x86_64",
         PdfiumBinaryPin {
             asset: "pdfium-linux-x64.tgz",
-            sha256: "e3f0c66b2daad710cb6c8edd4a8c45c8902995e359dc0775917fc16e2e56349d",
+            sha256: "e1c3ce6e270cb5e0c20816b379ad9f2c1309972697c505f508de92bf5e7d6659",
             path_in_archive: "lib/libpdfium.so",
         },
     ),
@@ -49,7 +49,7 @@ const PINNED_BINARIES: &[(&str, &str, PdfiumBinaryPin)] = &[
         "aarch64",
         PdfiumBinaryPin {
             asset: "pdfium-mac-arm64.tgz",
-            sha256: "9acf49e46c68992cd40810e88264b1ad171805d02fd41c4cca336aad6653b333",
+            sha256: "4939bd935ac83ddc09a3a4f038bc43a19cea1660316a3667f26cb07a070e139d",
             path_in_archive: "lib/libpdfium.dylib",
         },
     ),
@@ -58,7 +58,7 @@ const PINNED_BINARIES: &[(&str, &str, PdfiumBinaryPin)] = &[
         "x86_64",
         PdfiumBinaryPin {
             asset: "pdfium-mac-x64.tgz",
-            sha256: "f455e0868ef7e5174a315de8789ee2b7a5544638d0ac7a3312ea7b68ebbc99cb",
+            sha256: "8a5193535b80c7215d8932f6647ae5097465b6dba2811602c21e120c2af112b0",
             path_in_archive: "lib/libpdfium.dylib",
         },
     ),
@@ -117,7 +117,7 @@ mod tests {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     }
 
-    /// The build number the release tag pins, e.g. `7763`.
+    /// The build number the release tag pins, e.g. `8125`.
     fn pinned_build() -> &'static str {
         PDFIUM_RELEASE_TAG
             .rsplit('/')
@@ -201,6 +201,95 @@ mod tests {
         assert_eq!(bundled, 3, "release targets bundling a pinned PDFium");
     }
 
+    /// The `key:` value of every PDFium cache step in `workflow`, in
+    /// file order. A step is the run of lines from one YAML list item
+    /// (`- ...`) to the next; a PDFium cache step is one whose `name:`
+    /// mentions PDFium and which uses `actions/cache`.
+    fn pdfium_cache_keys(workflow: &str) -> Vec<String> {
+        let mut steps: Vec<Vec<&str>> = Vec::new();
+        for line in workflow.lines().map(str::trim) {
+            if line.starts_with("- ") || steps.is_empty() {
+                steps.push(Vec::new());
+            }
+            steps.last_mut().expect("a step is open").push(line);
+        }
+        steps
+            .iter()
+            .filter(|step| {
+                step.iter()
+                    .any(|l| l.starts_with("- name:") && l.contains("PDFium"))
+                    && step.iter().any(|l| l.starts_with("uses: actions/cache@"))
+            })
+            .filter_map(|step| {
+                step.iter()
+                    .find_map(|l| l.strip_prefix("key:"))
+                    .map(|key| key.trim().to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_pdfium_cache_step_keys_on_the_pinned_build() {
+        let prefix = format!("pdfium-chromium-{}-", pinned_build());
+        // Both CI jobs and the release build cache the archive; adding
+        // or dropping a cache step is a deliberate change that restates
+        // these counts.
+        for (rel, steps) in [
+            ("../../.github/workflows/ci.yml", 2),
+            ("../../.github/workflows/release.yml", 1),
+        ] {
+            let keys = pdfium_cache_keys(&repo_file(rel));
+            assert_eq!(keys.len(), steps, "PDFium cache steps in {rel}: {keys:?}");
+            for key in &keys {
+                assert!(
+                    key.starts_with(&prefix),
+                    "{rel}: cache key {key:?} does not start with {prefix:?}, \
+                     so a hit could restore an archive of another build",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extractor_version_is_pinned_with_the_pdfium_binary() {
+        // A different binary extracts differently, so the release tag
+        // and every archive digest move only together with
+        // `EXTRACTOR_VERSION`. Restating all of them here makes a
+        // re-cut asset under an unchanged tag as visible as a new tag.
+        let mut assets: Vec<(&str, &str)> = PINNED_BINARIES
+            .iter()
+            .map(|(_, _, pin)| (pin.asset, pin.sha256))
+            .collect();
+        assets.sort_unstable();
+        assert_eq!(
+            (crate::EXTRACTOR_VERSION, PDFIUM_RELEASE_TAG, assets),
+            (
+                8,
+                "chromium/8125",
+                vec![
+                    (
+                        "pdfium-linux-x64.tgz",
+                        "e1c3ce6e270cb5e0c20816b379ad9f2c1309972697c505f508de92bf5e7d6659",
+                    ),
+                    (
+                        "pdfium-mac-arm64.tgz",
+                        "4939bd935ac83ddc09a3a4f038bc43a19cea1660316a3667f26cb07a070e139d",
+                    ),
+                    (
+                        "pdfium-mac-x64.tgz",
+                        "8a5193535b80c7215d8932f6647ae5097465b6dba2811602c21e120c2af112b0",
+                    ),
+                    (
+                        "pdfium-win-x64.tgz",
+                        "9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b",
+                    ),
+                ],
+            ),
+            "the PDFium pin and EXTRACTOR_VERSION move together; bump the version and restate \
+             the tag and digests here",
+        );
+    }
+
     #[test]
     fn download_url_encodes_the_release_tag() {
         let pin = PdfiumBinaryPin {
@@ -209,7 +298,7 @@ mod tests {
             path_in_archive: "lib/libpdfium.so",
         };
         let url = pdfium_download_url(&pin);
-        assert!(url.contains("chromium%2F7763/pdfium-test.tgz"), "{url}");
-        assert!(!url.contains("chromium/7763"), "{url}");
+        assert!(url.contains("chromium%2F8125/pdfium-test.tgz"), "{url}");
+        assert!(!url.contains("chromium/8125"), "{url}");
     }
 }

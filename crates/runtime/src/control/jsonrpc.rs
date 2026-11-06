@@ -35,8 +35,8 @@ pub const BUSY: i32 = -32001;
 /// bookrack-specific: runtime is not yet ready to serve this method.
 #[allow(dead_code)]
 pub const NOT_READY: i32 = -32002;
-/// bookrack-specific: multi-library handler received a `library`
-/// field that does not exist in the registry.
+/// bookrack-specific: a `library` field the registry does not serve, or
+/// a `queue.retry` naming a row whose library it does not serve.
 #[allow(dead_code)]
 pub const INVALID_LIBRARY: i32 = -32010;
 /// bookrack-specific: `ingest.cancel` or `queue.retry` named a job id,
@@ -75,11 +75,12 @@ pub const BACKEND_UNAVAILABLE: i32 = -32017;
 /// build cannot serve — a catalog or corpus written by a newer schema
 /// or demanding a newer reader, an index whose build stamps are
 /// missing or disagree with this build, a vector sidecar naming an
-/// unknown ANN kind or a mismatched dimension. Neither caller input
-/// (`-32602`: the request was fine) nor a fault in this binary
-/// (`-32603`: there is a next step, and it is the operator's — run a
-/// newer build, rebuild the layer, reset the vectors). Not retryable
-/// as sent; exit 2.
+/// unknown ANN kind or a mismatched dimension — or a registered
+/// library's data root that is not there when a mount asks for it.
+/// Neither caller input (`-32602`: the request was fine) nor a fault in
+/// this binary (`-32603`: there is a next step, and it is the
+/// operator's — run a newer build, rebuild the layer, reset the
+/// vectors, reconnect the volume). Not retryable as sent; exit 2.
 pub const STATE_UNUSABLE: i32 = -32018;
 
 /// One inbound JSON-RPC request.
