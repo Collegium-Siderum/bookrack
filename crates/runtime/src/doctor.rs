@@ -472,12 +472,14 @@ pub async fn backfill_ocr_derivation(
     let cfg = Config::resolve(selection).context("resolve config for OCR derivation backfill")?;
     // A dry run must not touch the database: the read-only open neither
     // migrates nor writes. The real run opens read-write, which also
-    // applies any pending migration as part of the repair.
+    // applies any pending migration as part of the repair, behind a
+    // snapshot in the library's backup directory.
     let catalog = if dry_run {
         Catalog::open_read_only(&cfg.catalog_db())
             .context("open catalog (read-only) for OCR derivation backfill plan")?
     } else {
-        Catalog::open(&cfg.catalog_db()).context("open catalog for OCR derivation backfill")?
+        Catalog::open_for_write(&cfg.catalog_db(), &cfg.backup_dir())
+            .context("open catalog for OCR derivation backfill")?
     };
     let pending = catalog
         .ocr_intakes_missing_derivation()
@@ -788,6 +790,7 @@ fn push_reporter_row(rows: &mut Vec<Row>, reporter: &Reporter<'_>) {
 /// `None` when no lock is held. A lock left behind by a crashed daemon
 /// is not held, so it reports as no daemon — the same reading
 /// `bookrack status` takes.
+// Parallel implementation: session-lock-classify.
 fn session_lock_holder(runtime_dir: Option<&Path>) -> Result<Option<u32>, String> {
     let dir = bookrack_session::resolve_runtime_dir(runtime_dir).map_err(|e| format!("{e}"))?;
     let lock_path = dir.join(bookrack_session::tty_lock_name());
@@ -1129,6 +1132,7 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
 /// Whether two paths name one location: equal as written, or equal
 /// once both resolve on disk, so a symlinked or differently spelled
 /// default is not reported as an override.
+// Parallel implementation: same-root.
 fn same_path(a: &Path, b: &Path) -> bool {
     a == b
         || match (a.canonicalize(), b.canonicalize()) {
@@ -1139,6 +1143,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// One store's row: its path and the outcome of opening it when
 /// present, and the reading of its absence when not.
+// Parallel implementation: store-health.
 fn store_row(label: &str, path: &std::path::Path, door: Door, absent: Absent) -> Row {
     if path.exists() {
         return Row {
@@ -2673,7 +2678,10 @@ mod tests {
             root.path().to_path_buf(),
             "http://127.0.0.1:11434".to_string(),
         );
-        drop(bookrack_corpus::Corpus::open(&cfg.corpus_db()).expect("create the book corpus"));
+        drop(
+            bookrack_corpus::Corpus::open_for_write(&cfg.corpus_db())
+                .expect("create the book corpus"),
+        );
         let mut rows = Vec::new();
         push_store_rows(&mut rows, &cfg);
 
@@ -2902,8 +2910,8 @@ mod tests {
         let (profile, _) = resolve(None, bookrack_index_profile::PROFILE_QWEN3_06B_DEFAULT)
             .expect("resolve the built-in profile")
             .expect("the built-in profile is defined");
-        let corpus =
-            bookrack_corpus::Corpus::open(&pipeline.corpus_db(root)).expect("create corpus");
+        let corpus = bookrack_corpus::Corpus::open_for_write(&pipeline.corpus_db(root))
+            .expect("create corpus");
         stamp(&corpus, &profile);
         drop(corpus);
 

@@ -13,6 +13,8 @@
 //! Writing a book is delete-then-append on its partition, so re-ingesting
 //! the same file replaces its rows rather than duplicating them.
 
+// Parallel implementation: pipeline-embed-write.
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -103,7 +105,7 @@ pub async fn embed_book_chunks_with_progress<E: Embedder>(
         return Err(e.into());
     }
 
-    let store = ChunkStore::open(lancedb_dir, dim).await?;
+    let store = ChunkStore::open_for_write(lancedb_dir, dim).await?;
     let rows_before_delete = store.count_rows().await?;
     store
         .delete_partition(plans[0].start_node_id.partition())
@@ -266,6 +268,7 @@ fn scale_to_corpus(mut cfg: AnnConfig, chunk_count: u64) -> AnnConfig {
 
 /// Current wall-clock time as an RFC 3339 UTC string at second
 /// precision, e.g. `2024-06-05T07:40:00Z`.
+// Parallel implementation: rfc3339-now.
 pub fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -463,7 +466,9 @@ mod tests {
         assert_eq!(report.batches, 1);
         assert_eq!(report.shrink_events, 0);
 
-        let store = ChunkStore::open(dir.path(), 8).await.expect("reopen");
+        let store = ChunkStore::open_for_write(dir.path(), 8)
+            .await
+            .expect("reopen");
         assert_eq!(store.count_rows().await.expect("count"), 5);
     }
 
@@ -779,7 +784,9 @@ mod tests {
             .await
             .expect("second");
 
-        let store = ChunkStore::open(dir.path(), 8).await.expect("reopen");
+        let store = ChunkStore::open_for_write(dir.path(), 8)
+            .await
+            .expect("reopen");
         // The second run deletes the partition before appending, so the
         // count stays at three rather than doubling to six.
         assert_eq!(store.count_rows().await.expect("count"), 3);

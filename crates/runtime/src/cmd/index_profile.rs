@@ -24,7 +24,7 @@ use bookrack_index_profile::{
     Advice, Finding, IndexProfile, ProfileOrigin, RerankerKind, Severity, builtin_toml, has_errors,
     list_profiles, resolve, validate,
 };
-use bookrack_vectors::ChunkStore;
+use bookrack_vectors::ChunkReader;
 use eyre::{Result, bail};
 
 use crate::profile::{
@@ -894,7 +894,7 @@ pub fn advice_line(advice: &Advice) -> String {
 /// locked store, a reader-version refusal) degrades to "no count"
 /// rather than blocking the plan.
 async fn count_chunks(lancedb_dir: &Path) -> Option<usize> {
-    let store = ChunkStore::try_open(lancedb_dir).await.ok().flatten()?;
+    let store = ChunkReader::open(lancedb_dir).await.ok().flatten()?;
     store.count_rows().await.ok()
 }
 
@@ -1009,8 +1009,9 @@ mod tests {
         let profile = IndexProfile::from_named(PROFILE_QWEN3_06B_DEFAULT).expect("built-in");
         let mut drifted = Pipeline::Papers.target_stamps(&profile.embed.model, profile.embed.dim);
         drifted.chunk_version += 1;
-        let corpus = bookrack_corpus::Corpus::open(&Pipeline::Papers.corpus_db(root.path()))
-            .expect("create the paper corpus");
+        let corpus =
+            bookrack_corpus::Corpus::open_for_write(&Pipeline::Papers.corpus_db(root.path()))
+                .expect("create the paper corpus");
         for (key, value) in [
             (
                 bookrack_corpus::EMBED_MODEL_KEY,

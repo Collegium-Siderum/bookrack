@@ -15,11 +15,13 @@
 //! partition, envelope file, source PDF, intake row. Audit tables
 //! (`metadata_audit`, `item_pipeline_audit`) are preserved.
 
+// Parallel implementation: runtime-cmd-remove.
+
 use bookrack_catalog::{Catalog, Intake, ItemRemovalCounts};
 use bookrack_config::Config;
 use bookrack_core::{NodeId, PartitionIdx};
 use bookrack_corpus::Corpus;
-use bookrack_vectors::ChunkStore;
+use bookrack_vectors::{ChunkReader, ChunkStore};
 use eyre::{Context, Result};
 use sha2::{Digest, Sha256};
 
@@ -74,7 +76,7 @@ pub async fn plan_remove(cfg: &Config, args: &RemovePaperArgs) -> Result<RemoveP
 /// hold, so deriving a plan never opens the catalog a second time —
 /// which is what keeps the drift check inside
 /// [`execute_remove_from_plan`] from rewriting the backup that
-/// [`Catalog::open_with_backup`] stamps on first open.
+/// [`Catalog::open_for_write`] stamps on first open.
 async fn derive_remove_plan(
     cfg: &Config,
     catalog: &Catalog,
@@ -100,10 +102,10 @@ async fn derive_remove_plan(
         .map(|p| std::path::Path::new(p).exists())
         .unwrap_or(false);
 
-    // `try_open` reads the dimension off the table's own schema and
+    // The read handle takes the dimension off the table's own schema and
     // reports a store that is not on disk as absent, so the plan
     // needs neither the corpus stamp nor a creating open.
-    let vector_rows = match ChunkStore::try_open(&cfg.papers_lancedb_dir())
+    let vector_rows = match ChunkReader::open(&cfg.papers_lancedb_dir())
         .await
         .context("open papers vector store")?
     {
@@ -138,7 +140,7 @@ pub async fn execute_remove_from_plan(
     intake_id: i64,
     expected_fingerprint: ExpectedFingerprint<'_>,
 ) -> Result<RemovePaperOutcome> {
-    let mut catalog = Catalog::open_with_backup(&cfg.papers_catalog_db(), &cfg.backup_dir())
+    let mut catalog = Catalog::open_for_write(&cfg.papers_catalog_db(), &cfg.backup_dir())
         .context("open papers catalog")?;
     let intake = catalog
         .intake_by_id(intake_id)
@@ -172,14 +174,27 @@ pub async fn execute_remove_from_plan(
         .delete_book_derived(intake_id, paper_root_id)
         .context("delete cascaded catalog rows")?;
 
-    let mut corpus = Corpus::open(&cfg.papers_corpus_db()).context("open papers corpus")?;
-    corpus
-        .drop_partition(partition)
-        .context("drop corpus partition")?;
-    drop(corpus);
+    // A store this intake never reached is left absent: each one is
+    // probed through a door that creates nothing, and the write door
+    // is taken only when there is something to delete from.
+    if Corpus::open(&cfg.papers_corpus_db())
+        .context("open papers corpus")?
+        .is_some()
+    {
+        let mut corpus =
+            Corpus::open_for_write(&cfg.papers_corpus_db()).context("open papers corpus")?;
+        corpus
+            .drop_partition(partition)
+            .context("drop corpus partition")?;
+    }
 
-    if let Some(dim) = corpus_vector_dim(cfg)? {
-        let store = ChunkStore::open(&cfg.papers_lancedb_dir(), dim)
+    if let Some(dim) = corpus_vector_dim(cfg)?
+        && ChunkReader::open(&cfg.papers_lancedb_dir())
+            .await
+            .context("open papers vector store")?
+            .is_some()
+    {
+        let store = ChunkStore::open_for_write(&cfg.papers_lancedb_dir(), dim)
             .await
             .context("open papers vector store")?;
         store
@@ -331,7 +346,7 @@ fn corpus_vector_dim(cfg: &Config) -> Result<Option<usize>> {
 }
 
 async fn count_vector_rows(
-    store: &ChunkStore,
+    store: &ChunkReader,
     partition: PartitionIdx,
 ) -> std::result::Result<usize, bookrack_vectors::VectorsError> {
     Ok(store.scan_partition(partition).await?.len())
@@ -473,8 +488,9 @@ mod tests {
     async fn plan_reports_counts_and_writes_nothing() {
         let (_tmp, cfg) = temp_cfg();
         let intake_id = {
-            let mut catalog = Catalog::open(&cfg.papers_catalog_db()).expect("catalog");
-            let mut corpus = Corpus::open(&cfg.papers_corpus_db()).expect("corpus");
+            let mut catalog =
+                Catalog::open_for_write_unbacked(&cfg.papers_catalog_db()).expect("catalog");
+            let mut corpus = Corpus::open_for_write(&cfg.papers_corpus_db()).expect("corpus");
             seed_paper(&cfg, &mut catalog, &mut corpus, "sha-dry")
         };
 
@@ -512,8 +528,9 @@ mod tests {
     async fn the_plan_fingerprint_covers_the_paper_audit_projection() {
         let (_tmp, cfg) = temp_cfg();
         let intake_id = {
-            let mut catalog = Catalog::open(&cfg.papers_catalog_db()).expect("catalog");
-            let mut corpus = Corpus::open(&cfg.papers_corpus_db()).expect("corpus");
+            let mut catalog =
+                Catalog::open_for_write_unbacked(&cfg.papers_catalog_db()).expect("catalog");
+            let mut corpus = Corpus::open_for_write(&cfg.papers_corpus_db()).expect("corpus");
             seed_paper(&cfg, &mut catalog, &mut corpus, "sha-fingerprint")
         };
 
@@ -523,7 +540,8 @@ mod tests {
             .fingerprint();
 
         {
-            let catalog = Catalog::open(&cfg.papers_catalog_db()).expect("catalog");
+            let catalog =
+                Catalog::open_for_write_unbacked(&cfg.papers_catalog_db()).expect("catalog");
             catalog
                 .upsert_node_paper_audit(&paper_audit_row(intake_id))
                 .expect("projection row");
@@ -559,8 +577,9 @@ mod tests {
     async fn plan_does_not_materialize_the_vector_store() {
         let (_tmp, cfg) = temp_cfg();
         let intake_id = {
-            let mut catalog = Catalog::open(&cfg.papers_catalog_db()).expect("catalog");
-            let mut corpus = Corpus::open(&cfg.papers_corpus_db()).expect("corpus");
+            let mut catalog =
+                Catalog::open_for_write_unbacked(&cfg.papers_catalog_db()).expect("catalog");
+            let mut corpus = Corpus::open_for_write(&cfg.papers_corpus_db()).expect("corpus");
             let id = seed_paper(&cfg, &mut catalog, &mut corpus, "sha-no-lance");
             // A cluster that has been embedded once carries the stamp,
             // even after its lancedb directory is deleted.
@@ -589,12 +608,13 @@ mod tests {
     async fn plan_neither_migrates_nor_backs_up_the_catalog() {
         let (_tmp, cfg) = temp_cfg();
         let intake_id = {
-            let mut catalog = Catalog::open(&cfg.papers_catalog_db()).expect("catalog");
-            let mut corpus = Corpus::open(&cfg.papers_corpus_db()).expect("corpus");
+            let mut catalog =
+                Catalog::open_for_write_unbacked(&cfg.papers_catalog_db()).expect("catalog");
+            let mut corpus = Corpus::open_for_write(&cfg.papers_corpus_db()).expect("corpus");
             seed_paper(&cfg, &mut catalog, &mut corpus, "sha-stale")
         };
-        // Present the catalog as one revision behind: a read-write open
-        // would back it up and migrate it, a read-only open must not.
+        // Present the catalog as one revision behind: a write door would
+        // back it up and migrate it, the read door refuses it as it is.
         let stale = user_version(&cfg.papers_catalog_db()) - 1;
         set_user_version(&cfg.papers_catalog_db(), stale);
 
@@ -610,10 +630,75 @@ mod tests {
             stale,
             "plan-only migrated the catalog",
         );
+        let err = planned.expect_err("a catalog behind this build must not be planned against");
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<bookrack_catalog::CatalogError>(),
+                Some(bookrack_catalog::CatalogError::SchemaTooOld { .. })
+            )),
+            "{err:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_of_a_current_catalog_takes_no_backup() {
+        let (_tmp, cfg) = temp_cfg();
+        let intake_id = {
+            let mut catalog =
+                Catalog::open_for_write_unbacked(&cfg.papers_catalog_db()).expect("catalog");
+            let mut corpus = Corpus::open_for_write(&cfg.papers_corpus_db()).expect("corpus");
+            seed_paper(&cfg, &mut catalog, &mut corpus, "sha-stale")
+        };
+        let current = user_version(&cfg.papers_catalog_db());
+
+        let planned = plan_remove(&cfg, &plan_args(intake_id)).await;
+
+        assert!(
+            dir_entries(&cfg.backup_dir()).is_empty(),
+            "plan-only wrote a catalog backup: {:?}",
+            dir_entries(&cfg.backup_dir()),
+        );
+        assert_eq!(
+            user_version(&cfg.papers_catalog_db()),
+            current,
+            "plan-only migrated the catalog",
+        );
         assert!(
             planned.is_ok(),
-            "a schema-conformant catalog must still plan: {:?}",
+            "a current catalog must plan: {:?}",
             planned.err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_intake_with_no_corpus_does_not_create_one() {
+        let (_tmp, cfg) = temp_cfg();
+        let intake_id = Catalog::open_for_write_unbacked(&cfg.papers_catalog_db())
+            .expect("catalog")
+            .register_intake(
+                bookrack_core::ItemKind::Paper,
+                &bookrack_catalog::NewIntake::new("sha-intake-only"),
+            )
+            .expect("register intake")
+            .into_intake()
+            .intake_id;
+
+        execute_remove_from_plan(&cfg, intake_id, ExpectedFingerprint::None)
+            .await
+            .expect("an intake with nothing derived from it removes cleanly");
+
+        assert!(
+            Catalog::open_read_only(&cfg.papers_catalog_db())
+                .expect("reopen")
+                .intake_by_id(intake_id)
+                .expect("lookup")
+                .is_none(),
+            "the intake row is gone",
+        );
+        assert!(
+            !cfg.papers_corpus_db().exists(),
+            "removing an intake that never reached the corpus created {:?}",
+            database_files(cfg.data_dir()),
         );
     }
 }

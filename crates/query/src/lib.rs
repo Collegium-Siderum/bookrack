@@ -25,7 +25,7 @@ use bookrack_normalize::NORMALIZE_VERSION;
 use bookrack_search::{
     cite, embed_query, env_overrides, recall_with, retrieve_with, retrieve_with_partition,
 };
-use bookrack_vectors::ChunkStore;
+use bookrack_vectors::ChunkReader;
 pub use bookrack_vectors::SearchOptions;
 use tokio::sync::RwLock;
 
@@ -85,7 +85,7 @@ pub type Result<T> = std::result::Result<T, QueryError>;
 /// database file is cheap, and it keeps this type free to be shared across
 /// concurrent requests behind an `Arc`.
 pub struct Library<E: Embedder> {
-    store: RwLock<Option<ChunkStore>>,
+    store: RwLock<Option<ChunkReader>>,
     embed_model: String,
     probed_dim: usize,
     embedder: E,
@@ -128,7 +128,7 @@ impl<E: Embedder> Library<E> {
         chunk_version: u32,
     ) -> Result<Library<E>> {
         let probed_dim = probe_dimension(&embedder).await?;
-        let store = ChunkStore::try_open(lancedb_dir).await?;
+        let store = ChunkReader::open(lancedb_dir).await?;
         if let Some(s) = &store
             && s.count_rows().await? > 0
         {
@@ -179,7 +179,7 @@ impl<E: Embedder> Library<E> {
     /// store's stamps against the warm embedder for the same reason
     /// [`Self::open`] does.
     pub async fn refresh_store(&self) -> Result<()> {
-        let fresh = ChunkStore::try_open(&self.lancedb_dir).await?;
+        let fresh = ChunkReader::open(&self.lancedb_dir).await?;
         if let Some(s) = &fresh
             && s.count_rows().await? > 0
         {
@@ -205,7 +205,7 @@ impl<E: Embedder> Library<E> {
         if self.store.read().await.is_some() {
             return Ok(());
         }
-        let fresh = ChunkStore::try_open(&self.lancedb_dir).await?;
+        let fresh = ChunkReader::open(&self.lancedb_dir).await?;
         let Some(s) = fresh else {
             return Ok(());
         };
@@ -339,6 +339,7 @@ impl<E: Embedder> Library<E> {
     /// predicate that confines recall to the chunks owned by
     /// `intake_id`. An unknown intake or one with no chunks returns an
     /// empty `Vec`.
+    // Parallel implementation: query-search-in-item.
     pub async fn search_in_book(
         &self,
         intake_id: i64,
@@ -352,6 +353,7 @@ impl<E: Embedder> Library<E> {
     /// Variant of [`Self::search_in_book`] that layers per-call overrides
     /// on top of the persisted meta defaults — see
     /// [`bookrack_search::retrieve_with_partition`] for the merge order.
+    // Parallel implementation: query-search-in-item.
     pub async fn search_in_book_with(
         &self,
         intake_id: i64,
@@ -386,6 +388,7 @@ impl<E: Embedder> Library<E> {
     /// to [`Self::search_in_book`] but cites with the paper-side
     /// breadcrumb (container title + paper title) instead of the
     /// book-side chapter/section trail.
+    // Parallel implementation: query-search-in-item.
     pub async fn search_in_paper(
         &self,
         intake_id: i64,
@@ -398,6 +401,7 @@ impl<E: Embedder> Library<E> {
 
     /// Variant of [`Self::search_in_paper`] that layers per-call
     /// overrides on top of the persisted meta defaults.
+    // Parallel implementation: query-search-in-item.
     pub async fn search_in_paper_with(
         &self,
         intake_id: i64,

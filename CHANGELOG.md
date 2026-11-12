@@ -153,6 +153,108 @@ release workflow extracts the matching section verbatim from this file.
   the translation store's canonical location beside the other
   per-library databases; no new environment knob.
 
+### Changed
+
+- **Reading a catalog that is behind this build names the versions.**
+  A read never migrates. A `catalog.db` or `papers_catalog.db` whose
+  schema is older than the build used to be refused as a table-shape
+  mismatch; it is now refused as `catalog schema is behind this build`,
+  with the version found and the version this build reads, and the
+  control plane answers `-32018` with a hint to start the daemon, whose
+  mount backs the catalog up and migrates it. A catalog one revision
+  behind whose tables happened to match was read; it is refused too. A
+  directory sitting where the catalog file belongs is an error rather
+  than "no catalog yet".
+- **A store this build cannot serve is reported in three parts when no
+  daemon is in between.** A command that opens a store itself, such as
+  `runs`, `retrieval`, or `doctor`'s offline fallback, and finds a
+  schema or stamp from another build prints the summary, the detail,
+  and the hint the daemon would send, and exits `2`. It used to print a
+  debug cause chain and exit `1`. Every other failure keeps its chain.
+- **`corpus.db` is checked against its table declarations on every
+  write open.** The check ran in debug builds only. The schema stamp
+  and the reader stamp are now compared before any table is created, so
+  a corpus left by another build is refused with the rebuild hint
+  before this build's tables and indexes reach it.
+- **`bookrack config fixed` lists the backup retention as
+  `db.backups_kept`**, formerly `catalog.backups_kept`. The value is
+  unchanged.
+- **`vectors rebuild` and `vectors drop` refuse a library whose vector
+  table is missing.** When the corpus records a vector dimension and
+  the table is not on disk, the two commands and their `papers`
+  counterparts used to create an empty table and go on. They now
+  create nothing and answer `-32018` (exit `2`) with a hint naming
+  `vectors reset`. A library with nothing ingested is still answered
+  `-32602`, and no longer gets a `corpus.db` created for the answer.
+
+- **`reference.db` moves to schema 2 and is migrated when its library
+  is mounted, after a snapshot.** The new revision adds the
+  reader-version stamp the other stores carry. A store an earlier
+  release wrote is brought forward by mounting the library, by
+  `distill build`, or by the `reference.overlay_set` tool; each writes
+  `reference-<timestamp>-from-v1.bak` into the backup directory first,
+  because the overlay edits cannot be rebuilt. A read never migrates:
+  `distill list` and `distill verify` answer a store that is behind
+  with `reference.db schema is behind this build`, both versions and a
+  hint, and exit `2`. An earlier release cannot open a migrated store;
+  [UPGRADE.md](docs/UPGRADE.md) describes the way back.
+- **A `reference.db` this build cannot serve keeps its library from
+  mounting.** A store from a newer schema, or stamped for a newer
+  reader, used to leave the library mounted and fail only the
+  reference reads. The library is now skipped at bring-up, and
+  `libraries mount` answers `-32018` with the build to run, as for a
+  catalog in the same state. `reference.lookup` and
+  `reference.overlay_set` answer a store stamped for a newer reader
+  with `-32018` as well.
+- **`reference.db` is checked against its table declarations on every
+  open.** The book registry, the overlay table and the new meta table
+  are verified; the entry table is not, because each book's
+  `[[indexes]]` grow it.
+
+### Fixed
+
+- **`reference.overlay_set` judges its arguments before it opens the
+  store.** A call refused for a payload that is not an object, or for
+  a key outside the property catalog, used to create `reference.db` on
+  a library that had none. A store the tool cannot open is now reported
+  with its cause chain and the code the lookup gives it.
+- **A `reference.db` failure names the store and prints its cause
+  once.** The SQLite, migration and JSON failures of the reference
+  store printed their cause twice in a flattened message and did not
+  say which store failed; they now read `reference.db database error`,
+  `reference.db migration failed` and `reference.db json error`,
+  followed by the cause.
+- **A dry run, a plan, and the execution of an empty plan no longer
+  create or migrate a store.** `corpus rebuild --dry-run` and
+  `vectors reembed --dry-run`, their `papers` counterparts, and a
+  rebuild confirmed over an empty plan used to create `catalog.db`,
+  `corpus.db` and an empty vector table on a library that had none, and
+  to migrate a catalog that was behind. They now read what is there. A
+  dry run naming an intake the library does not hold reports that
+  intake as before, without creating anything.
+- **Recording a call and `doctor --close-abandoned-runs` no longer
+  migrate a catalog.** The call log row written after a read, and the
+  repair's own write, moved a catalog that was behind this build
+  forward without a snapshot. Both now leave such a catalog alone. The
+  repair also reports every catalog it could not read on an `UNREAD`
+  line and exits `1`; it used to print `0 closed` and exit `0`.
+- **`vectors reset` creates nothing when it has nothing to do or
+  refuses.** A `--resume` with no intake waiting, and a reset refused
+  because the backend does not produce the profile's dimension, used
+  to create `catalog.db` and `corpus.db` first.
+- **Removing an intake that never reached the corpus no longer creates
+  one, and a re-embed no longer creates an empty vector table.**
+  `remove` and `papers remove` created `corpus.db` to drop a partition
+  that was not there; `vectors reembed` on a library without a vector
+  table left an empty one behind.
+- **A metadata write and `distill build` snapshot a catalog before
+  migrating it.** Both migrated a catalog that was behind without the
+  snapshot [UPGRADE.md](docs/UPGRADE.md) describes. A metadata write
+  whose arguments are refused no longer creates `catalog.db`.
+- **`library.search_in_book` on a library with no catalog reports the
+  unknown intake**, as `library.search_in_paper` does, instead of
+  failing to open the catalog file.
+
 ### Removed
 
 - **`bookrack papers ingest`; use `bookrack glean`.** Deprecated in

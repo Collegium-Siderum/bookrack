@@ -63,6 +63,7 @@ bookrack_core::fixed_settings! {
 /// normalize versions are this binary's compiled-in constants. Both the
 /// build-side gate (in [`embed_book_chunks`]) and the serve-side gate (in
 /// the query facade) compare against the [`IndexStamps`] this returns.
+// Parallel implementation: pipeline-stamps.
 pub fn current_index_stamps(embed_model: impl Into<String>, vector_dim: u32) -> IndexStamps {
     IndexStamps {
         embed_model: embed_model.into(),
@@ -281,6 +282,7 @@ pub fn ingest_structure(
 /// Reads the book's prose leaves from `corpus`, orders them by document
 /// position, and chunks them with the pure [`chunk`] planner. The chunks
 /// are the embed stage's input; this only reads — nothing is written.
+// Parallel implementation: pipeline-chunk-plan.
 pub fn plan_book_chunks(
     corpus: &Corpus,
     book_root_id: NodeId,
@@ -420,6 +422,7 @@ pub struct IngestReport {
 /// `lancedb_dir` is the vector store directory; `embedder` turns chunk
 /// text into vectors. A file whose text layer is unusable yields
 /// [`IngestError::NeedsOcr`].
+// Parallel implementation: pipeline-entry.
 pub async fn ingest_book<E: Embedder>(
     file: &Path,
     corpus: &mut Corpus,
@@ -796,6 +799,7 @@ enum OnFile {
 /// stamp then decides: equal to this binary's is [`OnFile::Current`];
 /// behind it is [`OnFile::ExtractorBehind`], except on an OCR-intake row,
 /// whose staleness is a separate version dimension.
+// Parallel implementation: pipeline-noop.
 fn on_file(
     catalog: &Catalog,
     corpus: &Corpus,
@@ -1261,6 +1265,7 @@ pub async fn resume_from_chunk<E: Embedder>(
 /// Build a per-invocation pipeline run id: a short source-hash prefix for
 /// readability, plus a nanosecond timestamp so repeated ingests of the
 /// same file stay distinct runs.
+// Parallel implementation: pipeline-run-id.
 pub(crate) fn new_run_id(source_sha: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1340,6 +1345,7 @@ pub(crate) fn audit_as(
 /// This id lives in `item_pipeline_audit`'s namespace and is separate
 /// from the `pipeline_runs` registry the `reembed` / `reset` commands
 /// open at their entry point; the two are not expected to match.
+// Parallel implementation: pipeline-run-id.
 pub(crate) fn maintenance_run_id(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1957,6 +1963,7 @@ fn merge_from_filename(
 
 /// Concatenate text from the first few blocks of the extraction,
 /// bounded by a character cap, for the audit's language signal.
+// Parallel implementation: pipeline-body-sample.
 fn body_sample(extraction: &Extraction) -> String {
     let mut out = String::new();
     for block in extraction.blocks.iter().take(METADATA_BODY_SAMPLE_BLOCKS) {
@@ -2044,6 +2051,7 @@ pub(crate) fn set_state(catalog: &Catalog, state: NewItemState) {
 
 /// SHA-256 of raw bytes as 64 lowercase hex characters — the whole-file
 /// identity anchor an intake registers under.
+// Parallel implementation: sha256-hex.
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -2944,7 +2952,7 @@ mod book_pipeline_tests {
 
     /// Rows in the vector store under `dir`.
     async fn vector_rows(dir: &Path) -> usize {
-        bookrack_vectors::ChunkStore::open(dir, 8)
+        bookrack_vectors::ChunkStore::open_for_write(dir, 8)
             .await
             .expect("open store")
             .count_rows()
@@ -3516,7 +3524,7 @@ mod book_pipeline_tests {
         let corpus_path = dir.path().join("corpus.db");
         let mut catalog = Catalog::open_in_memory().expect("catalog");
         let (first, stale) = {
-            let mut corpus = Corpus::open(&corpus_path).expect("corpus");
+            let mut corpus = Corpus::open_for_write(&corpus_path).expect("corpus");
             ingest_then_mark_stale(&file, dir.path(), &mut corpus, &mut catalog).await
         };
         let envelope_path = dir
@@ -3573,7 +3581,7 @@ mod book_pipeline_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = write_sample(dir.path());
         let corpus_path = dir.path().join("corpus.db");
-        drop(Corpus::open(&corpus_path).expect("create corpus"));
+        drop(Corpus::open_for_write(&corpus_path).expect("create corpus"));
         let mut corpus = Corpus::open_read_only(&corpus_path).expect("read-only corpus");
         let mut catalog = Catalog::open_in_memory().expect("catalog");
 
@@ -5620,7 +5628,7 @@ mod book_pipeline_tests {
         assert_ne!(intake_after_crash.status, IntakeStatus::Embedded);
 
         let rows_after_crash = {
-            let store = bookrack_vectors::ChunkStore::open(dir.path(), 8)
+            let store = bookrack_vectors::ChunkStore::open_for_write(dir.path(), 8)
                 .await
                 .expect("open store");
             store.count_rows().await.expect("count")
@@ -5654,7 +5662,7 @@ mod book_pipeline_tests {
         assert_eq!(intake_after_resume.status, IntakeStatus::Embedded);
 
         let rows_after_resume = {
-            let store = bookrack_vectors::ChunkStore::open(dir.path(), 8)
+            let store = bookrack_vectors::ChunkStore::open_for_write(dir.path(), 8)
                 .await
                 .expect("open store");
             store.count_rows().await.expect("count")

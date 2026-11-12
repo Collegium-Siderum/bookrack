@@ -4,6 +4,8 @@
 //! name and vector dimension into `papers_corpus.db`'s `index_meta`
 //! table. Peer of [`crate::cmd::stamps`] for the paper pipeline.
 
+// Parallel implementation: runtime-cmd-stamps.
+
 use bookrack_config::Config;
 use bookrack_corpus::Corpus;
 use eyre::{Context, ContextCompat, Result};
@@ -26,7 +28,7 @@ pub async fn reconcile(cfg: &Config) -> Result<StampsReconcileReport> {
         .map(Vec::len)
         .context("embedder returned no vector")?;
     let stamps = bookrack_glean::stamps::current_index_stamps(&embed_cfg.model, dim as u32);
-    let corpus = Corpus::open(&cfg.papers_corpus_db()).context("open papers corpus")?;
+    let corpus = Corpus::open_for_write(&cfg.papers_corpus_db()).context("open papers corpus")?;
     corpus
         .reconcile_index_stamps(&stamps)
         .context("reconcile papers index stamps")?;
@@ -50,12 +52,12 @@ mod tests {
             dir.path().to_path_buf(),
             EmbedStub::shared().url().to_string(),
         );
-        Corpus::open(&cfg.papers_corpus_db()).expect("seed paper corpus");
+        Corpus::open_for_write(&cfg.papers_corpus_db()).expect("seed paper corpus");
 
         let report = reconcile(&cfg).await.expect("reconcile");
 
         assert_eq!(report.vector_dim as usize, EmbedStub::DIMENSION);
-        let corpus = Corpus::open(&cfg.papers_corpus_db()).expect("reopen paper corpus");
+        let corpus = Corpus::open_for_write(&cfg.papers_corpus_db()).expect("reopen paper corpus");
         let stamp = |key: &str| corpus.meta_get(key).expect("read stamp");
         assert_eq!(stamp(EMBED_MODEL_KEY), Some(report.embed_model.clone()));
         assert_eq!(stamp(VECTOR_DIM_KEY), Some(report.vector_dim.to_string()));

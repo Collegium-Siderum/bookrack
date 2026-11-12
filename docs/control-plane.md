@@ -157,7 +157,9 @@ systems. bookrack is a local-first system and does not probe for it.
   written by a newer schema or demanding a newer reader, an index whose
   build stamps are missing or disagree with this build, a vector
   sidecar naming an ANN kind this build does not know or a dimension
-  the store was not built at). Distinct from `-32602`, which says the
+  the store was not built at, a vector table missing from under a
+  corpus that records its dimension). Distinct from `-32602`, which
+  says the
   request was wrong: here the request was fine and the library is not
   in a state to take it. Distinct from `-32603`, which says there is
   nothing for the caller to do but report: here there is a step, and
@@ -326,14 +328,22 @@ onto.
   store error bare or a pipeline wrapper carried it
   (`OpsError::Query(QueryError::Vectors(..))` included).
 - **A store this build cannot serve** (`-32018`): a catalog or corpus
-  from a newer schema or demanding a newer reader
-  (`CatalogError::{SchemaTooNew, ReaderTooOld}`,
-  `CorpusError::{SchemaMismatch, ReaderTooOld}`), an index without
+  from a newer schema or demanding a newer reader, a catalog behind
+  this build's schema met by a read, which never migrates
+  (`CatalogError::{SchemaTooNew, SchemaTooOld, ReaderTooOld}`,
+  `CorpusError::{SchemaMismatch, ReaderTooOld}`), a reference store in
+  any of those three states
+  (`RefsError::{SchemaTooNew, SchemaTooOld, ReaderTooOld}`; found at
+  mount, it keeps the library from mounting, as a catalog does), an
+  index without
   build stamps or with stamps that disagree with this build
   (`CorpusError::{IndexNotStamped, IndexStampMismatch}`), and a vector
   store whose sidecar names an unknown ANN kind, whose dimension does
   not match, or whose reader stamp is too new
-  (`VectorsError::{UnknownAnnKind, DimensionMismatch, ReaderTooOld}`).
+  (`VectorsError::{UnknownAnnKind, DimensionMismatch, ReaderTooOld}`),
+  and an ANN rebuild or drop on a library whose corpus records a
+  vector dimension while the vector table is not on disk
+  (`CmdStateError::VectorTableMissing`; the hint names the reset).
   Each carries the operator's next step in `error.data.hint`, through
   the same wrappers as the `-32602` leaves above.
 - **Everything else** (`-32603`): the handler tried and a downstream
@@ -793,6 +803,11 @@ the exit-code bucket does not distinguish the two.
     configuration the index was built with.
   - `vectors.drop` → `{ ok: true, kind: "brute-force" }`, the kind the
     store is left at.
+  - `vectors.rebuild` and `vectors.drop` create nothing on a library
+    they cannot act on: with no `vector_dim` stamp on the corpus they
+    answer `-32602` (nothing ingested yet), and with the stamp present
+    and the vector table missing they answer `-32018`, whose hint names
+    `vectors reset`. The paper-side methods answer alike.
   - `vectors.reset` → `{ ok: true, resumed, intakes_reembedded,
     chunks_written, skipped_empty }`, the counts of this pass alone:
     a resume reports what it picked up, not the library's totals, and
@@ -1155,9 +1170,13 @@ defined profile, or an embedding model the backend does not hold is
   and `redirect_followed` names the key a redirect left from. A library
   with no reference store answers no hits rather than an error: the
   request is validated first, so a bad argument is `-32602` whatever
-  the store's state; a store at a schema this build does not read is
-  `-32018`, with the direction of the mismatch in the hint; a store
-  that exists but cannot be inspected or opened is `-32603`.
+  the store's state; a store at a schema this build does not read, or
+  stamped for a newer reader, is `-32018`, with the direction of the
+  mismatch in the hint; a store that exists but cannot be inspected or
+  opened is `-32603`. The MCP tool `reference.overlay_set` answers the
+  same three states with the same code, judges its arguments before it
+  opens the store, and snapshots a store that is behind before
+  migrating it.
 - `translate.list_pending` / `translate.fetch_segment` /
   `translate.tm_search` — the read face of the translation store.
   `list_pending` names the units of one book and target language that

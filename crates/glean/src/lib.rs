@@ -53,12 +53,14 @@ pub mod stamps;
 /// Both pipelines share those crates, so a change there moves both
 /// stamps. The companion test `tests/dep_hash.rs` fails until
 /// [`FROZEN_SPLITTER_DEPS`] is restated, forcing a deliberate bump.
+// Parallel implementation: chunk-version.
 // setting: internal -- a version stamp; docs/UPGRADE.md's runbook governs a bump
 pub const CHUNK_VERSION: u32 = 1;
 
 /// `name@version` of `text-splitter` and every `icu_*` crate in
 /// `Cargo.lock`, sorted bytewise. Restated in lockstep with
 /// [`CHUNK_VERSION`]. See `tests/dep_hash.rs` for the selection rule.
+// Parallel implementation: chunk-version.
 pub const FROZEN_SPLITTER_DEPS: &[&str] = &[
     "icu_collections@2.2.0",
     "icu_locale@2.2.0",
@@ -291,6 +293,7 @@ pub type Result<T> = std::result::Result<T, GleanError>;
 /// tree and vector rows rather than duplicating them. Re-glean is
 /// idempotent when the file is at `Embedded` with current stamps;
 /// pass `params.force = true` to bypass that check.
+// Parallel implementation: pipeline-entry.
 #[tracing::instrument(
     name = "paper",
     skip_all,
@@ -1240,6 +1243,7 @@ fn role_str(role: ContributorRole) -> &'static str {
 /// previous chunk and whitespace trimmed between chunks are both
 /// accounted for, and slicing `text` by the offsets reproduces the
 /// chunk text.
+// Parallel implementation: pipeline-chunk-plan.
 pub(crate) fn plan_chunks(leaf_id: NodeId, text: &str, params: &ChunkParams) -> Vec<PlannedChunk> {
     let splitter = text_splitter::TextSplitter::new(
         text_splitter::ChunkConfig::new(params.target_chars)
@@ -1277,6 +1281,7 @@ pub(crate) struct PlannedChunk {
 /// Embed each planned chunk and append the rows to the paper vector
 /// store. Reconciles the store's index_meta with this pipeline's
 /// stamps on the first write into an empty dir.
+// Parallel implementation: pipeline-embed-write.
 pub(crate) async fn embed_and_write_chunks<E: Embedder>(
     corpus: &mut Corpus,
     lancedb_dir: &Path,
@@ -1296,10 +1301,7 @@ pub(crate) async fn embed_and_write_chunks<E: Embedder>(
         normalize_version: NORMALIZE_VERSION,
     };
     corpus.reconcile_index_stamps(&stamps)?;
-    let store = match ChunkStore::try_open(lancedb_dir).await? {
-        Some(s) => s,
-        None => ChunkStore::open(lancedb_dir, dim).await?,
-    };
+    let store = ChunkStore::open_for_write(lancedb_dir, dim).await?;
     // Drop the previous rows for this intake so a re-glean replaces
     // them rather than duplicating.
     store.delete_partition(PartitionIdx::new(intake_id)).await?;
@@ -1477,6 +1479,7 @@ fn run_paper_audit_substep(
 
 /// Concatenate text from the first few body blocks, bounded by a
 /// character cap, for the audit's language signal.
+// Parallel implementation: pipeline-body-sample.
 fn paper_body_sample(blocks: &[Block]) -> String {
     // setting: internal -- how much of a paper the metadata sample reads, alongside SAMPLE_CHARS
     const SAMPLE_BLOCKS: usize = 10;
@@ -1503,6 +1506,7 @@ fn paper_body_sample(blocks: &[Block]) -> String {
 /// source would be a no-op: the file is already on file at
 /// `Embedded` status, the stored extractor version equals this
 /// binary's, and the embed model on the work state matches.
+// Parallel implementation: pipeline-noop.
 fn noop_if_up_to_date(
     catalog: &Catalog,
     source_sha: &str,
@@ -1548,6 +1552,7 @@ fn noop_if_up_to_date(
 }
 
 /// Hex-encoded SHA-256 of a byte slice — the source identity anchor.
+// Parallel implementation: sha256-hex.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1557,6 +1562,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 /// One run id ties every audit row from this invocation together. The
 /// `glean-` prefix distinguishes paper-pipeline rows from ingest's
 /// `ingest-` prefix when a mixed log is inspected.
+// Parallel implementation: pipeline-run-id.
 pub(crate) fn new_run_id(source_sha: &str) -> String {
     let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
     let prefix = source_sha.get(..8).unwrap_or(source_sha);

@@ -40,6 +40,7 @@ use super::status::default_served;
 /// Held as data rather than as a `match` per question, so a side
 /// cannot end up read through one pipeline's method and rendered as
 /// another's.
+// Parallel implementation: kind-to-paths.
 struct Side {
     /// The pipeline whose rows this side carries.
     kind: ItemKind,
@@ -515,6 +516,7 @@ pub(super) fn page_footer(response: &Value, shown: usize) -> Option<String> {
 /// match the paper table's: `format` and `status` have no paper-side
 /// counterpart worth a column, and `year` and `container` have no
 /// book-side one.
+// Parallel implementation: cli-item-rendering.
 fn format_book_list(response: &Value) -> String {
     let books = response.get("books").and_then(Value::as_array);
     let rows = match books {

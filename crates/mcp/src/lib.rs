@@ -52,6 +52,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 
 /// Arguments for the `library.search` tool.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
     /// The natural-language query to search the library for.
@@ -99,6 +100,7 @@ pub struct SearchArgs {
 }
 
 /// Arguments for the `library.search_in_book` tool.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchInBookArgs {
     /// Catalog intake id of the book to confine recall to.
@@ -184,6 +186,7 @@ pub struct ListBooksArgs {
 }
 
 /// Arguments for the `library.find_books` tool.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FindBooksArgs {
     /// Substring match against the book title as reported, i.e. with
@@ -235,6 +238,7 @@ pub struct FindBooksArgs {
 }
 
 /// Arguments for the tools that address one book by intake id.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct BookIdArgs {
     /// Catalog intake id of the book.
@@ -248,6 +252,7 @@ pub struct BookIdArgs {
 
 /// Arguments for the `library.show_toc` and `library.show_paper_toc`
 /// tools.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ShowTocArgs {
     /// Catalog intake id of the book or paper.
@@ -313,6 +318,7 @@ pub struct ListPapersArgs {
 }
 
 /// Arguments for the `library.find_papers` tool.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FindPapersArgs {
     /// Substring match against the paper title as reported, i.e. with
@@ -378,6 +384,7 @@ pub struct PaperIdArgs {
 }
 
 /// Arguments for the `library.search_in_paper` tool.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchInPaperArgs {
     /// Catalog intake id of the paper to confine recall to.
@@ -416,6 +423,7 @@ impl SearchInPaperArgs {
 }
 
 /// Arguments for the `library.read_context` tool.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ReadContextArgs {
     /// Corpus node id of the anchor leaf — take it from a search
@@ -445,6 +453,7 @@ pub struct ReadContextArgs {
 }
 
 /// Arguments for the `library.read_span` tool.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ReadSpanArgs {
     /// Corpus node id of the organizing node (chapter, section, ...)
@@ -471,6 +480,7 @@ pub struct ReadSpanArgs {
 /// Arguments shared by `library.list_metadata` and
 /// `library.list_pending_reviews`. Identical field set — the two tools
 /// differ only in which catalog rows they include.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MetadataPageArgs {
     /// Substring match against the title as extraction and enrichment
@@ -505,6 +515,7 @@ pub struct MetadataPageArgs {
 
 /// Arguments for `library.stats` and `library.categories`. Carries only
 /// the library selector; the tools themselves accept no other inputs.
+// Parallel implementation: frontend-param-mirror.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 pub struct LibraryOnlyArgs {
     /// Library short name from the registry. Omit to let the daemon
@@ -973,6 +984,7 @@ impl BookrackServer {
 
     /// Search within one book only — the same ranking as `library.search`
     /// but recall is confined to the chunks owned by `intake_id`.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.search_in_book",
         description = "Search a single book for passages relevant to a query. Pass \
@@ -1047,6 +1059,7 @@ impl BookrackServer {
     }
 
     /// List books in the library, paginated.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.list_books",
         description = "List books known to the library, paginated. Returns a slice \
@@ -1075,6 +1088,7 @@ impl BookrackServer {
 
     /// Find books by title substring, contributor, format, lifecycle
     /// status, or category tags.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.find_books",
         description = "Search the book registry by title substring (fuzzy), contributor \
@@ -1111,6 +1125,7 @@ impl BookrackServer {
     }
 
     /// Fetch the full bibliographic record for one book.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.show_book",
         description = "Fetch the full bibliographic record for one book by intake id. \
@@ -1141,6 +1156,7 @@ impl BookrackServer {
     }
 
     /// Return one book's table of contents.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.show_toc",
         description = "Return the table of contents of one book: a depth-first list \
@@ -1171,6 +1187,7 @@ impl BookrackServer {
     }
 
     /// List papers in the library, paginated.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.list_papers",
         description = "List papers known to the library, paginated. Mirrors \
@@ -1198,6 +1215,7 @@ impl BookrackServer {
     }
 
     /// Find papers by title substring, contributor, year, venue, or DOI.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.find_papers",
         description = "Search the paper registry by title substring (fuzzy), \
@@ -1236,6 +1254,7 @@ impl BookrackServer {
     }
 
     /// Fetch the full bibliographic record for one paper.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.show_paper",
         description = "Fetch the full bibliographic record for one paper by intake \
@@ -1289,6 +1308,7 @@ impl BookrackServer {
     }
 
     /// Return one paper's table of contents.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.show_paper_toc",
         description = "Return the table of contents of one paper. Papers carry one \
@@ -1314,6 +1334,7 @@ impl BookrackServer {
 
     /// Search within one paper only — the partition-bounded peer of
     /// `library.search_in_book` for the paper pipeline.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.search_in_paper",
         description = "Search a single paper for passages relevant to a query. Pass \
@@ -1440,6 +1461,7 @@ impl BookrackServer {
 
     /// Recompute and return the full per-field metadata audit report
     /// for one book.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.show_metadata_report",
         description = "Recompute the metadata plausibility audit for one book from \
@@ -1477,6 +1499,7 @@ impl BookrackServer {
     /// Return registered books with their confidence and review
     /// status, optionally narrowed by the extracted title, the audit
     /// verdict, or the review state.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.list_metadata",
         description = "List registered books with their current confidence and review \
@@ -1504,6 +1527,7 @@ impl BookrackServer {
     }
 
     /// Return books still on the metadata review queue.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.list_pending_reviews",
         description = "List books whose metadata audit confidence is low or medium \
@@ -1522,6 +1546,7 @@ impl BookrackServer {
     }
 
     /// Return the metadata-edit audit trail for one book.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.show_audit_trail",
         description = "Return the metadata-edit audit trail for one book, oldest \
@@ -1543,6 +1568,7 @@ impl BookrackServer {
 
     /// Recompute and return the full per-field metadata audit report
     /// for one paper.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.show_paper_metadata_report",
         description = "Recompute the metadata plausibility audit for one paper from \
@@ -1580,6 +1606,7 @@ impl BookrackServer {
 
     /// Return registered papers with their confidence and review
     /// status.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.list_paper_metadata",
         description = "List registered papers with their current confidence and \
@@ -1608,6 +1635,7 @@ impl BookrackServer {
     }
 
     /// Return papers still on the metadata review queue.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.list_paper_pending_reviews",
         description = "List papers whose metadata audit confidence is low or medium \
@@ -1626,6 +1654,7 @@ impl BookrackServer {
     }
 
     /// Return the metadata-edit audit trail for one paper.
+    // Parallel implementation: mcp-paired-read-tools.
     #[tool(
         name = "library.show_paper_audit_trail",
         description = "Return the metadata-edit audit trail for one paper, oldest \
@@ -2174,26 +2203,24 @@ impl BookrackServer {
         Parameters(args): Parameters<reference::ReferenceOverlaySetArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let handle = self.resolve_handle(Some(args.library.as_str()))?;
-        let refs_path = handle.ops().reference_db_path();
-        // A store at a schema newer than this build is refused the way
-        // the lookup refuses it, before the writable open would try to
-        // migrate it.
-        if refs_path.exists()
-            && let Err(source @ bookrack_refs::RefsError::SchemaTooNew { .. }) =
-                bookrack_refs::Refs::open_read_only(&refs_path)
-        {
-            return Err(reference_lookup_error_to_mcp(
-                reads::reference::ReferenceLookupError::Open {
-                    path: refs_path,
-                    source,
-                },
-            ));
-        }
-        let refs = bookrack_refs::Refs::open(&refs_path)
-            .map_err(|e| internal_message(format!("open reference.db: {e}")))?;
-        let edited_at = chrono::Utc::now().to_rfc3339();
+        // The arguments are judged before the store is opened: the
+        // write door creates a missing store, and a refused call leaves
+        // nothing behind.
         let catalogs = reference::catalogs().map_err(reference_error_to_mcp)?;
-        let receipt = reference::reference_overlay_set_logic(&refs, catalogs, &args, edited_at)
+        reference::validate_overlay_args(catalogs, &args).map_err(reference_error_to_mcp)?;
+        let refs_path = handle.ops().reference_db_path();
+        // The write door refuses a store this build cannot serve before
+        // it migrates anything; such a refusal is mapped as the lookup
+        // maps it.
+        let refs = bookrack_refs::Refs::open_for_write(&refs_path, handle.ops().backup_dir())
+            .map_err(|source| {
+                reference_lookup_error_to_mcp(reads::reference::ReferenceLookupError::Open {
+                    path: refs_path.clone(),
+                    source,
+                })
+            })?;
+        let edited_at = chrono::Utc::now().to_rfc3339();
+        let receipt = reference::reference_overlay_set_logic(&refs, &args, edited_at)
             .map_err(reference_error_to_mcp)?;
         respond_with(&receipt)
     }

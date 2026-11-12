@@ -180,6 +180,7 @@ pub type Result<T> = std::result::Result<T, OpsError>;
 /// Paths the paper-side stack of an [`Ops`] is configured against.
 /// Mirrors the book-side path bundle (`corpus_db`, `catalog_db`,
 /// `lancedb_dir`, `books_dir`) but for the paper pipeline.
+// Parallel implementation: kind-to-paths.
 #[derive(Debug, Clone)]
 pub struct PapersPaths {
     /// Path to `papers_corpus.db`.
@@ -390,7 +391,9 @@ impl<E: Embedder> Ops<E> {
         &self.books_dir
     }
 
-    pub(crate) fn backup_dir(&self) -> &Path {
+    /// The directory a store of this library is snapshotted into
+    /// before a migration.
+    pub fn backup_dir(&self) -> &Path {
         &self.backup_dir
     }
 

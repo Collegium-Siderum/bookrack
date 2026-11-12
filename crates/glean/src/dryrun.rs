@@ -15,6 +15,8 @@
 //! shape, and the bibliographic fields glean would have written, plus
 //! a per-format / per-outcome [`DryrunPaperSummary`] aggregator.
 
+// Parallel implementation: pipeline-dryrun.
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -331,6 +333,7 @@ pub fn summarize(reports: &[DryrunPaperReport]) -> DryrunPaperSummary {
 /// Recursively collect every paper-shaped file under `path`. A
 /// single-file `path` returns that file when its extension is in
 /// [`PAPER_EXTENSIONS`] and an empty list otherwise.
+// Parallel implementation: recursive-walk.
 pub fn collect_files(path: &Path) -> Vec<PathBuf> {
     fn matches(p: &Path) -> bool {
         let Some(ext) = p.extension().and_then(|e| e.to_str()) else {

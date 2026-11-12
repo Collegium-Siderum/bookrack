@@ -46,8 +46,8 @@ impl Fixture {
         // the first op runs. The read ops open `corpus.db` through the
         // read-only door, which refuses a missing file, so the fixture
         // materializes it the way ingest does in a real library.
-        Catalog::open(&catalog_db).expect("seed catalog");
-        bookrack_corpus::Corpus::open(&corpus_db).expect("seed corpus");
+        Catalog::open_for_write_unbacked(&catalog_db).expect("seed catalog");
+        bookrack_corpus::Corpus::open_for_write(&corpus_db).expect("seed corpus");
         let ops = Ops::<OllamaEmbedClient>::catalog_only(
             corpus_db.clone(),
             catalog_db.clone(),
@@ -81,7 +81,7 @@ impl Fixture {
     }
 
     fn catalog(&self) -> Catalog {
-        Catalog::open(&self.catalog_db).expect("open catalog")
+        Catalog::open_for_write_unbacked(&self.catalog_db).expect("open catalog")
     }
 
     fn seed_intake(&self, sha: &str) -> i64 {
@@ -969,4 +969,46 @@ fn clear_removes_a_stale_override_with_an_unknown_field_name() {
         .effective_publication_attrs(id, ItemKind::Book)
         .expect("effective");
     assert!(effective.get("tittle").is_none());
+}
+
+#[test]
+fn a_metadata_write_on_a_behind_catalog_backs_it_up_before_migrating() {
+    use bookrack_catalog::fixtures;
+
+    let fx = Fixture::build();
+    let id = fx.seed_intake("sha-behind");
+    fixtures::step_back_one_version(&fx.catalog_db);
+    let behind = fixtures::CURRENT_VERSION - 1;
+
+    set_metadata_field(
+        &fx.ops,
+        SetMetadataFieldRequest {
+            intake_id: id,
+            field: "title".to_string(),
+            value: "A New Title".to_string(),
+            reason: None,
+            confirmed: false,
+        },
+    )
+    .expect("the write migrates the catalog and lands");
+    assert_eq!(
+        fixtures::user_version(&fx.catalog_db),
+        fixtures::CURRENT_VERSION
+    );
+
+    let suffix = format!("-from-v{behind}.bak");
+    let backups: Vec<String> = std::fs::read_dir(&fx.backup_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        backups
+            .iter()
+            .any(|name| name.starts_with("catalog-") && name.ends_with(&suffix)),
+        "a populated catalog was migrated with no snapshot; backup dir holds {backups:?}",
+    );
 }

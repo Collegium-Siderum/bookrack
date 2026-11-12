@@ -235,8 +235,8 @@ async fn smoke_ingest(
     embed_cfg: &EmbedConfig,
     fixture: &Path,
 ) -> Result<bookrack_ingest::IngestReport> {
-    let mut corpus = Corpus::open(&cfg.corpus_db()).context("open smoke corpus")?;
-    let mut catalog = Catalog::open_with_backup(&cfg.catalog_db(), &cfg.backup_dir())
+    let mut corpus = Corpus::open_for_write(&cfg.corpus_db()).context("open smoke corpus")?;
+    let mut catalog = Catalog::open_for_write(&cfg.catalog_db(), &cfg.backup_dir())
         .context("open smoke catalog")?;
     let embedder = build_embedder(cfg, embed_cfg)?;
     let params = IngestParams {
@@ -326,6 +326,7 @@ fn create_data_root_skeleton(data_root: &Path) -> Result<()> {
 /// Write `<data_root>/config.toml` unless one already exists and
 /// `force` is off. Returns the config path and whether the existing
 /// file was kept.
+// Parallel implementation: atomic-write.
 fn write_root_config(data_root: &Path, ollama_url: &str, force: bool) -> Result<(PathBuf, bool)> {
     let path = data_root.join(ROOT_CONFIG_NAME);
     if path.exists() && !force {

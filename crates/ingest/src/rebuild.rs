@@ -16,13 +16,15 @@
 //!
 //! [`reembed_all`]: crate::reembed::reembed_all
 
+// Parallel implementation: pipeline-rebuild.
+
 use std::path::Path;
 
 use bookrack_catalog::{Catalog, IntakeStatus};
 use bookrack_core::NodeType;
 use bookrack_corpus::Corpus;
 use bookrack_extract::EXTRACTOR_VERSION;
-use bookrack_vectors::ChunkStore;
+use bookrack_vectors::ChunkReader;
 
 use crate::{IngestError, Result, StructureParams, current_index_stamps, ingest_structure};
 use bookrack_extract::envelope::{self, EnvelopeError};
@@ -85,6 +87,42 @@ pub fn rebuild_from_intakes(
     catalog: &Catalog,
     params: &RebuildParams,
 ) -> Result<RebuildReport> {
+    let dry_run = params.dry_run;
+    walk_rebuild_targets(catalog, params, |intake_id, envelope| {
+        if dry_run {
+            return Ok(());
+        }
+        ingest_structure(
+            corpus,
+            intake_id,
+            NodeType::Work,
+            &envelope.extraction,
+            &params.structure,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// Classify the target intakes of a rebuild into the report's buckets
+/// from the catalog and the envelopes alone. Opens no corpus and writes
+/// nothing; `rebuilt` holds the intakes a rebuild would act on.
+pub fn classify_rebuild_targets(
+    catalog: &Catalog,
+    params: &RebuildParams,
+) -> Result<RebuildReport> {
+    walk_rebuild_targets(catalog, params, |_, _| Ok(()))
+}
+
+/// Resolve the target set, sort each intake into a bucket, and hand
+/// every intake whose envelope is present and matches its catalog row
+/// to `rebuild`. An `Err` from `rebuild` files the intake under
+/// `failed`; `Ok` files it under `rebuilt`.
+fn walk_rebuild_targets(
+    catalog: &Catalog,
+    params: &RebuildParams,
+    mut rebuild: impl FnMut(i64, &envelope::ExtractionEnvelope) -> std::result::Result<(), String>,
+) -> Result<RebuildReport> {
     let targets = if let Some(ids) = params.only_ids.as_deref() {
         collect_pinned_targets(catalog, ids)?
     } else {
@@ -121,19 +159,9 @@ pub fn rebuild_from_intakes(
             report.mismatched.push(intake_id);
             continue;
         }
-        if params.dry_run {
-            report.rebuilt.push(intake_id);
-            continue;
-        }
-        match ingest_structure(
-            corpus,
-            intake_id,
-            NodeType::Work,
-            &envelope.extraction,
-            &params.structure,
-        ) {
-            Ok(_) => report.rebuilt.push(intake_id),
-            Err(e) => report.failed.push((intake_id, e.to_string())),
+        match rebuild(intake_id, &envelope) {
+            Ok(()) => report.rebuilt.push(intake_id),
+            Err(reason) => report.failed.push((intake_id, reason)),
         }
     }
     Ok(report)
@@ -164,7 +192,7 @@ pub async fn stamp_index_from_existing_chunks(
     lancedb_dir: &Path,
     embed_model: &str,
 ) -> Result<bool> {
-    let Some(store) = ChunkStore::try_open(lancedb_dir).await? else {
+    let Some(store) = ChunkReader::open(lancedb_dir).await? else {
         return Ok(false);
     };
     if store.count_rows().await? == 0 {
@@ -236,6 +264,7 @@ mod tests {
     use bookrack_extract::{
         Biblio, Block, BlockKind, Extraction, Provenance, TextLayerQuality, Toc,
     };
+    use bookrack_vectors::ChunkStore;
     use tempfile::tempdir;
 
     use bookrack_extract::envelope::{envelope_filename, write_envelope};
@@ -299,7 +328,9 @@ mod tests {
     async fn seed_one_chunk(lancedb_dir: &Path) {
         use bookrack_core::PartitionIdx;
         use bookrack_vectors::ChunkRow;
-        let store = ChunkStore::open(lancedb_dir, 4).await.expect("open");
+        let store = ChunkStore::open_for_write(lancedb_dir, 4)
+            .await
+            .expect("open");
         let node = PartitionIdx::new(1).node_id(1).expect("offset in range");
         store
             .append(&[ChunkRow {
@@ -345,7 +376,9 @@ mod tests {
         let corpus = Corpus::open_in_memory().expect("corpus");
         // Create an empty chunks table by opening with a real dim;
         // count_rows is zero, and the helper should not stamp.
-        let _ = ChunkStore::open(dir.path(), 4).await.expect("open");
+        let _ = ChunkStore::open_for_write(dir.path(), 4)
+            .await
+            .expect("open");
 
         let wrote = stamp_index_from_existing_chunks(&corpus, dir.path(), "fake-model")
             .await
@@ -363,7 +396,7 @@ mod tests {
     async fn stamp_index_reports_no_write_when_table_is_absent() {
         let dir = tempdir().expect("tempdir");
         let corpus = Corpus::open_in_memory().expect("corpus");
-        // No ChunkStore::open call: the chunks table does not exist.
+        // No ChunkStore::open_for_write call: the chunks table does not exist.
         // The helper must report `false` without creating one.
 
         let wrote = stamp_index_from_existing_chunks(&corpus, dir.path(), "fake-model")

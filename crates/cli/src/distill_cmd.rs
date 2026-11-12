@@ -60,6 +60,8 @@ use crate::render::table::RowTable;
 struct DistillPaths {
     refs_path: PathBuf,
     catalog_path: PathBuf,
+    /// Where a catalog is snapshotted before a build migrates it.
+    backup_dir: PathBuf,
 }
 
 impl DistillPaths {
@@ -67,6 +69,7 @@ impl DistillPaths {
         Self {
             refs_path: cfg.reference_db(),
             catalog_path: cfg.catalog_db(),
+            backup_dir: cfg.backup_dir(),
         }
     }
 }
@@ -292,12 +295,16 @@ fn build(paths: &DistillPaths, args: DistillBuildArgs) -> Result<()> {
 /// is a price a preview may pay for a row about itself. `Ok(None)` is
 /// that refusal, and every caller degrades to the branch it already
 /// had for a catalog it could not open. A real build takes the
-/// writable door, which migrates.
-fn open_distill_catalog(path: &Path, dry_run: bool) -> bookrack_catalog::Result<Option<Catalog>> {
+/// writable door, which snapshots a catalog that holds tables into the
+/// library's backup directory before migrating it.
+fn open_distill_catalog_for_write(
+    paths: &DistillPaths,
+    dry_run: bool,
+) -> bookrack_catalog::Result<Option<Catalog>> {
     if dry_run {
-        Catalog::open_if_current(path)
+        Catalog::open_for_bookkeeping(&paths.catalog_path)
     } else {
-        Catalog::open(path).map(Some)
+        Catalog::open_for_write(&paths.catalog_path, &paths.backup_dir).map(Some)
     }
 }
 
@@ -312,7 +319,7 @@ fn open_distill_pipeline_run(
     if args.no_audit_write {
         return Ok(None);
     }
-    let catalog = match open_distill_catalog(&paths.catalog_path, args.dry_run) {
+    let catalog = match open_distill_catalog_for_write(paths, args.dry_run) {
         Ok(Some(c)) => c,
         Ok(None) => return Ok(None),
         Err(err) => {
@@ -353,7 +360,7 @@ fn open_distill_pipeline_run(
 /// close it. A catalog that stopped being one this call may write
 /// between the two opens takes the same branch.
 fn finalize_pipeline_run(paths: &DistillPaths, run: RunHandle, ok: bool, dry_run: bool) {
-    let catalog = match open_distill_catalog(&paths.catalog_path, dry_run) {
+    let catalog = match open_distill_catalog_for_write(paths, dry_run) {
         Ok(Some(c)) => c,
         Ok(None) => {
             run.abandon();
@@ -469,7 +476,7 @@ fn run_books(
             continue;
         }
 
-        let mut refs = Refs::open(&paths.refs_path)
+        let mut refs = Refs::open_for_write(&paths.refs_path, &paths.backup_dir)
             .with_context(|| format!("open {}", paths.refs_path.display()))?;
         register_book_indexes(&mut refs, &book.slug, &parsed)?;
         upsert_book_row(&refs, &parsed, distill_run_id)?;
@@ -574,7 +581,7 @@ fn write_distill_audit(
         })
         .collect();
 
-    let mut catalog = match open_distill_catalog(&paths.catalog_path, dry_run) {
+    let mut catalog = match open_distill_catalog_for_write(paths, dry_run) {
         Ok(Some(c)) => c,
         Ok(None) => return,
         Err(err) => {
@@ -596,6 +603,7 @@ fn write_distill_audit(
     }
 }
 
+// Parallel implementation: rfc3339-now.
 fn format_iso8601(dt: &chrono::DateTime<chrono::Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -1157,6 +1165,7 @@ mod tests {
         DistillPaths {
             refs_path: bookrack_config::reference_db_in(root),
             catalog_path: root.join("catalog.db"),
+            backup_dir: root.join("backup"),
         }
     }
 
@@ -1172,7 +1181,7 @@ mod tests {
     }
 
     fn count_audit_rows(paths: &DistillPaths, slug: &str) -> (i64, i64) {
-        let catalog = Catalog::open(&paths.catalog_path).expect("open catalog");
+        let catalog = Catalog::open_for_write_unbacked(&paths.catalog_path).expect("open catalog");
         let rows = catalog
             .distill_audits_for_book(slug)
             .expect("read audit rows");
@@ -1241,6 +1250,102 @@ mod tests {
         );
     }
 
+    /// A store an earlier release wrote is refused by `list` and
+    /// `verify` as a state the operator resolves, and left at the
+    /// revision it was found at.
+    #[test]
+    fn list_and_verify_refuse_a_reference_store_behind_this_build_as_a_state() {
+        use crate::error::{BookrackCliError, CliReportCause, classify_eyre};
+        use bookrack_refs::{TARGET_VERSION, fixtures};
+        let tmp = TempDir::new().expect("tmp");
+        let book_dir = seed_book_dir(tmp.path(), "tiny");
+        let paths = make_paths(tmp.path());
+        if let Some(parent) = paths.refs_path.parent() {
+            fs::create_dir_all(parent).expect("mkdir refs parent");
+        }
+        fixtures::create_at_version(&paths.refs_path, TARGET_VERSION - 1);
+
+        let refusals = [
+            ("list", list(&paths, DistillListArgs {}).map(drop)),
+            (
+                "verify",
+                verify(&paths, verify_args(vec![book_dir])).map(drop),
+            ),
+        ];
+        for (command, result) in refusals {
+            let err = result.expect_err("a store behind this build must be refused");
+            let Some(CliReportCause::Classified(cli_err)) = classify_eyre(&err) else {
+                panic!("{command}: the refusal is not classified: {err:?}");
+            };
+            assert!(
+                matches!(cli_err, BookrackCliError::StateUnusable { .. }),
+                "{command}: {cli_err:?}"
+            );
+            assert!(
+                cli_err
+                    .to_string()
+                    .starts_with("reference.db schema is behind this build"),
+                "{command}: {cli_err}"
+            );
+        }
+        assert_eq!(
+            fixtures::user_version(&paths.refs_path),
+            TARGET_VERSION - 1,
+            "a read migrated the store",
+        );
+        assert!(!paths.backup_dir.exists(), "a read took a snapshot");
+    }
+
+    /// `build` migrates a store an earlier release wrote, after a
+    /// snapshot into the backup directory, and keeps its overlay rows.
+    #[test]
+    fn build_snapshots_a_reference_store_behind_this_build_before_migrating() {
+        use bookrack_refs::{TARGET_VERSION, fixtures};
+        let tmp = TempDir::new().expect("tmp");
+        let book_dir = seed_book_dir(tmp.path(), "tiny");
+        let paths = make_paths(tmp.path());
+        if let Some(parent) = paths.refs_path.parent() {
+            fs::create_dir_all(parent).expect("mkdir refs parent");
+        }
+        fixtures::create_at_version(&paths.refs_path, TARGET_VERSION - 1);
+        bookrack_dbkit::open_production(&paths.refs_path)
+            .expect("open the fixture")
+            .execute(
+                "INSERT INTO reference_entry_overlays (book_slug, entry_key, overlay_json, edited_at) \
+                 VALUES ('tiny', 'smith', '{}', '2026-06-26T00:00:00Z')",
+                [],
+            )
+            .expect("seed an overlay");
+
+        build(&paths, build_args(vec![book_dir], false, false)).expect("build");
+
+        assert_eq!(fixtures::user_version(&paths.refs_path), TARGET_VERSION);
+        let snapshots: Vec<String> = fs::read_dir(&paths.backup_dir)
+            .expect("the backup directory exists")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with("reference-"))
+            .collect();
+        assert_eq!(snapshots.len(), 1, "one snapshot: {snapshots:?}");
+        assert!(
+            snapshots[0].ends_with(&format!("-from-v{}.bak", TARGET_VERSION - 1)),
+            "{snapshots:?}"
+        );
+        let refs = Refs::open_read_only(&paths.refs_path).expect("open refs");
+        let overlays: i64 = refs
+            .connection()
+            .query_row("SELECT count(*) FROM reference_entry_overlays", [], |r| {
+                r.get(0)
+            })
+            .expect("count overlays");
+        assert_eq!(overlays, 1, "the overlay row survives the migration");
+    }
+
     #[test]
     fn build_writes_book_and_entries_into_reference_db() {
         let tmp = TempDir::new().expect("tmp");
@@ -1249,7 +1354,7 @@ mod tests {
 
         build(&paths, build_args(vec![book_dir], false, false)).expect("build");
 
-        let refs = Refs::open(&paths.refs_path).expect("open refs");
+        let refs = Refs::open_for_write(&paths.refs_path, &paths.backup_dir).expect("open refs");
         let conn = refs.connection();
         let book_rows: i64 = conn
             .query_row(
@@ -1291,7 +1396,7 @@ mod tests {
 
         build(&paths, build_args(vec![book_dir], false, false)).expect("build");
 
-        let catalog = Catalog::open(&paths.catalog_path).expect("open catalog");
+        let catalog = Catalog::open_for_write_unbacked(&paths.catalog_path).expect("open catalog");
         let rows = catalog.distill_audits_for_book("tiny").expect("read");
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
@@ -1349,7 +1454,7 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let book_dir = seed_book_dir(tmp.path(), "tiny");
         let paths = make_paths(tmp.path());
-        drop(Catalog::open(&paths.catalog_path).expect("initialise catalog.db"));
+        drop(Catalog::open_for_write_unbacked(&paths.catalog_path).expect("initialise catalog.db"));
 
         build(&paths, build_args(vec![book_dir], true, false)).expect("dry-run build");
 
@@ -1381,7 +1486,7 @@ mod tests {
             "got: {msg}"
         );
 
-        let catalog = Catalog::open(&paths.catalog_path).expect("open catalog");
+        let catalog = Catalog::open_for_write_unbacked(&paths.catalog_path).expect("open catalog");
         let rows = catalog.distill_audits_for_book("tiny").expect("read");
         assert_eq!(rows.len(), 1, "fail run must still leave one audit row");
         assert_eq!(rows[0].gate_status, GATE_STATUS_FAIL);
@@ -1395,13 +1500,13 @@ mod tests {
         let paths = make_paths(tmp.path());
         // The run under test is a dry one, which records into an
         // existing catalog rather than creating one.
-        drop(Catalog::open(&paths.catalog_path).expect("initialise catalog.db"));
+        drop(Catalog::open_for_write_unbacked(&paths.catalog_path).expect("initialise catalog.db"));
 
         let mut args = build_args(vec![book_dir], true, false);
         args.no_retention_check = true;
         build(&paths, args).expect("build");
 
-        let catalog = Catalog::open(&paths.catalog_path).expect("open catalog");
+        let catalog = Catalog::open_for_write_unbacked(&paths.catalog_path).expect("open catalog");
         let rows = catalog.distill_audits_for_book("tiny").expect("read");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].gate_status, GATE_STATUS_OFF);
@@ -1423,7 +1528,7 @@ mod tests {
             .expect("build recursive root");
 
         let count = |paths: &DistillPaths| -> i64 {
-            let refs = Refs::open(&paths.refs_path).expect("open");
+            let refs = Refs::open_for_write(&paths.refs_path, &paths.backup_dir).expect("open");
             let conn = refs.connection();
             conn.query_row(
                 "SELECT COUNT(*) FROM reference_entries WHERE book_slug = 'tiny'",
@@ -1448,7 +1553,8 @@ mod tests {
         assert!(diffs[0].added.is_empty());
         assert!(diffs[0].removed.is_empty());
         assert!(diffs[0].changed.is_empty());
-        let refs = Refs::open(&paths.refs_path).expect("open after verify");
+        let refs =
+            Refs::open_for_write(&paths.refs_path, &paths.backup_dir).expect("open after verify");
         let _ = refs
             .lookup_resolved(None, "smith", &[])
             .expect("lookup post-verify");
@@ -1461,7 +1567,7 @@ mod tests {
         let paths = make_paths(tmp.path());
         build(&paths, build_args(vec![book_dir.clone()], false, false)).expect("build");
 
-        let refs = Refs::open(&paths.refs_path).expect("open");
+        let refs = Refs::open_for_write(&paths.refs_path, &paths.backup_dir).expect("open");
         refs.connection()
             .execute(
                 "UPDATE reference_entries SET payload_json = '{\"manual\":true}' \
@@ -1481,7 +1587,7 @@ mod tests {
 
     /// `verify` against a path that does not exist must surface a
     /// `not found` error and leave the path untouched. Previously
-    /// `Refs::open` would silently create an empty SQLite file there
+    /// `Refs::open_for_write` would silently create an empty SQLite file there
     /// and the diff would tag every drafted entry as `added`.
     #[test]
     fn verify_errors_when_refs_db_does_not_exist() {
@@ -1490,6 +1596,7 @@ mod tests {
         let paths = DistillPaths {
             refs_path: tmp.path().join("missing").join("reference.db"),
             catalog_path: tmp.path().join("missing").join("catalog.db"),
+            backup_dir: tmp.path().join("missing").join("backup"),
         };
 
         let err = verify(&paths, verify_args(vec![book_dir])).expect_err("must fail");
@@ -1510,7 +1617,7 @@ mod tests {
     }
 
     /// `verify` against a path that points at a directory must report
-    /// the type mismatch instead of letting `Refs::open` fall over the
+    /// the type mismatch instead of letting `Refs::open_for_write` fall over the
     /// SQLite error mid-pipeline.
     #[test]
     fn verify_errors_when_refs_path_is_a_directory() {
@@ -1521,6 +1628,7 @@ mod tests {
         let paths = DistillPaths {
             refs_path: dir_path.clone(),
             catalog_path: tmp.path().join("catalog.db"),
+            backup_dir: tmp.path().join("backup"),
         };
 
         let err = verify(&paths, verify_args(vec![book_dir])).expect_err("must fail");
@@ -1544,7 +1652,7 @@ mod tests {
         // must carry the registered book with its live entry count
         // (the tiny fixture drafts two headwords).
         list(&paths, DistillListArgs::default()).expect("list");
-        let refs = Refs::open(&paths.refs_path).expect("open");
+        let refs = Refs::open_for_write(&paths.refs_path, &paths.backup_dir).expect("open");
         let rows = read_list_rows(&refs).expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].slug, "tiny");
@@ -1668,5 +1776,60 @@ mod tests {
         let err = lint(lint_args(vec![book_dir], 16)).expect_err("must fail");
         let msg = format!("{err}");
         assert!(msg.contains("1 of 1"), "got: {msg}");
+    }
+
+    /// Every file under `root`, at any depth, whose name ends with
+    /// `suffix`.
+    fn files_ending_with(root: &Path, suffix: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.to_string_lossy().ends_with(suffix) {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn build_on_a_behind_catalog_backs_it_up_before_migrating() {
+        use bookrack_catalog::fixtures;
+
+        let tmp = TempDir::new().expect("tmp");
+        let book_dir = seed_book_dir(tmp.path(), "tiny");
+        let paths = make_paths(tmp.path());
+        Catalog::open_for_write_unbacked(&paths.catalog_path)
+            .expect("create catalog")
+            .register_intake(
+                bookrack_core::ItemKind::Book,
+                &bookrack_catalog::NewIntake::new("sha-behind"),
+            )
+            .expect("register intake");
+        fixtures::step_back_one_version(&paths.catalog_path);
+        let behind = fixtures::CURRENT_VERSION - 1;
+
+        build(&paths, build_args(vec![book_dir], false, false)).expect("build");
+
+        assert_eq!(
+            fixtures::user_version(&paths.catalog_path),
+            fixtures::CURRENT_VERSION,
+            "a real build migrates the catalog it writes to",
+        );
+        let backups = files_ending_with(&paths.backup_dir, &format!("-from-v{behind}.bak"));
+        assert!(
+            backups.iter().any(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("catalog-"))
+            }),
+            "a populated catalog was migrated with no snapshot; found {backups:?}",
+        );
     }
 }

@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use bookrack_catalog::{Catalog, NewRetrievalCall};
+use bookrack_catalog::NewRetrievalCall;
 use bookrack_core::PartitionIdx;
 use bookrack_embed::Embedder;
 use bookrack_query::{Citation, Library, SearchOptions};
@@ -79,6 +79,7 @@ pub fn exclusions_to_partitions(ids: &[i64]) -> Vec<PartitionIdx> {
 /// `overrides` layers per-call overrides on top of the persisted meta
 /// defaults — see [`bookrack_search::retrieve_with`] for the merge order.
 /// Pass [`SearchOptions::default()`] to use the meta defaults unchanged.
+// Parallel implementation: ops-reads-search.
 pub async fn search<E: Embedder>(
     ops: &Ops<E>,
     query: &str,
@@ -120,6 +121,7 @@ pub async fn search<E: Embedder>(
 /// merge order. Returns [`OpsError::IntakeNotFound`] when no such intake
 /// is registered, [`OpsError::SearchUnavailable`] when this [`Ops`] is
 /// catalog-only.
+// Parallel implementation: ops-reads-search.
 pub async fn search_in_book<E: Embedder>(
     ops: &Ops<E>,
     intake_id: i64,
@@ -139,8 +141,11 @@ pub async fn search_in_book<E: Embedder>(
     );
     let result = async {
         let library = ops.library().ok_or(OpsError::SearchUnavailable)?;
-        let catalog = Catalog::open_read_only(ops.catalog_db())?;
-        if catalog.intake_by_id(intake_id)?.is_none() {
+        let known = match crate::reads::open_book_catalog(ops)? {
+            Some(catalog) => catalog.intake_by_id(intake_id)?.is_some(),
+            None => false,
+        };
+        if !known {
             return Err(OpsError::IntakeNotFound { intake_id });
         }
         match ops.rerank_stage() {
@@ -167,6 +172,7 @@ pub async fn search_in_book<E: Embedder>(
 /// Mirrors [`search`] for the paper pipeline. Returns
 /// [`OpsError::PapersBackendNotConfigured`] when this [`Ops`] has no
 /// papers backend.
+// Parallel implementation: ops-reads-search.
 pub async fn search_paper<E: Embedder>(
     ops: &Ops<E>,
     query: &str,
@@ -209,6 +215,7 @@ pub async fn search_paper<E: Embedder>(
 /// [`OpsError::PapersBackendNotConfigured`] when this [`Ops`] has no
 /// papers backend, or [`OpsError::IntakeNotFound`] when no such
 /// intake exists on the paper catalog.
+// Parallel implementation: ops-reads-search.
 pub async fn search_in_paper<E: Embedder>(
     ops: &Ops<E>,
     intake_id: i64,
@@ -417,6 +424,7 @@ fn corpus_fingerprint_at(corpus_db: &Path, lancedb_dir: &Path) -> Result<String>
 /// citation. Returns `None` when the fingerprint cannot be composed
 /// (e.g. an unstamped index) — recording is opportunistic and must
 /// never fail the search itself.
+// Parallel implementation: ops-reads-search.
 fn retrieval_payload<E: Embedder>(
     library: &Library<E>,
     corpus_db: &Path,
@@ -448,6 +456,7 @@ fn retrieval_payload<E: Embedder>(
 
 /// The retrieval payload of one settled book-side search, or `None`
 /// when the result failed or the library is absent.
+// Parallel implementation: ops-reads-search.
 fn book_retrieval_payload<E: Embedder>(
     ops: &Ops<E>,
     query: &str,
@@ -469,6 +478,7 @@ fn book_retrieval_payload<E: Embedder>(
 
 /// The retrieval payload of one settled paper-side search, or `None`
 /// when the result failed or no papers backend is attached.
+// Parallel implementation: ops-reads-search.
 fn paper_retrieval_payload<E: Embedder>(
     ops: &Ops<E>,
     query: &str,
@@ -520,7 +530,7 @@ mod tests {
 
     fn stamped_corpus_at(dir: &std::path::Path) -> std::path::PathBuf {
         let corpus_db = dir.join("corpus.db");
-        let corpus = Corpus::open(&corpus_db).expect("open corpus");
+        let corpus = Corpus::open_for_write(&corpus_db).expect("open corpus");
         corpus
             .reconcile_index_stamps(&IndexStamps {
                 embed_model: "qwen3-embedding:0.6b".to_string(),
@@ -540,7 +550,7 @@ mod tests {
 
         let fingerprint =
             corpus_fingerprint_at(&corpus_db, &lancedb_dir).expect("compose fingerprint");
-        let expected = Corpus::open(&corpus_db)
+        let expected = Corpus::open_for_write(&corpus_db)
             .expect("reopen corpus")
             .compose_corpus_fingerprint("brute-force")
             .expect("compose expected");
@@ -574,7 +584,7 @@ mod tests {
 
         let fingerprint =
             corpus_fingerprint_at(&corpus_db, &lancedb_dir).expect("compose fingerprint");
-        let expected = Corpus::open(&corpus_db)
+        let expected = Corpus::open_for_write(&corpus_db)
             .expect("reopen corpus")
             .compose_corpus_fingerprint("ivf-pq")
             .expect("compose expected");
