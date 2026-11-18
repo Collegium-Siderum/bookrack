@@ -79,7 +79,7 @@ pub struct Block {
     pub source_unit: u32,
     /// Geometry summary the heading heuristics consume. Set by the PDF
     /// adapter; left absent by adapters whose source has no glyph
-    /// geometry (TXT, EPUB, OCR) and by older envelopes that predate
+    /// geometry (TXT, EPUB, rule text) and by older envelopes that predate
     /// this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<BlockStyle>,
@@ -304,17 +304,17 @@ pub struct Provenance {
     /// rather than aborting the whole file. Empty for born-digital
     /// formats, which abort on any sub-unit failure.
     pub skipped_units: Vec<SkippedUnit>,
-    /// For a derived manifestation (e.g. an OCR intake whose source
-    /// is a scan PDF), the SHA-256 of the source bytes the derivation
-    /// was performed from. `None` for born-digital adapters and for
+    /// For a derived manifestation (e.g. a rule book whose text was
+    /// produced from a scan PDF), the SHA-256 of the source bytes the
+    /// derivation was performed from. `None` for born-digital adapters and for
     /// any extraction whose source IS the manifestation. Kept as a
     /// forensic field so a future schema change can materialize it
     /// as an `intake_id` edge without information loss.
     #[serde(default)]
     pub derived_from_sha256: Option<String>,
-    /// For a partial OCR ingest (the user opted into
+    /// For a partial ingest of a derived text (the user opted into
     /// `--allow-partial`), the 1-based sheet numbers actually present
-    /// in the OCR product, ascending. `None` means the full expected
+    /// in the text, ascending. `None` means the full expected
     /// page range is present — the normal case for every adapter.
     #[serde(default)]
     pub partial_pages: Option<Vec<u32>>,
@@ -333,6 +333,40 @@ pub struct Provenance {
     /// deserialize as an empty vector.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<FallbackEvent>,
+    /// Rule-engine provenance for an extraction driven by a rule file
+    /// (`adapter == "rule-text"`). Absent on standard format adapters
+    /// and on older envelopes that predate the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<RuleOrigin>,
+}
+
+/// Rule-engine provenance recorded on [`Provenance::rule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleOrigin {
+    /// SHA-256 fingerprint of the rule and member layout, computed by
+    /// [`crate::rule::RuleFile::fingerprint`].
+    pub fingerprint: String,
+    /// Value of [`crate::rule::RULE_ENGINE_VERSION`] when the rule ran.
+    pub engine_version: u32,
+    /// One entry per rule-declared source unit, indexed by
+    /// [`Block::source_unit`].
+    pub units: Vec<UnitOrigin>,
+}
+
+/// Origin of one rule-declared source unit in [`RuleOrigin::units`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitOrigin {
+    /// Relative path of the first member file that contributed to this
+    /// unit.
+    pub member: String,
+    /// Printed page label captured from a marker's `label` group, if
+    /// any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// 1-based sheet or unit number captured from a marker's `sheet`
+    /// group or a member filename's `completeness.number` `n` group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<u32>,
 }
 
 /// One silent-fallback event recorded during extraction.
@@ -430,6 +464,17 @@ pub mod fallback_kinds {
     /// contained `isbn` somewhere in the string but did not carry
     /// the canonical `urn:isbn:` prefix.
     pub const EPUB_ISBN_SUBSTRING_FALLBACK: &str = "epub:isbn_substring_fallback";
+    /// Rule intake completeness check saw missing unit numbers between
+    /// the lowest and highest numbered units (`detail` lists the
+    /// missing numbers).
+    pub const RULE_GAP: &str = "rule:gap";
+    /// Rule intake completeness check saw repeated unit numbers
+    /// (`detail` lists the repeated numbers).
+    pub const RULE_DUPLICATE: &str = "rule:duplicate";
+    /// Rule intake completeness check saw unit numbers that were not
+    /// monotonically non-decreasing (`detail` lists the observed
+    /// sequence).
+    pub const RULE_ORDER: &str = "rule:order";
 }
 
 /// The quality grade of an extracted text layer.
@@ -549,6 +594,7 @@ mod tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         }
     }

@@ -26,7 +26,7 @@
 //!   default mark, and its default name follows the registry's pointer;
 //! * `session.queue_status` filters `recent` on a state before capping
 //!   it, counts the whole queue, refuses a state no job can be in, and
-//!   carries a failure's cause without build-machine source prefixes;
+//!   carries a failure's cause as the job recorded it;
 //! * a client on protocol version 2026-07-28, served one request at a
 //!   time, receives a tool's `invalid_params` in band under HTTP 200,
 //!   and a request that neither initializes nor names a session is
@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use bookrack_catalog::{Catalog, IntakeStatus, NewIntake};
 use bookrack_config::{Config, LibrarySelection};
 use bookrack_core::ItemKind;
-use bookrack_core::queue::{JobState, Priority, QueueJob, QueueState};
+use bookrack_core::queue::{IngestJob, JobOp, JobState, Priority, QueueJob, QueueState};
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::LogStreamHandle;
 use bookrack_ops::reads::info::LibraryInfoContext;
@@ -268,13 +268,9 @@ fn finished_job_with(
     QueueJob {
         id: format!("job-{n:02}"),
         library: "fixture".to_string(),
-        path: PathBuf::from(format!("/srv/books/{n:02}.epub")),
         priority: Priority::Normal,
-        force: false,
-        hold_for_metadata: false,
         kind: ItemKind::Book,
-        intake_ocr: None,
-        audit_profile: None,
+        op: JobOp::Ingest(IngestJob::file(format!("/srv/books/{n:02}.epub"))),
         state,
         queued_at: at,
         started_at: Some(at),
@@ -508,19 +504,16 @@ async fn a_library_bring_up_skipped_is_invalid_params_with_the_mount_hint() {
 }
 
 /// `session.info` lists the libraries bring-up skipped beside the ones
-/// it mounted, each with its root and three-part reason, and the reason
-/// arrives clean of build-machine source prefixes.
+/// it mounted, each with its root and three-part reason.
 #[tokio::test]
-async fn session_info_lists_skipped_libraries_with_a_clean_reason() {
+async fn session_info_lists_skipped_libraries_with_their_reason() {
     let fx = Fixture::start().await;
-    let located =
-        "/disk/cache/cargo/registry/src/index.crates.io-0123456789abcdef/dep-1.0.0/src/io.rs:7:3";
     fx.registry
         .record_unmounted(bookrack_ops::registry::UnmountedLibrary::new(
             "beta",
             "/disk/library/beta",
             bookrack_core::Problem::new("cannot read the catalog")
-                .detail(format!("read failed at {located} under /disk/library/beta"))
+                .detail("The read failed under /disk/library/beta.")
                 .hint("Upgrade bookrack."),
         ))
         .expect("record the skipped library");
@@ -544,10 +537,10 @@ async fn session_info_lists_skipped_libraries_with_a_clean_reason() {
         "{body}"
     );
     assert_eq!(row["reason"]["hint"], "Upgrade bookrack.", "{body}");
-    let detail = row["reason"]["detail"].as_str().unwrap_or_default();
-    assert!(!detail.contains("/disk/cache/cargo"), "{detail}");
-    assert!(detail.contains("io.rs:7:3"), "{detail}");
-    assert!(detail.contains("/disk/library/beta"), "{detail}");
+    assert_eq!(
+        row["reason"]["detail"], "The read failed under /disk/library/beta.",
+        "{body}"
+    );
     assert_eq!(
         body["libraries"].as_array().map(Vec::len),
         Some(2),
@@ -852,6 +845,38 @@ async fn find_books_filters_on_the_requested_lifecycle_statuses() {
 }
 
 #[tokio::test]
+async fn find_books_lists_the_scans_awaiting_text() {
+    let fx = Fixture::start().await;
+    let open = fx.seed_book("sha-scan-open", IntakeStatus::NeedsOcr);
+    let _done = fx.seed_book("sha-scan-done", IntakeStatus::NeedsOcr);
+    let text = fx.seed_book("sha-text", IntakeStatus::Embedded);
+    Catalog::open_for_write_unbacked(&fx.catalog_db)
+        .expect("open catalog")
+        .set_derived_from(ItemKind::Book, text, "sha-scan-done")
+        .expect("edge");
+    let client = fx.connect().await;
+
+    let result = client
+        .call_tool(call(
+            "library.find_books",
+            serde_json::json!({ "awaiting_text": true }),
+        ))
+        .await
+        .expect("find_books with awaiting_text");
+    let body = body_json(&result);
+    let books = body["books"].as_array().expect("books array");
+    let ids: Vec<i64> = books
+        .iter()
+        .map(|b| b["intake_id"].as_i64().expect("intake_id"))
+        .collect();
+    assert_eq!(ids, vec![open], "only the scan without text: {body}");
+    assert_eq!(books[0]["awaiting_text"]["sha256"], "sha-scan-open");
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn find_books_refuses_a_status_no_book_can_be_in() {
     // Dropping an unrecognised status would answer with the whole
     // shelf, which reads as a successful filter that matched
@@ -1021,46 +1046,6 @@ async fn queue_status_filters_on_state_before_capping_recent() {
     fx.stop().await;
 }
 
-/// A dependency source location under a build-machine prefix, as a
-/// recorded diagnostic may carry it.
-const LOCATED: &str =
-    "/disk/cache/cargo/registry/src/index.crates.io-0123456789abcdef/dep-1.0.0/src/train.rs:10:4";
-/// What [`LOCATED`] reads as once redacted.
-const KEPT: &str = "dep-1.0.0/src/train.rs:10:4";
-
-/// The tool reads the queue state in memory, past the redaction a load
-/// applies, so each string of a recorded diagnostic is redacted as the
-/// row is projected.
-#[tokio::test]
-async fn queue_status_redacts_every_string_of_a_problem() {
-    let fx = Fixture::start().await;
-    fx.seed_queue(std::iter::once(finished_job_with(
-        0,
-        JobState::Failed,
-        Some("ingest: train failed"),
-        Some(
-            bookrack_core::Problem::new(format!("failed at {LOCATED}"))
-                .detail(format!("Detail at {LOCATED}."))
-                .hint(format!("Hint at {LOCATED}.")),
-        ),
-    )));
-    let client = fx.connect().await;
-
-    let body = body_json(
-        &client
-            .call_tool(call("session.queue_status", serde_json::json!({})))
-            .await
-            .expect("session.queue_status"),
-    );
-    let problem = &body["recent"][0]["problem"];
-    assert_eq!(problem["summary"], format!("failed at {KEPT}"), "{body}");
-    assert_eq!(problem["detail"], format!("Detail at {KEPT}."), "{body}");
-    assert_eq!(problem["hint"], format!("Hint at {KEPT}."), "{body}");
-
-    let _ = client.cancel().await;
-    fx.stop().await;
-}
-
 /// More failures than the cap: the filtered list is still capped, and
 /// holds the newest failures, newest first.
 #[tokio::test]
@@ -1154,21 +1139,16 @@ async fn queue_status_refuses_a_state_no_job_can_be_in() {
     fx.stop().await;
 }
 
-/// A failure's text leaves through `recent` with a dependency source
-/// location crate-relative, as the error envelope carries it, even when
-/// the text reached the queue snapshot unredacted.
+/// A failure's text leaves through `recent` as the job recorded it.
 #[tokio::test]
-async fn queue_status_reports_a_failure_without_build_prefixes() {
+async fn queue_status_reports_a_failure_as_recorded() {
     let fx = Fixture::start().await;
     fx.seed_queue([
         finished_job(0, JobState::Done, None),
         finished_job(
             1,
             JobState::Failed,
-            Some(
-                "ingest: train failed, /disk/cache/cargo/registry/src/\
-                 index.crates.io-0123456789abcdef/dep-1.0.0/src/train.rs:10:4: train failed",
-            ),
+            Some("ingest: train failed: out of memory"),
         ),
     ]);
     let client = fx.connect().await;
@@ -1180,9 +1160,8 @@ async fn queue_status_reports_a_failure_without_build_prefixes() {
             .expect("session.queue_status"),
     );
     assert_eq!(
-        body["recent"][0]["error"],
-        "ingest: train failed, dep-1.0.0/src/train.rs:10:4: train failed",
-        "the newest job failed, and its cause must arrive without the build prefix: {body}"
+        body["recent"][0]["error"], "ingest: train failed: out of memory",
+        "the newest job failed, and its cause must arrive as recorded: {body}"
     );
 
     let _ = client.cancel().await;

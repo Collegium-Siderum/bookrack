@@ -1,0 +1,14 @@
+[package]
+name = "bookrack-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bookrack-core = { path = "../core" }
+unicode-normalization.workspace = true
+sha2.workspace = true
+# Unicode-aware chunk splitting. Behaviour-sensitive: a version move
+# shifts chunk boundaries, so it is frozen with `CHUNK_VERSION`.
+text-splitter.workspace = true

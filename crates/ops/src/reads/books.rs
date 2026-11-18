@@ -22,8 +22,8 @@ use crate::OpsError;
 use crate::Result;
 use crate::dto::categories::{CategoryBooks, CategoryCounts};
 use crate::dto::{
-    BookDetail, BookFilter, BookSummary, LibraryStats, ListBooksResult, OcrPendingItem,
-    OcrPendingResult, ShowTocArgs, Toc, TocNodes, TocStats, clamp_limit,
+    AwaitingText, BookDetail, BookFilter, BookSummary, LibraryStats, ListBooksResult, ShowTocArgs,
+    Toc, TocNodes, TocStats, clamp_limit,
 };
 use crate::reads::open_book_catalog;
 use crate::recorder::record_call_sync;
@@ -88,6 +88,7 @@ pub fn find_books<E: Embedder>(
             .collect::<Vec<_>>(),
         "categories": filter.categories,
         "language": filter.language,
+        "awaiting_text": filter.awaiting_text,
         "limit": limit,
         "offset": offset,
     });
@@ -111,6 +112,7 @@ pub fn find_books<E: Embedder>(
             format: filter.format.as_deref(),
             categories: categories_refs.as_slice(),
             language: language_refs.as_slice(),
+            awaiting_text: filter.awaiting_text,
             ..IntakeFilter::default()
         };
         let (intakes, total) =
@@ -119,6 +121,12 @@ pub fn find_books<E: Embedder>(
         let effective =
             catalog.effective_publication_attrs_for_intakes(&intake_ids, ItemKind::Book)?;
         let contributors = catalog.contributors_for_addresses(&intake_ids, ItemKind::Book)?;
+        let mut skip_reasons = if filter.awaiting_text {
+            let shas: Vec<&str> = intakes.iter().map(|i| i.source_sha256.as_str()).collect();
+            catalog.extract_skip_reasons(&shas)?
+        } else {
+            BTreeMap::new()
+        };
         let books: Vec<BookSummary> = intakes
             .iter()
             .map(|intake| {
@@ -129,7 +137,14 @@ pub fn find_books<E: Embedder>(
                     .get(&intake.intake_id)
                     .and_then(|cs| cs.first())
                     .map(|c| c.name.clone());
-                BookSummary::from_intake(intake, title, top_contributor)
+                let mut summary = BookSummary::from_intake(intake, title, top_contributor);
+                if filter.awaiting_text {
+                    summary.awaiting_text = Some(AwaitingText::from_intake(
+                        intake,
+                        skip_reasons.remove(&intake.source_sha256),
+                    ));
+                }
+                summary
             })
             .collect();
         let returned = books.len() as u64;
@@ -164,54 +179,13 @@ pub fn category_counts<E: Embedder>(ops: &Ops<E>) -> Result<CategoryCounts> {
             })
             .collect();
         let uncategorised = catalog.count_intakes_without_category(ItemKind::Book)?;
-        let total = catalog.count_intakes()?;
+        let total = catalog.count_intakes(bookrack_core::ItemKind::Book)?;
         Ok(CategoryCounts {
             categories,
             uncategorised,
             total,
         })
     })
-}
-
-/// List scan sources still awaiting OCR, paginated. Each item carries
-/// the path to hand to an external OCR tool, the source hash, a
-/// best-effort page count, and the reason its text layer was rejected.
-/// The limit is clamped to
-/// [`dto::MAX_LIST_LIMIT`](crate::dto::MAX_LIST_LIMIT); `truncated` is
-/// set when the page does not cover the full result set.
-pub fn list_ocr_pending<E: Embedder>(
-    ops: &Ops<E>,
-    limit: u32,
-    offset: u32,
-) -> Result<OcrPendingResult> {
-    record_call_sync!(
-        ops,
-        "library.list_ocr_pending",
-        serde_json::json!({ "limit": limit, "offset": offset }),
-        {
-            let Some(catalog) = open_book_catalog(ops)? else {
-                return Ok(OcrPendingResult {
-                    items: Vec::new(),
-                    total: 0,
-                    truncated: false,
-                });
-            };
-            let (effective_limit, _) = clamp_limit(limit);
-            let pending = catalog.list_ocr_pending(effective_limit, offset)?;
-            let total = catalog.count_ocr_pending()?;
-            let items: Vec<OcrPendingItem> = pending
-                .into_iter()
-                .map(OcrPendingItem::from_pending)
-                .collect();
-            let returned = items.len() as u64;
-            let truncated = u64::from(offset) + returned < total;
-            Ok(OcrPendingResult {
-                items,
-                total,
-                truncated,
-            })
-        }
-    )
 }
 
 /// Fetch the full bibliographic record of one book by intake id,
@@ -316,12 +290,15 @@ pub fn show_stats<E: Embedder>(ops: &Ops<E>) -> Result<LibraryStats> {
         };
         let mut intake_counts_by_status = BTreeMap::new();
         for status in IntakeStatus::ALL {
-            let n = catalog.count_intakes_by_status(std::slice::from_ref(&status))?;
+            let n = catalog.count_intakes_by_status(
+                bookrack_core::ItemKind::Book,
+                std::slice::from_ref(&status),
+            )?;
             intake_counts_by_status.insert(status.as_str().to_string(), n);
         }
         let mut intake_count_by_format = BTreeMap::new();
-        for format in ["epub", "pdf", "mobi", "azw3", "txt"] {
-            let n = catalog.count_intakes_by_format(format)?;
+        for format in ["epub", "pdf", "mobi", "azw3", "txt", "rule-text"] {
+            let n = catalog.count_intakes_by_format(bookrack_core::ItemKind::Book, format)?;
             if n > 0 {
                 intake_count_by_format.insert(format.to_string(), n);
             }
@@ -374,7 +351,10 @@ fn papers_stats_if_configured<E: Embedder>(
     let mut intake_counts_by_status = BTreeMap::new();
     for status in IntakeStatus::ALL {
         let n = match &papers {
-            Some(catalog) => catalog.count_intakes_by_status(std::slice::from_ref(&status))?,
+            Some(catalog) => catalog.count_intakes_by_status(
+                bookrack_core::ItemKind::Paper,
+                std::slice::from_ref(&status),
+            )?,
             None => 0,
         };
         intake_counts_by_status.insert(status.as_str().to_string(), n);

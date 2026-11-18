@@ -14,28 +14,31 @@
 //! re-ingest of the same file reproduces identical ids; STRUCTURE first
 //! drops any prior tree for the intake, making the operation idempotent.
 
-mod chunk;
 mod dryrun;
 mod embed_run;
-pub mod ocr;
 pub mod reaudit;
 pub mod rebuild;
 pub mod reembed;
 pub mod reset;
-pub mod sentences;
+mod rule;
 mod structure;
 
 pub use bookrack_corpus::IndexStamps;
-pub use chunk::{CHUNK_VERSION, ChunkParams, ChunkPlan, FROZEN_SPLITTER_DEPS};
+pub use bookrack_text::{ChunkParams, ChunkPlan};
 pub use dryrun::{
     BiblioOut, ChunkStatsOut, DryrunBookReport, DryrunParams, DryrunSummary, FieldOut,
-    StructureOut, TocStatsOut, collect_files, dryrun_book, dryrun_path, summarize,
+    RuleCompletenessOut, RuleDryrunReport, RuleFallbackOut, StructureOut, TocStatsOut,
+    collect_files, dryrun_book, dryrun_extraction, dryrun_path, dryrun_rule, summarize,
 };
 pub use embed_run::{
     EmbedRunReport, OnEmbedBatch, embed_book_chunks, embed_book_chunks_with_progress, now_rfc3339,
 };
+pub use rule::{
+    RuleIngestParams, RuleSourceAnchor, check_rule_source, check_rule_submission, ingest_rule,
+    ingest_rule_with_progress,
+};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bookrack_catalog::{
     ActorKind, Catalog, IntakeStatus, NewContributor, NewIntake, NewItemPipelineAudit,
@@ -68,8 +71,8 @@ pub fn current_index_stamps(embed_model: impl Into<String>, vector_dim: u32) -> 
     IndexStamps {
         embed_model: embed_model.into(),
         vector_dim,
-        chunk_version: CHUNK_VERSION,
-        normalize_version: bookrack_normalize::NORMALIZE_VERSION,
+        chunk_version: bookrack_text::CHUNK_VERSION,
+        normalize_version: bookrack_text::NORMALIZE_VERSION,
     }
 }
 
@@ -187,38 +190,89 @@ pub enum IngestError {
     #[error("intake {0} is not in the Embedded state; cannot reembed")]
     IntakeNotEmbedded(i64),
 
-    /// The source PDF an OCR product names is already registered in a
-    /// non-`NeedsOcr` state, so routing it through OCR would conflict
-    /// with the path it has already taken (extract, embed, or abort).
-    /// The intake's existing status is reported as a stable string.
-    #[error("source PDF intake {intake_id} is in {status}, not needs_ocr")]
-    OcrSourceStatusMismatch {
-        /// The conflicting intake id.
-        intake_id: i64,
-        /// The intake's existing status as the database string form.
-        status: &'static str,
+    /// A rule file, or the members it names, could not be read into an
+    /// extraction.
+    #[error("rule error")]
+    Rule(#[from] bookrack_extract::rule::RuleError),
+
+    /// The rule declares a kind other than a book.
+    #[error("rule \"{}\" does not describe a book", rule.display())]
+    RuleKindNotBook {
+        /// The rule file.
+        rule: PathBuf,
     },
 
-    /// The OCR product's sheet set is missing pages the source said
-    /// should be present, and the caller did not opt into a partial
-    /// ingest. The missing sheet numbers are 1-based.
-    #[error("OCR product is missing pages: {missing:?}")]
-    OcrPagesMissing {
-        /// The sheets the source declared (1-based) that the OCR
-        /// product did not cover.
+    /// The PDF a rule's text is said to derive from is not a source
+    /// waiting for OCR: no book intake holds its content, or the intake
+    /// that does is in another state.
+    #[error("\"{}\" is not waiting for OCR", source_pdf.display())]
+    RuleSourceNotPending {
+        /// The PDF named as the source.
+        source_pdf: PathBuf,
+        /// The state of the intake holding the PDF's content, as the
+        /// database string form; `None` when no intake holds it.
+        status: Option<&'static str>,
+    },
+
+    /// The path named as a rule's source PDF is not a file.
+    #[error("source \"{}\" is not a file", source_pdf.display())]
+    RuleSourceNotAFile {
+        /// The path named as the source.
+        source_pdf: PathBuf,
+    },
+
+    /// A source PDF was named, and the rule gives a unit that holds
+    /// text no number to match against the PDF's pages.
+    #[error("rule \"{}\" gives its units no page numbers", rule.display())]
+    RuleSourceUnnumbered {
+        /// The rule file.
+        rule: PathBuf,
+    },
+
+    /// The rule's numbered units do not match the pages of the source
+    /// PDF: pages are missing and a partial product was not asked for,
+    /// or a unit is numbered outside the PDF's pages.
+    #[error("{}", coverage_summary(rule, source_pdf, *covered, *expected, excess))]
+    RuleCoverage {
+        /// The rule file.
+        rule: PathBuf,
+        /// The PDF named as the source.
+        source_pdf: PathBuf,
+        /// How many of the PDF's pages a unit is numbered as.
+        covered: usize,
+        /// The PDF's page count.
+        expected: u32,
+        /// The 1-based pages no unit is numbered as, ascending.
         missing: Vec<u32>,
-    },
-
-    /// The OCR product covers sheets the source PDF does not have,
-    /// which means the two were not produced from the same source.
-    /// Always an error — there is no `--allow-partial`-equivalent
-    /// route to ingest an OCR product paired with the wrong PDF.
-    #[error("OCR product carries pages not in the source: {excess:?}")]
-    OcrPagesExcess {
-        /// The 1-based sheets in the OCR product that the source did
-        /// not declare.
+        /// The unit numbers that are no page of the PDF, ascending.
         excess: Vec<u32>,
     },
+}
+
+/// The one line a [`IngestError::RuleCoverage`] is summed up in. A unit
+/// numbered outside the PDF is what failed whenever there is one, so it
+/// is named ahead of the page count: the count alone reads as full
+/// coverage when no page is missing.
+fn coverage_summary(
+    rule: &Path,
+    source_pdf: &Path,
+    covered: usize,
+    expected: u32,
+    excess: &[u32],
+) -> String {
+    if excess.is_empty() {
+        format!(
+            "\"{}\" covers {covered} of {expected} pages of \"{}\"",
+            rule.display(),
+            source_pdf.display()
+        )
+    } else {
+        format!(
+            "\"{}\" numbers a unit past page {expected}, the last of \"{}\"",
+            rule.display(),
+            source_pdf.display()
+        )
+    }
 }
 
 impl bookrack_core::Explain for IngestError {
@@ -227,6 +281,88 @@ impl bookrack_core::Explain for IngestError {
             // The embed leaf writes its own wording; the wrapper's own
             // `Display` ("embed error") names a module, not a failure.
             IngestError::Embed(e) => e.explain(),
+            IngestError::Rule(e) => e.explain(),
+            IngestError::RuleKindNotBook { rule } => bookrack_core::Problem::new(format!(
+                "rule \"{}\" does not describe a book",
+                rule.display()
+            ))
+            .detail("The rule sets `kind` to a value other than \"book\".")
+            .hint("Set kind = \"book\" to ingest the rule's members as one book."),
+            IngestError::RuleSourceNotPending { source_pdf, status } => {
+                let problem = bookrack_core::Problem::new(format!(
+                    "\"{}\" is not waiting for OCR",
+                    source_pdf.display()
+                ));
+                match status {
+                    None => problem
+                        .detail("No book in the library was registered from this file.")
+                        .hint(
+                            "Ingest the PDF first with `bookrack ingest`. A scan without a \
+                             usable text layer is then registered as waiting for OCR.",
+                        ),
+                    Some(status) => problem
+                        .detail(format!("The book registered from this file is {status}."))
+                        .hint(
+                            "The PDF was not registered as a scan waiting for OCR, so no \
+                             text is derived from it. Submit the rule without `--source`.",
+                        ),
+                }
+            }
+            IngestError::RuleSourceNotAFile { source_pdf } => bookrack_core::Problem::new(format!(
+                "source \"{}\" is not a file",
+                source_pdf.display()
+            ))
+            .detail("The path does not exist, or it names something other than a file.")
+            .hint("Pass `--source` the scan PDF the rule's text was produced from."),
+            IngestError::RuleSourceUnnumbered { rule } => bookrack_core::Problem::new(format!(
+                "rule \"{}\" gives its units no page numbers",
+                rule.display()
+            ))
+            .detail(
+                "A source PDF was named, and each unit that holds text needs a number \
+                 to be matched against the PDF's pages.",
+            )
+            .hint(
+                "Capture a `sheet` group in units.marker, or split by file and let \
+                 completeness.number match every member's file name.",
+            ),
+            IngestError::RuleCoverage {
+                rule,
+                source_pdf,
+                covered,
+                expected,
+                missing,
+                excess,
+            } => {
+                let list = |pages: &[u32]| {
+                    pages
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let mut detail = Vec::new();
+                if !missing.is_empty() {
+                    detail.push(format!("No unit is numbered {}.", list(missing)));
+                }
+                if !excess.is_empty() {
+                    detail.push(format!(
+                        "The PDF has no page numbered {}, which a unit is numbered as.",
+                        list(excess)
+                    ));
+                }
+                let hint = if excess.is_empty() {
+                    "Pass `--allow-partial` to accept the text with those pages missing."
+                } else {
+                    "A unit numbered outside the PDF's pages is never accepted. Check \
+                     that the rule and the PDF belong together."
+                };
+                bookrack_core::Problem::new(coverage_summary(
+                    rule, source_pdf, *covered, *expected, excess,
+                ))
+                .detail(detail.join(" "))
+                .hint(hint)
+            }
             other => bookrack_core::Problem::from_error_chain(other),
         }
     }
@@ -280,9 +416,8 @@ pub fn ingest_structure(
 /// Plan the chunks for one already-ingested book.
 ///
 /// Reads the book's prose leaves from `corpus`, orders them by document
-/// position, and chunks them with the pure [`chunk`] planner. The chunks
+/// position, and chunks them with the pure [`bookrack_text::plan_chunks`] planner. The chunks
 /// are the embed stage's input; this only reads — nothing is written.
-// Parallel implementation: pipeline-chunk-plan.
 pub fn plan_book_chunks(
     corpus: &Corpus,
     book_root_id: NodeId,
@@ -294,17 +429,19 @@ pub fn plan_book_chunks(
         .filter(|n| n.node_type.is_prose_leaf())
         .collect();
     leaves.sort_by_key(|n| n.toc_lo.unwrap_or_else(|| n.node_id.get()));
-    let chunk_leaves: Vec<chunk::ChunkLeaf<'_>> = leaves
+    let chunk_leaves: Vec<bookrack_text::ChunkLeaf<'_>> = leaves
         .iter()
         .filter_map(|n| {
-            n.text_content.as_deref().map(|text| chunk::ChunkLeaf {
-                node_id: n.node_id,
-                parent_id: n.parent_id,
-                text,
-            })
+            n.text_content
+                .as_deref()
+                .map(|text| bookrack_text::ChunkLeaf {
+                    node_id: n.node_id,
+                    parent_id: n.parent_id,
+                    text,
+                })
         })
         .collect();
-    Ok(chunk::plan_chunks(&chunk_leaves, params))
+    Ok(bookrack_text::plan_chunks(&chunk_leaves, params))
 }
 
 /// Tuning for one [`ingest_book`] run: the STRUCTURE, CHUNK, and EMBED
@@ -483,7 +620,7 @@ pub async fn ingest_book_with_progress<E: Embedder>(
     let behind = if params.force {
         None
     } else {
-        match on_file(catalog, corpus, &source_sha, &params.embed.model)? {
+        match on_file(catalog, corpus, &source_sha, &params.embed.model, None)? {
             OnFile::Current(report) => {
                 tracing::Span::current().record("intake_id", report.intake_id);
                 tracing::info!(
@@ -492,9 +629,9 @@ pub async fn ingest_book_with_progress<E: Embedder>(
                 );
                 return Ok(report);
             }
-            OnFile::ExtractorBehind(intake) => {
+            OnFile::ExtractorBehind(intake) | OnFile::RuleChanged(intake) => {
                 tracing::Span::current().record("intake_id", intake.intake_id);
-                Some(intake)
+                Some(*intake)
             }
             OnFile::Rerun => None,
         }
@@ -527,7 +664,7 @@ pub async fn ingest_book_with_progress<E: Embedder>(
                 // Page count is best-effort: it needs a PDFium read, so a
                 // build without PDFium records NULL rather than failing
                 // the anchor.
-                if let Ok(pages) = bookrack_extract::ocr::count_pdf_pages(file) {
+                if let Ok(pages) = bookrack_extract::count_pdf_pages(file) {
                     catalog.set_page_count(ItemKind::Book, intake_id, i64::from(pages))?;
                 }
                 std::fs::create_dir_all(books_dir)?;
@@ -570,6 +707,86 @@ pub async fn ingest_book_with_progress<E: Embedder>(
             return Err(e.into());
         }
     };
+    finish_extraction_ingest(
+        Staged {
+            extraction,
+            source_sha,
+            byte_size: bytes.len() as i64,
+            original_path: file,
+            source_stem: file.file_stem().and_then(|s| s.to_str()),
+            run_id,
+            started,
+            behind,
+            hold_for_metadata: params.hold_for_metadata,
+        },
+        corpus,
+        catalog,
+        lancedb_dir,
+        books_dir,
+        embedder,
+        params,
+        on_embed_batch,
+    )
+    .await
+}
+
+/// A source read into an [`Extraction`], with what the stages after
+/// EXTRACT need to know about where it came from.
+struct Staged<'a> {
+    /// The extraction to ingest.
+    extraction: Extraction,
+    /// The hash the intake is keyed by.
+    source_sha: String,
+    /// Size in bytes of what `source_sha` is the hash of.
+    byte_size: i64,
+    /// The path recorded as the intake's `original_path`.
+    original_path: &'a Path,
+    /// The file stem offered to the filename parser and the audit, for a
+    /// source whose file name describes the book.
+    source_stem: Option<&'a str>,
+    /// The run id every audit row of this run carries.
+    run_id: String,
+    /// When EXTRACT started.
+    started: std::time::Instant,
+    /// The intake on file whose envelope the extraction is compared with
+    /// before the later stages run.
+    behind: Option<bookrack_catalog::Intake>,
+    /// Whether a `needs_work` audit verdict parks the book at the
+    /// metadata stage.
+    hold_for_metadata: bool,
+}
+
+/// Run every stage after EXTRACT for `staged`: compare with the envelope
+/// on file when the intake is behind, register the intake, build the
+/// corpus tree, stamp and cache the extraction, seed and audit the
+/// metadata, then chunk and embed.
+///
+/// An extraction a rule produced also records its fingerprint and unit
+/// count on the intake. A derivation edge the extraction names is written
+/// to the intake once the book is embedded, so a run that fails earlier
+/// leaves the source it derives from without a product.
+#[allow(clippy::too_many_arguments)]
+async fn finish_extraction_ingest<E: Embedder>(
+    staged: Staged<'_>,
+    corpus: &mut Corpus,
+    catalog: &mut Catalog,
+    lancedb_dir: &Path,
+    books_dir: &Path,
+    embedder: &E,
+    params: &IngestParams,
+    on_embed_batch: &OnEmbedBatch<'_>,
+) -> Result<IngestReport> {
+    let Staged {
+        extraction,
+        source_sha,
+        byte_size,
+        original_path,
+        source_stem,
+        run_id,
+        started,
+        behind,
+        hold_for_metadata,
+    } = staged;
     let adapter = extraction.provenance.adapter.clone();
     audit(
         catalog,
@@ -606,8 +823,8 @@ pub async fn ingest_book_with_progress<E: Embedder>(
         ItemKind::Book,
         &NewIntake::new(source_sha.clone())
             .format(adapter.clone())
-            .byte_size(bytes.len() as i64)
-            .original_path(file.to_string_lossy().into_owned()),
+            .byte_size(byte_size)
+            .original_path(original_path.to_string_lossy().into_owned()),
     )?;
     let already_registered = !registration.is_new();
     let intake_id = registration.intake().intake_id;
@@ -688,6 +905,10 @@ pub async fn ingest_book_with_progress<E: Embedder>(
         &extraction.provenance.adapter,
         extraction.provenance.extractor_version,
     )?;
+    if let Some(rule) = &extraction.provenance.rule {
+        catalog.set_rule_fingerprint(intake_id, &rule.fingerprint)?;
+        catalog.set_page_count(ItemKind::Book, intake_id, rule.units.len() as i64)?;
+    }
     store_envelope(catalog, intake_id, &extraction, books_dir, &source_sha);
 
     // METADATA (non-blocking): seed the publication-attrs base from the
@@ -698,7 +919,6 @@ pub async fn ingest_book_with_progress<E: Embedder>(
     // metadata looks. A human or LLM must `metadata approve`,
     // `metadata ack`, or `metadata reject` to advance status, and a
     // re-ingest leaves an advanced status in place.
-    let source_stem = file.file_stem().and_then(|s| s.to_str());
     let filename_biblio = source_stem
         .map(|stem| bookrack_metadata::parse_filename(stem, &params.audit_profile.filename_parser));
     let outcome = run_metadata_substep(
@@ -723,7 +943,7 @@ pub async fn ingest_book_with_progress<E: Embedder>(
     // Optional hold gate: when the caller asked for it AND the audit
     // flagged the record, park the book in the metadata stage and
     // hand control back. CHUNK/EMBED run on a later `advance` call.
-    if params.hold_for_metadata && needs_work {
+    if hold_for_metadata && needs_work {
         set_state(
             catalog,
             NewItemState::new(book_root_id, intake_id, "metadata").parsed_at(&parsed_at),
@@ -762,6 +982,10 @@ pub async fn ingest_book_with_progress<E: Embedder>(
     )
     .await?;
 
+    if let Some(derived_from) = &extraction.provenance.derived_from_sha256 {
+        catalog.set_derived_from(ItemKind::Book, intake_id, derived_from)?;
+    }
+
     Ok(IngestReport {
         intake_id,
         book_root_id: structure.book_root_id,
@@ -787,7 +1011,10 @@ enum OnFile {
     Current(IngestReport),
     /// Only `extractor_version` is behind: extract, then compare the
     /// result with the envelope on file.
-    ExtractorBehind(bookrack_catalog::Intake),
+    ExtractorBehind(Box<bookrack_catalog::Intake>),
+    /// Every stamp matches and the rule's fingerprint does not: extract,
+    /// then compare the result with the envelope on file.
+    RuleChanged(Box<bookrack_catalog::Intake>),
 }
 
 /// Inspect the catalog and book state to decide how much of a re-ingest
@@ -797,16 +1024,21 @@ enum OnFile {
 /// `Embedded`, the book embedded with `embed_model`, and the corpus
 /// stamped with this binary's chunk and normalize versions. The extractor
 /// stamp then decides: equal to this binary's is [`OnFile::Current`];
-/// behind it is [`OnFile::ExtractorBehind`], except on an OCR-intake row,
-/// whose staleness is a separate version dimension.
+/// behind it is [`OnFile::ExtractorBehind`].
+///
+/// `rule_fingerprint` is the fingerprint of the rule this run extracts
+/// under, `None` for a source no rule reads. With the extractor stamp
+/// current, a row recording another fingerprint, or none, is
+/// [`OnFile::RuleChanged`].
 // Parallel implementation: pipeline-noop.
 fn on_file(
     catalog: &Catalog,
     corpus: &Corpus,
     source_sha: &str,
     embed_model: &str,
+    rule_fingerprint: Option<&str>,
 ) -> Result<OnFile> {
-    let Some(intake) = catalog.intake_by_sha(source_sha)? else {
+    let Some(intake) = catalog.intake_by_sha(bookrack_core::ItemKind::Book, source_sha)? else {
         return Ok(OnFile::Rerun);
     };
     if intake.status != IntakeStatus::Embedded {
@@ -826,20 +1058,22 @@ fn on_file(
     let stored_chunk = corpus
         .meta_get(bookrack_corpus::CHUNK_VERSION_KEY)?
         .and_then(|v| v.parse::<u32>().ok());
-    if stored_chunk != Some(CHUNK_VERSION) {
+    if stored_chunk != Some(bookrack_text::CHUNK_VERSION) {
         return Ok(OnFile::Rerun);
     }
     let stored_normalize = corpus
         .meta_get(bookrack_corpus::NORMALIZE_VERSION_KEY)?
         .and_then(|v| v.parse::<u32>().ok());
-    if stored_normalize != Some(bookrack_normalize::NORMALIZE_VERSION) {
+    if stored_normalize != Some(bookrack_text::NORMALIZE_VERSION) {
         return Ok(OnFile::Rerun);
     }
     if intake.extractor_version != bookrack_extract::EXTRACTOR_VERSION {
-        if intake.adapter.as_deref() == Some(bookrack_extract::ocr::ADAPTER) {
-            return Ok(OnFile::Rerun);
-        }
-        return Ok(OnFile::ExtractorBehind(intake));
+        return Ok(OnFile::ExtractorBehind(Box::new(intake)));
+    }
+    if let Some(fingerprint) = rule_fingerprint
+        && intake.rule_fingerprint.as_deref() != Some(fingerprint)
+    {
+        return Ok(OnFile::RuleChanged(Box::new(intake)));
     }
     let (audit_verdict, audit_confidence) = stored_audit_outcome(catalog, intake.intake_id)?;
     Ok(OnFile::Current(IngestReport {
@@ -917,8 +1151,9 @@ impl EnvelopeCheck {
 }
 
 /// Compare a fresh extraction of a source whose only stale stamp is
-/// `extractor_version` with the envelope on file. When the two match
-/// apart from that stamp, rewrite the envelope and advance the stamp,
+/// `extractor_version`, or whose rule fingerprint moved, with the
+/// envelope on file. When the two match apart from those stamps, rewrite
+/// the envelope and advance the extractor stamp and the rule fingerprint,
 /// leaving the corpus tree, chunks, vectors, and status as they are.
 ///
 /// Returns the report of that run, or `None` when the full pipeline has
@@ -950,6 +1185,9 @@ fn restamp_if_unchanged(
             &extraction.provenance.adapter,
             to,
         )?;
+        if let Some(rule) = &extraction.provenance.rule {
+            catalog.set_rule_fingerprint(intake_id, &rule.fingerprint)?;
+        }
     }
     let error = match &check {
         EnvelopeCheck::Unreadable(err) => Some(error_chain(err)),
@@ -1002,7 +1240,8 @@ fn restamp_if_unchanged(
 }
 
 /// Judge the envelope on file against `extraction`, and store the fresh
-/// one in its place when the two match apart from the extractor version.
+/// one in its place when the two match apart from the extractor version
+/// and, on a rule's extraction, the rule fingerprint and engine version.
 ///
 /// The envelope is read at its canonical path in `books_dir`, where every
 /// ingest writes it, falling back to the legacy name; `stored_path` is
@@ -1040,6 +1279,14 @@ fn check_envelope(
         return EnvelopeCheck::Outdated;
     }
     stored.provenance.extractor_version = current;
+    // A rule's fingerprint and engine version are stamps of the same
+    // kind: they say what read the text, not what was read out of it.
+    // The units stay in the comparison, as part of the product.
+    if let (Some(stored), Some(fresh)) = (&mut stored.provenance.rule, &extraction.provenance.rule)
+    {
+        stored.fingerprint.clone_from(&fresh.fingerprint);
+        stored.engine_version = fresh.engine_version;
+    }
     if stored != *extraction {
         return EnvelopeCheck::Changed;
     }
@@ -1627,6 +1874,7 @@ fn write_contributors(
 /// biblio, with an optional filename-derived biblio as a strict
 /// fallback per field. `source_format` carries the adapter name so
 /// the audit's per-format prior can recompute. `source` is stamped
+/// `"rule"` on a rule's extraction; otherwise
 /// `"extracted"` whenever any field came from the adapter, otherwise
 /// `"filename"` whenever any field came from the filename parser,
 /// otherwise `"extracted"` to match the legacy all-empty case.
@@ -1720,14 +1968,11 @@ fn build_base_attrs(
             &mut actions,
         );
     }
-    // An OCR-derived row takes the `ocr_marker` token regardless of
-    // which channel filled which field: even when /Info supplied the
-    // title and /Outline the structure, the data still originated from
-    // an externally-OCR'd source manifestation, and that fact is what
-    // `source` is meant to record.
     attrs.source = Some(
-        if extraction.provenance.adapter == bookrack_extract::ocr::ADAPTER {
-            "ocr_marker".to_string()
+        if extraction.provenance.adapter == bookrack_extract::rule::ADAPTER {
+            // A rule states its biblio outright; nothing was read out
+            // of the text or a file name.
+            "rule".to_string()
         } else if extracted_any || !filename_filled_any {
             "extracted".to_string()
         } else {
@@ -2068,7 +2313,7 @@ mod tests {
     use bookrack_extract::{
         Biblio, Block, BlockKind, Extraction, Provenance, TextLayerQuality, Toc, TocEntry,
     };
-    use bookrack_normalize::norm_text_sha256;
+    use bookrack_text::norm_text_sha256;
 
     fn body(text: &str, unit: u32) -> Block {
         Block {
@@ -2113,6 +2358,7 @@ mod tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         }
     }
@@ -2493,7 +2739,7 @@ mod tests {
             assert!(!plan.text.is_empty());
             assert_eq!(
                 plan.norm_chunk_sha256,
-                bookrack_normalize::norm_text_sha256(&plan.text)
+                bookrack_text::norm_text_sha256(&plan.text)
             );
         }
     }
@@ -2545,7 +2791,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod book_pipeline_tests {
+pub(crate) mod book_pipeline_tests {
     use super::*;
     use bookrack_core::PartitionIdx;
     use bookrack_embed::{EmbedError, Embedder, Result as EmbedResult};
@@ -2554,8 +2800,8 @@ mod book_pipeline_tests {
     use std::io::Write;
 
     /// A fake embedder returning constant `dim`-length vectors.
-    struct Fake {
-        dim: usize,
+    pub(crate) struct Fake {
+        pub(crate) dim: usize,
     }
 
     impl Embedder for Fake {
@@ -2569,7 +2815,7 @@ mod book_pipeline_tests {
     }
 
     /// A fake embedder that always fails, forcing the EMBED stage to fail.
-    struct Offline;
+    pub(crate) struct Offline;
 
     impl Embedder for Offline {
         fn embed_batch(
@@ -2653,13 +2899,13 @@ mod book_pipeline_tests {
             corpus
                 .meta_get(bookrack_corpus::CHUNK_VERSION_KEY)
                 .expect("get"),
-            Some(CHUNK_VERSION.to_string())
+            Some(bookrack_text::CHUNK_VERSION.to_string())
         );
         assert_eq!(
             corpus
                 .meta_get(bookrack_corpus::NORMALIZE_VERSION_KEY)
                 .expect("get"),
-            Some(bookrack_normalize::NORMALIZE_VERSION.to_string())
+            Some(bookrack_text::NORMALIZE_VERSION.to_string())
         );
 
         // Every rooted stage logged a row, with the non-blocking metadata
@@ -2881,7 +3127,10 @@ mod book_pipeline_tests {
         );
         assert_eq!(
             catalog
-                .stale_partitions(bookrack_extract::EXTRACTOR_VERSION)
+                .stale_partitions(
+                    bookrack_core::ItemKind::Book,
+                    bookrack_extract::EXTRACTOR_VERSION
+                )
                 .expect("stale partitions"),
             [first.intake_id],
         );
@@ -2890,7 +3139,10 @@ mod book_pipeline_tests {
 
     /// Read the envelope at `path`, change it with `edit`, and write it
     /// back as it stands, `captured_at` included.
-    fn rewrite_envelope(path: &Path, edit: impl FnOnce(&mut bookrack_extract::ExtractionEnvelope)) {
+    pub(crate) fn rewrite_envelope(
+        path: &Path,
+        edit: impl FnOnce(&mut bookrack_extract::ExtractionEnvelope),
+    ) {
         let mut envelope = read_envelope(path).expect("read envelope");
         edit(&mut envelope);
         let bytes = serde_json::to_vec(&envelope).expect("serialize envelope");
@@ -3037,7 +3289,10 @@ mod book_pipeline_tests {
             assert_eq!(intake.status, IntakeStatus::Embedded, "{case}");
             assert!(
                 catalog
-                    .stale_partitions(bookrack_extract::EXTRACTOR_VERSION)
+                    .stale_partitions(
+                        bookrack_core::ItemKind::Book,
+                        bookrack_extract::EXTRACTOR_VERSION
+                    )
                     .expect("stale partitions")
                     .is_empty(),
                 "{case}"
@@ -3598,13 +3853,16 @@ mod book_pipeline_tests {
         .expect_err("STRUCTURE must fail on a read-only corpus");
         let sha = sha256_hex(&std::fs::read(&file).expect("read sample"));
         let intake = catalog
-            .intake_by_sha(&sha)
+            .intake_by_sha(bookrack_core::ItemKind::Book, &sha)
             .expect("intake")
             .expect("registered");
         assert_eq!(intake.status, IntakeStatus::Extracted);
         assert_eq!(
             catalog
-                .stale_partitions(bookrack_extract::EXTRACTOR_VERSION)
+                .stale_partitions(
+                    bookrack_core::ItemKind::Book,
+                    bookrack_extract::EXTRACTOR_VERSION
+                )
                 .expect("stale partitions"),
             [intake.intake_id],
             "a book whose tree was never built must read as stale"
@@ -3689,7 +3947,7 @@ mod book_pipeline_tests {
                 "another chunk version" => corpus
                     .meta_set(
                         bookrack_corpus::CHUNK_VERSION_KEY,
-                        &(CHUNK_VERSION + 1).to_string(),
+                        &(bookrack_text::CHUNK_VERSION + 1).to_string(),
                     )
                     .expect("chunk version"),
                 _ => {
@@ -3774,7 +4032,10 @@ mod book_pipeline_tests {
         assert_eq!(intake.status, bookrack_catalog::IntakeStatus::Embedded);
         assert!(
             catalog
-                .stale_partitions(bookrack_extract::EXTRACTOR_VERSION)
+                .stale_partitions(
+                    bookrack_core::ItemKind::Book,
+                    bookrack_extract::EXTRACTOR_VERSION
+                )
                 .expect("stale partitions")
                 .is_empty(),
             "the re-ingested intake must no longer read as stale"
@@ -3831,47 +4092,14 @@ mod book_pipeline_tests {
         assert_eq!(intake.extractor_version, stale);
         assert_eq!(
             catalog
-                .stale_partitions(bookrack_extract::EXTRACTOR_VERSION)
+                .stale_partitions(
+                    bookrack_core::ItemKind::Book,
+                    bookrack_extract::EXTRACTOR_VERSION
+                )
                 .expect("stale partitions"),
             [first.intake_id],
             "neither sweep re-extracts, so the intake must still read as stale"
         );
-    }
-
-    /// An OCR-intake row behind on the born-digital extractor stamp is not
-    /// stale by that stamp, so it is never offered for comparison.
-    #[tokio::test]
-    async fn an_ocr_pages_row_is_never_offered_for_comparison() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let file = write_sample(dir.path());
-        let mut corpus = Corpus::open_in_memory().expect("corpus");
-        let mut catalog = Catalog::open_in_memory().expect("catalog");
-        let (first, stale) =
-            ingest_then_mark_stale(&file, dir.path(), &mut corpus, &mut catalog).await;
-        let params = IngestParams::default();
-        let sha = catalog
-            .intake_by_id(first.intake_id)
-            .expect("intake")
-            .expect("present")
-            .source_sha256;
-        assert!(
-            matches!(
-                on_file(&catalog, &corpus, &sha, &params.embed.model).expect("on_file"),
-                OnFile::ExtractorBehind(_)
-            ),
-            "the born-digital row must be offered, or the OCR case proves nothing"
-        );
-
-        catalog
-            .set_extraction(
-                ItemKind::Book,
-                first.intake_id,
-                bookrack_extract::ocr::ADAPTER,
-                stale,
-            )
-            .expect("ocr adapter");
-        let decided = on_file(&catalog, &corpus, &sha, &params.embed.model).expect("on_file");
-        assert!(matches!(decided, OnFile::Rerun), "{decided:?}");
     }
 
     #[tokio::test]
@@ -3983,6 +4211,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         };
         let intake = catalog
@@ -4057,6 +4286,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         };
         let intake = catalog
@@ -4155,6 +4385,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         };
         super::run_metadata_substep(
@@ -4482,6 +4713,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         };
         let intake = catalog
@@ -4552,6 +4784,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         };
         let intake = catalog
@@ -4621,6 +4854,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         };
         let intake = catalog
@@ -4689,6 +4923,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         };
         let intake = catalog
@@ -4755,6 +4990,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         };
         let intake = catalog
@@ -4938,6 +5174,7 @@ mod book_pipeline_tests {
                 partial_pages: None,
                 source_of_structure: None,
                 fallbacks: Vec::new(),
+                rule: None,
             },
         }
     }

@@ -23,9 +23,9 @@ use bookrack_embed::Embedder;
 use bookrack_extract::EXTRACTOR_VERSION;
 use bookrack_vectors::{ChunkReader, ChunkRow};
 
-use crate::chunk::ChunkPlan;
 use crate::embed_run::{EmbedRunReport, embed_book_chunks};
 use crate::{IngestError, Result, audit_as, maintenance_run_id};
+use bookrack_text::ChunkPlan;
 
 /// A planned per-book reembed: what would happen if [`reembed_book`]
 /// ran on this `intake_id`.
@@ -83,7 +83,7 @@ pub async fn plan_reembed(
         let mut t = collect_targets(catalog, only)?;
         if stale_only {
             let stale: std::collections::HashSet<i64> = catalog
-                .stale_partitions(EXTRACTOR_VERSION)
+                .stale_partitions(bookrack_core::ItemKind::Book, EXTRACTOR_VERSION)
                 .map_err(IngestError::from)?
                 .into_iter()
                 .collect();
@@ -169,7 +169,7 @@ pub async fn reembed_all<E: Embedder>(
         let mut t = collect_targets(catalog, only)?;
         if stale_only {
             let stale: std::collections::HashSet<i64> = catalog
-                .stale_partitions(EXTRACTOR_VERSION)
+                .stale_partitions(bookrack_core::ItemKind::Book, EXTRACTOR_VERSION)
                 .map_err(IngestError::from)?
                 .into_iter()
                 .collect();
@@ -247,7 +247,7 @@ fn collect_targets(catalog: &Catalog, only: Option<i64>) -> Result<Vec<Intake>> 
             vec![intake]
         }
         None => catalog
-            .intakes_with_status(IntakeStatus::Embedded)
+            .intakes_with_status(bookrack_core::ItemKind::Book, IntakeStatus::Embedded)
             .map_err(IngestError::from)?,
     })
 }

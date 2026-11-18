@@ -13,13 +13,12 @@ bookrack-core = { path = "../core" }
 bookrack-corpus = { path = "../corpus" }
 bookrack-embed = { path = "../embed" }
 bookrack-extract = { path = "../extract" }
-bookrack-normalize = { path = "../normalize" }
+bookrack-text = { path = "../text" }
 bookrack-vectors = { path = "../vectors" }
 chrono.workspace = true
 regex.workspace = true
 serde.workspace = true
 sha2.workspace = true
-text-splitter.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true

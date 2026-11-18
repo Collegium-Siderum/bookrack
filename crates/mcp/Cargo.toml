@@ -31,6 +31,8 @@ bookrack-catalog = { path = "../catalog" }
 # The translation-memory table that `translate.seal` extends and
 # `translate.tm_search` queries.
 bookrack-vectors = { path = "../vectors" }
+# Sentence-boundary cuts for the segments `translate.plan` writes.
+bookrack-text = { path = "../text" }
 # RFC 3339 timestamps stamped on the `edited_at` overlay column.
 chrono.workspace = true
 # `#[derive(thiserror::Error)]` on the `reference` module's error

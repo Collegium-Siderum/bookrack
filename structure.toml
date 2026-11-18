@@ -226,7 +226,6 @@ paths = [
   "crates/runtime/src/cmd/dryrun.rs",
   "crates/runtime/src/cmd/index_profile.rs",
   "crates/runtime/src/cmd/ingest.rs",
-  "crates/runtime/src/cmd/intake_ocr.rs",
   "crates/runtime/src/cmd/libraries.rs",
   "crates/runtime/src/cmd/metadata.rs",
   "crates/runtime/src/cmd/papers_corpus.rs",
@@ -284,40 +283,11 @@ exit = "ops re-exports the PDFium pin and the envelope reader"
 
 # Direct dependencies on a text library outside the text crate.
 
-[[text_dep]]
-from = "ingest"
-to = "text-splitter"
-reason = "transitional"
-exit = "the text crate owns the splitter"
-
-[[text_dep]]
-from = "glean"
-to = "text-splitter"
-reason = "transitional"
-exit = "the text crate owns the splitter"
-
 # Files outside the text crate that write a CJK code point as a predicate.
 
 [[codepoint]]
 paths = [
-  "crates/diagnose/src/scrub.rs",
-  "crates/glean/src/audit/signals.rs",
-  "crates/metadata/src/signals.rs",
-]
-reason = "transitional"
-exit = "the text crate names the predicate"
-
-[[codepoint]]
-paths = [
-  "crates/ingest/src/sentences.rs",
-]
-reason = "transitional"
-exit = "the text crate owns the terminator table"
-
-[[codepoint]]
-paths = [
   "crates/extract/src/pdf_paper.rs",
-  "crates/extract/src/quality.rs",
 ]
 reason = "stamp-isolation"
 exit = "the next EXTRACTOR_VERSION bump"
@@ -385,7 +355,7 @@ site = "crates/ops/src/registry.rs::ingest_book"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/registry.rs::ingest_ocr"
+site = "crates/ops/src/registry.rs::ingest_rule"
 access = "write"
 
 [[write_door]]
@@ -485,10 +455,6 @@ site = "crates/runtime/src/cmd/ingest.rs::run"
 access = "write"
 
 [[write_door]]
-site = "crates/runtime/src/cmd/intake_ocr.rs::run"
-access = "write"
-
-[[write_door]]
 site = "crates/runtime/src/cmd/metadata.rs::advance"
 access = "write"
 
@@ -562,10 +528,6 @@ access = "write"
 
 [[write_door]]
 site = "crates/runtime/src/daemon.rs::build_library_handle"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/doctor.rs::backfill_ocr_derivation"
 access = "write"
 
 [[write_door]]
@@ -835,6 +797,7 @@ id = "ops-handle-pipeline"
 summary = "library-handle entry into each pipeline"
 sites = [
   "crates/ops/src/registry.rs::ingest_book",
+  "crates/ops/src/registry.rs::ingest_rule",
   "crates/ops/src/registry.rs::glean_paper",
 ]
 reason = "transitional"
@@ -933,18 +896,6 @@ agreement = "divergent"
 exit = "the paper dry run takes the book side's approach"
 
 [[parallel]]
-id = "pipeline-chunk-plan"
-summary = "chunk planning over a leaf's text"
-sites = [
-  "crates/ingest/src/chunk.rs::plan_chunks",
-  "crates/ingest/src/lib.rs::plan_book_chunks",
-  "crates/glean/src/lib.rs::plan_chunks",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "the text crate owns the chunker"
-
-[[parallel]]
 id = "pipeline-body-sample"
 summary = "body sample handed to the metadata audit"
 sites = [
@@ -1040,69 +991,17 @@ agreement = "unverified"
 exit = "the pipelines merge"
 
 [[parallel]]
-id = "chunk-version"
-summary = "the chunk version and the frozen splitter dependencies behind it"
-sites = [
-  "crates/ingest/src/chunk.rs::CHUNK_VERSION",
-  "crates/ingest/src/chunk.rs::FROZEN_SPLITTER_DEPS",
-  "crates/glean/src/lib.rs::CHUNK_VERSION",
-  "crates/glean/src/lib.rs::FROZEN_SPLITTER_DEPS",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "the text crate owns the chunker and one chunk version"
-
-[[parallel]]
 id = "dep-hash-guards"
 summary = "the frozen dependency values behind each version stamp"
 sites = [
   "crates/extract/tests/dep_hash.rs",
-  "crates/normalize/tests/dep_hash.rs",
-  "crates/ingest/tests/dep_hash.rs",
-  "crates/glean/tests/dep_hash.rs",
+  "crates/text/tests/dep_hash.rs",
   "scripts/dep-stamp-check.sh",
 ]
 reason = "compile-boundary"
 detail = "the gate script runs without compiling anything, and each test lives in the crate whose stamp it guards"
 agreement = "pinned"
 pin = "scripts/dep-stamp-check.sh"
-
-[[parallel]]
-id = "sentence-terminators"
-summary = "the characters that end a sentence"
-sites = [
-  "crates/ingest/src/sentences.rs::is_terminator",
-  "crates/metadata/src/signals.rs::is_sentence_terminator",
-]
-reason = "transitional"
-detail = "the audit signal's set leaves out the ASCII full stop and semicolon that the sentence counter takes"
-agreement = "divergent"
-exit = "the text crate owns the terminator table"
-
-[[parallel]]
-id = "latin-fallback-key"
-summary = "Latin key folding for reference entries"
-sites = [
-  "crates/distill/src/finalize.rs::KeyNormalizer",
-  "crates/refs/src/lib.rs::latin_fallback_key",
-]
-reason = "dependency-direction"
-detail = "distill is a pure transform and refs a store; neither tier may depend on the other"
-agreement = "pinned"
-pin = "crates/cli/src/distill_cmd.rs::latin_fallback_key_matches_the_distill_key_normalizer"
-exit = "both call the text crate"
-
-[[parallel]]
-id = "page-marker"
-summary = "finding page markers in recognised text"
-sites = [
-  "crates/extract/src/ocr.rs::find_marker",
-  "crates/distill/src/segment.rs::PAGE_MARKER_RE",
-]
-reason = "transitional"
-detail = "extract anchors a marker at the start of a line and takes any label; distill takes a numeric label only and does not anchor"
-agreement = "divergent"
-exit = "distill reads pages through extract's parser"
 
 [[parallel]]
 id = "pdf-date-pattern"

@@ -69,7 +69,7 @@ use crate::control::socket::{
 };
 use crate::queue;
 use crate::rerank_supervisor::SupervisorState;
-use crate::unmounted::{self, MountOccasion, Skips};
+use crate::unmounted::{self, MountOccasion, Repair, Skips};
 
 /// Caller-facing bring-up options. Public fields keep construction
 /// declarative; helper constructors capture the two stable entry-point
@@ -403,6 +403,7 @@ impl DaemonRuntime {
                             name,
                             data_dir,
                             unmounted::resolve_problem(name, &err),
+                            Repair::InPlace,
                             eyre::Report::new(err)
                                 .wrap_err(format!("resolve configuration for library '{name}'")),
                         );
@@ -424,9 +425,10 @@ impl DaemonRuntime {
                         name,
                         lib_cfg.data_dir(),
                         reason.clone(),
+                        Repair::InPlace,
                         crate::backend_probe::PreflightRefusal {
                             library: name.clone(),
-                            problem: MountOccasion::Refusing.close(name, reason),
+                            problem: MountOccasion::Refusing.close(name, reason, Repair::InPlace),
                         }
                         .into(),
                     );
@@ -462,6 +464,7 @@ impl DaemonRuntime {
                     &candidate.name,
                     root,
                     crate::mount::duplicate_root_problem(&previous, root),
+                    Repair::InPlace,
                     eyre::eyre!(
                         "registry entries '{previous}' and '{}' point at the same data root {}; \
                          fix the registry before starting the daemon",
@@ -499,6 +502,7 @@ impl DaemonRuntime {
                         &candidate.name,
                         candidate.cfg.data_dir(),
                         problem,
+                        Repair::InPlace,
                         err.wrap_err(format!(
                             "lock the data root of library '{}'",
                             candidate.name
@@ -603,6 +607,7 @@ impl DaemonRuntime {
                         &candidate.name,
                         candidate.cfg.data_dir(),
                         crate::control::error_map::report_problem(&err),
+                        Repair::InPlace,
                         err,
                     );
                 }
@@ -624,6 +629,7 @@ impl DaemonRuntime {
                     &candidate.name,
                     candidate.cfg.data_dir(),
                     problem.clone(),
+                    Repair::InPlace,
                     crate::backend_probe::PreflightRefusal {
                         library: candidate.name.clone(),
                         problem: problem.clone(),
@@ -693,6 +699,7 @@ impl DaemonRuntime {
                         &candidate.name,
                         candidate.cfg.data_dir(),
                         problem.clone(),
+                        Repair::InPlace,
                         crate::backend_probe::PreflightRefusal {
                             library: candidate.name.clone(),
                             problem,
@@ -709,6 +716,7 @@ impl DaemonRuntime {
                         &candidate.name,
                         candidate.cfg.data_dir(),
                         crate::control::error_map::report_problem(&err),
+                        Repair::InPlace,
                         err,
                     );
                 }
@@ -753,12 +761,24 @@ impl DaemonRuntime {
                 Ok(handle) => handles.push(handle),
                 Err(err) => {
                     let err = err.wrap_err(format!("bring up library '{name}'"));
-                    skips.push(
-                        &name,
-                        lib_cfg.data_dir(),
-                        crate::control::error_map::report_problem(&err),
-                        err,
-                    );
+                    // The reason names the library only by the name
+                    // the registry carries it under: a root selected by
+                    // path is served under a placeholder name that may
+                    // be another library's.
+                    let (reason, repair) =
+                        crate::control::error_map::skip_reason(lib_cfg.library(), &err);
+                    // A reason whose hint replaces the library is the
+                    // whole of what a bring-up with this library alone
+                    // reports; any other keeps its cause chain.
+                    let cause = match repair {
+                        Repair::InPlace => err,
+                        Repair::Replacement => crate::backend_probe::PreflightRefusal {
+                            library: name.clone(),
+                            problem: MountOccasion::Refusing.close(&name, reason.clone(), repair),
+                        }
+                        .into(),
+                    };
+                    skips.push(&name, lib_cfg.data_dir(), reason, repair, cause);
                 }
             }
         }
@@ -832,10 +852,10 @@ impl DaemonRuntime {
             .map(|entry| entry.name.clone())
             .unwrap_or_else(|| primary_name.clone());
         let mut adjusted = queue::pin_unnamed_jobs(&mut initial_queue_state, &pin_target);
-        for library in skips.libraries() {
+        for (library, problem) in skips.queue_failures() {
             let failure = queue::JobFailure {
                 message: unmounted::queue_failure_message(library),
-                problem: Some(unmounted::queue_failure_problem(library)),
+                problem: Some(problem),
             };
             adjusted +=
                 queue::fail_jobs_against(&mut initial_queue_state, library.name(), &failure);
@@ -883,12 +903,14 @@ impl DaemonRuntime {
                             // row that predates the field, so a row
                             // reaching here unnamed cannot be routed.
                             let library = job.library.clone();
-                            let force = job.force;
-                            let hold_for_metadata = job.hold_for_metadata;
                             let job_kind = job.kind;
-                            let path = job.path.clone();
-                            let intake_ocr = job.intake_ocr.clone();
-                            let audit_profile = job.audit_profile.clone();
+                            let queue::JobOp::Ingest(queue::IngestJob {
+                                path,
+                                force,
+                                hold_for_metadata,
+                                audit_profile,
+                                input,
+                            }) = job.op.clone();
                             runtime.block_on(async move {
                                 if library.is_empty() {
                                     return Err(queue::JobError::Book(queue::JobFailure::text(
@@ -906,33 +928,45 @@ impl DaemonRuntime {
                                 // throttled reporter on the job's sink.
                                 let on_embed_batch =
                                     embed_batch_reporter(&sink, EMBED_PROGRESS_INTERVAL);
-                                if let Some(ocr) = intake_ocr {
+                                if let queue::JobInput::Rule {
+                                    source_pdf,
+                                    allow_partial,
+                                } = input
+                                {
+                                    // A rule builds a book. A job on any
+                                    // other side that names one is failed
+                                    // here, before a pipeline that reads
+                                    // sources directly takes the rule file
+                                    // for one.
+                                    if job_kind != bookrack_core::ItemKind::Book {
+                                        return Err(queue::JobError::Book(
+                                            queue::JobFailure::text(format!(
+                                                "{} job {} names a rule file as its input,                                                  and a rule builds a book",
+                                                job_kind.as_scope_str(),
+                                                path.display()
+                                            )),
+                                        ));
+                                    }
                                     let params = prepare_book_params(
                                         &handle.templates().ingest,
                                         handle.cfg(),
                                         force,
-                                        hold_for_metadata,
+                                        false,
                                         audit_profile.as_deref(),
                                     );
-                                    let ocr_params = bookrack_ingest::ocr::OcrIngestParams {
-                                        expected_pages: ocr.expected_pages,
-                                        allow_partial: ocr.allow_partial,
+                                    let rule_params = bookrack_ingest::RuleIngestParams {
+                                        source_pdf,
+                                        allow_partial,
                                     };
                                     let report = handle
-                                        .ingest_ocr(
-                                            &path,
-                                            &ocr.from_pdf,
-                                            &ocr_params,
-                                            &params,
-                                            &on_embed_batch,
-                                        )
+                                        .ingest_rule(&path, &rule_params, &params, &on_embed_batch)
                                         .await
                                         .map_err(|e| queue::classify_ingest_error(&e))?;
                                     return Ok::<queue::JobSuccess, queue::JobError>(
                                         queue::JobSuccess {
                                             no_op: report.no_op,
                                             needs_ocr: false,
-                                            intake_id: Some(report.ocr_intake_id),
+                                            intake_id: Some(report.intake_id),
                                         },
                                     );
                                 }
@@ -1403,10 +1437,9 @@ pub(crate) async fn build_library_handle(
             .context("preflight reference store schema check failed")?;
     }
 
-    // Library::open — books + papers. Each pipeline owns its
-    // chunk-version stamp; papers warms unconditionally so the first
-    // glean into an empty data dir lights up the read path the same
-    // way the book side does.
+    // Library::open — books + papers. Papers warms unconditionally so
+    // the first glean into an empty data dir lights up the read path
+    // the same way the book side does.
     let search_cfg = SearchConfig::resolve(cfg.root_config());
     let library = Library::open(
         cfg.corpus_db(),
@@ -1415,7 +1448,6 @@ pub(crate) async fn build_library_handle(
         embedder,
         embed_cfg.model.clone(),
         search_cfg.top_k,
-        bookrack_ingest::CHUNK_VERSION,
     )
     .await
     .context("open query library")?;
@@ -1434,7 +1466,6 @@ pub(crate) async fn build_library_handle(
         papers_embedder,
         embed_cfg.model.clone(),
         search_cfg.top_k,
-        bookrack_glean::CHUNK_VERSION,
     )
     .await
     .context("open papers query library")?

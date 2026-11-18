@@ -2,7 +2,7 @@
 # Fail if a behaviour-sensitive dependency moved in Cargo.lock while the
 # frozen value its version stamp is pinned to did not.
 #
-# `tests/dep_hash.rs` in extract, normalize, ingest, and glean check the
+# `tests/dep_hash.rs` in extract and text check the
 # same thing, but a commit that changes only Cargo.lock touches no crate,
 # so a gate narrowed to touched crates never runs them. This script reads
 # Cargo.lock and the frozen constants straight from source, compiles
@@ -15,8 +15,8 @@
 # Two frozen forms:
 #   hash  `FROZEN_DEPS_HASH`: SHA-256 of the bytewise-sorted
 #         `name@version` lines joined by "\n", no trailing newline
-#   list  `FROZEN_SPLITTER_DEPS`: those lines themselves, one string
-#         per line of a `&[&str]` constant
+#   list  `FROZEN_SPLITTER_DEPS`, `FROZEN_RULE_DEPS`: those lines
+#         themselves, one string per line of a `&[&str]` constant
 #
 # Usage, from the repository root:
 #   ./scripts/dep-stamp-check.sh [lockfile]
@@ -114,11 +114,11 @@ check_list() {
 check_hash extract '^(cssparser|encoding_rs|html5ever|markup5ever|pdfium-render|percent-encoding|quick-xml|rbook|scraper|selectors|tendril|web_atoms|zip)$' \
   crates/extract/src/lib.rs FROZEN_DEPS_HASH bookrack_extract::EXTRACTOR_VERSION
 check_hash normalize '^unicode-normalization$' \
-  crates/normalize/src/lib.rs FROZEN_DEPS_HASH bookrack_normalize::NORMALIZE_VERSION
-check_list ingest '^(text-splitter|icu_.*)$' \
-  crates/ingest/src/chunk.rs FROZEN_SPLITTER_DEPS bookrack_ingest::CHUNK_VERSION
-check_list glean '^(text-splitter|icu_.*)$' \
-  crates/glean/src/lib.rs FROZEN_SPLITTER_DEPS bookrack_glean::CHUNK_VERSION
+  crates/text/src/normalize.rs FROZEN_DEPS_HASH bookrack_text::NORMALIZE_VERSION
+check_list chunk '^(text-splitter|icu_.*)$' \
+  crates/text/src/chunk.rs FROZEN_SPLITTER_DEPS bookrack_text::CHUNK_VERSION
+check_list rule '^(aho-corasick|regex|regex-automata|regex-syntax)$' \
+  crates/extract/src/rule/mod.rs FROZEN_RULE_DEPS bookrack_extract::rule::RULE_ENGINE_VERSION
 
 [ "$fail" -eq 0 ] && echo "dep-stamp-check: clean"
 exit "$fail"

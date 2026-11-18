@@ -19,8 +19,14 @@
 //!   older binary's `INSERT` path remains valid.
 //! - Existing values, once written from a production path, are
 //!   frozen in meaning. The string value sets of `format`, `adapter`,
-//!   and `status` (the `IntakeStatus` enum) are append-only; an
-//!   existing label never changes meaning.
+//!   and `status` (the `IntakeStatus` enum) only grow, and a label
+//!   never changes meaning.
+//! - A label may be retired. A catalog holding a row that carries a
+//!   retired label is refused when it opens behind the revision that
+//!   retired it; the refusal comes with one schema revision and is
+//!   made once. Retired at revision 18: `format = ocr-markdown`,
+//!   `adapter = ocr-pages`, and every writer of `status = aborted`,
+//!   whose value still decodes.
 //! - `intake_id` is permanent and never reused. `source_sha256` is
 //!   permanent and identifies the same bytes for the lifetime of
 //!   the database.
@@ -29,7 +35,8 @@
 //! - `extractor_version` carries the integer in
 //!   `bookrack_extract::EXTRACTOR_VERSION` at the moment the file
 //!   was extracted, and reading the integer back yields the value
-//!   it was written with.
+//!   it was written with. A row carrying the retired labels holds
+//!   the revision of the path that wrote it instead.
 //!
 //! Fields not yet written by any production path — `notes`,
 //! `expression_id`, and `stored_path` together with the opaque-store
@@ -39,6 +46,8 @@
 //! The commitment is anchored physically by the round-trip test on
 //! `tests/fixtures/intake/v1/catalog.db`: a future binary that
 //! breaks any rule above flips that test red.
+
+use std::collections::BTreeMap;
 
 use bookrack_core::ItemKind;
 use bookrack_dbkit::{ColumnSpec, IndexSpec, TableSpec, decode};
@@ -57,8 +66,7 @@ pub(crate) const SPEC: TableSpec = TableSpec {
             .comment("long-lived, never reused"),
         ColumnSpec::text("source_sha256")
             .not_null()
-            .unique()
-            .comment("whole-file hash; the identity anchor"),
+            .comment("whole-file hash; with `kind`, the identity anchor"),
         ColumnSpec::text("stored_path")
             .comment("opaque store location; set once the file is stored"),
         ColumnSpec::text("original_path").comment("forensic: where the file came from"),
@@ -81,9 +89,9 @@ pub(crate) const SPEC: TableSpec = TableSpec {
         ColumnSpec::int("expression_id").comment("FRBR soft reference; backfilled at METADATA"),
         ColumnSpec::text("notes"),
         ColumnSpec::int("page_count").comment(
-            "paginated source: physical sheet count. Nullable: reflow formats \
-             (EPUB / HTML / TXT) carry no page count, and rows registered \
-             before this column existed read back as NULL.",
+            "paginated source: physical sheet count; rule file: unit count. \
+             Nullable: reflow formats (EPUB / HTML / TXT) carry no page count, \
+             and rows registered before this column existed read back as NULL.",
         ),
         ColumnSpec::text("source_pdf_path").comment(
             "absolute path to the archived copy of the source PDF bytes \
@@ -101,6 +109,17 @@ pub(crate) const SPEC: TableSpec = TableSpec {
              before this column existed until a repair pass backfills \
              them from the envelope.",
         ),
+        ColumnSpec::text("kind")
+            .not_null()
+            .default("'book'")
+            .comment(
+                "item kind the row belongs to: book / paper / reference. \
+             `(kind, source_sha256)` is unique.",
+            ),
+        ColumnSpec::text("rule_fingerprint").comment(
+            "fingerprint of the rule a rule-read intake was extracted \
+             under. Nullable: NULL on every row no rule produced.",
+        ),
     ],
     composite_pk: None,
     uniques: &[],
@@ -112,6 +131,7 @@ pub(crate) const SPEC: TableSpec = TableSpec {
             "idx_intake_derived_status",
             &["derived_from_sha256", "status"],
         ),
+        IndexSpec::on("idx_intake_kind_sha", &["kind", "source_sha256"]).unique(),
     ],
 };
 
@@ -125,9 +145,9 @@ const LIKE_ESCAPE: &str = "\\";
 /// autoincremented or filled by later pipeline stages. Callers append a
 /// `RETURNING` clause built from [`SPEC`].
 const INSERT_INTAKE_SQL: &str = "INSERT INTO intake \
-     (source_sha256, original_path, format, byte_size, intake_at, status) \
+     (source_sha256, original_path, format, byte_size, intake_at, status, kind) \
      VALUES (:source_sha256, :original_path, :format, :byte_size, \
-             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), :status)";
+             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), :status, :kind)";
 
 /// A `SELECT` of every intake column with `tail` (a `WHERE` clause)
 /// appended. The column list is derived from [`SPEC`], so it can never
@@ -307,6 +327,12 @@ pub struct IntakeFilter<'a> {
     /// Match the root publication-attrs `language` column against this
     /// set, comparing as text. An empty slice means "no filter".
     pub language: &'a [&'a str],
+    /// Match only scan sources the library holds no text for: a
+    /// `NeedsOcr` row with no book derived from it that reached
+    /// `embedded`, `extracted`, or `dedup_hold`. A derived book that
+    /// was aborted, and a derived row of another kind, leave the source
+    /// matching. `false` means "no filter".
+    pub awaiting_text: bool,
 }
 
 /// The list of `intake` columns qualified with the `i.` alias used by
@@ -363,6 +389,25 @@ fn attr_expr(filter: &IntakeFilter<'_>, column: &str) -> String {
     }
 }
 
+/// The predicate selecting scan sources the library holds no text for,
+/// over the `intake` row aliased `alias`: a `NeedsOcr` anchor with no
+/// derived row that reached a successfully-processed state. An
+/// `aborted` derived row is deliberately not counted as processed, so a
+/// source whose text failed to ingest keeps matching. Only a book row
+/// counts: a row of another kind derived from the same source leaves
+/// the anchor matching.
+fn awaiting_text_predicate(alias: &str) -> String {
+    format!(
+        "{alias}.status = 'needs_ocr' \
+         AND NOT EXISTS ( \
+           SELECT 1 FROM intake child \
+           WHERE child.derived_from_sha256 = {alias}.source_sha256 \
+             AND child.kind = 'book' \
+             AND child.status IN ('embedded', 'extracted', 'dedup_hold') \
+         )"
+    )
+}
+
 fn build_filter_fragments(filter: &IntakeFilter<'_>) -> (String, String, Vec<Box<dyn ToSql>>) {
     let mut joins = String::new();
     let mut where_parts: Vec<String> = Vec::new();
@@ -409,6 +454,8 @@ fn build_filter_fragments(filter: &IntakeFilter<'_>) -> (String, String, Vec<Box
         params.push(Box::new(filter.kind.as_scope_str().to_string()));
     }
 
+    where_parts.push("i.kind = ?".to_string());
+    params.push(Box::new(filter.kind.as_scope_str().to_string()));
     if let Some(needle) = filter.title_substring {
         where_parts.push(format!(
             "{} LIKE ? ESCAPE '{LIKE_ESCAPE}'",
@@ -515,6 +562,10 @@ fn build_filter_fragments(filter: &IntakeFilter<'_>) -> (String, String, Vec<Box
         }
     }
 
+    if filter.awaiting_text {
+        where_parts.push(awaiting_text_predicate("i"));
+    }
+
     let where_clause = if where_parts.is_empty() {
         String::new()
     } else {
@@ -567,9 +618,9 @@ pub struct Intake {
     pub expression_id: Option<i64>,
     /// Free-form notes.
     pub notes: Option<String>,
-    /// Physical sheet count for paginated sources (PDF, multi-frame
-    /// TIFF, image folders, OCR products). `None` for reflow formats
-    /// and for rows registered before the column was added.
+    /// Physical sheet count for a paginated source, and the number of
+    /// units for a book ingested through a rule file. `None` for reflow
+    /// formats and for rows registered before the column was added.
     pub page_count: Option<i64>,
     /// Absolute path to the archived copy of the source PDF's bytes,
     /// written by the paper pipeline at REGISTER alongside the
@@ -584,6 +635,9 @@ pub struct Intake {
     /// anchor itself, and for OCR rows written before the column
     /// existed until a repair pass backfills them from the envelope.
     pub derived_from_sha256: Option<String>,
+    /// The fingerprint of the rule the intake was extracted under.
+    /// `None` on a row no rule produced.
+    pub rule_fingerprint: Option<String>,
 }
 
 impl Intake {
@@ -607,22 +661,9 @@ impl Intake {
             page_count: row.get("page_count")?,
             source_pdf_path: row.get("source_pdf_path")?,
             derived_from_sha256: row.get("derived_from_sha256")?,
+            rule_fingerprint: row.get("rule_fingerprint")?,
         })
     }
-}
-
-/// One scan source still awaiting OCR: a `NeedsOcr` intake anchor with
-/// no successfully-processed OCR product derived from it. Pairs the
-/// intake row with the reason the text layer was rejected, read from
-/// the latest `extract` / `skipped` audit row for the same source, so
-/// the operator sees why each source needs OCR without a second query.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OcrPending {
-    /// The scan source's intake row — the durable `NeedsOcr` anchor.
-    pub intake: Intake,
-    /// Why the text layer was rejected, from the `extract` / `skipped`
-    /// audit row. `None` when no such audit row survives.
-    pub reason: Option<String>,
 }
 
 /// The fields known when a file is first registered. The opaque
@@ -699,28 +740,31 @@ impl Registration {
 }
 
 impl Catalog {
-    /// Register a source file, idempotently on its `source_sha256`.
+    /// Register a source file, idempotently on `(kind, source_sha256)`.
     ///
-    /// The `kind` parameter declares which pipeline the caller is
-    /// writing for. The `Catalog` instance itself is already bound to
-    /// one underlying database file (the books catalog or the papers
-    /// catalog), so `kind` does not enter SQL here; it is a
-    /// signature-layer safety belt that promotes a mismatched-pipeline
-    /// call from a runtime symptom to a compile-time error at the call
-    /// site.
+    /// The row is written with `kind`; the same bytes registered under
+    /// another kind get a row of their own.
     ///
-    /// If the hash is already known the existing row is returned as
+    /// The writers below that address a row by `intake_id` take a
+    /// `kind` as well and leave it out of their SQL: an id names one
+    /// row whatever its kind. There the parameter is a signature-layer
+    /// safety belt, which makes the caller state the pipeline it is
+    /// writing for at the call site.
+    ///
+    /// If the pair is already known the existing row is returned as
     /// [`Registration::AlreadyPresent`] and nothing is written;
     /// otherwise a new row is created with status
     /// [`IntakeStatus::Pending`] and returned as
     /// [`Registration::Created`].
     pub fn register_intake(&mut self, kind: ItemKind, new: &NewIntake) -> Result<Registration> {
-        let _ = kind;
         let tx = self.conn.transaction()?;
         let existing = tx
             .query_row(
-                &select_sql("WHERE source_sha256 = :source_sha256"),
-                named_params! { ":source_sha256": new.source_sha256 },
+                &select_sql("WHERE kind = :kind AND source_sha256 = :source_sha256"),
+                named_params! {
+                    ":kind": kind.as_scope_str(),
+                    ":source_sha256": new.source_sha256,
+                },
                 Intake::from_row,
             )
             .optional()?;
@@ -736,6 +780,7 @@ impl Catalog {
                 ":format": new.format,
                 ":byte_size": new.byte_size,
                 ":status": IntakeStatus::Pending.as_str(),
+                ":kind": kind.as_scope_str(),
             },
             Intake::from_row,
         )?;
@@ -743,13 +788,13 @@ impl Catalog {
         Ok(Registration::Created(intake))
     }
 
-    /// Look up an intake by its whole-file hash.
-    pub fn intake_by_sha(&self, source_sha256: &str) -> Result<Option<Intake>> {
+    /// Look up an intake of `kind` by its whole-file hash.
+    pub fn intake_by_sha(&self, kind: ItemKind, source_sha256: &str) -> Result<Option<Intake>> {
         let intake = self
             .conn
             .query_row(
-                &select_sql("WHERE source_sha256 = :source_sha256"),
-                named_params! { ":source_sha256": source_sha256 },
+                &select_sql("WHERE kind = :kind AND source_sha256 = :source_sha256"),
+                named_params! { ":kind": kind.as_scope_str(), ":source_sha256": source_sha256 },
                 Intake::from_row,
             )
             .optional()?;
@@ -772,12 +817,12 @@ impl Catalog {
     /// All intakes carrying `status`, ordered by `intake_id` ascending.
     /// Drives batch operations that walk the intake table by lifecycle
     /// state (corpus rebuild, vectors reembed).
-    pub fn intakes_with_status(&self, status: IntakeStatus) -> Result<Vec<Intake>> {
-        let mut stmt = self
-            .conn
-            .prepare(&select_sql("WHERE status = :status ORDER BY intake_id"))?;
+    pub fn intakes_with_status(&self, kind: ItemKind, status: IntakeStatus) -> Result<Vec<Intake>> {
+        let mut stmt = self.conn.prepare(&select_sql(
+            "WHERE kind = :kind AND status = :status ORDER BY intake_id",
+        ))?;
         let rows = stmt.query_map(
-            named_params! { ":status": status.as_str() },
+            named_params! { ":kind": kind.as_scope_str(), ":status": status.as_str() },
             Intake::from_row,
         )?;
         let mut out = Vec::new();
@@ -787,86 +832,37 @@ impl Catalog {
         Ok(out)
     }
 
-    /// The `WHERE` clause selecting scan sources still awaiting OCR: a
-    /// `NeedsOcr` anchor with no OCR product that reached a
-    /// successfully-processed state derived from it. `aborted` OCR
-    /// products are deliberately not counted as processed, so a source
-    /// whose OCR attempt failed keeps surfacing here for a re-run.
-    const OCR_PENDING_WHERE: &'static str = "\
-        WHERE intake.status = 'needs_ocr' \
-          AND NOT EXISTS ( \
-            SELECT 1 FROM intake child \
-            WHERE child.derived_from_sha256 = intake.source_sha256 \
-              AND child.status IN ('embedded', 'extracted', 'dedup_hold') \
-          )";
-
-    /// Scan sources still awaiting OCR, ordered by ascending
-    /// `intake_id`, paged by `limit` and `offset`. Each row pairs the
-    /// `NeedsOcr` anchor with the reason its text layer was rejected,
-    /// pulled from the latest `extract` / `skipped` audit row for the
-    /// same source hash.
-    ///
-    /// A `limit` of zero, or an `offset` past the end, returns an empty
-    /// `Vec` rather than an error.
-    pub fn list_ocr_pending(&self, limit: u32, offset: u32) -> Result<Vec<OcrPending>> {
-        if limit == 0 {
-            return Ok(Vec::new());
+    /// Why each source's text layer was rejected: the message of its
+    /// latest `extract` / `skipped` audit row, keyed by source hash. A
+    /// hash with no such row, or whose latest one carries no message,
+    /// is absent from the map. An empty `shas` slice returns an empty
+    /// map.
+    pub fn extract_skip_reasons(&self, shas: &[&str]) -> Result<BTreeMap<String, String>> {
+        if shas.is_empty() {
+            return Ok(BTreeMap::new());
         }
+        let placeholders = vec!["?"; shas.len()].join(", ");
+        // Oldest first, so each later row replaces the one before it and
+        // the map ends holding the latest row of every source.
         let sql = format!(
-            "SELECT {cols}, ( \
-                 SELECT a.error_message FROM item_pipeline_audit a \
-                 WHERE a.source_sha256 = intake.source_sha256 \
-                   AND a.stage = 'extract' AND a.outcome = 'skipped' \
-                 ORDER BY a.ts DESC, a.audit_id DESC LIMIT 1 \
-             ) AS ocr_reason \
-             FROM intake {where_clause} \
-             ORDER BY intake.intake_id LIMIT :limit OFFSET :offset",
-            cols = SPEC.select_list(),
-            where_clause = Self::OCR_PENDING_WHERE,
+            "SELECT source_sha256, error_message FROM item_pipeline_audit \
+             WHERE stage = 'extract' AND outcome = 'skipped' \
+               AND source_sha256 IN ({placeholders}) \
+             ORDER BY ts, audit_id"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            named_params! { ":limit": limit, ":offset": offset },
-            |row| {
-                Ok(OcrPending {
-                    intake: Intake::from_row(row)?,
-                    reason: crate::diagnostic_text::redacted(row.get("ocr_reason")?),
-                })
-            },
-        )?;
-        let mut out = Vec::new();
+        let rows = stmt.query_map(params_from_iter(shas.iter().copied()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut latest: BTreeMap<String, Option<String>> = BTreeMap::new();
         for r in rows {
-            out.push(r?);
+            let (sha, reason) = r?;
+            latest.insert(sha, reason);
         }
-        Ok(out)
-    }
-
-    /// Total number of scan sources still awaiting OCR, ignoring
-    /// pagination. Shares [`Self::OCR_PENDING_WHERE`] with
-    /// [`Self::list_ocr_pending`] so the count and the listing reach the
-    /// same rows.
-    pub fn count_ocr_pending(&self) -> Result<u64> {
-        let sql = format!("SELECT COUNT(*) FROM intake {}", Self::OCR_PENDING_WHERE);
-        let n: i64 = self.conn.query_row(&sql, [], |row| row.get(0))?;
-        count_as_u64(n)
-    }
-
-    /// OCR product intakes (`format = 'ocr-markdown'`) whose derivation
-    /// edge is still NULL, ordered by ascending `intake_id`. These are
-    /// the rows a backfill pass revisits: written before
-    /// `derived_from_sha256` existed, they must recover the parent scan
-    /// PDF's hash from their envelope provenance so the "still needs
-    /// OCR" query stops counting their sources as pending.
-    pub fn ocr_intakes_missing_derivation(&self) -> Result<Vec<Intake>> {
-        let mut stmt = self.conn.prepare(&select_sql(
-            "WHERE format = 'ocr-markdown' AND derived_from_sha256 IS NULL ORDER BY intake_id",
-        ))?;
-        let rows = stmt.query_map([], Intake::from_row)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        Ok(latest
+            .into_iter()
+            .filter_map(|(sha, reason)| reason.map(|r| (sha, r)))
+            .collect())
     }
 
     /// Find intake rows matching `filter`, ordered by ascending
@@ -978,11 +974,13 @@ impl Catalog {
         Ok((intakes, total))
     }
 
-    /// Total number of intake rows.
-    pub fn count_intakes(&self) -> Result<u64> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM intake", [], |row| row.get(0))?;
+    /// Number of intake rows of `kind`.
+    pub fn count_intakes(&self, kind: ItemKind) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM intake WHERE kind = ?1",
+            [kind.as_scope_str()],
+            |row| row.get(0),
+        )?;
         count_as_u64(n)
     }
 
@@ -1000,9 +998,13 @@ impl Catalog {
 
     /// Number of intake rows whose `status` falls in `statuses`. An empty
     /// slice means "no filter" and counts every row.
-    pub fn count_intakes_by_status(&self, statuses: &[IntakeStatus]) -> Result<u64> {
+    pub fn count_intakes_by_status(
+        &self,
+        kind: ItemKind,
+        statuses: &[IntakeStatus],
+    ) -> Result<u64> {
         if statuses.is_empty() {
-            return self.count_intakes();
+            return self.count_intakes(kind);
         }
         debug_assert!(
             statuses.len() <= 8,
@@ -1010,10 +1012,13 @@ impl Catalog {
             statuses.len()
         );
         let placeholders = vec!["?"; statuses.len()].join(", ");
-        let sql = format!("SELECT COUNT(*) FROM intake WHERE status IN ({placeholders})");
+        let sql =
+            format!("SELECT COUNT(*) FROM intake WHERE kind = ? AND status IN ({placeholders})");
         let n: i64 = self.conn.query_row(
             &sql,
-            params_from_iter(statuses.iter().map(|s| s.as_str())),
+            params_from_iter(
+                std::iter::once(kind.as_scope_str()).chain(statuses.iter().map(|s| s.as_str())),
+            ),
             |row| row.get(0),
         )?;
         count_as_u64(n)
@@ -1030,25 +1035,21 @@ impl Catalog {
     /// `Extracted | DedupHold | Embedded`, vectors reembed against
     /// `Embedded`.
     ///
-    /// Excludes rows whose adapter is the OCR-intake adapter, which
-    /// carries its own version dimension (`OCR_INTAKE_VERSION`) and
-    /// has its own staleness query in [`Self::stale_ocr_partitions`].
-    /// Without this filter, every bump of the born-digital
-    /// `EXTRACTOR_VERSION` would mark every OCR row stale even though
-    /// no behaviour change touched the OCR parser.
-    ///
-    /// Returns an empty `Vec` on a fresh database, or when every
-    /// non-OCR row's `extractor_version` already equals `current`.
+    /// Returns an empty `Vec` on a fresh database, or when every row's
+    /// `extractor_version` already equals `current`.
     ///
     /// [`bookrack_extract::EXTRACTOR_VERSION`]: https://docs.rs/bookrack-extract
-    pub fn stale_partitions(&self, current: u32) -> Result<Vec<i64>> {
+    pub fn stale_partitions(&self, kind: ItemKind, current: u32) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(
             "SELECT intake_id FROM intake \
-             WHERE extractor_version != :current \
-               AND (adapter IS NULL OR adapter != 'ocr-pages') \
+             WHERE kind = :kind \
+               AND extractor_version != :current \
              ORDER BY intake_id",
         )?;
-        let rows = stmt.query_map(named_params! { ":current": current }, |row| row.get(0))?;
+        let rows = stmt.query_map(
+            named_params! { ":kind": kind.as_scope_str(), ":current": current },
+            |row| row.get(0),
+        )?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1059,51 +1060,12 @@ impl Catalog {
     /// Number of intakes whose stored `extractor_version` is not equal
     /// to `current`. Shares the WHERE shape with [`Self::stale_partitions`]
     /// so a count and a listing reach the same rows.
-    pub fn count_stale_partitions(&self, current: u32) -> Result<u64> {
+    pub fn count_stale_partitions(&self, kind: ItemKind, current: u32) -> Result<u64> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM intake \
-             WHERE extractor_version != :current \
-               AND (adapter IS NULL OR adapter != 'ocr-pages')",
-            named_params! { ":current": current },
-            |row| row.get(0),
-        )?;
-        count_as_u64(n)
-    }
-
-    /// OCR intakes whose stored `extractor_version` is not equal to
-    /// `current`, ordered by ascending `intake_id`. The OCR parser
-    /// carries its own version dimension (`OCR_INTAKE_VERSION`); a
-    /// bump there marks OCR-derived content stale without disturbing
-    /// the rest of the corpus.
-    ///
-    /// Mirrors [`Self::stale_partitions`] for the born-digital half:
-    /// the two together cover every staleness signal exactly once,
-    /// with no row reached by both queries.
-    pub fn stale_ocr_partitions(&self, current: u32) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT intake_id FROM intake \
-             WHERE adapter = 'ocr-pages' \
-               AND extractor_version != :current \
-             ORDER BY intake_id",
-        )?;
-        let rows = stmt.query_map(named_params! { ":current": current }, |row| row.get(0))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    /// Number of OCR intakes whose stored `extractor_version` is not
-    /// equal to `current`. Shares the WHERE shape with
-    /// [`Self::stale_ocr_partitions`] so a count and a listing reach
-    /// the same rows.
-    pub fn count_stale_ocr_partitions(&self, current: u32) -> Result<u64> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM intake \
-             WHERE adapter = 'ocr-pages' \
+             WHERE kind = :kind \
                AND extractor_version != :current",
-            named_params! { ":current": current },
+            named_params! { ":kind": kind.as_scope_str(), ":current": current },
             |row| row.get(0),
         )?;
         count_as_u64(n)
@@ -1111,10 +1073,10 @@ impl Catalog {
 
     /// Number of intake rows whose `format` matches `format` exactly.
     /// Rows whose `format` is `NULL` are excluded.
-    pub fn count_intakes_by_format(&self, format: &str) -> Result<u64> {
+    pub fn count_intakes_by_format(&self, kind: ItemKind, format: &str) -> Result<u64> {
         let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM intake WHERE format = :format",
-            named_params! { ":format": format },
+            "SELECT COUNT(*) FROM intake WHERE kind = :kind AND format = :format",
+            named_params! { ":kind": kind.as_scope_str(), ":format": format },
             |row| row.get(0),
         )?;
         count_as_u64(n)
@@ -1240,6 +1202,17 @@ impl Catalog {
                 Ok(true)
             }
         }
+    }
+
+    /// Record the fingerprint of the rule an intake was extracted
+    /// under, replacing the one it holds. Returns whether a row with
+    /// that id existed.
+    pub fn set_rule_fingerprint(&self, intake_id: i64, rule_fingerprint: &str) -> Result<bool> {
+        let affected = self.conn.execute(
+            "UPDATE intake SET rule_fingerprint = :rule_fingerprint WHERE intake_id = :intake_id",
+            named_params! { ":rule_fingerprint": rule_fingerprint, ":intake_id": intake_id },
+        )?;
+        Ok(affected > 0)
     }
 
     /// Stamp the extraction provenance: the adapter that parsed the
@@ -1462,112 +1435,40 @@ mod tests {
         // _c stays at the default version 1.
 
         // Against current = 2, only _c is stale.
-        let stale = catalog.stale_partitions(2).expect("query");
+        let stale = catalog
+            .stale_partitions(bookrack_core::ItemKind::Book, 2)
+            .expect("query");
         assert_eq!(stale, vec![_c]);
-        assert_eq!(catalog.count_stale_partitions(2).expect("count"), 1);
+        assert_eq!(
+            catalog
+                .count_stale_partitions(bookrack_core::ItemKind::Book, 2)
+                .expect("count"),
+            1
+        );
 
         // Against current = 1, _a and _b are stale.
-        let stale = catalog.stale_partitions(1).expect("query");
+        let stale = catalog
+            .stale_partitions(bookrack_core::ItemKind::Book, 1)
+            .expect("query");
         assert_eq!(stale, vec![a, b]);
-        assert_eq!(catalog.count_stale_partitions(1).expect("count"), 2);
+        assert_eq!(
+            catalog
+                .count_stale_partitions(bookrack_core::ItemKind::Book, 1)
+                .expect("count"),
+            2
+        );
 
         // Against current = 3, every row is stale.
-        let stale = catalog.stale_partitions(3).expect("query");
+        let stale = catalog
+            .stale_partitions(bookrack_core::ItemKind::Book, 3)
+            .expect("query");
         assert_eq!(stale, vec![a, b, _c]);
-        assert_eq!(catalog.count_stale_partitions(3).expect("count"), 3);
-    }
-
-    #[test]
-    fn stale_partitions_excludes_ocr_rows_and_stale_ocr_partitions_returns_them() {
-        let mut catalog = catalog();
-        // Three born-digital rows: `epub_old` at v1, `epub_new` at v2,
-        // `pdf_old` at v1. Two OCR rows: `ocr_old` at v1, `ocr_new`
-        // at v2. Born-digital staleness must not surface OCR rows;
-        // OCR staleness must not surface born-digital rows.
-        let epub_old = catalog
-            .register_intake(ItemKind::Book, &NewIntake::new("sha-epub-old"))
-            .expect("register")
-            .into_intake()
-            .intake_id;
-        let epub_new = catalog
-            .register_intake(ItemKind::Book, &NewIntake::new("sha-epub-new"))
-            .expect("register")
-            .into_intake()
-            .intake_id;
-        let pdf_old = catalog
-            .register_intake(ItemKind::Book, &NewIntake::new("sha-pdf-old"))
-            .expect("register")
-            .into_intake()
-            .intake_id;
-        let ocr_old = catalog
-            .register_intake(ItemKind::Book, &NewIntake::new("sha-ocr-old"))
-            .expect("register")
-            .into_intake()
-            .intake_id;
-        let ocr_new = catalog
-            .register_intake(ItemKind::Book, &NewIntake::new("sha-ocr-new"))
-            .expect("register")
-            .into_intake()
-            .intake_id;
-
-        assert!(
-            catalog
-                .set_extraction(ItemKind::Book, epub_old, "epub", 1)
-                .expect("epub_old")
-        );
-        assert!(
-            catalog
-                .set_extraction(ItemKind::Book, epub_new, "epub", 2)
-                .expect("epub_new")
-        );
-        assert!(
-            catalog
-                .set_extraction(ItemKind::Book, pdf_old, "pdf", 1)
-                .expect("pdf_old")
-        );
-        assert!(
-            catalog
-                .set_extraction(ItemKind::Book, ocr_old, "ocr-pages", 1)
-                .expect("ocr_old")
-        );
-        assert!(
-            catalog
-                .set_extraction(ItemKind::Book, ocr_new, "ocr-pages", 2)
-                .expect("ocr_new")
-        );
-
-        // Born-digital queries against current = 2: epub_old and pdf_old
-        // are stale; epub_new is current; OCR rows are filtered out
-        // regardless of their version.
-        let bd_stale = catalog.stale_partitions(2).expect("bd query");
-        assert_eq!(bd_stale, vec![epub_old, pdf_old]);
         assert_eq!(
-            catalog.count_stale_partitions(2).expect("bd count"),
-            bd_stale.len() as u64
+            catalog
+                .count_stale_partitions(bookrack_core::ItemKind::Book, 3)
+                .expect("count"),
+            3
         );
-
-        // OCR queries against current = 2: only ocr_old is stale;
-        // born-digital rows are filtered out regardless of version.
-        let ocr_stale = catalog.stale_ocr_partitions(2).expect("ocr query");
-        assert_eq!(ocr_stale, vec![ocr_old]);
-        assert_eq!(
-            catalog.count_stale_ocr_partitions(2).expect("ocr count"),
-            ocr_stale.len() as u64
-        );
-
-        // The two queries partition the stale set: their results never
-        // overlap. With current = 1 on both, only epub_new (v2) and
-        // ocr_new (v2) are stale, on disjoint sides.
-        let bd_v1 = catalog.stale_partitions(1).expect("bd v1");
-        let ocr_v1 = catalog.stale_ocr_partitions(1).expect("ocr v1");
-        assert_eq!(bd_v1, vec![epub_new]);
-        assert_eq!(ocr_v1, vec![ocr_new]);
-        for id in &bd_v1 {
-            assert!(
-                !ocr_v1.contains(id),
-                "row {id} reached by both staleness queries"
-            );
-        }
     }
 
     #[test]
@@ -1594,12 +1495,19 @@ mod tests {
             .expect("register")
             .into_intake();
 
-        let by_sha = catalog.intake_by_sha("sha-find").expect("lookup");
+        let by_sha = catalog
+            .intake_by_sha(bookrack_core::ItemKind::Book, "sha-find")
+            .expect("lookup");
         assert_eq!(by_sha.map(|i| i.intake_id), Some(intake.intake_id));
         let by_id = catalog.intake_by_id(intake.intake_id).expect("lookup");
         assert_eq!(by_id, Some(intake));
 
-        assert!(catalog.intake_by_sha("absent").expect("lookup").is_none());
+        assert!(
+            catalog
+                .intake_by_sha(bookrack_core::ItemKind::Book, "absent")
+                .expect("lookup")
+                .is_none()
+        );
         assert!(catalog.intake_by_id(9999).expect("lookup").is_none());
     }
 
@@ -1839,7 +1747,7 @@ mod tests {
         catalog
             .add_contributor(&NewContributor::new(
                 catalog
-                    .intake_by_sha("sha-a")
+                    .intake_by_sha(bookrack_core::ItemKind::Book, "sha-a")
                     .expect("lookup")
                     .expect("present")
                     .intake_id,
@@ -2198,14 +2106,24 @@ mod tests {
     #[test]
     fn count_intakes_grows_with_each_registration() {
         let mut catalog = catalog();
-        assert_eq!(catalog.count_intakes().expect("count empty"), 0);
+        assert_eq!(
+            catalog
+                .count_intakes(bookrack_core::ItemKind::Book)
+                .expect("count empty"),
+            0
+        );
         catalog
             .register_intake(ItemKind::Book, &NewIntake::new("sha-a"))
             .expect("register");
         catalog
             .register_intake(ItemKind::Book, &NewIntake::new("sha-b"))
             .expect("register");
-        assert_eq!(catalog.count_intakes().expect("count two"), 2);
+        assert_eq!(
+            catalog
+                .count_intakes(bookrack_core::ItemKind::Book)
+                .expect("count two"),
+            2
+        );
     }
 
     #[test]
@@ -2230,19 +2148,22 @@ mod tests {
 
         assert_eq!(
             catalog
-                .count_intakes_by_status(&[IntakeStatus::Pending])
+                .count_intakes_by_status(bookrack_core::ItemKind::Book, &[IntakeStatus::Pending])
                 .expect("count one"),
             1
         );
         assert_eq!(
             catalog
-                .count_intakes_by_status(&[IntakeStatus::Extracted, IntakeStatus::Embedded])
+                .count_intakes_by_status(
+                    bookrack_core::ItemKind::Book,
+                    &[IntakeStatus::Extracted, IntakeStatus::Embedded]
+                )
                 .expect("count in-list"),
             2
         );
         assert_eq!(
             catalog
-                .count_intakes_by_status(&[IntakeStatus::Aborted])
+                .count_intakes_by_status(bookrack_core::ItemKind::Book, &[IntakeStatus::Aborted])
                 .expect("count miss"),
             0
         );
@@ -2259,9 +2180,11 @@ mod tests {
             .expect("register");
         assert_eq!(
             catalog
-                .count_intakes_by_status(&[])
+                .count_intakes_by_status(bookrack_core::ItemKind::Book, &[])
                 .expect("count empty slice"),
-            catalog.count_intakes().expect("count all"),
+            catalog
+                .count_intakes(bookrack_core::ItemKind::Book)
+                .expect("count all"),
         );
     }
 
@@ -2283,16 +2206,20 @@ mod tests {
             .expect("register");
 
         assert_eq!(
-            catalog.count_intakes_by_format("epub").expect("count epub"),
+            catalog
+                .count_intakes_by_format(bookrack_core::ItemKind::Book, "epub")
+                .expect("count epub"),
             2
         );
         assert_eq!(
-            catalog.count_intakes_by_format("pdf").expect("count pdf"),
+            catalog
+                .count_intakes_by_format(bookrack_core::ItemKind::Book, "pdf")
+                .expect("count pdf"),
             1
         );
         assert_eq!(
             catalog
-                .count_intakes_by_format("mobi")
+                .count_intakes_by_format(bookrack_core::ItemKind::Book, "mobi")
                 .expect("count unknown"),
             0
         );
@@ -2737,111 +2664,210 @@ mod tests {
     }
 
     #[test]
-    fn list_ocr_pending_lists_anchors_without_a_processed_product() {
+    fn every_query_that_takes_a_kind_sees_only_the_rows_of_that_kind() {
+        // One book and two references, all `embedded`, all `pdf`, all at
+        // extractor version 1: a query that ignored its kind would
+        // count three.
         let mut cat = catalog();
-        // A needs_ocr anchor with no OCR product yet: pending.
-        let anchor = register_book(&mut cat, "pdf-open", "pdf", IntakeStatus::NeedsOcr);
-        cat.set_page_count(ItemKind::Book, anchor, 12)
-            .expect("pages");
+        let book = register_book(&mut cat, "shared", "pdf", IntakeStatus::Embedded);
+        let mut references = Vec::new();
+        for sha in ["shared", "ref-only"] {
+            let id = cat
+                .register_intake(ItemKind::Reference, &NewIntake::new(sha).format("pdf"))
+                .expect("register")
+                .into_intake()
+                .intake_id;
+            cat.set_intake_status(ItemKind::Reference, id, IntakeStatus::Embedded)
+                .expect("status");
+            references.push(id);
+        }
+        let ids = |rows: Vec<Intake>| rows.into_iter().map(|i| i.intake_id).collect::<Vec<_>>();
 
-        let pending = cat.list_ocr_pending(50, 0).expect("list");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].intake.intake_id, anchor);
-        assert_eq!(pending[0].intake.page_count, Some(12));
-        assert_eq!(pending[0].reason, None);
-        assert_eq!(cat.count_ocr_pending().expect("count"), 1);
+        for (kind, expected) in [
+            (ItemKind::Book, vec![book]),
+            (ItemKind::Reference, references.clone()),
+            (ItemKind::Paper, Vec::new()),
+        ] {
+            let n = expected.len() as u64;
+            let embedded = [IntakeStatus::Embedded];
+            assert_eq!(
+                ids(cat
+                    .intakes_with_status(kind, IntakeStatus::Embedded)
+                    .unwrap()),
+                expected,
+                "{kind:?}"
+            );
+            assert_eq!(cat.count_intakes(kind).unwrap(), n, "{kind:?}");
+            assert_eq!(
+                cat.count_intakes_by_status(kind, &embedded).unwrap(),
+                n,
+                "{kind:?}"
+            );
+            assert_eq!(
+                cat.count_intakes_by_status(kind, &[]).unwrap(),
+                n,
+                "{kind:?}"
+            );
+            assert_eq!(
+                cat.count_intakes_by_format(kind, "pdf").unwrap(),
+                n,
+                "{kind:?}"
+            );
+            assert_eq!(cat.stale_partitions(kind, 2).unwrap(), expected, "{kind:?}");
+            assert_eq!(cat.count_stale_partitions(kind, 2).unwrap(), n, "{kind:?}");
+            let filter = IntakeFilter {
+                kind,
+                ..IntakeFilter::default()
+            };
+            assert_eq!(
+                ids(cat.find_intakes(&filter, 10, 0).unwrap()),
+                expected,
+                "{kind:?}"
+            );
+            let (page, total) = cat.find_intakes_page(&filter, 10, 0).unwrap();
+            assert_eq!(ids(page), expected, "{kind:?}");
+            assert_eq!(total, n, "{kind:?}");
+        }
+    }
+
+    fn awaiting_text() -> IntakeFilter<'static> {
+        IntakeFilter {
+            awaiting_text: true,
+            ..IntakeFilter::default()
+        }
+    }
+
+    fn found(cat: &Catalog, filter: &IntakeFilter<'_>) -> (Vec<i64>, u64) {
+        let (page, total) = cat.find_intakes_page(filter, 50, 0).expect("page");
+        let listed: Vec<i64> = cat
+            .find_intakes(filter, 50, 0)
+            .expect("find")
+            .into_iter()
+            .map(|i| i.intake_id)
+            .collect();
+        let paged: Vec<i64> = page.into_iter().map(|i| i.intake_id).collect();
+        assert_eq!(listed, paged, "find and page disagree");
+        assert_eq!(cat.count_find_intakes(filter).expect("count"), total);
+        (paged, total)
     }
 
     #[test]
-    fn list_ocr_pending_hides_an_anchor_once_its_product_is_processed() {
+    fn the_awaiting_text_filter_keeps_a_scan_until_a_book_derived_from_it_is_processed() {
         let mut cat = catalog();
+        let open = register_book(&mut cat, "pdf-open", "pdf", IntakeStatus::NeedsOcr);
         register_book(&mut cat, "pdf-done", "pdf", IntakeStatus::NeedsOcr);
-        let product = register_book(&mut cat, "ocr-done", "ocr-markdown", IntakeStatus::Embedded);
-        cat.set_derived_from(ItemKind::Book, product, "pdf-done")
+        let failed = register_book(&mut cat, "pdf-failed", "pdf", IntakeStatus::NeedsOcr);
+        let other_kind = register_book(&mut cat, "pdf-ref", "pdf", IntakeStatus::NeedsOcr);
+        // A book that is not a scan source at all.
+        register_book(&mut cat, "plain", "epub", IntakeStatus::Embedded);
+
+        let done = register_book(&mut cat, "text-done", "rule-text", IntakeStatus::Embedded);
+        cat.set_derived_from(ItemKind::Book, done, "pdf-done")
+            .expect("edge");
+        let aborted = register_book(&mut cat, "text-failed", "rule-text", IntakeStatus::Aborted);
+        cat.set_derived_from(ItemKind::Book, aborted, "pdf-failed")
+            .expect("edge");
+        let reference = cat
+            .register_intake(ItemKind::Reference, &NewIntake::new("ref-sha"))
+            .expect("register")
+            .into_intake()
+            .intake_id;
+        cat.set_intake_status(ItemKind::Reference, reference, IntakeStatus::Embedded)
+            .expect("status");
+        cat.set_derived_from(ItemKind::Reference, reference, "pdf-ref")
             .expect("edge");
 
-        assert!(cat.list_ocr_pending(50, 0).expect("list").is_empty());
-        assert_eq!(cat.count_ocr_pending().expect("count"), 0);
+        let (ids, total) = found(&cat, &awaiting_text());
+        assert_eq!(ids, vec![open, failed, other_kind]);
+        assert_eq!(total, 3);
+
+        // The status filter alone keeps listing the scan that has its text.
+        let needs_ocr = [IntakeStatus::NeedsOcr];
+        let by_status = IntakeFilter {
+            statuses: &needs_ocr,
+            ..IntakeFilter::default()
+        };
+        assert_eq!(found(&cat, &by_status).1, 4);
     }
 
     #[test]
-    fn list_ocr_pending_surfaces_the_latest_extract_skip_reason() {
+    fn the_awaiting_text_filter_ands_with_the_other_predicates() {
         let mut cat = catalog();
-        let anchor = register_book(&mut cat, "pdf-why", "pdf", IntakeStatus::NeedsOcr);
+        register_book(&mut cat, "pdf-open", "pdf", IntakeStatus::NeedsOcr);
+        let embedded = [IntakeStatus::Embedded];
+        let filter = IntakeFilter {
+            statuses: &embedded,
+            ..awaiting_text()
+        };
+        assert_eq!(found(&cat, &filter), (Vec::new(), 0));
+        let paper = IntakeFilter {
+            kind: ItemKind::Paper,
+            ..awaiting_text()
+        };
+        assert_eq!(found(&cat, &paper), (Vec::new(), 0));
+    }
 
-        // Two rejection reasons for the same source; both land in the
-        // same second, so the audit_id tiebreaker picks the later one.
+    fn skip_row(
+        sha: &str,
+        stage: &str,
+        outcome: &str,
+        message: &str,
+    ) -> crate::NewItemPipelineAudit {
+        let mut row = crate::NewItemPipelineAudit::new(
+            stage,
+            "quality_gate",
+            outcome,
+            "run-skip",
+            crate::ActorKind::Pipeline,
+        );
+        row.source_sha256 = Some(sha.to_string());
+        row.error_message = Some(message.to_string());
+        row
+    }
+
+    #[test]
+    fn extract_skip_reasons_reads_the_latest_rejection_of_each_source() {
+        let cat = catalog();
+        // Both land in the same second; the audit id breaks the tie.
         for reason in ["watermark text layer", "garbled text layer"] {
-            let mut skip = crate::NewItemPipelineAudit::new(
-                "extract",
-                "quality_gate",
-                "skipped",
-                "run-ocr",
-                crate::ActorKind::Pipeline,
-            );
-            skip.source_sha256 = Some("pdf-why".to_string());
-            skip.error_message = Some(reason.to_string());
-            cat.record_pipeline_audit(&skip).expect("skip row");
+            cat.record_pipeline_audit(&skip_row("pdf-a", "extract", "skipped", reason))
+                .expect("skip row");
         }
-        // Newer rows that must NOT be picked: an extract row that did
-        // not skip, and a skip on a different stage. Both carry decoy
-        // messages, so a wrong stage or outcome literal in the subquery
-        // surfaces as the wrong reason.
-        let mut ok_row = crate::NewItemPipelineAudit::new(
-            "extract",
-            "parse",
-            "ok",
-            "run-ocr",
-            crate::ActorKind::Pipeline,
-        );
-        ok_row.source_sha256 = Some("pdf-why".to_string());
-        ok_row.error_message = Some("not a rejection".to_string());
-        cat.record_pipeline_audit(&ok_row).expect("ok row");
-        let mut other_stage = crate::NewItemPipelineAudit::new(
-            "embed",
-            "quality_gate",
-            "skipped",
-            "run-ocr",
-            crate::ActorKind::Pipeline,
-        );
-        other_stage.source_sha256 = Some("pdf-why".to_string());
-        other_stage.error_message = Some("wrong stage".to_string());
-        cat.record_pipeline_audit(&other_stage)
+        // Newer rows that are not a rejection of the text layer.
+        cat.record_pipeline_audit(&skip_row("pdf-a", "extract", "ok", "not a rejection"))
+            .expect("ok row");
+        cat.record_pipeline_audit(&skip_row("pdf-a", "embed", "skipped", "wrong stage"))
             .expect("other stage");
+        cat.record_pipeline_audit(&skip_row("pdf-b", "extract", "skipped", "no text layer"))
+            .expect("second source");
+        // A source nobody asks about.
+        cat.record_pipeline_audit(&skip_row("pdf-c", "extract", "skipped", "unasked"))
+            .expect("unasked row");
 
-        let pending = cat.list_ocr_pending(50, 0).expect("list");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].intake.intake_id, anchor);
-        assert_eq!(pending[0].reason.as_deref(), Some("garbled text layer"));
+        let reasons = cat
+            .extract_skip_reasons(&["pdf-a", "pdf-b", "pdf-none"])
+            .expect("reasons");
+        let expected: BTreeMap<String, String> = [
+            ("pdf-a".to_string(), "garbled text layer".to_string()),
+            ("pdf-b".to_string(), "no text layer".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(reasons, expected);
     }
 
-    /// The OCR-pending listing projects the rejection reason straight
-    /// out of the audit table, past the audit row mapping, and still
-    /// reads it back redacted.
     #[test]
-    fn list_ocr_pending_reads_the_reason_back_redacted() {
-        use crate::diagnostic_text::fixture::{READ, STORED};
-        let mut cat = catalog();
-        register_book(&mut cat, "pdf-located", "pdf", IntakeStatus::NeedsOcr);
-        let mut skip = crate::NewItemPipelineAudit::new(
-            "extract",
-            "quality_gate",
-            "skipped",
-            "run-ocr",
-            crate::ActorKind::Pipeline,
-        );
-        skip.source_sha256 = Some("pdf-located".to_string());
-        skip.error_message = Some(STORED.to_string());
-        cat.record_pipeline_audit(&skip).expect("skip row");
-
-        let pending = cat.list_ocr_pending(50, 0).expect("list");
-        assert_eq!(pending[0].reason.as_deref(), Some(READ));
+    fn extract_skip_reasons_of_no_source_is_empty() {
+        let cat = catalog();
+        cat.record_pipeline_audit(&skip_row("pdf-a", "extract", "skipped", "garbled"))
+            .expect("skip row");
+        assert!(cat.extract_skip_reasons(&[]).expect("reasons").is_empty());
     }
 
     #[test]
     fn intake_status_database_strings_are_pinned() {
         // These literals are the on-disk format and are matched verbatim
-        // inside OCR_PENDING_WHERE; renaming one would strand existing
+        // inside the awaiting-text predicate; renaming one would strand existing
         // rows. Pinned here so a change is a deliberate act, not a typo.
         let expected = [
             (IntakeStatus::Pending, "pending"),
@@ -2854,46 +2880,5 @@ mod tests {
         for (status, s) in expected {
             assert_eq!(status.as_str(), s);
         }
-    }
-
-    #[test]
-    fn list_ocr_pending_keeps_an_anchor_whose_product_only_aborted() {
-        let mut cat = catalog();
-        let anchor = register_book(&mut cat, "pdf-retry", "pdf", IntakeStatus::NeedsOcr);
-        let product = register_book(&mut cat, "ocr-bad", "ocr-markdown", IntakeStatus::Aborted);
-        cat.set_derived_from(ItemKind::Book, product, "pdf-retry")
-            .expect("edge");
-
-        // An aborted product is not "processed": the source keeps
-        // surfacing so the operator can re-run OCR.
-        let pending = cat.list_ocr_pending(50, 0).expect("list");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].intake.intake_id, anchor);
-    }
-
-    #[test]
-    fn ocr_intakes_missing_derivation_finds_only_unlinked_products() {
-        let mut cat = catalog();
-        let linked = register_book(
-            &mut cat,
-            "ocr-linked",
-            "ocr-markdown",
-            IntakeStatus::Embedded,
-        );
-        cat.set_derived_from(ItemKind::Book, linked, "pdf-x")
-            .expect("edge");
-        let unlinked = register_book(
-            &mut cat,
-            "ocr-unlinked",
-            "ocr-markdown",
-            IntakeStatus::Embedded,
-        );
-        // A born-digital book must never appear regardless of its edge.
-        register_book(&mut cat, "born", "pdf", IntakeStatus::Embedded);
-
-        let missing = cat.ocr_intakes_missing_derivation().expect("missing");
-        let ids: Vec<i64> = missing.iter().map(|i| i.intake_id).collect();
-        assert_eq!(ids, vec![unlinked]);
-        assert!(!ids.contains(&linked));
     }
 }

@@ -678,6 +678,7 @@ name = "bookrack-cli"
 version = "0.15.0-dev"
 dependencies = [
  "anstyle",
+ "bookrack-audit-profile",
  "bookrack-catalog",
  "bookrack-cli-grammar",
  "bookrack-config",
@@ -799,6 +800,7 @@ dependencies = [
  "bookrack-corpus",
  "bookrack-refs",
  "bookrack-test-support",
+ "bookrack-text",
  "bookrack-vectors",
  "chrono",
  "dirs",
@@ -819,6 +821,7 @@ version = "0.15.0-dev"
 dependencies = [
  "bookrack-audit-profile",
  "bookrack-core",
+ "bookrack-text",
  "regex",
  "serde",
  "serde_json",
@@ -846,6 +849,7 @@ dependencies = [
  "bookrack-audit-profile",
  "bookrack-config",
  "bookrack-core",
+ "bookrack-text",
  "chrono",
  "encoding_rs",
  "pdfium-render",
@@ -857,6 +861,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "toml",
  "tracing",
  "zip",
 ]
@@ -872,14 +877,13 @@ dependencies = [
  "bookrack-corpus",
  "bookrack-embed",
  "bookrack-extract",
- "bookrack-normalize",
+ "bookrack-text",
  "bookrack-vectors",
  "chrono",
  "regex",
  "serde",
  "sha2",
  "tempfile",
- "text-splitter",
  "thiserror",
  "tokio",
  "toml",
@@ -909,7 +913,7 @@ dependencies = [
  "bookrack-embed",
  "bookrack-extract",
  "bookrack-metadata",
- "bookrack-normalize",
+ "bookrack-text",
  "bookrack-vectors",
  "chrono",
  "regex",
@@ -917,7 +921,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "text-splitter",
  "thiserror",
  "tokio",
  "tracing",
@@ -941,6 +944,7 @@ dependencies = [
  "bookrack-refs",
  "bookrack-runtime",
  "bookrack-test-support",
+ "bookrack-text",
  "bookrack-translate",
  "bookrack-vectors",
  "chrono",
@@ -964,19 +968,11 @@ dependencies = [
  "bookrack-catalog",
  "bookrack-core",
  "bookrack-extract",
+ "bookrack-text",
  "serde",
  "tempfile",
  "toml",
  "tracing",
-]
-
-[[package]]
-name = "bookrack-normalize"
-version = "0.15.0-dev"
-dependencies = [
- "bookrack-core",
- "sha2",
- "unicode-normalization",
 ]
 
 [[package]]
@@ -998,6 +994,7 @@ dependencies = [
 name = "bookrack-ops"
 version = "0.15.0-dev"
 dependencies = [
+ "bookrack-audit-profile",
  "bookrack-catalog",
  "bookrack-config",
  "bookrack-core",
@@ -1032,8 +1029,8 @@ dependencies = [
  "bookrack-embed",
  "bookrack-extract",
  "bookrack-ingest",
- "bookrack-normalize",
  "bookrack-search",
+ "bookrack-text",
  "bookrack-vectors",
  "serde",
  "tempfile",
@@ -1048,6 +1045,7 @@ version = "0.15.0-dev"
 dependencies = [
  "bookrack-core",
  "bookrack-dbkit",
+ "bookrack-text",
  "rusqlite",
  "rusqlite_migration",
  "serde",
@@ -1157,6 +1155,16 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "bookrack-text"
+version = "0.15.0-dev"
+dependencies = [
+ "bookrack-core",
+ "sha2",
+ "text-splitter",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -201,7 +201,8 @@ pub struct FindBooksArgs {
     /// `contributor_name`.
     #[serde(default)]
     pub contributor_role: Option<String>,
-    /// Exact-equality match against the file format (`epub`, `pdf`).
+    /// Exact-equality match against the file format (`epub`, `pdf`,
+    /// `rule-text`, ...).
     #[serde(default)]
     pub format: Option<String>,
     /// Match books whose lifecycle status is one of these, named as
@@ -224,6 +225,14 @@ pub struct FindBooksArgs {
     /// `show_book` reports.
     #[serde(default)]
     pub language: Option<Vec<String>>,
+    /// When true, match only scan sources the library holds no text
+    /// for: a `needs_ocr` book with no book derived from it that was
+    /// ingested. Each row then carries an `awaiting_text` object with
+    /// the path of the scan, its SHA-256, its page count, and why its
+    /// text layer was rejected. `statuses: ["needs_ocr"]` alone also
+    /// lists the scans whose text is already in the library.
+    #[serde(default)]
+    pub awaiting_text: Option<bool>,
     /// Maximum number of books in this page.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -646,21 +655,19 @@ pub struct QueueJobSummary {
     pub state: String,
     /// Library name the job runs against.
     pub library: String,
-    /// Source file path the job ingests.
-    pub path: String,
+    /// The file the job reads; absent for a job that reads none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// When the job reached its terminal state; absent while it has not
     /// reached one, as for a pending or running job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The failure the job recorded — a `failed` job's cause, as one
-    /// flattened chain — or absent when it recorded none. A dependency
-    /// source location in it is crate-relative
-    /// ([`bookrack_core::redact_source_paths`]).
+    /// flattened chain — or absent when it recorded none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The failure as the daemon classified it — summary, detail, hint,
-    /// `retryable` — when it did; absent otherwise. Its strings are
-    /// redacted as `error` is.
+    /// `retryable` — when it did; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<Problem>,
 }
@@ -682,7 +689,7 @@ pub struct SessionQueueStatusResult {
     /// stamps, so no new intake row was written.
     pub skipped_duplicate: usize,
     /// Jobs in `NeedsOcr` state: the source had no usable text layer and
-    /// was registered as a `needs_ocr` anchor for a later OCR pass.
+    /// was registered as a `needs_ocr` anchor until its text is ingested.
     pub needs_ocr: usize,
     /// Jobs in `Failed` state.
     pub failed: usize,
@@ -1094,7 +1101,8 @@ impl BookrackServer {
         description = "Search the book registry by title substring (fuzzy), contributor \
                        name (exact), file format, or category tags. The `categories` \
                        filter matches books carrying at least one of the listed tags; \
-                       library.categories lists the tags this library carries."
+                       library.categories lists the tags this library carries. \
+                       `awaiting_text` lists the scan sources still without text."
     )]
     async fn library_find_books(
         &self,
@@ -1111,6 +1119,7 @@ impl BookrackServer {
             statuses,
             categories: args.categories.unwrap_or_default(),
             language: args.language.unwrap_or_default(),
+            awaiting_text: args.awaiting_text.unwrap_or(false),
         };
         let limit = args.limit.unwrap_or(0);
         let offset = args.offset.unwrap_or(0);
@@ -1867,13 +1876,10 @@ impl BookrackServer {
                 // `needsocr`.
                 state: j.state.as_wire_str().to_string(),
                 library: j.library.clone(),
-                path: j.path.display().to_string(),
+                path: j.source_path().map(|path| path.display().to_string()),
                 finished_at: j.finished_at,
-                error: j
-                    .error
-                    .as_deref()
-                    .map(|text| bookrack_core::redact_source_paths(text).into_owned()),
-                problem: j.problem.clone().map(Problem::redacted),
+                error: j.error.clone(),
+                problem: j.problem.clone(),
             })
             .collect();
         let result = SessionQueueStatusResult {
@@ -2919,6 +2925,7 @@ mod tests {
             status: "extracted".to_string(),
             top_contributor: Some("An Author".to_string()),
             source_filename: Some("book.epub".to_string()),
+            awaiting_text: None,
         };
         let value = serde_json::to_value(&summary).expect("serialize");
         assert_eq!(value["intake_id"], 1);

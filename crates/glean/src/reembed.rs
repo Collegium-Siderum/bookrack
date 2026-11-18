@@ -18,7 +18,9 @@ use bookrack_embed::Embedder;
 use bookrack_extract::EXTRACTOR_VERSION;
 use bookrack_vectors::ChunkReader;
 
-use crate::{GleanError, PlannedChunk, Result, audit_as, embed_and_write_chunks, new_run_id};
+use bookrack_text::ChunkPlan;
+
+use crate::{GleanError, Result, audit_as, embed_and_write_chunks, new_run_id};
 
 /// A planned per-paper reembed: what would happen if [`reembed_paper`]
 /// ran on this `intake_id`.
@@ -74,7 +76,7 @@ pub async fn plan_reembed(
         let mut t = collect_targets(catalog, only)?;
         if stale_only {
             let stale: std::collections::HashSet<i64> = catalog
-                .stale_partitions(EXTRACTOR_VERSION)?
+                .stale_partitions(bookrack_core::ItemKind::Paper, EXTRACTOR_VERSION)?
                 .into_iter()
                 .collect();
             t.retain(|intake| stale.contains(&intake.intake_id));
@@ -155,7 +157,7 @@ pub async fn reembed_all<E: Embedder>(
         let mut t = collect_targets(catalog, only)?;
         if stale_only {
             let stale: std::collections::HashSet<i64> = catalog
-                .stale_partitions(EXTRACTOR_VERSION)?
+                .stale_partitions(bookrack_core::ItemKind::Paper, EXTRACTOR_VERSION)?
                 .into_iter()
                 .collect();
             t.retain(|intake| stale.contains(&intake.intake_id));
@@ -225,7 +227,9 @@ fn collect_targets(catalog: &Catalog, only: Option<i64>) -> Result<Vec<bookrack_
             }
             vec![intake]
         }
-        None => catalog.intakes_with_status(IntakeStatus::Embedded)?,
+        None => {
+            catalog.intakes_with_status(bookrack_core::ItemKind::Paper, IntakeStatus::Embedded)?
+        }
     })
 }
 
@@ -245,17 +249,14 @@ fn collect_pinned_targets(catalog: &Catalog, ids: &[i64]) -> Result<Vec<bookrack
 
 /// Scan the partition and drop the vector column. With no chunks table
 /// on disk there is nothing to read and none is created.
-async fn read_chunk_plans(
-    lancedb_dir: &Path,
-    partition: PartitionIdx,
-) -> Result<Vec<PlannedChunk>> {
+async fn read_chunk_plans(lancedb_dir: &Path, partition: PartitionIdx) -> Result<Vec<ChunkPlan>> {
     let Some(store) = ChunkReader::open(lancedb_dir).await? else {
         return Ok(Vec::new());
     };
     let rows = store.scan_partition(partition).await?;
     Ok(rows
         .into_iter()
-        .map(|row| PlannedChunk {
+        .map(|row| ChunkPlan {
             start_node_id: NodeId::new(row.start_node_id.get()),
             start_char_offset: row.start_char_offset,
             end_node_id: NodeId::new(row.end_node_id.get()),

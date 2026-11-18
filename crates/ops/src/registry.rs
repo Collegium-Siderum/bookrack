@@ -24,8 +24,7 @@ use bookrack_config::Config;
 use bookrack_corpus::Corpus;
 use bookrack_embed::Embedder;
 use bookrack_glean::{GleanParams, GleanReport};
-use bookrack_ingest::ocr::{OcrIngestParams, OcrIngestReport, ingest_ocr_intake_with_progress};
-use bookrack_ingest::{IngestParams, IngestReport, OnEmbedBatch};
+use bookrack_ingest::{IngestParams, IngestReport, OnEmbedBatch, RuleIngestParams};
 use eyre::WrapErr;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -389,61 +388,74 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
         Ok(report)
     }
 
-    /// Register an OCR markdown product as a derived-source intake of
-    /// an already-recorded scan PDF, then run the book pipeline
-    /// (STRUCTURE → CHUNK → EMBED) over its text layer.
+    /// Ingest the book a rule file describes through the
+    /// registry-mediated write path.
     ///
     /// Mirrors [`Self::ingest_book`]: holds the per-library ingest
     /// mutex, opens fresh [`Catalog`] and [`Corpus`] handles from the
     /// library's stored paths, then forwards to
-    /// [`bookrack_ingest::ocr::ingest_ocr_intake_with_progress`] with
-    /// the library's warm embedder, reporting each EMBED batch to
-    /// `on_embed_batch` as [`Self::ingest_book`] does. Refreshes the
-    /// book-side [`Library`] store so the first OCR intake into a
-    /// previously empty data dir lights up the read path on the same
-    /// lock.
+    /// [`bookrack_ingest::ingest_rule_with_progress`] with the library's
+    /// warm embedder, reporting each EMBED batch to `on_embed_batch`.
+    /// Rebinds the book-side [`Library`] store afterwards, so the first
+    /// rule ingest into a previously empty data dir lights up the read
+    /// path on the same lock.
     ///
     /// Returns an error when this handle was built catalog-only, since
-    /// the OCR ingest path requires the embedder that lives on the
+    /// ingest requires the embedder that lives on the
     /// [`bookrack_query::Library`] half.
-    pub async fn ingest_ocr(
+    // Parallel implementation: ops-handle-pipeline.
+    pub async fn ingest_rule(
         &self,
-        ocr_md: &Path,
-        from_pdf: &Path,
-        ocr_params: &OcrIngestParams,
+        rule: &Path,
+        rule_params: &RuleIngestParams,
         params: &IngestParams,
         on_embed_batch: &OnEmbedBatch<'_>,
-    ) -> eyre::Result<OcrIngestReport> {
+    ) -> eyre::Result<IngestReport> {
         let embedder = self
             .ops
             .embedder()
-            .ok_or_else(|| eyre::eyre!("OCR intake requires a library handle with an embedder"))?;
+            .ok_or_else(|| eyre::eyre!("ingest requires a library handle with an embedder"))?;
         let _guard = self.ingest_lock.lock().await;
         let mut corpus = Corpus::open_for_write(self.ops.corpus_db())
-            .context("open corpus for OCR intake write")?;
+            .context("open corpus for rule ingest write")?;
         let mut catalog = Catalog::open_for_write(self.ops.catalog_db(), self.ops.backup_dir())
-            .context("open catalog for OCR intake write")?;
-        let report = ingest_ocr_intake_with_progress(
+            .context("open catalog for rule ingest write")?;
+        let report = bookrack_ingest::ingest_rule_with_progress(
+            rule,
             &mut corpus,
             &mut catalog,
             self.ops.lancedb_dir(),
             self.ops.books_dir(),
-            ocr_md,
-            from_pdf,
             embedder,
             params,
-            ocr_params,
+            rule_params,
             on_embed_batch,
         )
         .await
-        .context("registry-mediated OCR intake")?;
+        .context("registry-mediated rule ingest")?;
         if let Some(library) = self.ops.library() {
             library
                 .refresh_store()
                 .await
-                .context("refresh library store after OCR intake")?;
+                .context("refresh library store after rule ingest")?;
         }
         Ok(report)
+    }
+
+    /// Check a rule submission against this library before a job is
+    /// queued for it: [`bookrack_ingest::check_rule_submission`] over the
+    /// library's catalog, opened read-only, or over none when the
+    /// library has no catalog yet. Writes nothing and takes no lock.
+    pub fn check_rule_submission(
+        &self,
+        rule: &Path,
+        source_pdf: Option<&Path>,
+    ) -> eyre::Result<()> {
+        let catalog = Catalog::open(self.ops.catalog_db())
+            .context("open catalog for the rule submission check")?;
+        bookrack_ingest::check_rule_submission(rule, catalog.as_ref(), source_pdf)
+            .context("rule submission check")?;
+        Ok(())
     }
 
     /// Glean one paper into this library through the registry-mediated
@@ -573,11 +585,6 @@ pub struct LibrarySummary {
 
 /// A registered library the host decided not to serve, and why.
 ///
-/// Built only through [`UnmountedLibrary::new`], which runs every part
-/// of the reason through [`redact_source_paths`]: the reason reaches
-/// status cards and queue rows as plain text, so it is cleaned where
-/// it is made rather than at each surface that shows it.
-///
 /// The host closes the reason's hint, when it has one, with the step
 /// that serves the library again before it records the reason; a call
 /// naming the library carries that hint as it is.
@@ -595,7 +602,7 @@ impl UnmountedLibrary {
         UnmountedLibrary {
             name: name.into(),
             data_dir: data_dir.into(),
-            reason: reason.redacted(),
+            reason,
         }
     }
 
@@ -1614,41 +1621,5 @@ mod tests {
         assert_eq!(mounted, vec![("a", false), ("b", true)]);
         assert_eq!(snapshot.unmounted.len(), 1);
         assert_eq!(snapshot.unmounted[0].name(), "c");
-    }
-
-    /// The reason is cleaned where the record is made: a dependency
-    /// source location loses its build-machine prefix in every part,
-    /// while a data path, which names the operator's own file, stays.
-    #[test]
-    fn skip_reason_is_redacted_at_construction() {
-        let located = "/disk/cache/cargo/registry/src/index.crates.io-0123456789abcdef/dep-1.0.0/src/io.rs:7:3";
-        let record = super::UnmountedLibrary::new(
-            "beta",
-            "/disk/library/beta",
-            bookrack_core::Problem::new(format!("cannot open the store, {located}"))
-                .detail(format!("read failed at {located} under /disk/library/beta"))
-                .hint(format!("See {located}.")),
-        );
-        let reason = record.reason();
-        for text in [
-            reason.summary.as_str(),
-            reason.data.detail.as_deref().unwrap_or(""),
-            reason.data.hint.as_deref().unwrap_or(""),
-        ] {
-            assert!(!text.contains("/disk/cache/cargo"), "{text}");
-            assert!(
-                text.contains("io.rs:7:3"),
-                "the crate-relative tail stays: {text}"
-            );
-        }
-        assert!(
-            reason
-                .data
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("/disk/library/beta")),
-            "a data path is not a source location: {:?}",
-            reason.data.detail
-        );
     }
 }

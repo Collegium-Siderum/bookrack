@@ -3,7 +3,7 @@
 //! Paper-side reset+rechunk. Peer of `bookrack_ingest::reset` for the
 //! paper pipeline: drops the chunks table, demotes every `Embedded`
 //! paper intake to `Extracted`, then re-chunks the abstract leaf of
-//! each one under the current [`CHUNK_VERSION`] and re-embeds it under
+//! each one under the current [`bookrack_text::CHUNK_VERSION`] and re-embeds it under
 //! the active embedder.
 
 // Parallel implementation: pipeline-reset.
@@ -18,7 +18,9 @@ use bookrack_corpus::Corpus;
 use bookrack_embed::Embedder;
 use bookrack_vectors::ChunkStore;
 
-use crate::{ChunkParams, Result, audit_as, embed_and_write_chunks, new_run_id, plan_chunks};
+use bookrack_text::{ChunkLeaf, plan_chunks};
+
+use crate::{ChunkParams, Result, audit_as, embed_and_write_chunks, new_run_id};
 
 /// What one [`reset_and_rechunk`] call produced.
 #[derive(Debug, Clone, Default)]
@@ -59,7 +61,7 @@ pub async fn reset_and_rechunk<E: Embedder>(
         corpus.clear_index_stamps()?;
         ChunkStore::drop_chunks_table(lancedb_dir).await?;
         let embedded: Vec<i64> = catalog
-            .intakes_with_status(IntakeStatus::Embedded)?
+            .intakes_with_status(bookrack_core::ItemKind::Paper, IntakeStatus::Embedded)?
             .into_iter()
             .map(|i| i.intake_id)
             .collect();
@@ -69,7 +71,8 @@ pub async fn reset_and_rechunk<E: Embedder>(
     }
 
     let mut report = ResetReport::default();
-    let targets = catalog.intakes_with_status(IntakeStatus::Extracted)?;
+    let targets =
+        catalog.intakes_with_status(bookrack_core::ItemKind::Paper, IntakeStatus::Extracted)?;
     let chunk_params = ChunkParams::default();
     let run_id = new_run_id("reset");
 
@@ -95,7 +98,14 @@ pub async fn reset_and_rechunk<E: Embedder>(
         };
         let leaf_id = leaf.node_id;
         let abstract_text = leaf.text_content.clone().unwrap_or_default();
-        let plans = plan_chunks(leaf_id, &abstract_text, &chunk_params);
+        let plans = plan_chunks(
+            &[ChunkLeaf {
+                node_id: leaf_id,
+                parent_id: None,
+                text: &abstract_text,
+            }],
+            &chunk_params,
+        );
         audit_as(
             catalog,
             "glean-reset",
@@ -242,7 +252,14 @@ mod tests {
         let result =
             build_structure(corpus, intake_id, Some(ABSTRACT.to_string()), &[]).expect("structure");
         let leaf_id = result.leaf_node_id.expect("abstract leaf");
-        let plans = plan_chunks(leaf_id, ABSTRACT, &ChunkParams::default());
+        let plans = plan_chunks(
+            &[ChunkLeaf {
+                node_id: leaf_id,
+                parent_id: None,
+                text: ABSTRACT,
+            }],
+            &ChunkParams::default(),
+        );
         assert!(!plans.is_empty(), "seed needs at least one chunk plan");
         let written = embed_and_write_chunks(
             corpus,

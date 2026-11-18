@@ -63,11 +63,11 @@ pub(crate) enum ShapeSeverity {
 
 /// Run the audit over the prepared input under one profile.
 pub(crate) fn run(input: &AuditInput, profile: &AuditProfile) -> MetadataReport {
-    let prior = source_prior(&input.provenance.adapter);
     let doubtful = matches!(
         input.provenance.text_layer_quality,
         TextLayerQuality::Doubtful
     );
+    let prior = source_prior(&input.provenance.adapter, doubtful);
     // The source prior and the text-layer doubt judge the extractor,
     // not the value: a field whose effective value is a curator's
     // override is graded without them.
@@ -279,11 +279,16 @@ enum SourcePrior {
     None,
 }
 
-fn source_prior(adapter: &str) -> SourcePrior {
+/// A rule states its biblio outright, so a rule over typed text is a
+/// strong source; one over recognised text is graded as text with no
+/// biblio surface, whatever the rule states.
+fn source_prior(adapter: &str, doubtful: bool) -> SourcePrior {
     match adapter {
         "epub" | "mobi" | "azw3" => SourcePrior::Strong,
+        "rule-text" if doubtful => SourcePrior::None,
+        "rule-text" => SourcePrior::Strong,
         "pdf" | "html" | "htm" | "xhtml" => SourcePrior::Weak,
-        "txt" | "text" | "ocr" => SourcePrior::None,
+        "txt" | "text" => SourcePrior::None,
         _ => SourcePrior::Weak,
     }
 }
@@ -842,10 +847,10 @@ impl BracketPair {
     fn delimiters(self) -> (char, char) {
         match self {
             BracketPair::AsciiParen => ('(', ')'),
-            BracketPair::FullwidthParen => ('\u{FF08}', '\u{FF09}'),
+            BracketPair::FullwidthParen => bookrack_text::FULLWIDTH_PARENS,
             BracketPair::Square => ('[', ']'),
-            BracketPair::FullwidthSquare => ('\u{FF3B}', '\u{FF3D}'),
-            BracketPair::Lenticular => ('\u{3010}', '\u{3011}'),
+            BracketPair::FullwidthSquare => bookrack_text::FULLWIDTH_SQUARE_BRACKETS,
+            BracketPair::Lenticular => bookrack_text::LENTICULAR_BRACKETS,
         }
     }
 }
@@ -951,7 +956,10 @@ fn subtype_for(
     if pos == BracketPosition::Tail && matches!(pair, BracketPair::Lenticular) {
         return BracketSubtype::Marketing;
     }
-    if inner.chars().any(is_sentence_terminator) {
+    // Only the terminators with no second reading: inside a title's
+    // bracket a full stop abbreviates and a semicolon lists, so neither
+    // marks a sentence.
+    if inner.chars().any(bookrack_text::is_unambiguous_terminator) {
         return BracketSubtype::Marketing;
     }
     BracketSubtype::Series
@@ -974,17 +982,6 @@ fn is_volume_marker(inner: &str, volume_tokens: &[String]) -> bool {
     volume_tokens
         .iter()
         .any(|token| !token.is_empty() && trimmed.ends_with(token.as_str()))
-}
-
-/// Sentence-end punctuation used to spot marketing copy: CJK fullwidth
-/// `\u{3002}` / `\u{FF01}` / `\u{FF1F}` / `\u{2026}` and the ASCII
-/// equivalents `.` / `!` / `?`.
-// Parallel implementation: sentence-terminators.
-fn is_sentence_terminator(c: char) -> bool {
-    matches!(
-        c,
-        '\u{3002}' | '\u{FF01}' | '\u{FF1F}' | '\u{2026}' | '!' | '?'
-    )
 }
 
 /// Light BCP-47 syntactic check: a primary subtag plus an optional
@@ -1030,13 +1027,16 @@ fn body_matches_language(
     }
     let counted: Vec<char> = body
         .chars()
-        .filter(|c| c.is_alphabetic() || is_cjk(*c))
+        .filter(|c| c.is_alphabetic() || bookrack_text::is_han(*c))
         .take(2048)
         .collect();
     if counted.is_empty() {
         return true;
     }
-    let cjk = counted.iter().filter(|c| is_cjk(**c)).count();
+    let cjk = counted
+        .iter()
+        .filter(|c| bookrack_text::is_han(**c))
+        .count();
     let latin = counted.iter().filter(|c| c.is_ascii_alphabetic()).count();
     let total = counted.len();
     let cjk_ratio = cjk as f64 / total as f64;
@@ -1056,14 +1056,6 @@ fn body_matches_language(
         return false;
     }
     true
-}
-
-/// A CJK ideograph (the common ranges). Kept private here to avoid
-/// pulling extract's internal `quality` module into the public surface.
-fn is_cjk(ch: char) -> bool {
-    matches!(ch as u32,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
-        | 0x2_0000..=0x2_A6DF | 0x2_A700..=0x2_EBEF)
 }
 
 /// Validate an ISBN-10 or ISBN-13 by checksum. Hyphens and spaces are
@@ -1200,6 +1192,25 @@ mod tests {
         // punctuation reads as marketing copy, not a series name.
         let title = include_str!("../tests/fixtures/titles/sentence_punct_marketing.txt").trim();
         assert_eq!(classify(title), Some(BracketSubtype::Marketing));
+    }
+
+    #[test]
+    fn bracketed_segment_reads_a_full_stop_or_semicolon_as_series_punctuation() {
+        // An abbreviation's full stop and a list's semicolon, ASCII or
+        // fullwidth, do not make a bracketed block marketing copy.
+        assert_eq!(
+            classify("A Book (Studies in Logic, Vol. 12; New Series)"),
+            Some(BracketSubtype::Series)
+        );
+        assert_eq!(
+            classify("A Book (Studies in Logic\u{FF1B} New Series)"),
+            Some(BracketSubtype::Series)
+        );
+        // An unambiguous terminator in the same block still does.
+        assert_eq!(
+            classify("A Book (Studies in Logic! New Series)"),
+            Some(BracketSubtype::Marketing)
+        );
     }
 
     #[test]

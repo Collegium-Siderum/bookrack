@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! One wait path for every command that waits on queue jobs: the
-//! `--wait` of `ingest`, `glean` and `intake ocr`, and
+//! `--wait` of `ingest` and `glean`, and
 //! `queue wait`.
 //!
 //! The caller subscribes to the event stream first, then the queue is
@@ -582,13 +582,17 @@ pub(super) mod testing {
         json!({
             "id": id,
             "library": "main",
-            "path": format!("/books/{id}.epub"),
-            "priority": "normal",
-            "force": false,
-            "hold_for_metadata": false,
             "kind": kind,
+            "priority": "normal",
+            "op": {
+                "type": "ingest",
+                "path": format!("/books/{id}.epub"),
+                "force": false,
+                "hold_for_metadata": false,
+                "audit_profile": null,
+                "input": { "type": "file" },
+            },
             "intake_ocr": null,
-            "audit_profile": null,
             "state": state,
             "queued_at": "2026-01-02T03:04:05Z",
             "started_at": if state == "pending" { Value::Null } else { json!("2026-01-02T03:04:06Z") },

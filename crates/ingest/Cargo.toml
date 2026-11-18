@@ -10,13 +10,12 @@ bookrack-audit-profile.workspace = true
 bookrack-core = { path = "../core" }
 bookrack-corpus = { path = "../corpus" }
 bookrack-extract = { path = "../extract" }
-bookrack-normalize = { path = "../normalize" }
+bookrack-text = { path = "../text" }
 bookrack-catalog = { path = "../catalog" }
 bookrack-config = { path = "../config" }
 bookrack-metadata = { path = "../metadata" }
 bookrack-embed = { path = "../embed" }
 bookrack-vectors = { path = "../vectors" }
-text-splitter.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 tracing.workspace = true

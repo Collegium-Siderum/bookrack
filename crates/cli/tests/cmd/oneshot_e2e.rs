@@ -60,7 +60,10 @@ async fn oneshot_subcommands_consistent_no_daemon() -> Result<()> {
         (&["queue", "list"], CaseExpect::NotRunning),
         (&["logs"], CaseExpect::NotRunning),
         (&["papers", "list"], CaseExpect::NotRunning),
-        (&["intake", "list-ocr-pending"], CaseExpect::NotRunning),
+        (
+            &["find", "--scope", "book", "--awaiting-text"],
+            CaseExpect::NotRunning,
+        ),
         (&["rpc", "list"], CaseExpect::NotRunning),
         (
             &["rpc", "call", "library.info", "{}"],
@@ -189,6 +192,10 @@ async fn audit_profile_is_refused_before_the_early_dispatches() -> Result<()> {
         assert!(
             stderr.contains("--audit-profile is only consumed by"),
             "{argv:?} should name the flag it refused: {stderr}",
+        );
+        assert!(
+            !stderr.contains("intake ocr"),
+            "{argv:?} names a consumer that is not a command: {stderr}",
         );
         assert!(
             !stderr.contains(NOT_RUNNING),
@@ -2178,9 +2185,15 @@ async fn a_paper_filter_is_refused_before_the_call_goes_out() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_specific_filter_requires_a_scope() -> Result<()> {
     let sandbox = Sandbox::new();
-    for flag in ["--year", "--format"] {
+    for args in [
+        &["--year", "x"][..],
+        &["--format", "x"],
+        &["--awaiting-text"],
+    ] {
+        let flag = args[0];
         let output = tokio::process::Command::from(bookrack_cmd!(&sandbox).build())
-            .args(["find", flag, "x"])
+            .arg("find")
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

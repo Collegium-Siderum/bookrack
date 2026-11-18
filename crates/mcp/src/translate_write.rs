@@ -17,11 +17,12 @@ use bookrack_core::{NodeId, PartitionIdx, error_chain};
 use bookrack_corpus::{Corpus, Node};
 use bookrack_embed::Embedder;
 use bookrack_ops::Caller;
+use bookrack_text::split_at_sentences;
 use bookrack_translate::audit::{AuditSubject, NewAudit};
 use bookrack_translate::glossary_terms::NewTerm;
 use bookrack_translate::glossary_translations::NewTranslation;
 use bookrack_translate::meta::TmStamps;
-use bookrack_translate::segmentation::{Script, Triage, script_of, split_at_sentences, triage};
+use bookrack_translate::segmentation::{Script, Triage, script_of, triage};
 use bookrack_translate::segments::{
     NewSegment, ProposeStage, SOURCE_KIND_IMPORTED, SegmentRow, span_sha256_hex,
 };
