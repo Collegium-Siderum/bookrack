@@ -9,25 +9,33 @@ repository.workspace = true
 bookrack-audit-profile.workspace = true
 bookrack-catalog = { path = "../catalog" }
 bookrack-config = { path = "../config" }
+bookrack-control-client = { path = "../control-client" }
 bookrack-core = { path = "../core" }
 bookrack-corpus = { path = "../corpus" }
+bookrack-dbkit = { path = "../dbkit" }
+bookrack-diagnose = { path = "../diagnose" }
 bookrack-distill = { path = "../distill" }
 bookrack-embed = { path = "../embed" }
-bookrack-glean = { path = "../glean" }
-bookrack-ingest = { path = "../ingest" }
+bookrack-extract = { path = "../extract" }
+bookrack-metadata = { path = "../metadata" }
+bookrack-obs = { path = "../obs" }
 bookrack-query = { path = "../query" }
 bookrack-refs = { path = "../refs" }
 bookrack-rerank = { path = "../rerank" }
 bookrack-search = { path = "../search" }
+bookrack-session = { path = "../session" }
+bookrack-text = { path = "../text" }
 bookrack-vectors = { path = "../vectors" }
+chrono.workspace = true
 eyre.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
-bookrack-extract = { path = "../extract" }
 tokio.workspace = true
 tempfile.workspace = true

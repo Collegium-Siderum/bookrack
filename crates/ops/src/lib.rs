@@ -24,10 +24,12 @@
 //! this [`Ops`] was built with.
 
 pub mod dto;
+pub mod pipeline;
 pub mod reads;
 pub(crate) mod recorder;
 pub mod registry;
 pub mod rule;
+pub mod settings;
 pub mod writes;
 
 use std::path::{Path, PathBuf};
@@ -38,8 +40,13 @@ use bookrack_embed::Embedder;
 use bookrack_query::{Library, QueryError};
 use bookrack_rerank::RerankClient;
 
-pub use bookrack_glean::audit::{PaperAuditData, PaperAuditProfile};
-pub use bookrack_ingest::{AuditData, AuditProfile};
+pub use crate::pipeline::book::{AuditData, AuditProfile};
+pub use bookrack_extract::pdfium_pin::PDFIUM_RELEASE_TAG;
+pub use bookrack_metadata::paper::{
+    ALL_BUILT_IN_NAMES as PAPER_AUDIT_BUILT_IN_NAMES, PROFILE_DEFAULT as PAPER_PROFILE_DEFAULT,
+    PROFILE_STRICT as PAPER_PROFILE_STRICT, PROFILE_TRUST_SOURCE as PAPER_PROFILE_TRUST_SOURCE,
+    PaperAuditData, PaperAuditProfile,
+};
 pub use bookrack_query::{Citation, SearchOptions};
 pub use dto::audit::Caller;
 pub use recorder::with_caller_override;
@@ -343,7 +350,7 @@ impl<E: Embedder> Ops<E> {
     /// Borrow the warm paper-side embedder, or [`None`] when no
     /// papers backend was attached. The registry-level glean wrapper
     /// pulls the embedder from here and forwards it to
-    /// [`bookrack_glean::glean_paper`].
+    /// [`crate::pipeline::paper::glean_paper`].
     pub(crate) fn papers_embedder(&self) -> Option<&E> {
         self.papers_library.as_ref().map(Library::embedder)
     }
@@ -428,8 +435,8 @@ impl<E: Embedder> Ops<E> {
 
     /// Borrow the warm embedder, if this `Ops` was built with a library.
     /// The registry-level ingest wrapper feeds it into
-    /// [`bookrack_ingest::ingest_book`]; the MCP translate tools embed
-    /// segment text with it.
+    /// [`crate::pipeline::book::ingest_book`]; the MCP translate tools
+    /// embed segment text with it.
     pub fn embedder(&self) -> Option<&E> {
         self.library.as_ref().map(Library::embedder)
     }

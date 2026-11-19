@@ -37,10 +37,10 @@ use bookrack_config::{
 use bookrack_core::Problem;
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
-use bookrack_glean::GleanParams;
-use bookrack_ingest::IngestParams;
 use bookrack_obs::WorkerGuard;
 use bookrack_obs::stream::LogStreamHandle;
+use bookrack_ops::pipeline::book::IngestParams;
+use bookrack_ops::pipeline::paper::GleanParams;
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{JobTemplates, LibraryHandle, LibraryRegistry, MountGuard};
 use bookrack_ops::{Caller, Ops, PapersPaths};
@@ -923,9 +923,9 @@ impl DaemonRuntime {
                                         "registry: {e}"
                                     )))
                                 })?;
-                                // Both book-pipeline legs below report
-                                // their embedding pass through one
-                                // throttled reporter on the job's sink.
+                                // Every pipeline leg below reports its
+                                // embedding pass through one throttled
+                                // reporter on the job's sink.
                                 let on_embed_batch =
                                     embed_batch_reporter(&sink, EMBED_PROGRESS_INTERVAL);
                                 if let queue::JobInput::Rule {
@@ -954,7 +954,7 @@ impl DaemonRuntime {
                                         false,
                                         audit_profile.as_deref(),
                                     );
-                                    let rule_params = bookrack_ingest::RuleIngestParams {
+                                    let rule_params = bookrack_ops::pipeline::book::RuleIngestParams {
                                         source_pdf,
                                         allow_partial,
                                     };
@@ -1023,7 +1023,7 @@ impl DaemonRuntime {
                                         let mut params = handle.templates().glean.clone();
                                         params.force = force;
                                         let report = handle
-                                            .glean_paper(&path, &params)
+                                            .glean_paper(&path, &params, &on_embed_batch)
                                             .await
                                             .map_err(|e| queue::classify_ingest_error(&e))?;
                                         Ok::<queue::JobSuccess, queue::JobError>(

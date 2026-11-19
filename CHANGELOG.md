@@ -286,6 +286,41 @@ release workflow extracts the matching section verbatim from this file.
   neither CJK nor Latin. It now counts as CJK, so a body written in
   such characters agrees with a CJK language tag and disagrees with a
   Latin one.
+- **Log events of the book and paper pipelines carry new targets, and
+  `ingest.ann_rebuild_floor` a new owner.** Both pipelines moved into
+  the `bookrack-ops` crate: their events are now logged under
+  `bookrack_ops::pipeline::book` and `bookrack_ops::pipeline::paper`
+  where they were under `bookrack_ingest` and `bookrack_glean`. A
+  `BOOKRACK_LOG` directive that names an old target, such as
+  `bookrack_ingest=debug`, still parses and now matches nothing; write
+  `bookrack_ops=debug`, or `bookrack_ops::pipeline::book=debug` for one
+  pipeline alone.
+  `bookrack config fixed` reports `ops` as the owner of
+  `ingest.ann_rebuild_floor`; the key and its value are unchanged.
+- **Papers go through the embedding stage books use.** After a paper
+  is embedded its vector table is compacted, and the papers store gets
+  an ANN index declared in its own `vectors_meta.json`, built under the
+  library's index profile like the book store's. The first
+  `bookrack glean` into a papers store that has no such file builds the
+  index and writes it; `library.info` and `bookrack index-profile
+  current` then report it for papers. With the default `ivf-flat`
+  profile a search still reads every partition, and so returns what an
+  exhaustive scan would, while the store holds no more partitions than
+  the profile's `nprobes` (40, reached near ten thousand chunks); past
+  that, or under a profile with fewer probes or a quantized index, paper
+  search is approximate. Later rebuilds wait for
+  `ingest.ann_rebuild_floor` chunks of churn, as for books.
+- **A paper job reports its embedding progress.** `worker.progress`
+  carries the `embed` stage for a paper job as it does for a book job,
+  when the paper has chunks to embed; a paper in which no abstract was
+  found, and a job that ends as a no-op, report `processing` only.
+- **A write refused for mismatched index stamps no longer deletes
+  `vectors_meta.json`.** An ingest whose embedding model, vector width,
+  chunk version, or normalize version differs from the store's is
+  refused before it writes, as before; it used to remove the book
+  store's `vectors_meta.json` on the way out, dropping the index
+  declaration and churn count of a table that was left in place. The
+  file is now removed only with the table itself.
 
 ### Fixed
 
@@ -330,6 +365,19 @@ release workflow extracts the matching section verbatim from this file.
 - **`library.search_in_book` on a library with no catalog reports the
   unknown intake**, as `library.search_in_paper` does, instead of
   failing to open the catalog file.
+- **Submitting an unchanged paper again is no longer reported as
+  unchanged after the chunking or normalization version moved.**
+  `bookrack glean` skipped a paper already on file whenever its
+  extractor version and embedding model were current, without reading
+  the `chunk_version` and `normalize_version` the papers store is
+  stamped with, so a paper whose chunks an earlier build had cut
+  finished as `skipped_duplicate`. It now compares both stamps, as
+  `bookrack ingest` does for a book, and runs the pipeline when either
+  differs; the run then stops at the stamp check with the same error a
+  book gets, until `bookrack papers vectors reset` has rebuilt the
+  store. One consequence: a paper with no abstract, in a library where
+  no paper has been embedded yet, is run again on every submission,
+  because nothing has stamped the store; it sends no embedding request.
 
 ### Removed
 

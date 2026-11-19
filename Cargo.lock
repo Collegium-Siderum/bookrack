@@ -688,17 +688,12 @@ dependencies = [
  "bookrack-dbkit",
  "bookrack-diagnose",
  "bookrack-distill",
- "bookrack-embed",
  "bookrack-extract",
- "bookrack-ingest",
  "bookrack-mcp",
  "bookrack-obs",
  "bookrack-ops",
- "bookrack-query",
  "bookrack-refs",
- "bookrack-rerank",
  "bookrack-runtime",
- "bookrack-search",
  "bookrack-session",
  "bookrack-test-support",
  "chrono",
@@ -867,30 +862,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bookrack-glean"
-version = "0.15.0-dev"
-dependencies = [
- "bookrack-audit-profile",
- "bookrack-catalog",
- "bookrack-config",
- "bookrack-core",
- "bookrack-corpus",
- "bookrack-embed",
- "bookrack-extract",
- "bookrack-text",
- "bookrack-vectors",
- "chrono",
- "regex",
- "serde",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
-]
-
-[[package]]
 name = "bookrack-index-profile"
 version = "0.15.0-dev"
 dependencies = [
@@ -899,31 +870,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
-]
-
-[[package]]
-name = "bookrack-ingest"
-version = "0.15.0-dev"
-dependencies = [
- "bookrack-audit-profile",
- "bookrack-catalog",
- "bookrack-config",
- "bookrack-core",
- "bookrack-corpus",
- "bookrack-embed",
- "bookrack-extract",
- "bookrack-metadata",
- "bookrack-text",
- "bookrack-vectors",
- "chrono",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -969,6 +915,7 @@ dependencies = [
  "bookrack-core",
  "bookrack-extract",
  "bookrack-text",
+ "regex",
  "serde",
  "tempfile",
  "toml",
@@ -997,21 +944,29 @@ dependencies = [
  "bookrack-audit-profile",
  "bookrack-catalog",
  "bookrack-config",
+ "bookrack-control-client",
  "bookrack-core",
  "bookrack-corpus",
+ "bookrack-dbkit",
+ "bookrack-diagnose",
  "bookrack-distill",
  "bookrack-embed",
  "bookrack-extract",
- "bookrack-glean",
- "bookrack-ingest",
+ "bookrack-metadata",
+ "bookrack-obs",
  "bookrack-query",
  "bookrack-refs",
  "bookrack-rerank",
  "bookrack-search",
+ "bookrack-session",
+ "bookrack-text",
  "bookrack-vectors",
+ "chrono",
  "eyre",
+ "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1028,7 +983,7 @@ dependencies = [
  "bookrack-corpus",
  "bookrack-embed",
  "bookrack-extract",
- "bookrack-ingest",
+ "bookrack-ops",
  "bookrack-search",
  "bookrack-text",
  "bookrack-vectors",
@@ -1081,9 +1036,7 @@ dependencies = [
  "bookrack-diagnose",
  "bookrack-embed",
  "bookrack-extract",
- "bookrack-glean",
  "bookrack-index-profile",
- "bookrack-ingest",
  "bookrack-metadata",
  "bookrack-obs",
  "bookrack-ops",
@@ -1121,7 +1074,7 @@ dependencies = [
  "bookrack-corpus",
  "bookrack-embed",
  "bookrack-extract",
- "bookrack-ingest",
+ "bookrack-ops",
  "bookrack-vectors",
  "serde",
  "serde_json",
