@@ -17,15 +17,14 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use bookrack_cli::error::BookrackCliError;
-use bookrack_config::{LibrarySelection, LogConfig};
+use bookrack_config::{DaemonConfig, DaemonFlags, EnvSnapshot, LibrarySelection};
 use bookrack_core::Explain;
 use bookrack_ops::Caller;
 use bookrack_ops::registry::UnmountedLibrary;
 use bookrack_runtime::backend_probe::PreflightRefusal;
-use bookrack_runtime::control::HealthProbe;
+use bookrack_runtime::control::{HealthProbe, SessionLockState, classify_session_lock_at};
 use bookrack_runtime::mcp_endpoint::McpBindRefusal;
 use bookrack_runtime::queue::QueueLoadError;
 use bookrack_runtime::rerank_supervisor::RerankerModelRefusal;
@@ -55,8 +54,8 @@ fn not_mounted_lines(unmounted: &[UnmountedLibrary]) -> Option<String> {
 pub struct RunOpts {
     /// Library selection forwarded to [`Config::resolve`].
     pub selection: LibrarySelection,
-    /// Override the MCP listener address; falls back to
-    /// [`bookrack_config::McpConfig::from_env`].
+    /// Override the MCP listener address; falls back to the variable,
+    /// then the compiled-in default.
     pub mcp_addr: Option<SocketAddr>,
     /// Skip binding the MCP listener. The daemon still acquires the
     /// TTY lock and opens the registry; useful for development and for
@@ -75,13 +74,23 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
         .context("resolve BOOKRACK_RUNTIME_DIR")?;
     let lock_path = runtime_dir.join(bookrack_session::tty_lock_name());
 
+    // The process-level configuration is resolved here, once, before
+    // the daemon takes the session lock: the environment and these
+    // flags are everything that can set it.
+    let daemon_config = DaemonConfig::resolve(
+        &EnvSnapshot::capture(),
+        &DaemonFlags {
+            mcp_addr: opts.mcp_addr.map(|addr| addr.to_string()),
+            no_mcp: opts.no_mcp,
+            ..DaemonFlags::default()
+        },
+    );
     let runtime_opts = RuntimeOpts {
         selection: opts.selection,
         runtime_dir: opts.runtime_dir,
-        mcp_addr: opts.mcp_addr,
-        no_mcp: opts.no_mcp,
+        daemon_config,
+        claimed_variables: Some(bookrack_cli::config_knobs::claimed_variables()),
         spawn_queue_worker: true,
-        log_config: LogConfig::from_env(),
         caller: Caller::cli(),
         mcp_tools: bookrack_mcp::list_tools(),
     };
@@ -176,38 +185,50 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
 
 /// Resolve a session-lock conflict by probing the running daemon. A
 /// healthy daemon prints the recorded pid and control socket and
-/// returns `Ok` so a second `bookrack run` invocation is a no-op. A
+/// returns `Ok` so a second `bookrack run` invocation is a no-op; one
+/// that reports another version than this binary's gets a second line
+/// saying so. A
 /// held lock whose recorded daemon does not answer returns
-/// [`BookrackCliError::StaleSessionLock`] (exit 3); an unprobeable
-/// lock returns [`BookrackCliError::SessionLockUnreadable`] (exit 1).
-// Parallel implementation: session-lock-classify.
+/// [`BookrackCliError::StaleSessionLock`] (exit 3). Every other reading
+/// returns [`BookrackCliError::SessionLockUnreadable`] (exit 1): a lock
+/// that cannot be read, one that names no control socket or an invalid
+/// one, and one its holder released before it could be read again.
 async fn handle_lock_conflict(err: eyre::Report, lock_path: &Path) -> Result<()> {
-    let info = match bookrack_session::peek_lock(lock_path) {
-        Ok(Some(i)) => i,
-        Ok(None) | Err(_) => {
-            return Err(BookrackCliError::SessionLockUnreadable {
-                message: format!("{err:#}"),
-            }
-            .into());
-        }
+    let acquire_error = || BookrackCliError::SessionLockUnreadable {
+        message: format!("{err:#}"),
     };
-    let probe = bookrack_runtime::control::probe(&info, Duration::from_secs(2)).await;
-    match probe {
-        HealthProbe::Healthy(pid, sock) => {
-            println!(
-                "bookrack daemon already running: pid={pid} control_sock={}",
-                sock.display()
-            );
-            Ok(())
+    match classify_session_lock_at(lock_path).await {
+        SessionLockState::NotHeld { .. } | SessionLockState::Unreadable { .. } => {
+            Err(acquire_error().into())
         }
-        HealthProbe::Stale => Err(BookrackCliError::StaleSessionLock {
-            path: lock_path.to_path_buf(),
-            pid: info.pid,
-        }
-        .into()),
-        HealthProbe::Unprobeable => Err(BookrackCliError::SessionLockUnreadable {
-            message: format!("{err:#}"),
-        }
-        .into()),
+        SessionLockState::Held { info, probe, .. } => match probe {
+            HealthProbe::Healthy {
+                pid,
+                sock_path,
+                version,
+            } => {
+                println!(
+                    "bookrack daemon already running: pid={pid} control_sock={}",
+                    sock_path.display()
+                );
+                let this = env!("CARGO_PKG_VERSION");
+                if let Some(running) = version.filter(|running| running != this) {
+                    println!(
+                        "note: running daemon is version {running}; this CLI is version {this} \
+                         (run 'bookrack quit' before 'bookrack run' to switch)"
+                    );
+                }
+                Ok(())
+            }
+            HealthProbe::Stale => Err(BookrackCliError::StaleSessionLock {
+                path: lock_path.to_path_buf(),
+                pid: info.pid,
+            }
+            .into()),
+            HealthProbe::Unprobeable => Err(acquire_error().into()),
+            HealthProbe::InvalidEndpoint(reason) => {
+                Err(BookrackCliError::invalid_lock_endpoint(lock_path, &reason, None).into())
+            }
+        },
     }
 }

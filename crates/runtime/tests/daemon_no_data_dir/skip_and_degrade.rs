@@ -97,7 +97,7 @@ fn declare_profile(root: &Path, name: &str, profile: &str) {
         Some(profile),
         ManifestIdentitySeed {
             name,
-            kind: LibraryKind::Test,
+            kind: &LibraryKind::Test,
             description: None,
             registered_uuid: None,
         },
@@ -125,7 +125,6 @@ fn repair_catalog(root: &Path) {
 
 async fn start(library: &str, runtime_root: &Path, worker: bool) -> Result<DaemonRuntime> {
     let mut opts = RuntimeOpts::headless(None, Some(library.to_string()));
-    opts.no_mcp = true;
     opts.spawn_queue_worker = worker;
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     DaemonRuntime::start(opts).await
@@ -193,7 +192,6 @@ fn unnamed_row(id: &str, library: &str, state: &str) -> Value {
             "type": "ingest",
             "path": format!("/disk/nowhere/{id}.txt"),
             "force": false,
-            "hold_for_metadata": false,
             "audit_profile": null,
             "input": { "type": "file" },
         },
@@ -1449,7 +1447,6 @@ async fn a_root_selected_by_path_is_not_told_to_remove_default() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
 
     let mut opts = RuntimeOpts::headless(Some(root.clone()), None);
-    opts.no_mcp = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let err = match DaemonRuntime::start(opts).await {
         Ok(runtime) => {

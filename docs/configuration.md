@@ -37,7 +37,7 @@ the order below settles ties. Highest first:
 a daemon brought up on a path-class root that carries an identity
 manifest the registry does not know (see the registry section below).
 When a path-class source (1, 3, or 4) wins while a registry `default`
-is also set, `bookrack info` and `bookrack doctor` state both facts —
+is also set, `bookrack doctor` and the `library.info` method state both facts —
 which source selected the root, and where the registry default
 points — so a default that did not decide the root is visible rather
 than silently passed over. It is a statement, not a verdict: on a
@@ -49,7 +49,7 @@ the reply, rather than routed to another library.
 
 A path-class root whose manifest identity the registry records at
 another path is claimed by no name: it is one library in two places,
-and `info` and `doctor` show it as unregistered rather than under the
+and `bookrack doctor` shows it as unregistered rather than under the
 recorded entry. `bookrack run` refuses such a root and names both
 paths. `libraries add <name> <path>` re-registers a library that
 moved; `--new-uuid` gives a copy an identity of its own.
@@ -183,57 +183,65 @@ manifest, the registry, and the built-in defaults — use
 `bookrack config effective`, which reports the value each knob
 resolves to and the layer it came from.
 
-Operational knobs resolve `environment variable > <data_root>/config.toml
-> hardcoded default`. That chain covers this machine's operational
-preferences only; a library's embed model is not one of them — it is the
-index profile's fact, and nothing overrides it. The file accepts these
-keys:
+The file holds the preferences that travel with the library, and
+resolves `<data_root>/config.toml > hardcoded default`. No environment
+variable overrides it: what a process was started under describes the
+machine, not the library. The file accepts these keys:
 
 ```toml
-ollama_url = "http://localhost:11434"
-
 [search]
 top_k          = 5      # passages a query returns
 weak_threshold = 0.5    # cosine distance at or above which a hit is
                         # weak; `retrieval show` flags a call whose every
                         # recorded hit sits there
-
-[reranker]
-url     = "http://localhost:8080"  # probe an operator-run server instead
-                                   # of supervising one
-ctx     = 8192          # -c for the supervised server; 8192 is also the
-                        # default, sized to the rerank working set
-threads = 4             # --threads; unset leaves the server's own choice
 ```
 
 Every field is optional. Edit the file by hand, or through the offline
 `bookrack libraries config <name> KEY=VALUE ...` verb (with `--unset
-KEY` to clear one); nested keys are spelled `search.top_k`,
-`reranker.ctx`, and so on. An edit does not reach a running daemon until
-it restarts.
+KEY` to clear one); the keys are spelled `search.top_k` and
+`search.weak_threshold`. An edit does not reach a running daemon until
+it re-opens the library.
+
+Where the backends are and how they are run is the machine's, set in
+the daemon's environment: `BOOKRACK_OLLAMA_URL` for the Ollama
+endpoint, `BOOKRACK_RERANKER_URL` for an operator-run rerank server,
+and `BOOKRACK_RERANKER_CTX` / `BOOKRACK_RERANKER_THREADS` for the one
+the daemon supervises. A library's embed model is neither: it is the
+index profile's fact, and nothing overrides it.
 
 `index_profile` is accepted by the same verb, but written to the
 library's manifest rather than to this file, because it is a property of
 the library rather than of this machine. See [Retrieval
 profiles](#retrieval-profiles-index-profile).
 
-Four keys are **retired**. Two of them belong to the library rather than
-to this machine: `embed_model` is declared by the library's index
-profile, and `index_profile` as a *file* field is superseded by the
-manifest. The other two belong to the process rather than to a library:
-`mcp_addr` and `log_directive` are resolved before any data root is
-known — the log subscriber is installed and the listen address is chosen
-by the binary that then goes looking for a library, so a value sitting
-inside a library could never have been read. Their homes are
-`BOOKRACK_MCP_ADDR` (or `bookrack run --mcp-addr`) and `BOOKRACK_LOG` /
-`BOOKRACK_LOG_CONSOLE`; both variables are alive and unchanged.
+Eight keys are **retired**. Two belong to the library but live
+elsewhere: `embed_model` is declared by the library's index profile,
+and `index_profile` as a *file* field is superseded by the manifest. Two
+belong to the process: `mcp_addr` and `log_directive` are resolved
+before any data root is known, and their homes are `BOOKRACK_MCP_ADDR`
+(or `bookrack run --mcp-addr`) and `BOOKRACK_LOG` /
+`BOOKRACK_LOG_CONSOLE`. Four belong to the machine: `ollama_url`,
+`reranker.url`, `reranker.ctx`, and `reranker.threads` describe the
+backends a daemon reaches, and are set through the four variables named
+above.
 
-A file still carrying any of the four is refused by name — every command
-that resolves a data root fails until the line goes, rather than the
-field being silently ignored — and `libraries config <name> --unset
-<key>` deletes it. Printing the file with `libraries config <name>`
-still works and annotates each retired line. See [Declaring the embed
-model through an index
+A file still carrying any of the eight still loads: the key resolves to
+nothing, and is reported instead of refused. So is a key this build does
+not know — one another build wrote, or a typo. The file belongs to the
+library, and every build that opens the library has to be able to read
+it. `bookrack doctor` shows the ignored keys in its `config.toml` row,
+`bookrack config effective` lists them under `config_notices`, and
+`libraries config <name>` annotates each as it prints the file.
+`libraries config <name> --unset <key>` deletes a retired key; an unknown one is edited out by
+hand, since the verb refuses to write or delete a key it does not know.
+A known key holding a value of the wrong type is still an error.
+
+A retired `ollama_url` or `reranker.url` is weighed against the endpoint
+the daemon resolved. Naming the same one, it is a line to delete and the
+`config.toml` row stays `OK`; naming another, the row warns and states
+both, because the library used to reach a different backend than the
+one now in use. See
+[Declaring the embed model through an index
 profile](UPGRADE.md#declaring-the-embed-model-through-an-index-profile)
 and [Retiring the process-level keys from
 `config.toml`](UPGRADE.md#retiring-the-process-level-keys-from-configtoml).
@@ -246,6 +254,26 @@ knobs nothing is set for — every layer each one *can* be set at. It
 needs no daemon and works when the data root does not resolve, so it
 is also the surface for diagnosing a root that will not open.
 
+A running daemon resolved its configuration when it started, from the
+environment it was started under — which need not be the shell this
+command runs in. When one is running, the table shows the values the
+daemon is using, under a line naming its pid and version, and each row
+this shell would resolve differently carries a `from this shell a
+restart would resolve …` line. Rows the daemon does not report are
+marked `(this shell)`: the caller's own `confirm.timeout_secs` always,
+and the library-scoped rows when the selected library is not one the
+daemon has mounted. A closing section shows which libraries were
+mounted at start and which are now, and whether the queue is paused.
+With no daemon, a first line says so and the table is this shell's.
+
+In `--json` the `rows` are always this shell's resolution. A `daemon`
+object sits beside them: `{ "reachable": false }` with no daemon;
+`{ "reachable": true, "snapshot": false }` for a daemon too old to
+report its configuration; and otherwise `reachable`, `snapshot`,
+`identity`, `rows`, `libraries`, `differences` (each `{ key, daemon,
+shell }`), `mounted_at_start`, `mounted_now`, and `queue_paused`. The
+exit code does not depend on whether a daemon answered.
+
 `bookrack config knobs` lists every knob this build has, without
 consulting the machine at all: each one's compiled-in default, the
 variable that moves it, every other layer it can be set at, its reach,
@@ -254,42 +282,64 @@ and when it is read. Use it to find out what can be configured;
 
 Every environment variable bookrack reads is documented, with its
 default, in [`.env.example`](../.env.example): the data-root and
-registry selectors, the Ollama endpoint, the embed-batch and search
-knobs, the PDFium library directory, the log filters, and the
-per-query ANN overrides. Copy that file to `.env` and fill in what you
+registry selectors, the Ollama endpoint, the embed-batch knobs, the
+reranker deployment, and the log filters.
+Copy that file to `.env` and fill in what you
 need. That file and `config knobs` cannot drift apart: a test compares
 the two in both directions, so a knob with no stanza and a stanza with
 no knob are both build failures.
 
-### Process-level knobs with no `config.toml` key
+### Who decides a value
 
-These are the rows `config effective` marks `per_call`: read afresh on
-every operation rather than snapshotted, so two calls in one process
-can legitimately differ.
+Every knob has one owner, and the `scope` column of `config effective`
+says which.
 
-`BOOKRACK_VECTORS_BYPASS_ANN`, `BOOKRACK_VECTORS_NPROBES`, and
-`BOOKRACK_VECTORS_REFINE_FACTOR` are read from the environment and have
-no `config.toml` counterpart, on purpose. They are per-query overrides
-for tuning retrieval breadth on a daemon that cannot take a per-call
-flag on its request surface — a debugging escape hatch, not a durable
-property of a library. Giving them a key would give a temporary knob a
-permanent home, and `libraries config set` would then warn that a
-library-level value is "overridden by the environment" for a value the
-library never had.
+A **daemon value** describes the machine or the process: where Ollama
+and the rerank server are, how the supervised rerank server is run, the
+embed-batch cadence, the MCP address, the log filters, the daemon state
+directory. A flag outranks the environment, the environment outranks
+`.env`, and `.env` outranks the built-in default. No library file sets
+one. The daemon resolves them when it starts, from the environment it
+was started under, so changing one means restarting the daemon.
 
-Leaving the latter two unset is not the same as switching them off.
-`nprobes` and `refine_factor` fall through to the ANN settings the
-build stamped beside the vector store (`vectors_meta.json`), which is
-why `config knobs` reports no default for them and names that file as
-the rung under the variable. The values in it come from the index
-profile the library ran under when the index was built, so a profile
-edited afterwards does not move them until `index-profile apply`
-rebuilds; `index-profile current` shows both sides. With no ANN index
-present nothing decides them, and the search is exhaustive anyway.
+A **library value** travels with the library — the rows whose scope is
+`library`: `search.top_k` and `search.weak_threshold` from its
+[`config.toml`](#per-library-settings-configtoml), and the embed model
+from the index profile its manifest names. No environment variable
+overrides one. The daemon resolves them when it mounts the library, so
+an edit takes effect once the library is unmounted and mounted again.
 
-The same reasoning retired `mcp_addr` and `log_directive` from
-`config.toml`: a knob read before any data root is known does not
-belong to a data root.
+A value a request carries is neither. A search's result count can be
+given on the call, and the ANN search overrides — `bypass_index`,
+`nprobes`, and `refine_factor` — travel on a search request and nowhere
+else; see [Retrieval profiles](#retrieval-profiles-index-profile) for
+what a request that omits them gets.
+
+To see what a running daemon resolved, rather than what this shell
+would, run `bookrack config effective` while it is up, or call the
+read-only control-plane method `daemon.config`, which returns the
+daemon's rows, each mounted library's rows, and the libraries mounted
+at start ([control-plane.md](control-plane.md)).
+
+A few rows are marked `per_call`: read afresh on every operation
+rather than once, so two calls in one process can legitimately differ.
+
+### Retired variables
+
+A variable an earlier release read and this one does not is ignored
+when set, and reported by name: `config effective` lists it under
+`retired_variables` rather than among the variables no knob reads, and
+`bookrack doctor` names it in a `retired variables` row. Each entry
+says what replaces it.
+
+| Variable | Replaced by |
+|---|---|
+| `BOOKRACK_SEARCH_TOP_K`, `BOOKRACK_SEARCH_WEAK_THRESHOLD` | `search.top_k` and `search.weak_threshold` in the library's `config.toml` |
+| `BOOKRACK_VECTORS_BYPASS_ANN`, `BOOKRACK_VECTORS_NPROBES`, `BOOKRACK_VECTORS_REFINE_FACTOR` | `bypass_index`, `nprobes`, and `refine_factor` on a search request |
+| `BOOKRACK_PDFIUM_LIB` | `bookrack setup pdfium` |
+| `BOOKRACK_LLAMA_SERVER_BIN` | `bookrack setup reranker` |
+| `BOOKRACK_RERANKER_MODEL` | `bookrack setup reranker` for a pinned model; an operator-run server named by `BOOKRACK_RERANKER_URL` for any other |
+| `BOOKRACK_REQUIRE_PDFIUM` | nothing: only the test suite read it, and the suite reads `CI` |
 
 ### The MCP address is taken before the daemon reports success
 
@@ -329,9 +379,8 @@ sited at the file, and a line the real environment got to first is
 shown as a layer that offered a value and lost. It lost at load time,
 so it stays lost — a variable that is set but blank, or set to text the
 knob cannot parse, offers nothing itself and still does not hand the
-file's line its chance back. The value in that case comes from
-`config.toml` or the built-in default, and the table shows the file's
-line beneath it. This holds for the data root as well, on both halves:
+file's line its chance back. The value in that case comes from the
+built-in default, and the table shows the file's line beneath it. This holds for the data root as well, on both halves:
 a `BOOKRACK_DATA_DIR` written into `.env` wins rung 3 of the ladder
 above and is credited to the file, and one the real environment already
 carried leaves the file's line reported as a layer that lost. Both
@@ -427,9 +476,12 @@ home directory, its registry, whatever `BOOKRACK_*` variables the shell
 exports, and the `.env` above the package root. That is the right loop
 for development. `scripts/test-clean.sh` is the contract underneath it:
 it starts from an empty environment and lets through only what cargo
-itself needs, plus `CI` and the two PDFium variables — those, because
-dropping them would turn the PDF tests from a loud failure into a
-silent skip, which is the outcome the script exists to prevent.
+itself needs, plus `CI` — that one, because dropping it would turn the
+PDF tests from a loud failure into a silent skip, which is the outcome
+the script exists to prevent. The home directory it runs under is an
+empty one, into which it links the PDFium library `bookrack setup
+pdfium` installed in the real one, file by file, so the PDF tests find
+it where the product does.
 
 Both are worth running. A difference between them is a test reading the
 machine rather than its fixtures. CI runs the scrubbed form as its own
@@ -519,8 +571,16 @@ bookrack index-profile diff <a> <b>         # two profiles, field by field
 A profile's `[ann]` and `[reranker]` fields are not knobs and have no
 priority chain of their own: they are settings a build bakes into an
 index, and `current` is where they are read back. The only ones a
-running system can still move are `nprobes` and `refine_factor`, through
-the two per-query variables above.
+running system can still move are `nprobes` and `refine_factor`, on a
+search request.
+
+A request that carries neither `nprobes` nor `refine_factor` falls
+through to the ANN settings the build stamped beside the vector store
+(`vectors_meta.json`). The values in it come from the index profile the
+library ran under when the index was built, so a profile edited
+afterwards does not move them until `index-profile apply` rebuilds;
+`index-profile current` shows both sides. With no ANN index present
+nothing decides them, and the search is exhaustive anyway.
 
 `validate` enforces the product-quantization constraints, checks the
 cross-encoder reranker contract and the embed section's structure, and
@@ -591,7 +651,7 @@ bookrack audit-profile diff default strict
 
 The global `--audit-profile <name>` flag overrides the profile for a
 single audit-aware command — `ingest`, `dryrun`,
-`metadata reaudit` / `advance`, and `papers metadata reaudit`. Passing
+`metadata reaudit`, and `papers metadata reaudit`. Passing
 it on any other subcommand aborts before an RPC is sent, so the value
 cannot silently drop.
 

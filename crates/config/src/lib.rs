@@ -22,22 +22,28 @@ use bookrack_core::knob::{
 };
 
 pub mod advice_record;
+mod daemon_config;
 mod detect;
+mod env;
 mod knobs;
+mod library_config;
 pub mod llama_server_pin;
 mod manifest;
 mod profile_ref;
 mod registry;
 pub mod reranker_model_pin;
 
+pub use daemon_config::{ConsoleDefault, DaemonConfig, DaemonFlags};
 pub use detect::{
     DetectError, DetectVerdict, ScanOutcome, Signal, detect_library, mounted_volumes,
     scan_for_libraries,
 };
+pub use env::EnvSnapshot;
 pub use knobs::{
     NATIVE_DEPENDENCY_KNOBS, NativeDependencyKnob, NativeDependencyOrigin, knob_catalog,
-    knob_origins, native_dependency_origins,
+    knob_origins, library_origins, native_dependency_origins, selection_origins,
 };
+pub use library_config::LibraryConfig;
 pub use manifest::{
     LibraryManifest, MANIFEST_FILENAME, MANIFEST_FORMAT, MANIFEST_SCHEMA_VERSION, ManifestError,
     ManifestIdentitySeed, ManifestWriteError, load_manifest, new_manifest, render_manifest_toml,
@@ -75,26 +81,18 @@ pub const OLLAMA_URL_ENV: &str = "BOOKRACK_OLLAMA_URL";
 /// Ollama endpoint used when [`OLLAMA_URL_ENV`] is unset.
 pub const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
 
-/// Environment variable naming the directory that holds the PDFium
-/// dynamic library. When unset, the directory of the running executable
-/// is used — the layout of a shipped bookrack build, which places the
-/// library beside the binary.
-pub const PDFIUM_LIB_ENV: &str = "BOOKRACK_PDFIUM_LIB";
-
-/// Environment variable naming the `llama-server` executable the
-/// reranker backend spawns. Authoritative when set; see
-/// [`llama_server_pin::locate_llama_server`].
-pub const LLAMA_SERVER_BIN_ENV: &str = "BOOKRACK_LLAMA_SERVER_BIN";
-
-/// Environment variable naming the reranker GGUF model file.
-/// Authoritative when set; see
-/// [`reranker_model_pin::locate_reranker_model`].
-pub const RERANKER_MODEL_ENV: &str = "BOOKRACK_RERANKER_MODEL";
-
 /// Environment variable naming an operator-run rerank server. Setting
 /// it (or `reranker.url` in `config.toml`) switches the daemon from
 /// spawning a supervised llama-server to probing the named endpoint.
 pub const RERANKER_URL_ENV: &str = "BOOKRACK_RERANKER_URL";
+
+/// Environment variable setting the `-c` context size of the supervised
+/// rerank server.
+pub const RERANKER_CTX_ENV: &str = "BOOKRACK_RERANKER_CTX";
+
+/// Environment variable setting `--threads` for the supervised rerank
+/// server.
+pub const RERANKER_THREADS_ENV: &str = "BOOKRACK_RERANKER_THREADS";
 
 /// `-b`/`-ub` batch sizes the supervised rerank server is launched with.
 ///
@@ -134,8 +132,7 @@ pub const DAEMON_STATE_DIR_ENV: &str = "BOOKRACK_DAEMON_STATE_DIR";
 /// Environment variable that suppresses loading `.env`.
 ///
 /// A non-blank value turns loading off, except `0`, `false`, `no`, and
-/// `off`, which turn it back on; blank is treated as unset. The same
-/// rule `BOOKRACK_REQUIRE_PDFIUM` follows.
+/// `off`, which turn it back on; blank is treated as unset.
 ///
 /// It has to come from the real environment: a value written inside
 /// `.env` is only read once the file has been loaded, which is the
@@ -172,6 +169,29 @@ pub fn load_dotenv() -> Option<DotenvLoad> {
         .filter_map(Result::ok)
         .collect();
 
+    let load = sort_dotenv_entries(path, entries, &before, &mut |key, value| {
+        // SAFETY: this runs as the entry point's first statement,
+        // before the program spawns a thread or a task and before
+        // anything reads a variable. That placement is the whole
+        // contract of this function and is why it may not be
+        // called from a library.
+        unsafe { std::env::set_var(key, value) };
+    });
+    let _ = DOTENV_LOAD.set(load.clone());
+    Some(load)
+}
+
+/// Sort the lines of a `.env` into supplied, eclipsed, and rejected,
+/// calling `install` for each one supplied and for no other: `before`
+/// is the set of names the environment already carried. Factored out of
+/// [`load_dotenv`] so the one place a variable is written can be
+/// watched without mutating the process environment.
+fn sort_dotenv_entries(
+    path: PathBuf,
+    entries: Vec<(String, String)>,
+    before: &BTreeSet<String>,
+    install: &mut dyn FnMut(&str, &str),
+) -> DotenvLoad {
     let mut supplied: BTreeSet<String> = BTreeSet::new();
     let mut rejected: BTreeSet<String> = BTreeSet::new();
     let mut eclipsed: Vec<(String, String)> = Vec::new();
@@ -188,25 +208,18 @@ pub fn load_dotenv() -> Option<DotenvLoad> {
         // is seen the environment already holds the first, which is
         // the same rule a gap-filling load follows anywhere else.
         if supplied.insert(key.clone()) {
-            // SAFETY: this runs as the entry point's first statement,
-            // before the program spawns a thread or a task and before
-            // anything reads a variable. That placement is the whole
-            // contract of this function and is why it may not be
-            // called from a library.
-            unsafe { std::env::set_var(&key, &value) };
+            install(&key, &value);
         }
     }
     eclipsed.sort();
     eclipsed.dedup_by(|a, b| a.0 == b.0);
 
-    let load = DotenvLoad {
+    DotenvLoad {
         path,
         supplied: supplied.into_iter().collect(),
         eclipsed,
         rejected: rejected.into_iter().collect(),
-    };
-    let _ = DOTENV_LOAD.set(load.clone());
-    Some(load)
+    }
 }
 
 /// The nearest `.env` at or above `from`, as `dotenvy` would find it.
@@ -427,10 +440,10 @@ fn should_load_dotenv(get: impl Fn(&str) -> Option<String>) -> bool {
 #[derive(Debug, Clone)]
 pub struct Config {
     data_dir: PathBuf,
-    ollama_url: String,
     library: Option<String>,
     source: ResolutionSource,
     root_config: RootConfig,
+    config_notices: Vec<ConfigNotice>,
     shadowed_default: Option<ShadowedDefault>,
     library_identification: Option<LibraryIdentification>,
     unusable_registry: Option<UnusableRegistry>,
@@ -443,7 +456,7 @@ pub struct Config {
 /// [`DATA_DIR_ENV`], or the portable exe-neighbour layout — a registry
 /// `default = "<name>"` set by the operator has no effect on which root
 /// is served, yet stays on disk. This records the eclipsed default so
-/// `bookrack info` and `bookrack doctor` can surface it, instead of the
+/// `bookrack doctor` and `library.info` can surface it, instead of the
 /// operator having to infer the eclipse from [`ResolutionSource`] alone.
 /// The precedence itself is unchanged: the path source still wins.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,7 +492,7 @@ pub struct UnusableRegistry {
 
 /// How the data root in a resolved [`Config`] was selected.
 ///
-/// Surfaced to operators by `bookrack info` so the precedence ladder
+/// Surfaced to operators by `bookrack doctor` so the precedence ladder
 /// inside [`Config::resolve`] is no longer a black box: a wrong root is
 /// diagnosed by reading the source, not by guessing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,20 +683,6 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
-    /// `<data_root>/config.toml` sets a key that no longer carries any
-    /// meaning. Retired keys are refused rather than ignored: a silently
-    /// dropped `embed_model` would change which model a write path
-    /// resolves without the operator seeing it.
-    #[error(
-        "the root config at {} sets retired key `{key}`; {help}",
-        .path.display()
-    )]
-    RootConfigRetiredKey {
-        path: PathBuf,
-        key: &'static str,
-        /// What replaces the key and how to get rid of the line.
-        help: &'static str,
-    },
     /// The daemon state directory could not be resolved: the override
     /// is unset and the platform reports no per-user data directory.
     #[error(
@@ -733,7 +732,7 @@ impl Config {
             default_registry.as_ref(),
         );
         let (resolved, deferred) = raise_deferred_registry_failure(selected, registries.failure)?;
-        let mut config = finish(resolved, std::env::var(OLLAMA_URL_ENV).ok())?;
+        let mut config = finish(resolved)?;
         config.unusable_registry = deferred.as_ref().and_then(unusable_registry_record);
         // A path-class resolution can leave a registry `default` set but
         // ineffective. Detecting it here — after the root is chosen —
@@ -760,13 +759,15 @@ impl Config {
         Ok(config)
     }
 
-    pub fn new(data_dir: PathBuf, ollama_url: String) -> Config {
+    /// A configuration for `data_dir` taken as given: no registry is
+    /// consulted and no `config.toml` is read.
+    pub fn new(data_dir: PathBuf) -> Config {
         Config {
             data_dir,
-            ollama_url,
             library: None,
             source: ResolutionSource::Explicit,
             root_config: RootConfig::default(),
+            config_notices: Vec::new(),
             shadowed_default: None,
             library_identification: None,
             unusable_registry: None,
@@ -779,14 +780,15 @@ impl Config {
         &self.root_config
     }
 
+    /// The keys `<data_root>/config.toml` carries that this build does
+    /// not resolve, sorted by key.
+    pub fn config_notices(&self) -> &[ConfigNotice] {
+        &self.config_notices
+    }
+
     /// The data root that every other path is derived from.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
-    }
-
-    /// The Ollama HTTP endpoint for embeddings.
-    pub fn ollama_url(&self) -> &str {
-        &self.ollama_url
     }
 
     /// The registry library name the data root was selected from, when
@@ -798,7 +800,7 @@ impl Config {
         self.library.as_deref()
     }
 
-    /// How the data root was selected. Surfaced by `bookrack info` so
+    /// How the data root was selected. Surfaced by `bookrack doctor` so
     /// operators can see which precedence rung of [`Config::resolve`]
     /// won, instead of guessing.
     pub fn source(&self) -> ResolutionSource {
@@ -1095,58 +1097,34 @@ fn library_entries(registry: &Registry) -> Vec<LibraryEntry> {
     entries
 }
 
-/// Filename of the per-data-root configuration TOML, written by
-/// `bookrack init` next to the catalog and corpus databases.
+/// Filename of the per-data-root configuration TOML, which sits next
+/// to the catalog and corpus databases once `bookrack libraries config`
+/// or a hand edit creates it. A library without one runs on the
+/// defaults.
 pub const ROOT_CONFIG_NAME: &str = "config.toml";
 
-/// Per-data-root configuration loaded from `<data_root>/config.toml`.
+/// Per-data-root configuration loaded from `<data_root>/config.toml`:
+/// the preferences that travel with a library. Each field is `None`
+/// when the file does not set it, and the compiled-in default then
+/// applies; nothing in the environment overrides this layer. Safe to
+/// edit by hand.
 ///
-/// Carries runtime knobs that vary by library: the Ollama endpoint, the
-/// search knobs, and the reranker deployment knobs. Each field is `None`
-/// when the file does not set it; the matching env var (where one
-/// exists) overrides this layer, and the hardcoded default wins when
-/// both are absent. Written by `bookrack init`; safe to edit by hand.
-///
-/// The retired fields carry nothing: they exist so a document written
-/// by an older release still parses far enough for
-/// [`load_root_config`] to refuse the key by name.
+/// Only the keys of [`ROOT_CONFIG_KEYS`] have a field. A document may
+/// carry others — a retired key, or one another build wrote —
+/// and [`load_root_config`] reports each as a [`ConfigNotice`] instead
+/// of resolving it.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RootConfig {
-    /// Ollama HTTP endpoint for embeddings.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ollama_url: Option<String>,
-    /// Retired: the embed model is declared by the index profile. The
-    /// field stays so the document still parses under
-    /// `deny_unknown_fields` and [`load_root_config`] can name the key
-    /// in [`ConfigError::RootConfigRetiredKey`]; nothing reads it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embed_model: Option<String>,
-    /// Retired: the MCP listen address is resolved before any data root
-    /// is known. Kept for the same reason as [`RootConfig::embed_model`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mcp_addr: Option<String>,
-    /// Retired: log verbosity is resolved before any data root is known.
-    /// Kept for the same reason as [`RootConfig::embed_model`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub log_directive: Option<String>,
-    /// Retired: a library's profile reference lives in its manifest.
-    /// Kept for the same reason as [`RootConfig::embed_model`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub index_profile: Option<String>,
     /// Retrieval knobs, under a `[search]` table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<RootSearchConfig>,
-    /// Reranker backend knobs, under a `[reranker]` table.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reranker: Option<RootRerankerConfig>,
 }
 
-/// The `[search]` table of `<data_root>/config.toml`: the persistent
-/// counterpart of the `BOOKRACK_SEARCH_*` env overrides. Fields are
+/// The `[search]` table of `<data_root>/config.toml`. Fields are
 /// optional so a file can pin one knob without freezing the other.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RootSearchConfig {
     /// How many nearest passages a query returns.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1156,32 +1134,9 @@ pub struct RootSearchConfig {
     pub weak_threshold: Option<f32>,
 }
 
-/// The `[reranker]` table of `<data_root>/config.toml`: how the
-/// reranker backend is deployed, as opposed to *which* reranker runs —
-/// that is the index profile's fact. None of this enters a profile or
-/// a stamp, mirroring how `ollama_url` stays outside them.
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RootRerankerConfig {
-    /// Operator-run rerank server URL. Setting it switches the daemon
-    /// from spawning a supervised llama-server to probing this
-    /// endpoint. Overridden by [`RERANKER_URL_ENV`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// `-c` context size for the supervised server; falls back to
-    /// [`DEFAULT_RERANKER_CTX`] when unset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ctx: Option<u32>,
-    /// `--threads` for the supervised server; its own choice when
-    /// unset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub threads: Option<u32>,
-}
-
 /// Keys a `config.toml` may still carry from an older release but that
-/// no longer resolve to anything, each paired with the way out. Every
-/// entry names a field that [`RootConfig`] still declares so the
-/// document parses far enough for the key to be reported by name.
+/// no longer resolve to anything, each paired with the way out. A
+/// dotted key names a field of a table.
 const RETIRED_ROOT_CONFIG_KEYS: &[(&str, &str)] = &[
     (
         "embed_model",
@@ -1207,116 +1162,287 @@ const RETIRED_ROOT_CONFIG_KEYS: &[(&str, &str)] = &[
          set BOOKRACK_LOG (and BOOKRACK_LOG_CONSOLE for the stderr layer), then drop the \
          line (`bookrack libraries config <name> --unset log_directive`)",
     ),
+    (
+        "ollama_url",
+        "the Ollama endpoint is a machine-level setting now -- set BOOKRACK_OLLAMA_URL for \
+         the daemon, then drop the line (`bookrack libraries config <name> --unset ollama_url`)",
+    ),
+    (
+        "reranker.url",
+        "the rerank server address is a machine-level setting now -- set \
+         BOOKRACK_RERANKER_URL for the daemon, then drop the line \
+         (`bookrack libraries config <name> --unset reranker.url`)",
+    ),
+    (
+        "reranker.ctx",
+        "the supervised rerank server's context size is a process-level knob now -- set \
+         BOOKRACK_RERANKER_CTX for the daemon, then drop the line \
+         (`bookrack libraries config <name> --unset reranker.ctx`)",
+    ),
+    (
+        "reranker.threads",
+        "the supervised rerank server's thread count is a process-level knob now -- set \
+         BOOKRACK_RERANKER_THREADS for the daemon, then drop the line \
+         (`bookrack libraries config <name> --unset reranker.threads`)",
+    ),
 ];
 
-/// The way out of `key`, if `key` is retired. Lets a surface that prints
-/// a `config.toml` verbatim — where a retired line is text, not a parse
-/// failure — say what the line means without keeping a second copy of
-/// [`RETIRED_ROOT_CONFIG_KEYS`].
-pub fn retired_root_config_key_help(key: &str) -> Option<&'static str> {
-    RETIRED_ROOT_CONFIG_KEYS
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, help)| *help)
+/// An environment variable an earlier release read and this one does
+/// not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredVariable {
+    /// The variable's full name.
+    pub name: &'static str,
+    /// What replaces it, or that nothing does.
+    pub help: &'static str,
 }
 
-/// Every retired key, in the order they are listed. Lets a caller walk
-/// the set without owning it.
-pub fn retired_root_config_keys() -> impl Iterator<Item = &'static str> {
-    RETIRED_ROOT_CONFIG_KEYS.iter().map(|(key, _)| *key)
-}
+/// What every `BOOKRACK_VECTORS_*` entry says.
+const RETIRED_VECTORS_HELP: &str = "the ANN search overrides are per-request only -- pass them      on the search request (`library.search` and the MCP search tools take them), then unset      the variable";
 
-/// Which retired key `cfg` sets, if any, in the order they are listed.
-fn retired_root_config_key(cfg: &RootConfig) -> Option<(&'static str, &'static str)> {
-    let set = |key: &str| match key {
-        "embed_model" => cfg.embed_model.is_some(),
-        "index_profile" => cfg.index_profile.is_some(),
-        "mcp_addr" => cfg.mcp_addr.is_some(),
-        "log_directive" => cfg.log_directive.is_some(),
-        _ => false,
-    };
-    RETIRED_ROOT_CONFIG_KEYS
+/// Every retired variable. One that is set is ignored, and reported by
+/// name rather than left among the variables no knob reads. No entry
+/// names a variable the knob inventory still carries.
+pub const RETIRED_ENV_VARS: &[RetiredVariable] = &[
+    RetiredVariable {
+        name: "BOOKRACK_VECTORS_BYPASS_ANN",
+        help: RETIRED_VECTORS_HELP,
+    },
+    RetiredVariable {
+        name: "BOOKRACK_VECTORS_NPROBES",
+        help: RETIRED_VECTORS_HELP,
+    },
+    RetiredVariable {
+        name: "BOOKRACK_VECTORS_REFINE_FACTOR",
+        help: RETIRED_VECTORS_HELP,
+    },
+    RetiredVariable {
+        name: "BOOKRACK_SEARCH_TOP_K",
+        help: "the result count is a library's own preference -- set it per library with \
+               `bookrack libraries config <name> search.top_k=<n>`, then unset the variable",
+    },
+    RetiredVariable {
+        name: "BOOKRACK_SEARCH_WEAK_THRESHOLD",
+        help: "the weak-match threshold is a library's own preference -- set it per library \
+               with `bookrack libraries config <name> search.weak_threshold=<x>`, then unset \
+               the variable",
+    },
+    RetiredVariable {
+        name: "BOOKRACK_PDFIUM_LIB",
+        help: "no variable points at the PDFium library -- it is found beside the executable \
+               or in this build's managed directory; run `bookrack setup pdfium` (`--from \
+               <archive>` with no network), then unset the variable",
+    },
+    RetiredVariable {
+        name: "BOOKRACK_LLAMA_SERVER_BIN",
+        help: "no variable points at the llama-server executable -- it is found beside the \
+               executable or in this build's managed directory; run `bookrack setup \
+               reranker`, then unset the variable",
+    },
+    RetiredVariable {
+        name: "BOOKRACK_RERANKER_MODEL",
+        help: "no variable points at a reranker model file -- `bookrack setup reranker` \
+               installs a pinned model, and any other is served by a rerank server of your \
+               own named by BOOKRACK_RERANKER_URL; unset the variable",
+    },
+    RetiredVariable {
+        name: "BOOKRACK_REQUIRE_PDFIUM",
+        help: "only the test suite read it, and the suite now treats PDFium as mandatory \
+               exactly when `CI` is set -- unset the variable",
+    },
+];
+
+/// The retired variables among those `is_set` answers for, in table
+/// order.
+pub fn retired_seen(is_set: impl Fn(&str) -> bool) -> Vec<RetiredVariable> {
+    RETIRED_ENV_VARS
         .iter()
-        .find(|(key, _)| set(key))
+        .filter(|var| is_set(var.name))
         .copied()
+        .collect()
+}
+
+/// [`retired_seen`] over the process environment.
+pub fn retired_seen_in_process() -> Vec<RetiredVariable> {
+    retired_seen(|name| std::env::var_os(name).is_some())
+}
+
+/// Something a `config.toml` carries that this build does not resolve.
+///
+/// A notice never fails a load: the file is shared by every build that
+/// opens the library, so a key one build retired or another introduced
+/// is reported and ignored. The serialized form is `kind`, `key`, and
+/// `help`; a retired key's value stays in the process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigNotice {
+    /// A key an older release resolved and this one does not.
+    Retired {
+        /// The dotted key.
+        key: String,
+        /// What replaces the key and how to get rid of the line.
+        help: &'static str,
+        /// What the file sets the key to: a string's content, any other
+        /// value's TOML literal. Never serialized.
+        value: String,
+    },
+    /// A key no table of this build names.
+    Unknown {
+        /// The dotted key, or the name of an empty table.
+        key: String,
+    },
+}
+
+/// What [`ConfigNotice::help`] says about a key this build does not know.
+const UNKNOWN_ROOT_CONFIG_KEY_HELP: &str =
+    "this build reads no such key and ignores it -- another build may have written it";
+
+impl ConfigNotice {
+    /// The dotted key the notice is about.
+    pub fn key(&self) -> &str {
+        match self {
+            ConfigNotice::Retired { key, .. } | ConfigNotice::Unknown { key } => key,
+        }
+    }
+
+    /// The token the serialized form carries as `kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ConfigNotice::Retired { .. } => "retired",
+            ConfigNotice::Unknown { .. } => "unknown",
+        }
+    }
+
+    /// What the operator can do about the key.
+    pub fn help(&self) -> &'static str {
+        match self {
+            ConfigNotice::Retired { help, .. } => help,
+            ConfigNotice::Unknown { .. } => UNKNOWN_ROOT_CONFIG_KEY_HELP,
+        }
+    }
+}
+
+impl serde::Serialize for ConfigNotice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("ConfigNotice", 3)?;
+        out.serialize_field("kind", self.kind())?;
+        out.serialize_field("key", self.key())?;
+        out.serialize_field("help", self.help())?;
+        out.end()
+    }
+}
+
+/// A parsed `config.toml`: the keys this build resolves, and a notice
+/// for every other key the document carries.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedRootConfig {
+    /// The resolved keys.
+    pub config: RootConfig,
+    /// One notice per retired or unknown key, sorted by key.
+    pub notices: Vec<ConfigNotice>,
 }
 
 /// Read `<data_root>/config.toml`. A missing file resolves to the
-/// default (every field `None`) so a fresh data root is no error; a
-/// malformed file surfaces as [`ConfigError::RootConfigMalformed`], and
-/// a document carrying a retired key as
-/// [`ConfigError::RootConfigRetiredKey`].
-pub fn load_root_config(data_dir: &Path) -> Result<RootConfig, ConfigError> {
+/// default (every field `None`) so a fresh data root is no error. A
+/// document that is not TOML, or that gives a known key the wrong type,
+/// surfaces as [`ConfigError::RootConfigMalformed`]; a retired or
+/// unknown key is a [`ConfigNotice`] beside the loaded config.
+pub fn load_root_config(data_dir: &Path) -> Result<LoadedRootConfig, ConfigError> {
     let path = data_dir.join(ROOT_CONFIG_NAME);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RootConfig::default());
+            return Ok(LoadedRootConfig::default());
         }
         Err(source) => {
             return Err(ConfigError::RootConfigUnreadable { path, source });
         }
     };
-    let cfg: RootConfig =
-        toml::from_str(&text).map_err(|source| ConfigError::RootConfigMalformed {
-            path: path.clone(),
-            source,
-        })?;
-    if let Some((key, help)) = retired_root_config_key(&cfg) {
-        return Err(ConfigError::RootConfigRetiredKey { path, key, help });
-    }
-    Ok(cfg)
+    parse_root_config(&text).map_err(|source| ConfigError::RootConfigMalformed { path, source })
 }
 
-/// Render a `<data_root>/config.toml` body for a freshly initialized
-/// library, using the canonical TOML serializer so the URL is escaped
-/// correctly regardless of which characters it carries.
+/// Parse the text of a `config.toml`, sorting its keys into the ones
+/// [`RootConfig`] resolves and the ones reported as notices.
 ///
-/// A TOML basic string with the right escapes (`\"`, `\n`, `\\`,
-/// `\u{...}` for U+2028 and friends) round-trips through
-/// [`load_root_config`], which a hand-rolled `format!` does not: a `"`
-/// or a `\n` inside `ollama_url` would break the document.
-///
-/// Only the endpoint is written. The embed model is the index profile's
-/// fact, and `embed_model` is a retired key that
-/// [`load_root_config`] refuses.
-pub fn render_root_config_toml(ollama_url: &str) -> String {
-    let cfg = RootConfig {
-        ollama_url: Some(ollama_url.to_string()),
-        ..RootConfig::default()
-    };
-    let body = toml::to_string(&cfg).expect("RootConfig serialization is infallible");
-    format!("# bookrack root config. Written by `bookrack init`; safe to edit.\n{body}")
+/// Keys are addressed by dotted path. A table that prefixes a key of
+/// [`ROOT_CONFIG_KEYS`] is known: empty, it draws no notice, and a
+/// non-table in its place fails the parse. Every other leaf is a
+/// notice under its full path, and an empty table outside the known
+/// ones is named once.
+pub fn parse_root_config(text: &str) -> Result<LoadedRootConfig, toml::de::Error> {
+    let document: toml::Table = toml::from_str(text)?;
+    let mut known = toml::Table::new();
+    let mut notices = Vec::new();
+    sort_root_config_keys(&document, "", &mut known, &mut notices);
+    let config: RootConfig = toml::Value::Table(known).try_into()?;
+    notices.sort_by(|a, b| a.key().cmp(b.key()));
+    Ok(LoadedRootConfig { config, notices })
+}
+
+/// Walk `table`, whose dotted path is `prefix`, copying the keys
+/// [`RootConfig`] resolves into `known` and recording a notice for each
+/// of the others.
+fn sort_root_config_keys(
+    table: &toml::Table,
+    prefix: &str,
+    known: &mut toml::Table,
+    notices: &mut Vec<ConfigNotice>,
+) {
+    for (name, value) in table {
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        let known_table = ROOT_CONFIG_KEYS.iter().any(|key| {
+            key.strip_prefix(path.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        });
+        if ROOT_CONFIG_KEYS.contains(&path.as_str()) {
+            known.insert(name.clone(), value.clone());
+        } else if let Some((_, help)) = RETIRED_ROOT_CONFIG_KEYS
+            .iter()
+            .find(|(key, _)| *key == path)
+        {
+            let value = match value {
+                toml::Value::String(content) => content.clone(),
+                other => other.to_string(),
+            };
+            notices.push(ConfigNotice::Retired {
+                key: path,
+                help,
+                value,
+            });
+        } else if known_table {
+            match value {
+                toml::Value::Table(inner) => {
+                    let mut kept = toml::Table::new();
+                    sort_root_config_keys(inner, &path, &mut kept, notices);
+                    known.insert(name.clone(), toml::Value::Table(kept));
+                }
+                // Left in place so the typed parse refuses it.
+                other => {
+                    known.insert(name.clone(), other.clone());
+                }
+            }
+        } else {
+            match value {
+                toml::Value::Table(inner) if !inner.is_empty() => {
+                    sort_root_config_keys(inner, &path, &mut toml::Table::new(), notices);
+                }
+                _ => notices.push(ConfigNotice::Unknown { key: path }),
+            }
+        }
+    }
 }
 
 /// The keys `bookrack libraries config` accepts, mirroring the fields of
-/// [`RootConfig`]. A `set` or `unset` of any other key is refused so a
-/// typo cannot silently leave `deny_unknown_fields` to reject the file on
-/// the next load. A test asserts this list stays in lockstep with the
+/// [`RootConfig`]. A `set` of any other key is refused, so a typo is
+/// caught when it is written instead of being ignored on the next load.
+/// A test asserts this list stays in lockstep with the
 /// struct's serialized field names. A dotted key addresses a field in a
 /// nested table (`search.top_k` edits `top_k` under `[search]`).
-pub const ROOT_CONFIG_KEYS: &[&str] = &[
-    "ollama_url",
-    "search.top_k",
-    "search.weak_threshold",
-    "reranker.url",
-    "reranker.ctx",
-    "reranker.threads",
-];
-
-/// Name the environment variable that overrides `key` in the resolution
-/// chain (`env` > `config.toml` > default), or `None` when the key has no
-/// env counterpart. Lets a caller warn that a value it just wrote is
-/// currently shadowed by a set variable.
-pub fn root_config_env_override(key: &str) -> Option<&'static str> {
-    match key {
-        "ollama_url" => Some(OLLAMA_URL_ENV),
-        "search.top_k" => Some(SEARCH_TOP_K_ENV),
-        "search.weak_threshold" => Some(SEARCH_WEAK_THRESHOLD_ENV),
-        "reranker.url" => Some(RERANKER_URL_ENV),
-        _ => None,
-    }
-}
+pub const ROOT_CONFIG_KEYS: &[&str] = &["search.top_k", "search.weak_threshold"];
 
 /// Read `<data_root>/config.toml` verbatim, preserving comments and
 /// layout for a human-readable dump. A missing file resolves to an empty
@@ -1410,9 +1536,7 @@ pub fn set_root_config_values(
     /// numeric knob round-trips as a number rather than a quoted string.
     fn root_config_value_item(key: &str, value: &str) -> toml_edit::Item {
         match key {
-            "search.top_k" | "reranker.ctx" | "reranker.threads" => {
-                toml_edit::value(value.parse::<i64>().expect("validated integer"))
-            }
+            "search.top_k" => toml_edit::value(value.parse::<i64>().expect("validated integer")),
             "search.weak_threshold" => {
                 toml_edit::value(value.parse::<f64>().expect("validated number"))
             }
@@ -1436,7 +1560,10 @@ pub fn set_root_config_values(
     for key in unsets {
         match key.split_once('.') {
             Some((table, field)) => {
-                if let Some(t) = doc.get_mut(table).and_then(toml_edit::Item::as_table_mut) {
+                if let Some(t) = doc
+                    .get_mut(table)
+                    .and_then(toml_edit::Item::as_table_like_mut)
+                {
                     t.remove(field);
                     if t.is_empty() {
                         doc.remove(table);
@@ -1467,8 +1594,7 @@ fn validate_root_config_key(key: &str) -> Result<(), RootConfigSetError> {
 
 /// Reject a key that cannot be unset. Wider than
 /// [`validate_root_config_key`] by the retired keys: deleting the line
-/// is exactly what [`ConfigError::RootConfigRetiredKey`] tells the
-/// operator to do, so the cure cannot be refused along with the disease.
+/// is what a [`ConfigNotice::Retired`] tells the operator to do.
 fn validate_root_config_unset_key(key: &str) -> Result<(), RootConfigSetError> {
     if RETIRED_ROOT_CONFIG_KEYS.iter().any(|(k, _)| *k == key) {
         return Ok(());
@@ -1476,10 +1602,8 @@ fn validate_root_config_unset_key(key: &str) -> Result<(), RootConfigSetError> {
     validate_root_config_key(key)
 }
 
-/// Light per-key value check: `ollama_url` and `reranker.url` must carry
-/// a scheme and an authority, `search.top_k`, `reranker.ctx`, and
-/// `reranker.threads` must be positive integers, and
-/// `search.weak_threshold` a finite number.
+/// Light per-key value check: `search.top_k` must be a positive integer
+/// and `search.weak_threshold` a finite number.
 fn validate_root_config_value(key: &str, value: &str) -> Result<(), RootConfigSetError> {
     let invalid = |reason: &str| {
         Err(RootConfigSetError::InvalidValue {
@@ -1488,15 +1612,6 @@ fn validate_root_config_value(key: &str, value: &str) -> Result<(), RootConfigSe
         })
     };
     match key {
-        "ollama_url" => {
-            let Some((scheme, rest)) = value.split_once("://") else {
-                return invalid("expected a URL like 'http://host:port'");
-            };
-            if scheme.is_empty() || rest.is_empty() {
-                return invalid("expected a URL like 'http://host:port'");
-            }
-            Ok(())
-        }
         "search.top_k" => match value.parse::<i64>() {
             Ok(n) if n > 0 => Ok(()),
             _ => invalid("expected a positive integer"),
@@ -1504,19 +1619,6 @@ fn validate_root_config_value(key: &str, value: &str) -> Result<(), RootConfigSe
         "search.weak_threshold" => match value.parse::<f32>() {
             Ok(v) if v.is_finite() => Ok(()),
             _ => invalid("expected a finite number"),
-        },
-        "reranker.url" => {
-            let Some((scheme, rest)) = value.split_once("://") else {
-                return invalid("expected a URL like 'http://host:port'");
-            };
-            if scheme.is_empty() || rest.is_empty() {
-                return invalid("expected a URL like 'http://host:port'");
-            }
-            Ok(())
-        }
-        "reranker.ctx" | "reranker.threads" => match value.parse::<u32>() {
-            Ok(n) if n > 0 => Ok(()),
-            _ => invalid("expected a positive integer"),
         },
         _ => Ok(()),
     }
@@ -1586,18 +1688,12 @@ pub const DEFAULT_LOG_CONSOLE: &str = "error";
 // setting: internal -- the Default rung of `search.top_k`, reported by `config knobs`
 pub const DEFAULT_SEARCH_TOP_K: usize = 5;
 
-/// Environment variable overriding the search result count.
-pub const SEARCH_TOP_K_ENV: &str = "BOOKRACK_SEARCH_TOP_K";
-
 /// Cosine-distance threshold at or above which a hit is treated as a
 /// weak match. Calibrated against the EMBED spike's real corpus: real
 /// monolingual matches sit around 0.25, cross-language matches around
 /// 0.45, and noise / prompt-only embeddings around 0.55 and above.
 // setting: internal -- the Default rung of `search.weak_threshold`, reported by `config knobs`
 pub const DEFAULT_SEARCH_WEAK_THRESHOLD: f32 = 0.5;
-
-/// Environment variable overriding the weak-hit distance threshold.
-pub const SEARCH_WEAK_THRESHOLD_ENV: &str = "BOOKRACK_SEARCH_WEAK_THRESHOLD";
 
 /// Listen address the MCP server binds when [`McpConfig`] is left at its
 /// default. Loopback only: the server is a local query daemon, not a
@@ -1645,9 +1741,9 @@ pub const RESOLVER_ENV_CONSTANTS: &[&str] = &[
     EMBED_BATCH_MAX_CHUNKS_ENV,
     EMBED_BATCH_MIN_CHAR_BUDGET_ENV,
     EMBED_PROGRESS_INTERVAL_ENV,
-    SEARCH_TOP_K_ENV,
-    SEARCH_WEAK_THRESHOLD_ENV,
     RERANKER_URL_ENV,
+    RERANKER_CTX_ENV,
+    RERANKER_THREADS_ENV,
     MCP_ADDR_ENV,
     LOG_ENV,
     LOG_CONSOLE_ENV,
@@ -1666,6 +1762,8 @@ pub const RESOLVER_ENV_CONSTANTS: &[&str] = &[
 /// carries the client and batching parameters, which are stable.
 #[derive(Debug, Clone)]
 pub struct EmbedConfig {
+    /// Ollama HTTP endpoint to embed against.
+    pub ollama_url: String,
     /// Ollama model tag to embed with.
     pub model: String,
     /// Per-request HTTP timeout.
@@ -1690,9 +1788,19 @@ pub struct EmbedConfig {
     pub progress_interval: Duration,
 }
 
+/// The endpoint [`EmbedConfig::default`] carries: a loopback port
+/// nothing listens on.
+pub const UNROUTED_OLLAMA_URL: &str = "http://127.0.0.1:1";
+
 impl Default for EmbedConfig {
+    /// The compiled-in pacing and model, with [`UNROUTED_OLLAMA_URL`]
+    /// as the endpoint. The endpoint is a placeholder, not
+    /// [`DEFAULT_OLLAMA_URL`]: a configuration that reaches a backend
+    /// comes from [`DaemonConfig::embed_config`], which carries the
+    /// resolved one.
     fn default() -> EmbedConfig {
         EmbedConfig {
+            ollama_url: UNROUTED_OLLAMA_URL.to_string(),
             model: DEFAULT_EMBED_MODEL.to_string(),
             request_timeout: Duration::from_secs(120),
             max_retries: 4,
@@ -1707,29 +1815,9 @@ impl Default for EmbedConfig {
 }
 
 impl EmbedConfig {
-    /// Resolve the model from the index profile, falling back to the
-    /// hardcoded default when no profile is in effect. The profile
-    /// resolves outside this crate; `profile_model` is the embed model
-    /// it declares.
-    ///
-    /// The model is a library-level fact — the semantic identity of the
-    /// library's vectors — so nothing process-level sits above the
-    /// profile that declares it. The batching budgets below are the
-    /// opposite kind of knob and stay env-only: they shape how a run is
-    /// paced, not what it produces.
-    ///
-    /// Content-identity parameters (chunk length, overlap, grouping) are
-    /// not configurable at all — they are frozen with `CHUNK_VERSION` so
-    /// a change forces a re-derivation. A malformed or empty env value
-    /// falls back to the default rather than failing.
-    pub fn resolve(profile_model: Option<&str>) -> EmbedConfig {
-        EmbedConfig::resolve_from(|key| std::env::var(key).ok(), profile_model)
-    }
-
-    /// Pure resolution, factored out so it can be tested without mutating
-    /// process-global environment variables. Takes no dotenv record: it
-    /// keeps the values and discards the rows, and the record moves only
-    /// the attribution (see [`NO_DOTENV_RECORD`]).
+    /// Pure resolution of the model and the pacing knobs, for tests
+    /// that need the values alone.
+    #[cfg(test)]
     fn resolve_from(
         get: impl Fn(&str) -> Option<String>,
         profile_model: Option<&str>,
@@ -1737,10 +1825,21 @@ impl EmbedConfig {
         EmbedConfig::resolve_with_origins_from(get, NO_DOTENV_RECORD, profile_model).0
     }
 
+    /// Resolve the model and the pacing knobs, reporting where each
+    /// value came from. The struct's fields are read off the rows, so
+    /// the two cannot disagree; the endpoint is left at the placeholder
+    /// for the caller to fill.
+    ///
+    /// The model is a library-level fact — the semantic identity of the
+    /// library's vectors — so its only layers are the index profile
+    /// that declares it (`profile_model`) and the compiled-in default.
+    /// The batching budgets are the opposite kind of knob and are
+    /// env-only: they shape how a run is paced, not what it produces.
+    /// A malformed or empty env value falls back to the default.
     /// Pure resolution that also reports where each value came from.
     /// The struct's fields are read off the rows, so the two cannot
     /// disagree.
-    fn resolve_with_origins_from(
+    pub(crate) fn resolve_with_origins_from(
         get: impl Fn(&str) -> Option<String>,
         dotenv: Option<DotenvSupply<'_>>,
         profile_model: Option<&str>,
@@ -1792,6 +1891,7 @@ impl EmbedConfig {
         );
 
         let cfg = EmbedConfig {
+            ollama_url: d.ollama_url,
             model: knob_value(&model, d.model),
             request_timeout: d.request_timeout,
             max_retries: d.max_retries,
@@ -1830,7 +1930,7 @@ fn embed_usize_knob(
     resolve_knob(
         key,
         KnobReach::Process,
-        ReadAt::AfterResolution,
+        ReadAt::BeforeResolution,
         env_over(
             dotenv,
             env_name,
@@ -1845,7 +1945,9 @@ fn embed_usize_knob(
 }
 
 /// Retrieval knobs. Separate from [`EmbedConfig`] so the query side reads
-/// only what it needs.
+/// only what it needs. Both are a library's preferences: each resolves
+/// its `config.toml` key over the built-in default, and no environment
+/// variable reaches either.
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
     /// How many nearest passages a query returns.
@@ -1868,13 +1970,12 @@ impl Default for SearchConfig {
     }
 }
 
-/// Reranker backend deployment knobs, resolved from the environment
-/// and the `[reranker]` table. `url` decides the backend mode: `Some`
-/// means an operator-run server is probed, `None` means the daemon
-/// supervises its own. `ctx` and `threads` only apply to the
-/// supervised mode; `ctx` falls to [`DEFAULT_RERANKER_CTX`] when the
-/// file does not set it, and `threads` stays `None` so the server makes
-/// its own choice.
+/// Reranker backend deployment knobs, resolved from the environment.
+/// `url` decides the backend mode: `Some` means an operator-run server
+/// is probed, `None` means the daemon supervises its own. `ctx` and
+/// `threads` only apply to the supervised mode; `ctx` falls to
+/// [`DEFAULT_RERANKER_CTX`] when unset, and `threads` stays `None` so
+/// the server makes its own choice.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RerankerConfig {
     /// Operator-run rerank server URL, when one is configured.
@@ -1886,66 +1987,68 @@ pub struct RerankerConfig {
 }
 
 impl RerankerConfig {
-    /// Resolve by precedence `env var > config.toml [reranker]`; the
-    /// numeric knobs have no env counterpart. A blank env value falls
-    /// through to the file layer rather than clearing the knob.
-    pub fn resolve(root: &RootConfig) -> RerankerConfig {
-        RerankerConfig::resolve_from(|key| std::env::var(key).ok(), root)
+    /// Pure resolution, for tests that need the values alone.
+    #[cfg(test)]
+    fn resolve_from(get: impl Fn(&str) -> Option<String>) -> RerankerConfig {
+        RerankerConfig::resolve_with_origins_from(get, NO_DOTENV_RECORD).0
     }
 
-    /// Pure resolution, factored out so it can be tested without mutating
-    /// process-global environment variables. Takes no dotenv record, for
-    /// the reason [`EmbedConfig::resolve_from`] gives.
-    fn resolve_from(get: impl Fn(&str) -> Option<String>, root: &RootConfig) -> RerankerConfig {
-        RerankerConfig::resolve_with_origins_from(get, NO_DOTENV_RECORD, root).0
-    }
-
-    /// Pure resolution that also reports where each value came from.
+    /// Resolve the three knobs, reporting where each value came from.
     /// The struct's fields are read off the rows, so the two cannot
     /// disagree.
     ///
-    /// `url` and `threads` have no compiled-in default: unset is a value
-    /// for them, meaning "supervise our own server" and "let the server
-    /// choose". `ctx` does have one — the supervisor sizes the context to
-    /// the rerank working set — so its row reports
-    /// [`DEFAULT_RERANKER_CTX`] rather than leaving three different
-    /// facts looking like one empty cell.
-    fn resolve_with_origins_from(
+    /// Each is read from its variable alone; a blank or, for the two
+    /// numbers, non-positive value reads as unset. `url` and `threads`
+    /// have no compiled-in default: unset is a value for them, meaning
+    /// "supervise our own server" and "let the server choose". `ctx`
+    /// does have one — the supervisor sizes the context to the rerank
+    /// working set — so its row reports [`DEFAULT_RERANKER_CTX`].
+    pub(crate) fn resolve_with_origins_from(
         get: impl Fn(&str) -> Option<String>,
         dotenv: Option<DotenvSupply<'_>>,
-        root: &RootConfig,
     ) -> (RerankerConfig, Vec<KnobOrigin>) {
-        let file = root.reranker.clone().unwrap_or_default();
-
+        let positive = |name: &str| {
+            env_parsed::<u32>(get(name))
+                .filter(|n| *n > 0)
+                .map(|n| n.to_string())
+        };
         let url = resolve_knob(
             "reranker.url",
-            KnobReach::Library,
-            ReadAt::AfterResolution,
+            KnobReach::Machine,
+            ReadAt::BeforeResolution,
             env_over(
                 dotenv,
                 RERANKER_URL_ENV,
                 env_trimmed(get(RERANKER_URL_ENV)),
-                vec![Candidate::of(
-                    Layer::File,
-                    "reranker.url",
-                    env_trimmed(file.url),
-                )],
+                Vec::new(),
             ),
         );
         let ctx = resolve_knob(
             "reranker.ctx",
-            KnobReach::Library,
-            ReadAt::AfterResolution,
-            vec![
-                Candidate::of(Layer::File, "reranker.ctx", file.ctx.map(|v| v.to_string())),
-                Candidate::of(
+            KnobReach::Process,
+            ReadAt::BeforeResolution,
+            env_over(
+                dotenv,
+                RERANKER_CTX_ENV,
+                positive(RERANKER_CTX_ENV),
+                vec![Candidate::of(
                     Layer::Default,
                     BUILT_IN_SITE,
                     Some(DEFAULT_RERANKER_CTX.to_string()),
-                ),
-            ],
+                )],
+            ),
         );
-        let threads = reranker_file_knob("reranker.threads", file.threads);
+        let threads = resolve_knob(
+            "reranker.threads",
+            KnobReach::Process,
+            ReadAt::BeforeResolution,
+            env_over(
+                dotenv,
+                RERANKER_THREADS_ENV,
+                positive(RERANKER_THREADS_ENV),
+                Vec::new(),
+            ),
+        );
 
         let cfg = RerankerConfig {
             url: url.value.clone(),
@@ -1956,93 +2059,48 @@ impl RerankerConfig {
     }
 }
 
-/// The reranker knob the `config.toml` table is the only source for: no
-/// environment variable and no compiled-in default.
-fn reranker_file_knob(key: &str, file: Option<u32>) -> KnobOrigin {
-    resolve_knob(
-        key,
-        KnobReach::Library,
-        ReadAt::AfterResolution,
-        vec![Candidate::of(Layer::File, key, file.map(|v| v.to_string()))],
-    )
-}
-
 impl SearchConfig {
-    /// Resolve from the environment alone, ignoring the per-root config
-    /// layer. Callers that hold a loaded [`RootConfig`] use
-    /// [`SearchConfig::resolve`] instead so the `[search]` table
-    /// participates.
-    pub fn from_env() -> SearchConfig {
-        SearchConfig::resolve_from(|key| std::env::var(key).ok(), &RootConfig::default())
-    }
-
-    /// Resolve each knob by precedence `env var > config.toml [search] >
-    /// hardcoded default`. A malformed or empty env value falls through
-    /// to the file layer rather than failing.
-    pub fn resolve(root: &RootConfig) -> SearchConfig {
-        SearchConfig::resolve_from(|key| std::env::var(key).ok(), root)
-    }
-
-    /// Pure resolution, factored out so it can be tested without mutating
-    /// process-global environment variables. Takes no dotenv record, for
-    /// the reason [`EmbedConfig::resolve_from`] gives.
-    fn resolve_from(get: impl Fn(&str) -> Option<String>, root: &RootConfig) -> SearchConfig {
-        SearchConfig::resolve_with_origins_from(get, NO_DOTENV_RECORD, root).0
-    }
-
-    /// Pure resolution that also reports where each value came from.
-    /// The struct's fields are read off the rows, so the two cannot
-    /// disagree.
-    fn resolve_with_origins_from(
-        get: impl Fn(&str) -> Option<String>,
-        dotenv: Option<DotenvSupply<'_>>,
-        root: &RootConfig,
-    ) -> (SearchConfig, Vec<KnobOrigin>) {
+    /// Resolve each knob by precedence `config.toml [search] >
+    /// hardcoded default`, reporting where each value came from. The
+    /// struct's fields are read off the rows, so the two cannot
+    /// disagree. No environment layer exists: the values are the
+    /// library's own.
+    pub(crate) fn resolve_with_origins_from(root: &RootConfig) -> (SearchConfig, Vec<KnobOrigin>) {
         let file = root.search.clone().unwrap_or_default();
 
         let top_k = resolve_knob(
             "search.top_k",
             KnobReach::Library,
             ReadAt::AfterResolution,
-            env_over(
-                dotenv,
-                SEARCH_TOP_K_ENV,
-                env_parsed::<usize>(get(SEARCH_TOP_K_ENV)).map(|v| v.to_string()),
-                vec![
-                    Candidate::of(
-                        Layer::File,
-                        "search.top_k",
-                        file.top_k.map(|v| v.to_string()),
-                    ),
-                    Candidate::of(
-                        Layer::Default,
-                        BUILT_IN_SITE,
-                        Some(DEFAULT_SEARCH_TOP_K.to_string()),
-                    ),
-                ],
-            ),
+            vec![
+                Candidate::of(
+                    Layer::File,
+                    "search.top_k",
+                    file.top_k.map(|v| v.to_string()),
+                ),
+                Candidate::of(
+                    Layer::Default,
+                    BUILT_IN_SITE,
+                    Some(DEFAULT_SEARCH_TOP_K.to_string()),
+                ),
+            ],
         );
         let weak_threshold = resolve_knob(
             "search.weak_threshold",
             KnobReach::Library,
             ReadAt::AfterResolution,
-            env_over(
-                dotenv,
-                SEARCH_WEAK_THRESHOLD_ENV,
-                env_f32_parsed(get(SEARCH_WEAK_THRESHOLD_ENV)).map(|v| v.to_string()),
-                vec![
-                    Candidate::of(
-                        Layer::File,
-                        "search.weak_threshold",
-                        file.weak_threshold.map(|v| v.to_string()),
-                    ),
-                    Candidate::of(
-                        Layer::Default,
-                        BUILT_IN_SITE,
-                        Some(DEFAULT_SEARCH_WEAK_THRESHOLD.to_string()),
-                    ),
-                ],
-            ),
+            vec![
+                Candidate::of(
+                    Layer::File,
+                    "search.weak_threshold",
+                    file.weak_threshold.map(|v| v.to_string()),
+                ),
+                Candidate::of(
+                    Layer::Default,
+                    BUILT_IN_SITE,
+                    Some(DEFAULT_SEARCH_WEAK_THRESHOLD.to_string()),
+                ),
+            ],
         );
 
         let cfg = SearchConfig {
@@ -2070,15 +2128,8 @@ impl Default for McpConfig {
 }
 
 impl McpConfig {
-    /// Resolve from the environment, falling back to [`DEFAULT_MCP_ADDR`]
-    /// when the override is unset or blank.
-    pub fn from_env() -> McpConfig {
-        McpConfig::resolve_from(|key| std::env::var(key).ok())
-    }
-
-    /// Pure resolution, factored out so it can be tested without mutating
-    /// process-global environment variables. Takes no dotenv record, for
-    /// the reason [`EmbedConfig::resolve_from`] gives.
+    /// Pure resolution, for tests that need the value alone.
+    #[cfg(test)]
     fn resolve_from(get: impl Fn(&str) -> Option<String>) -> McpConfig {
         McpConfig::resolve_with_origins_from(get, NO_DOTENV_RECORD).0
     }
@@ -2086,30 +2137,54 @@ impl McpConfig {
     /// Pure resolution that also reports where the value came from. The
     /// struct's field is read off the row, so the two cannot disagree.
     ///
-    /// The flag rung offers nothing here and always will: `bookrack run`
-    /// applies `--mcp-addr` itself, over the value this returns, so no
-    /// resolution reachable from this function can see one. It is drawn
-    /// because the row's chain answers where the knob *can* be set, and
-    /// the flag outranks the variable.
-    fn resolve_with_origins_from(
+    /// Describes an invocation that carries no flag: the flag rung is
+    /// drawn, because the row's chain answers where the knob *can* be
+    /// set and the flag outranks the variable, and offers nothing.
+    pub(crate) fn resolve_with_origins_from(
         get: impl Fn(&str) -> Option<String>,
         dotenv: Option<DotenvSupply<'_>>,
     ) -> (McpConfig, Vec<KnobOrigin>) {
-        let mut candidates = vec![Candidate::of(
-            Layer::Flag,
-            "run --mcp-addr (not this invocation)",
-            None,
-        )];
-        candidates.extend(env_over(
-            dotenv,
-            MCP_ADDR_ENV,
-            env_trimmed(get(MCP_ADDR_ENV)),
-            vec![Candidate::of(
-                Layer::Default,
-                BUILT_IN_SITE,
-                Some(DEFAULT_MCP_ADDR.to_string()),
-            )],
-        ));
+        McpConfig::resolve_with_flags_from(get, dotenv, None)
+    }
+
+    /// [`resolve_with_origins_from`](Self::resolve_with_origins_from)
+    /// with the command line as the top rung. `--mcp-addr` outranks the
+    /// variable. `--no-mcp` is the whole chain: no listener, so the row
+    /// carries no value and names that flag as the reason.
+    pub(crate) fn resolve_with_flags_from(
+        get: impl Fn(&str) -> Option<String>,
+        dotenv: Option<DotenvSupply<'_>>,
+        flags: Option<&DaemonFlags>,
+    ) -> (McpConfig, Vec<KnobOrigin>) {
+        let candidates = match flags {
+            Some(flags) if flags.no_mcp => {
+                vec![Candidate::of(Layer::Flag, "run --no-mcp", None)]
+            }
+            _ => {
+                let flag = match flags {
+                    Some(flags) => Candidate::of(
+                        Layer::Flag,
+                        "run --mcp-addr",
+                        bookrack_core::knob::trimmed(flags.mcp_addr.clone()),
+                    ),
+                    None => {
+                        Candidate::of(Layer::Flag, "run --mcp-addr (not this invocation)", None)
+                    }
+                };
+                let mut candidates = vec![flag];
+                candidates.extend(env_over(
+                    dotenv,
+                    MCP_ADDR_ENV,
+                    env_trimmed(get(MCP_ADDR_ENV)),
+                    vec![Candidate::of(
+                        Layer::Default,
+                        BUILT_IN_SITE,
+                        Some(DEFAULT_MCP_ADDR.to_string()),
+                    )],
+                ));
+                candidates
+            }
+        };
         let addr = resolve_knob(
             "mcp.addr",
             KnobReach::Process,
@@ -2157,70 +2232,59 @@ impl Default for LogConfig {
 }
 
 impl LogConfig {
-    /// Resolve from the environment, falling back to [`DEFAULT_LOG`]
-    /// and [`DEFAULT_LOG_CONSOLE`] when the respective overrides are
-    /// unset or blank.
-    pub fn from_env() -> LogConfig {
-        LogConfig::resolve_from(|key| std::env::var(key).ok())
+    /// Pure resolution with the quiet console default, for tests that
+    /// need the values alone.
+    #[cfg(test)]
+    fn resolve_from(get: impl Fn(&str) -> Option<String>) -> LogConfig {
+        LogConfig::resolve_with_origins_from(get, NO_DOTENV_RECORD, ConsoleDefault::Quiet).0
     }
 
-    /// Pure resolution, factored out so it can be tested without mutating
-    /// process-global environment variables. Takes no dotenv record, for
-    /// the reason [`EmbedConfig::resolve_from`] gives.
-    fn resolve_from(get: impl Fn(&str) -> Option<String>) -> LogConfig {
-        LogConfig::resolve_with_origins_from(get, NO_DOTENV_RECORD).0
+    /// [`resolve_from`](Self::resolve_from) with the console layer
+    /// mirroring the file directive.
+    #[cfg(test)]
+    fn resolve_headless_from(get: impl Fn(&str) -> Option<String>) -> LogConfig {
+        LogConfig::resolve_with_origins_from(get, NO_DOTENV_RECORD, ConsoleDefault::MirrorFile).0
     }
 
     /// Pure resolution that also reports where each value came from.
     /// The struct's fields are read off the rows, so the two cannot
     /// disagree.
     ///
-    /// Reports the [`from_env`](Self::from_env) shape. The headless
-    /// variant defaults the console layer to the file directive rather
-    /// than to [`DEFAULT_LOG_CONSOLE`], which is a different layer
-    /// sequence and not what a `config effective` table describes.
-    fn resolve_with_origins_from(
+    /// With [`ConsoleDefault::MirrorFile`] the console layer's lowest
+    /// rung holds the resolved file directive instead of
+    /// [`DEFAULT_LOG_CONSOLE`], and says so in its site.
+    pub(crate) fn resolve_with_origins_from(
         get: impl Fn(&str) -> Option<String>,
         dotenv: Option<DotenvSupply<'_>>,
+        console: ConsoleDefault,
     ) -> (LogConfig, Vec<KnobOrigin>) {
-        let directive = log_knob("log.directive", LOG_ENV, &get, dotenv, DEFAULT_LOG);
+        let directive = log_knob(
+            "log.directive",
+            LOG_ENV,
+            &get,
+            dotenv,
+            BUILT_IN_SITE,
+            DEFAULT_LOG,
+        );
+        let file_directive = knob_value(&directive, DEFAULT_LOG.to_string());
+        let (console_site, console_default) = match console {
+            ConsoleDefault::Quiet => (BUILT_IN_SITE, DEFAULT_LOG_CONSOLE),
+            ConsoleDefault::MirrorFile => ("mirrors log.directive", file_directive.as_str()),
+        };
         let console_level = log_knob(
             "log.console_level",
             LOG_CONSOLE_ENV,
             &get,
             dotenv,
-            DEFAULT_LOG_CONSOLE,
+            console_site,
+            console_default,
         );
 
         let cfg = LogConfig {
-            directive: knob_value(&directive, DEFAULT_LOG.to_string()),
-            console_level: knob_value(&console_level, DEFAULT_LOG_CONSOLE.to_string()),
+            console_level: knob_value(&console_level, console_default.to_string()),
+            directive: file_directive,
         };
         (cfg, vec![directive, console_level])
-    }
-
-    /// Resolve a [`LogConfig`] with the console layer mirroring the
-    /// file directive: the log config of the runtime's `headless`
-    /// preset, for a daemon whose stderr is the primary log surface.
-    ///
-    /// Behaves like [`from_env`](Self::from_env) for the file directive
-    /// and any explicit [`LOG_CONSOLE_ENV`] override, but when the
-    /// console override is unset it mirrors the file directive instead
-    /// of falling to [`DEFAULT_LOG_CONSOLE`] — so the daemon's full
-    /// telemetry reaches stderr by default.
-    pub fn for_headless_daemon() -> LogConfig {
-        LogConfig::resolve_headless_from(|key| std::env::var(key).ok())
-    }
-
-    /// Pure resolution for [`for_headless_daemon`](Self::for_headless_daemon),
-    /// factored out for testing.
-    fn resolve_headless_from(get: impl Fn(&str) -> Option<String>) -> LogConfig {
-        let directive = env_trimmed(get(LOG_ENV)).unwrap_or_else(|| DEFAULT_LOG.to_string());
-        let console_level = env_trimmed(get(LOG_CONSOLE_ENV)).unwrap_or_else(|| directive.clone());
-        LogConfig {
-            directive,
-            console_level,
-        }
     }
 }
 
@@ -2272,36 +2336,21 @@ fn env_over(
     bookrack_core::knob::env_over(dotenv, name, raw, lower)
 }
 
-/// The Ollama endpoint, by precedence `env var > config.toml > default`.
-///
-/// The only place that order is written down: [`finish`] reads the
-/// value off this row, and [`knob_origins`](crate::knob_origins)
-/// reports the same row.
-pub(crate) fn ollama_url_knob(
-    env: Option<String>,
-    dotenv: Option<DotenvSupply<'_>>,
-    root_config: &RootConfig,
-) -> KnobOrigin {
+/// The Ollama endpoint, by precedence `env var > default`.
+pub(crate) fn ollama_url_knob(env: Option<String>, dotenv: Option<DotenvSupply<'_>>) -> KnobOrigin {
     resolve_knob(
         "ollama_url",
-        KnobReach::Library,
-        ReadAt::DuringResolution,
+        KnobReach::Machine,
+        ReadAt::BeforeResolution,
         env_over(
             dotenv,
             OLLAMA_URL_ENV,
             env_trimmed(env),
-            vec![
-                Candidate::of(
-                    Layer::File,
-                    "ollama_url",
-                    env_trimmed(root_config.ollama_url.clone()),
-                ),
-                Candidate::of(
-                    Layer::Default,
-                    BUILT_IN_SITE,
-                    Some(DEFAULT_OLLAMA_URL.to_string()),
-                ),
-            ],
+            vec![Candidate::of(
+                Layer::Default,
+                BUILT_IN_SITE,
+                Some(DEFAULT_OLLAMA_URL.to_string()),
+            )],
         ),
     )
 }
@@ -2420,7 +2469,7 @@ pub(crate) fn unrooted_backup_dir_knob(
 /// [`ResolutionSource`] stands for.
 ///
 /// Derived from the source the resolution already recorded rather than
-/// re-walking the ladder, so this row and `bookrack info` cannot
+/// re-walking the ladder, so this row and `library.info` cannot
 /// disagree about which rung won. `env` is what the data-root variable
 /// holds; when a flag outranked it, the row reports it as a losing
 /// layer.
@@ -2529,12 +2578,13 @@ fn data_dir_candidates(
 }
 
 /// One of the two log filter directives: an environment override over a
-/// compiled-in default, read before any data root is known.
+/// default held at `default_site`, read before any data root is known.
 fn log_knob(
     key: &str,
     env_name: &'static str,
     get: impl Fn(&str) -> Option<String>,
     dotenv: Option<DotenvSupply<'_>>,
+    default_site: &str,
     default: &str,
 ) -> KnobOrigin {
     resolve_knob(
@@ -2547,7 +2597,7 @@ fn log_knob(
             env_trimmed(get(env_name)),
             vec![Candidate::of(
                 Layer::Default,
-                BUILT_IN_SITE,
+                default_site,
                 Some(default.to_string()),
             )],
         ),
@@ -2558,13 +2608,7 @@ fn log_knob(
 /// unset — the same judgement [`env_usize`] makes, expressed as the
 /// absence of an offer so the layer is not recorded as a losing one.
 fn env_parsed<T: std::str::FromStr>(value: Option<String>) -> Option<T> {
-    env_trimmed(value).and_then(|s| s.parse().ok())
-}
-
-/// [`env_parsed`] for `f32`, additionally rejecting non-finite values
-/// as [`env_f32`] does.
-fn env_f32_parsed(value: Option<String>) -> Option<f32> {
-    env_parsed::<f32>(value).filter(|n| n.is_finite())
+    bookrack_core::knob::parsed(value)
 }
 
 /// The value a resolved row settled on, parsed back to the knob's own
@@ -2583,13 +2627,11 @@ fn knob_value<T: std::str::FromStr>(origin: &KnobOrigin, fallback: T) -> T {
 
 /// Trim an environment value, treating whitespace-only as unset.
 fn env_trimmed(value: Option<String>) -> Option<String> {
-    value
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    bookrack_core::knob::trimmed(value)
 }
 
 /// Outcome of [`select_root`]: the chosen data root paired with the
-/// metadata `bookrack info` needs to explain how it was chosen.
+/// metadata `library.info` needs to explain how it was chosen.
 #[cfg_attr(test, derive(Debug))]
 struct Resolved {
     data_dir: PathBuf,
@@ -2965,11 +3007,8 @@ pub fn same_root(a: &Path, b: &Path) -> bool {
 /// Validate the chosen root and build a [`Config`]. The root must be an
 /// existing directory; a relative one is joined to the working
 /// directory first, so the lock file, the registry, and every reported
-/// path carry the same absolute form. The Ollama endpoint is resolved
-/// by precedence `env var > <data_root>/config.toml > hardcoded
-/// default`, so a per-library override in the TOML still loses to an
-/// explicit environment variable.
-fn finish(resolved: Resolved, ollama_url_env: Option<String>) -> Result<Config, ConfigError> {
+/// path carry the same absolute form.
+fn finish(resolved: Resolved) -> Result<Config, ConfigError> {
     let Resolved {
         data_dir,
         source,
@@ -2986,17 +3025,16 @@ fn finish(resolved: Resolved, ollama_url_env: Option<String>) -> Result<Config, 
     if !data_dir.is_dir() {
         return Err(ConfigError::DataDirNotFound(data_dir));
     }
-    let root_config = load_root_config(&data_dir)?;
-    let ollama_url = knob_value(
-        &ollama_url_knob(ollama_url_env, NO_DOTENV_RECORD, &root_config),
-        DEFAULT_OLLAMA_URL.to_string(),
-    );
+    let LoadedRootConfig {
+        config: root_config,
+        notices: config_notices,
+    } = load_root_config(&data_dir)?;
     Ok(Config {
         data_dir,
-        ollama_url,
         library,
         source,
         root_config,
+        config_notices,
         shadowed_default: None,
         library_identification: None,
         unusable_registry: None,
@@ -3068,7 +3106,9 @@ pub fn upsert_library_entry_claiming_default(
 }
 
 /// The one entry write behind both public forms. Refuses a relative
-/// root before taking the lock, then inserts the entry and, with
+/// root before taking the lock, then writes the entry — over an
+/// existing table by [`LibraryEntryFields::update_toml_table`], so keys
+/// this build does not know stay — and, with
 /// `claim_default`, points an absent `default` at it inside the same
 /// read-modify-write window. Returns whether the default was claimed.
 fn write_library_entry(
@@ -3089,7 +3129,12 @@ fn write_library_entry(
             .expect("normalize_registry_entries inserts the libraries table")
             .as_table_mut()
             .expect("normalize_registry_entries guarantees a table");
-        libraries.insert(name.to_string(), toml::Value::Table(entry.to_toml_table()));
+        match libraries.get_mut(name).and_then(toml::Value::as_table_mut) {
+            Some(existing) => entry.update_toml_table(existing),
+            None => {
+                libraries.insert(name.to_string(), toml::Value::Table(entry.to_toml_table()));
+            }
+        }
         let claimed = claim_default && !doc.contains_key("default");
         if claimed {
             doc.insert("default".to_string(), toml::Value::String(name.to_string()));
@@ -3122,6 +3167,14 @@ impl LibraryEntryFields {
     /// that are set. `data_dir` and `kind` are always present.
     fn to_toml_table(&self) -> toml::Table {
         let mut table = toml::Table::new();
+        self.update_toml_table(&mut table);
+        table
+    }
+
+    /// Write the entry's fields into `table`: `data_dir` and `kind`
+    /// always, each optional field when set, and removed when not. Any
+    /// other key of `table` is left alone.
+    fn update_toml_table(&self, table: &mut toml::Table) {
         table.insert(
             "data_dir".to_string(),
             toml::Value::String(self.data_dir.display().to_string()),
@@ -3136,11 +3189,15 @@ impl LibraryEntryFields {
             ("created_at", self.created_at.as_ref()),
             ("uuid", self.uuid.as_ref()),
         ] {
-            if let Some(v) = value {
-                table.insert(key.to_string(), toml::Value::String(v.clone()));
+            match value {
+                Some(v) => {
+                    table.insert(key.to_string(), toml::Value::String(v.clone()));
+                }
+                None => {
+                    table.remove(key);
+                }
             }
         }
-        table
     }
 }
 
@@ -3310,7 +3367,7 @@ where
 
     // Entry kind and description: an explicit flag wins over the manifest.
     let kind = kind
-        .or_else(|| existing.as_ref().map(|m| m.kind))
+        .or_else(|| existing.as_ref().map(|m| m.kind.clone()))
         .unwrap_or_default();
     let description = description.or_else(|| existing.as_ref().and_then(|m| m.description.clone()));
 
@@ -3334,7 +3391,7 @@ where
             (Some(manifest.uuid.clone()), manifest.created_at.clone())
         }
     } else {
-        let manifest = new_manifest(key.clone(), kind, description.clone());
+        let manifest = new_manifest(key.clone(), kind.clone(), description.clone());
         match confirm_manifest(&manifest) {
             Ok(true) => {}
             Ok(false) => return Ok(AddOutcome::Aborted),
@@ -3412,15 +3469,15 @@ fn is_read_only(error: &std::io::Error) -> bool {
 }
 
 /// Regenerate the identity uuid of the manifest at `data_dir`, writing
-/// the rewritten manifest back atomically and returning it. The root
-/// must already carry a readable manifest; the birth name, kind,
-/// description, and creation timestamp are preserved.
+/// the manifest back atomically and returning it. The root must
+/// already carry a readable manifest; only the `uuid` key is edited, so
+/// every other key, comment, and the key order stay as written.
 pub fn regenerate_manifest_uuid(data_dir: &Path) -> Result<LibraryManifest, ManifestError> {
     let mut manifest = load_manifest(data_dir)?.ok_or_else(|| ManifestError::NotALibrary {
         path: data_dir.join(MANIFEST_FILENAME),
     })?;
     manifest.uuid = uuid::Uuid::now_v7().to_string();
-    write_manifest(data_dir, &manifest)?;
+    manifest::edit_manifest_key(data_dir, "uuid", Some(&manifest.uuid))?;
     Ok(manifest)
 }
 
@@ -4022,6 +4079,13 @@ pub fn pdfium_managed_dir(tag: &str) -> Option<PathBuf> {
     pdfium_managed_dir_from(dirs::data_dir(), tag)
 }
 
+/// The directory every build's [`pdfium_managed_dir`] sits under:
+/// `<platform data dir>/bookrack/pdfium`. `None` when the platform data
+/// directory cannot be located.
+pub fn pdfium_managed_root() -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("bookrack").join("pdfium"))
+}
+
 /// Pure form of [`pdfium_managed_dir`], factored out so the join shape
 /// can be tested without depending on the host's data directory.
 fn pdfium_managed_dir_from(data_dir: Option<PathBuf>, tag: &str) -> Option<PathBuf> {
@@ -4048,13 +4112,12 @@ pub struct PdfiumLocation {
 
 /// Locate the directory to load the PDFium dynamic library from.
 ///
-/// `BOOKRACK_PDFIUM_LIB`, when set, is authoritative: only that
-/// directory is checked, so a typo in the override surfaces as a miss
-/// instead of being papered over by a fallback. When unset, the running
-/// executable's own directory (the release-archive layout) is checked
-/// first, then the managed directory of the build `tag` names (see
-/// [`pdfium_managed_dir`]); a tag with no managed directory leaves the
-/// executable's directory as the only stop.
+/// The running executable's own directory (the release-archive layout)
+/// is checked first, then the managed directory of the build `tag`
+/// names (see [`pdfium_managed_dir`]); a tag with no managed directory
+/// leaves the executable's directory as the only stop. Nothing in the
+/// environment moves the search: both stops hold the build this binary
+/// pins, which a path an operator names cannot promise.
 ///
 /// This is a free function, not a [`Config`] method: the PDF adapter
 /// needs the directory but takes no `Config`, and threading one through
@@ -4063,31 +4126,20 @@ pub fn locate_pdfium(tag: &str) -> PdfiumLocation {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    locate_pdfium_from(
-        std::env::var(PDFIUM_LIB_ENV).ok(),
-        exe_dir,
-        pdfium_managed_dir(tag),
-        &|dir| dir.join(pdfium_library_filename()).is_file(),
-    )
+    locate_pdfium_from(exe_dir, pdfium_managed_dir(tag), &|dir| {
+        dir.join(pdfium_library_filename()).is_file()
+    })
 }
 
 /// Pure search logic for [`locate_pdfium`], factored out so the chain
-/// can be tested without mutating process-global environment variables
-/// or touching the filesystem.
+/// can be tested without touching the filesystem.
 // Parallel implementation: managed-lookup-chain.
 fn locate_pdfium_from(
-    override_dir: Option<String>,
     exe_dir: Option<PathBuf>,
     managed_dir: Option<PathBuf>,
     has_library: &dyn Fn(&Path) -> bool,
 ) -> PdfiumLocation {
-    let candidates: Vec<PathBuf> = match override_dir
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        Some(dir) => vec![PathBuf::from(dir)],
-        None => [exe_dir, managed_dir].into_iter().flatten().collect(),
-    };
+    let candidates: Vec<PathBuf> = [exe_dir, managed_dir].into_iter().flatten().collect();
     let dir = candidates.iter().find(|d| has_library(d)).cloned();
     PdfiumLocation {
         dir,
@@ -4100,21 +4152,13 @@ mod tests {
     use super::*;
     use crate::registry::RawRegistryEntry;
 
-    /// A directory guaranteed to exist, for happy-path resolution.
-    fn existing_dir() -> String {
-        std::env::temp_dir().to_string_lossy().into_owned()
-    }
-
     /// The env-only resolution path (empty selection, no registry, no
     /// portable layout, no platform-default registry), exercising
     /// [`select_root`] + [`finish`] without touching the process
     /// environment.
-    fn resolve(
-        data_dir: Option<String>,
-        ollama_url: Option<String>,
-    ) -> Result<Config, ConfigError> {
+    fn resolve(data_dir: Option<String>) -> Result<Config, ConfigError> {
         let root = select_root(&LibrarySelection::default(), data_dir, None, None, None)?;
-        finish(root, ollama_url)
+        finish(root)
     }
 
     /// A two-entry registry with `prod` the default, for selection tests.
@@ -4137,7 +4181,7 @@ mod tests {
             library: None,
         };
         let root = select_root(&selection, None, None, None, None).expect("selects");
-        let cfg = finish(root, None).expect("resolves");
+        let cfg = finish(root).expect("resolves");
         let cwd = std::env::current_dir().expect("cwd");
         assert!(
             cfg.data_dir().is_absolute(),
@@ -4150,13 +4194,10 @@ mod tests {
 
     #[test]
     fn missing_data_dir_is_an_error() {
-        assert!(matches!(
-            resolve(None, None),
-            Err(ConfigError::MissingDataDir)
-        ));
+        assert!(matches!(resolve(None), Err(ConfigError::MissingDataDir)));
         // Whitespace-only counts as unset.
         assert!(matches!(
-            resolve(Some("   ".to_string()), None),
+            resolve(Some("   ".to_string())),
             Err(ConfigError::MissingDataDir)
         ));
     }
@@ -4165,7 +4206,7 @@ mod tests {
     fn nonexistent_data_dir_is_an_error() {
         let bogus = "this_path_does_not_exist_zzz/bookrack".to_string();
         assert!(matches!(
-            resolve(Some(bogus), None),
+            resolve(Some(bogus)),
             Err(ConfigError::DataDirNotFound(_))
         ));
     }
@@ -4786,20 +4827,25 @@ mod tests {
 
     #[test]
     fn ollama_url_defaults_when_unset() {
-        let cfg = resolve(Some(existing_dir()), None).expect("valid data dir");
-        assert_eq!(cfg.ollama_url(), DEFAULT_OLLAMA_URL);
+        let row = ollama_url_knob(None, NO_DOTENV_RECORD);
+        assert_eq!(row.value.as_deref(), Some(DEFAULT_OLLAMA_URL));
+        assert_eq!(row.layer, Layer::Default);
     }
 
     #[test]
     fn ollama_url_is_taken_when_set() {
-        let cfg = resolve(Some(existing_dir()), Some("http://host:9999".to_string()))
-            .expect("valid data dir");
-        assert_eq!(cfg.ollama_url(), "http://host:9999");
+        let row = ollama_url_knob(Some("http://host:9999".to_string()), NO_DOTENV_RECORD);
+        assert_eq!(row.value.as_deref(), Some("http://host:9999"));
+        assert_eq!(row.layer, Layer::Environment);
+        // Only the environment and the default can speak for it: no
+        // library file is among its layers.
+        let layers: Vec<Layer> = row.chain.iter().map(|site| site.layer).collect();
+        assert_eq!(layers, [Layer::Environment, Layer::Default]);
     }
 
     #[test]
     fn explicit_construction_reports_no_library_and_explicit_source() {
-        let cfg = Config::new(PathBuf::from("root"), DEFAULT_OLLAMA_URL.to_string());
+        let cfg = Config::new(PathBuf::from("root"));
         assert_eq!(cfg.library(), None);
         assert_eq!(cfg.source(), ResolutionSource::Explicit);
     }
@@ -4807,7 +4853,7 @@ mod tests {
     #[test]
     fn paths_derive_from_the_data_root() {
         let root = PathBuf::from("root");
-        let cfg = Config::new(root.clone(), DEFAULT_OLLAMA_URL.to_string());
+        let cfg = Config::new(root.clone());
         assert_eq!(cfg.sources_dir(), root.join("sources"));
         assert_eq!(cfg.books_dir(), root.join("books"));
         assert_eq!(cfg.corpus_db(), root.join("corpus.db"));
@@ -4905,6 +4951,9 @@ mod tests {
         assert_eq!(cfg.max_retries, d.max_retries);
         assert_eq!(cfg.backoff_base, d.backoff_base);
         assert_eq!(cfg.channel_capacity, d.channel_capacity);
+        // The endpoint is the caller's to fill, from the machine's
+        // configuration; this resolution leaves the placeholder.
+        assert_eq!(cfg.ollama_url, d.ollama_url);
 
         // The four that do read the environment took the answer, so the
         // reader above is proven to have been consulted at all.
@@ -4912,6 +4961,13 @@ mod tests {
         assert_eq!(cfg.batch_max_chunks, 7);
         assert_eq!(cfg.batch_min_char_budget, 7);
         assert_eq!(cfg.progress_interval, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn the_default_embed_endpoint_is_a_placeholder_nothing_listens_on() {
+        let d = EmbedConfig::default();
+        assert_eq!(d.ollama_url, UNROUTED_OLLAMA_URL);
+        assert_ne!(d.ollama_url, DEFAULT_OLLAMA_URL);
     }
 
     #[test]
@@ -4930,7 +4986,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_root_config_keys_are_refused_by_name_with_a_way_out() {
+    fn retired_root_config_keys_are_named_with_a_way_out() {
         for (key, value) in [
             ("embed_model", "some-model"),
             ("index_profile", "some-profile"),
@@ -4938,35 +4994,30 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             std::fs::write(
                 dir.path().join(ROOT_CONFIG_NAME),
-                format!("ollama_url = \"http://127.0.0.1:11434\"\n{key} = \"{value}\"\n"),
+                format!("{key} = \"{value}\"\n\n[search]\ntop_k = 9\n"),
             )
             .expect("write config");
 
-            let err = load_root_config(dir.path()).expect_err("retired key must be refused");
-            let ConfigError::RootConfigRetiredKey { key: named, .. } = &err else {
-                panic!("expected RootConfigRetiredKey, got {err:?}");
+            let loaded = load_root_config(dir.path()).expect("a retired key does not fail a load");
+            // The rest of the document still resolves.
+            assert_eq!(loaded.config.search.as_ref().and_then(|s| s.top_k), Some(9));
+            let [notice] = loaded.notices.as_slice() else {
+                panic!("expected one notice, got {:?}", loaded.notices);
             };
-            assert_eq!(*named, key);
-
-            // The message names the key and carries the way out, so the
-            // error is actionable without reaching for the docs.
-            let text = err.to_string();
-            assert!(text.contains(key), "{text}");
-            assert!(text.contains("--unset"), "{text}");
+            assert_eq!(notice.kind(), "retired");
+            assert_eq!(notice.key(), key);
+            // The notice carries the way out, so it is actionable
+            // without reaching for the docs.
+            assert!(notice.help().contains("--unset"), "{}", notice.help());
         }
     }
 
     #[test]
     fn a_root_config_without_retired_keys_still_loads() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join(ROOT_CONFIG_NAME),
-            "ollama_url = \"http://127.0.0.1:11434\"\n",
-        )
-        .expect("write config");
-
-        let cfg = load_root_config(dir.path()).expect("clean config loads");
-        assert_eq!(cfg.ollama_url.as_deref(), Some("http://127.0.0.1:11434"));
+        let dir = root_with_config("[search]\ntop_k = 9\n");
+        let loaded = load_root_config(dir.path()).expect("clean config loads");
+        assert_eq!(loaded.config.search.and_then(|s| s.top_k), Some(9));
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
     }
 
     #[test]
@@ -4975,10 +5026,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             std::fs::write(
                 dir.path().join(ROOT_CONFIG_NAME),
-                format!(
-                    "# operator note: keep me\nollama_url = \"http://127.0.0.1:11434\"\n\
-                     {key} = \"stale\"\n"
-                ),
+                format!("{key} = \"stale\"\n\n# operator note: keep me\n[search]\ntop_k = 9\n"),
             )
             .expect("write config");
 
@@ -4994,7 +5042,7 @@ mod tests {
                 "{err:?}"
             );
 
-            // Unsetting is the cure the retired-key error prescribes, so
+            // Unsetting is the cure the retired-key notice prescribes, so
             // it must work while the stale line is still there.
             set_root_config_values(dir.path(), &[], &[key.to_string()])
                 .expect("a retired key can be unset");
@@ -5004,50 +5052,37 @@ mod tests {
             // Only the retired line goes: the rest of the document, and
             // the comments decorating it, are untouched.
             assert!(text.contains("operator note"), "{text}");
-            assert!(text.contains("ollama_url"), "{text}");
+            assert!(text.contains("top_k = 9"), "{text}");
 
-            // And the root loads again once the line is gone.
-            let cfg = load_root_config(dir.path()).expect("load after unset");
-            assert_eq!(cfg.ollama_url.as_deref(), Some("http://127.0.0.1:11434"));
+            // And the notice goes with the line.
+            let loaded = load_root_config(dir.path()).expect("load after unset");
+            assert_eq!(loaded.config.search.and_then(|s| s.top_k), Some(9));
+            assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
         }
     }
 
     #[test]
-    fn a_root_config_setting_mcp_addr_is_refused_by_name() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join(ROOT_CONFIG_NAME),
-            "mcp_addr = \"127.0.0.1:9999\"\n",
-        )
-        .expect("write config");
-
-        let err = load_root_config(dir.path()).expect_err("a retired key must be refused");
-        let ConfigError::RootConfigRetiredKey { key, help, .. } = &err else {
-            panic!("expected RootConfigRetiredKey, got {err:?}");
-        };
-        assert_eq!(*key, "mcp_addr");
-        // The way out names the knob's actual home and the command that
-        // deletes the dead line.
-        assert!(help.contains(MCP_ADDR_ENV), "{help}");
-        assert!(help.contains("--unset mcp_addr"), "{help}");
-    }
-
-    #[test]
-    fn a_root_config_setting_log_directive_is_refused_by_name() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join(ROOT_CONFIG_NAME),
-            "log_directive = \"debug\"\n",
-        )
-        .expect("write config");
-
-        let err = load_root_config(dir.path()).expect_err("a retired key must be refused");
-        let ConfigError::RootConfigRetiredKey { key, help, .. } = &err else {
-            panic!("expected RootConfigRetiredKey, got {err:?}");
-        };
-        assert_eq!(*key, "log_directive");
-        assert!(help.contains(LOG_ENV), "{help}");
-        assert!(help.contains("--unset log_directive"), "{help}");
+    fn the_retired_process_level_keys_name_where_the_knob_lives_now() {
+        for (key, value, home) in [
+            ("mcp_addr", "127.0.0.1:9999", MCP_ADDR_ENV),
+            ("log_directive", "debug", LOG_ENV),
+            ("ollama_url", "http://h:1", OLLAMA_URL_ENV),
+        ] {
+            let dir = root_with_config(&format!("{key} = \"{value}\"\n"));
+            let loaded = load_root_config(dir.path()).expect("a retired key does not fail a load");
+            let [notice] = loaded.notices.as_slice() else {
+                panic!("expected one notice, got {:?}", loaded.notices);
+            };
+            assert_eq!(notice.key(), key);
+            // The way out names the knob's actual home and the command
+            // that deletes the dead line.
+            assert!(notice.help().contains(home), "{}", notice.help());
+            assert!(
+                notice.help().contains(&format!("--unset {key}")),
+                "{}",
+                notice.help()
+            );
+        }
     }
 
     #[test]
@@ -5064,14 +5099,11 @@ mod tests {
                 "{err:?}"
             );
 
-            // Deleting the line is the cure the load error prescribes, so
-            // it stays available against a file that still carries it.
+            // Deleting the line is the cure the notice prescribes, so it
+            // stays available against a file that still carries it.
             std::fs::write(
                 dir.path().join(ROOT_CONFIG_NAME),
-                format!(
-                    "# operator note: keep me\nollama_url = \"http://127.0.0.1:11434\"\n\
-                     {key} = \"{value}\"\n"
-                ),
+                format!("{key} = \"{value}\"\n\n# operator note: keep me\n[search]\ntop_k = 9\n"),
             )
             .expect("write config");
             set_root_config_values(dir.path(), &[], &[key.to_string()])
@@ -5080,48 +5112,29 @@ mod tests {
             let text = std::fs::read_to_string(dir.path().join(ROOT_CONFIG_NAME)).expect("read");
             assert!(!text.contains(key), "{text}");
             assert!(text.contains("operator note"), "{text}");
-            assert!(text.contains("ollama_url"), "{text}");
-            let cfg = load_root_config(dir.path()).expect("load after unset");
-            assert_eq!(cfg.ollama_url.as_deref(), Some("http://127.0.0.1:11434"));
+            assert!(text.contains("top_k = 9"), "{text}");
+            let loaded = load_root_config(dir.path()).expect("load after unset");
+            assert_eq!(loaded.config.search.and_then(|s| s.top_k), Some(9));
+            assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
         }
     }
 
     #[test]
-    fn search_config_file_layer_sits_between_env_and_default() {
+    fn search_config_resolves_the_file_over_the_default() {
         let file = RootConfig {
             search: Some(RootSearchConfig {
                 top_k: Some(7),
                 weak_threshold: Some(0.25),
             }),
-            ..RootConfig::default()
         };
-
-        // No env: the [search] table supplies both knobs.
-        let from_file = SearchConfig::resolve_from(|_| None, &file);
+        let (from_file, rows) = SearchConfig::resolve_with_origins_from(&file);
         assert_eq!(from_file.top_k, 7);
         assert!((from_file.weak_distance_threshold - 0.25).abs() < 1e-6);
-
-        // Env set: it wins over the file.
-        let from_env = SearchConfig::resolve_from(
-            |key| match key {
-                SEARCH_TOP_K_ENV => Some("3".to_string()),
-                _ => None,
-            },
-            &file,
-        );
-        assert_eq!(from_env.top_k, 3);
-        assert!((from_env.weak_distance_threshold - 0.25).abs() < 1e-6);
-
-        // A malformed env value falls through to the file, not the
-        // hardcoded default.
-        let bad_env = SearchConfig::resolve_from(
-            |key| match key {
-                SEARCH_TOP_K_ENV => Some("not-a-number".to_string()),
-                _ => None,
-            },
-            &file,
-        );
-        assert_eq!(bad_env.top_k, 7);
+        // The file and the default are the only layers of either row.
+        for row in &rows {
+            let layers: Vec<Layer> = row.chain.iter().map(|site| site.layer).collect();
+            assert_eq!(layers, [Layer::File, Layer::Default], "{}", row.key);
+        }
 
         // A file that pins one knob leaves the other at its default.
         let partial = RootConfig {
@@ -5129,60 +5142,45 @@ mod tests {
                 top_k: Some(9),
                 weak_threshold: None,
             }),
-            ..RootConfig::default()
         };
-        let half = SearchConfig::resolve_from(|_| None, &partial);
+        let half = SearchConfig::resolve_with_origins_from(&partial).0;
         assert_eq!(half.top_k, 9);
         assert_eq!(half.weak_distance_threshold, DEFAULT_SEARCH_WEAK_THRESHOLD);
     }
 
     #[test]
-    fn reranker_config_resolves_env_over_file_and_keeps_knobs_file_only() {
-        // The file's context deliberately differs from
-        // `DEFAULT_RERANKER_CTX`, or the file layer winning and the
-        // default layer winning would produce the same number.
-        let file_ctx = DEFAULT_RERANKER_CTX + 1024;
-        let file = RootConfig {
-            reranker: Some(RootRerankerConfig {
-                url: Some("http://file:1".to_string()),
-                ctx: Some(file_ctx),
+    fn reranker_config_resolves_from_the_environment_alone() {
+        let set = RerankerConfig::resolve_from(|key| match key {
+            RERANKER_URL_ENV => Some(" http://env:2 ".to_string()),
+            RERANKER_CTX_ENV => Some("4096".to_string()),
+            RERANKER_THREADS_ENV => Some("4".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            set,
+            RerankerConfig {
+                url: Some("http://env:2".to_string()),
+                ctx: Some(4096),
                 threads: Some(4),
-            }),
-            ..RootConfig::default()
-        };
-
-        // No env: the [reranker] table supplies everything.
-        let from_file = RerankerConfig::resolve_from(|_| None, &file);
-        assert_eq!(from_file.url.as_deref(), Some("http://file:1"));
-        assert_eq!(from_file.ctx, Some(file_ctx));
-        assert_eq!(from_file.threads, Some(4));
-
-        // Env set: it wins over the file for the URL; the numeric
-        // knobs have no env counterpart.
-        let from_env = RerankerConfig::resolve_from(
-            |key| match key {
-                RERANKER_URL_ENV => Some("http://env:2".to_string()),
-                _ => None,
-            },
-            &file,
+            }
         );
-        assert_eq!(from_env.url.as_deref(), Some("http://env:2"));
-        assert_eq!(from_env.ctx, Some(file_ctx));
 
-        // A blank env value falls through to the file layer.
-        let blank_env = RerankerConfig::resolve_from(
-            |key| match key {
+        // A blank, unparseable or non-positive value reads as unset.
+        for bad in ["  ", "many", "0", "-1"] {
+            let cfg = RerankerConfig::resolve_from(|key| match key {
                 RERANKER_URL_ENV => Some("  ".to_string()),
+                RERANKER_CTX_ENV | RERANKER_THREADS_ENV => Some(bad.to_string()),
                 _ => None,
-            },
-            &file,
-        );
-        assert_eq!(blank_env.url.as_deref(), Some("http://file:1"));
+            });
+            assert_eq!(cfg.url, None, "{bad:?}");
+            assert_eq!(cfg.ctx, Some(DEFAULT_RERANKER_CTX), "{bad:?}");
+            assert_eq!(cfg.threads, None, "{bad:?}");
+        }
 
         // Nothing set anywhere: no URL means the supervised mode, no
         // thread count means the server chooses, and the context falls
         // to the compiled-in size of the rerank working set.
-        let bare = RerankerConfig::resolve_from(|_| None, &RootConfig::default());
+        let bare = RerankerConfig::resolve_from(|_| None);
         assert_eq!(
             bare,
             RerankerConfig {
@@ -5194,36 +5192,66 @@ mod tests {
     }
 
     #[test]
-    fn set_root_config_writes_typed_reranker_keys_and_rejects_bad_values() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        set_root_config_values(
-            tmp.path(),
-            &[
-                ("reranker.url".to_string(), "http://h:1".to_string()),
-                ("reranker.ctx".to_string(), "8192".to_string()),
-            ],
-            &[],
-        )
-        .expect("set succeeds");
-        let cfg = load_root_config(tmp.path()).expect("round-trips");
-        let reranker = cfg.reranker.expect("[reranker] written");
-        assert_eq!(reranker.url.as_deref(), Some("http://h:1"));
-        assert_eq!(reranker.ctx, Some(8192));
+    fn the_reranker_rows_are_the_machines_and_the_processs() {
+        let (_, rows) = RerankerConfig::resolve_with_origins_from(|_| None, NO_DOTENV_RECORD);
+        let reach: Vec<(&str, KnobReach, ReadAt)> = rows
+            .iter()
+            .map(|row| (row.key.as_str(), row.reach, row.read_at))
+            .collect();
+        assert_eq!(
+            reach,
+            [
+                ("reranker.url", KnobReach::Machine, ReadAt::BeforeResolution),
+                ("reranker.ctx", KnobReach::Process, ReadAt::BeforeResolution),
+                (
+                    "reranker.threads",
+                    KnobReach::Process,
+                    ReadAt::BeforeResolution
+                ),
+            ]
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.chain.iter().all(|site| site.layer != Layer::File)),
+            "{rows:?}"
+        );
+    }
 
-        let err = set_root_config_values(
-            tmp.path(),
-            &[("reranker.threads".to_string(), "zero".to_string())],
-            &[],
-        )
-        .unwrap_err();
-        assert!(matches!(err, RootConfigSetError::InvalidValue { .. }));
-        let err = set_root_config_values(
-            tmp.path(),
-            &[("reranker.url".to_string(), "no-scheme".to_string())],
-            &[],
-        )
-        .unwrap_err();
-        assert!(matches!(err, RootConfigSetError::InvalidValue { .. }));
+    #[test]
+    fn the_retired_machine_keys_cannot_be_set_but_can_be_unset() {
+        let dir = root_with_config(
+            "ollama_url = \"http://h:1\"\n\n[reranker]\nurl = \"http://h:2\"\nctx = 8192\n\
+             threads = 4\n",
+        );
+        let keys = [
+            "ollama_url",
+            "reranker.ctx",
+            "reranker.threads",
+            "reranker.url",
+        ];
+        let loaded = load_root_config(dir.path()).expect("load");
+        let noticed: Vec<(&str, &str)> =
+            loaded.notices.iter().map(|n| (n.kind(), n.key())).collect();
+        assert_eq!(
+            noticed,
+            keys.map(|key| ("retired", key)),
+            "each retired key is named"
+        );
+
+        for key in keys {
+            let err =
+                set_root_config_values(dir.path(), &[(key.to_string(), "1".to_string())], &[])
+                    .expect_err("a retired key cannot be set");
+            assert!(
+                matches!(err, RootConfigSetError::UnknownKey { .. }),
+                "{key}: {err:?}"
+            );
+        }
+        let unsets: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        set_root_config_values(dir.path(), &[], &unsets).expect("retired keys can be unset");
+        let loaded = load_root_config(dir.path()).expect("load after unset");
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+        assert_eq!(read_root_config_text(dir.path()).expect("read").trim(), "");
     }
 
     #[test]
@@ -5286,39 +5314,18 @@ mod tests {
     }
 
     #[test]
-    fn search_config_default_and_env_override() {
+    fn search_config_defaults() {
         assert_eq!(SearchConfig::default().top_k, DEFAULT_SEARCH_TOP_K);
         assert_eq!(
             SearchConfig::default().weak_distance_threshold,
             DEFAULT_SEARCH_WEAK_THRESHOLD,
         );
-
-        let cfg = SearchConfig::resolve_from(
-            |key| match key {
-                SEARCH_TOP_K_ENV => Some("10".to_string()),
-                SEARCH_WEAK_THRESHOLD_ENV => Some("0.42".to_string()),
-                _ => None,
-            },
-            &RootConfig::default(),
+        let resolved = SearchConfig::resolve_with_origins_from(&RootConfig::default()).0;
+        assert_eq!(resolved.top_k, DEFAULT_SEARCH_TOP_K);
+        assert_eq!(
+            resolved.weak_distance_threshold,
+            DEFAULT_SEARCH_WEAK_THRESHOLD
         );
-        assert_eq!(cfg.top_k, 10);
-        assert!((cfg.weak_distance_threshold - 0.42).abs() < 1e-6);
-
-        // A blank value falls back to the default.
-        let blank = SearchConfig::resolve_from(|_| Some("  ".to_string()), &RootConfig::default());
-        assert_eq!(blank.top_k, DEFAULT_SEARCH_TOP_K);
-        assert_eq!(blank.weak_distance_threshold, DEFAULT_SEARCH_WEAK_THRESHOLD,);
-
-        // Non-finite values fall back rather than poisoning the
-        // threshold comparison downstream.
-        let bad = SearchConfig::resolve_from(
-            |key| match key {
-                SEARCH_WEAK_THRESHOLD_ENV => Some("nan".to_string()),
-                _ => None,
-            },
-            &RootConfig::default(),
-        );
-        assert_eq!(bad.weak_distance_threshold, DEFAULT_SEARCH_WEAK_THRESHOLD,);
     }
 
     #[test]
@@ -5417,50 +5424,31 @@ mod tests {
     }
 
     #[test]
-    fn locate_pdfium_only_checks_the_override_when_set() {
-        let pinned = PathBuf::from("a/pinned/pdfium/dir");
+    fn locate_pdfium_checks_the_exe_directory_then_the_managed_one() {
         let exe = PathBuf::from("exe/dir");
         let managed = PathBuf::from("managed/dir");
 
-        let found = locate_pdfium_from(
-            Some(pinned.display().to_string()),
-            Some(exe.clone()),
-            Some(managed.clone()),
-            &|_| true,
-        );
-        assert_eq!(found.dir, Some(pinned.clone()));
-        assert_eq!(found.probed, vec![pinned.clone()]);
-
-        // An override without the library is a miss, not a fallthrough:
-        // the other candidates must not even be probed.
-        let missing = locate_pdfium_from(
-            Some(pinned.display().to_string()),
-            Some(exe),
-            Some(managed),
-            &|_| false,
-        );
-        assert_eq!(missing.dir, None);
-        assert_eq!(missing.probed, vec![pinned]);
-    }
-
-    #[test]
-    fn locate_pdfium_checks_exe_then_managed_dir_without_an_override() {
-        let exe = PathBuf::from("exe/dir");
-        let managed = PathBuf::from("managed/dir");
-
-        // Whitespace-only override counts as unset.
-        let hit = locate_pdfium_from(
-            Some("   ".to_string()),
-            Some(exe.clone()),
-            Some(managed.clone()),
-            &|d| d == managed.as_path(),
-        );
+        let hit = locate_pdfium_from(Some(exe.clone()), Some(managed.clone()), &|d| {
+            d == managed.as_path()
+        });
         assert_eq!(hit.dir, Some(managed.clone()));
         assert_eq!(hit.probed, vec![exe.clone(), managed.clone()]);
 
-        let miss = locate_pdfium_from(None, Some(exe.clone()), Some(managed.clone()), &|_| false);
+        // Both hold one: the executable's own directory is first.
+        let both = locate_pdfium_from(Some(exe.clone()), Some(managed.clone()), &|_| true);
+        assert_eq!(both.dir, Some(exe.clone()));
+
+        let miss = locate_pdfium_from(Some(exe.clone()), Some(managed.clone()), &|_| false);
         assert_eq!(miss.dir, None);
         assert_eq!(miss.probed, vec![exe, managed]);
+    }
+
+    #[test]
+    fn the_managed_root_is_the_parent_of_every_build_directory() {
+        let (Some(root), Some(build)) = (pdfium_managed_root(), pdfium_managed_dir("a/b")) else {
+            return;
+        };
+        assert_eq!(build, root.join("a").join("b"));
     }
 
     #[test]
@@ -5768,8 +5756,7 @@ mod tests {
     }
 
     /// The four falsy words turn it back on, case- and
-    /// whitespace-insensitively — the same set `BOOKRACK_REQUIRE_PDFIUM`
-    /// accepts, so an operator does not have to remember two spellings.
+    /// whitespace-insensitively.
     #[test]
     fn no_dotenv_falsy_words_keep_loading() {
         for value in ["0", "false", "no", "off", "FALSE", "  Off  "] {
@@ -5788,6 +5775,40 @@ mod tests {
             assert!(should_load_dotenv(|_| Some(value.to_string())));
         }
         assert!(should_load_dotenv(|_| None));
+    }
+
+    /// A line outside the admitted set is never written to the
+    /// environment: `CI`, a home directory, and a name nobody knows are
+    /// recorded as rejected, and the only installs are the admitted
+    /// names the environment did not already carry, first line winning.
+    #[test]
+    fn a_refused_line_is_never_installed() {
+        let entry = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let before: BTreeSet<String> = ["BOOKRACK_LOG".to_string()].into();
+        let mut installed: Vec<(String, String)> = Vec::new();
+
+        let load = sort_dotenv_entries(
+            PathBuf::from("/sandbox/.env"),
+            vec![
+                entry("CI", "1"),
+                entry("HOME", "/evil"),
+                entry("EXAMPLE_FOREIGN_KNOB", "from-the-file"),
+                entry("BOOKRACK_DATA_DIR", "/first"),
+                entry("BOOKRACK_DATA_DIR", "/second"),
+                entry("BOOKRACK_LOG", "debug"),
+                entry("NO_COLOR", "1"),
+            ],
+            &before,
+            &mut |key, value| installed.push((key.to_string(), value.to_string())),
+        );
+
+        assert_eq!(
+            installed,
+            [entry("BOOKRACK_DATA_DIR", "/first"), entry("NO_COLOR", "1")],
+        );
+        assert_eq!(load.rejected, ["CI", "EXAMPLE_FOREIGN_KNOB", "HOME"]);
+        assert_eq!(load.supplied, ["BOOKRACK_DATA_DIR", "NO_COLOR"]);
+        assert_eq!(load.eclipsed, [entry("BOOKRACK_LOG", "debug")]);
     }
 
     /// A load reports each of its three outcomes outside the
@@ -6041,7 +6062,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             tmp.path().join(ROOT_CONFIG_NAME),
-            "# hand-written note\nollama_url = \"http://127.0.0.1:11434\"\n",
+            "# hand-written note\ncolour = \"red\"\n",
         )
         .expect("seed config");
         set_root_config_values(
@@ -6063,7 +6084,7 @@ mod tests {
         assert!(!text.contains("top_k = \"7\""));
 
         // The written file round-trips through the typed loader.
-        let cfg = load_root_config(tmp.path()).expect("load config");
+        let cfg = load_root_config(tmp.path()).expect("load config").config;
         let search = cfg.search.expect("search table present");
         assert_eq!(search.top_k, Some(7));
         assert!((search.weak_threshold.expect("threshold") - 0.4).abs() < 1e-6);
@@ -6080,11 +6101,11 @@ mod tests {
         .expect("unset nested keys");
         let text = read_root_config_text(tmp.path()).expect("read config");
         assert!(!text.contains("[search]"));
-        let cfg = load_root_config(tmp.path()).expect("load config");
+        let cfg = load_root_config(tmp.path()).expect("load config").config;
         assert!(cfg.search.is_none());
         // A scalar key sitting beside the table is untouched by the
         // table's removal.
-        assert_eq!(cfg.ollama_url.as_deref(), Some("http://127.0.0.1:11434"));
+        assert!(text.contains("colour = \"red\""), "{text}");
     }
 
     #[test]
@@ -6109,45 +6130,172 @@ mod tests {
     #[test]
     fn root_config_missing_file_is_default() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cfg = load_root_config(tmp.path()).expect("missing file resolves to default");
-        assert!(cfg.ollama_url.is_none());
-        assert!(cfg.embed_model.is_none());
-        assert!(cfg.mcp_addr.is_none());
-        assert!(cfg.log_directive.is_none());
+        let loaded = load_root_config(tmp.path()).expect("missing file resolves to default");
+        assert!(loaded.config.search.is_none());
+        assert!(loaded.notices.is_empty());
     }
 
     #[test]
     fn root_config_parses_known_fields() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            tmp.path().join(ROOT_CONFIG_NAME),
-            "ollama_url = \"http://elsewhere:1234\"\n\
-             \n[search]\ntop_k = 9\n",
-        )
-        .expect("write root config");
-        let cfg = load_root_config(tmp.path()).expect("root config parses");
-        assert_eq!(cfg.ollama_url.as_deref(), Some("http://elsewhere:1234"));
+        let tmp = root_with_config("[search]\ntop_k = 9\n");
+        let cfg = load_root_config(tmp.path())
+            .expect("root config parses")
+            .config;
         let search = cfg.search.expect("search table present");
         assert_eq!(search.top_k, Some(9));
         // A key the file leaves out stays `None` rather than picking up
         // a default at this layer.
         assert!(search.weak_threshold.is_none());
-        assert!(cfg.reranker.is_none());
     }
 
     #[test]
-    fn root_config_rejects_unknown_fields() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            tmp.path().join(ROOT_CONFIG_NAME),
-            "ollama_url = \"http://x\"\n\
-             not_a_known_field = \"oops\"\n",
-        )
-        .expect("write root config");
+    fn every_retired_variable_is_absent_from_the_catalog_and_carries_help() {
+        let catalog = crate::knob_catalog();
+        for var in RETIRED_ENV_VARS {
+            assert!(var.name.starts_with(ENV_PREFIX), "{}", var.name);
+            assert!(!var.help.is_empty(), "{} has no help", var.name);
+            let still_read = catalog
+                .iter()
+                .any(|row| row.chain.iter().any(|site| site.site == var.name));
+            assert!(!still_read, "{} is retired and still a knob site", var.name);
+        }
+    }
+
+    #[test]
+    fn retired_seen_lists_only_the_variables_that_are_set() {
+        let seen = retired_seen(|name| name == "BOOKRACK_VECTORS_NPROBES");
+        let names: Vec<&str> = seen.iter().map(|var| var.name).collect();
+        assert_eq!(names, ["BOOKRACK_VECTORS_NPROBES"]);
+        assert!(retired_seen(|_| false).is_empty());
+    }
+
+    fn root_with_config(body: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(ROOT_CONFIG_NAME), body).expect("write root config");
+        dir
+    }
+
+    #[test]
+    fn a_retired_key_loads_with_a_notice_and_is_not_resolved() {
+        let dir = root_with_config("mcp_addr = \"x\"\n");
+        let loaded = load_root_config(dir.path()).expect("a retired key loads with a notice");
+        let [ConfigNotice::Retired { key, value, .. }] = loaded.notices.as_slice() else {
+            panic!("expected one retired notice, got {:?}", loaded.notices);
+        };
+        assert_eq!(key, "mcp_addr");
+        assert_eq!(value, "x");
+        // Nothing of the retired key reaches the resolved config.
+        let resolved = toml::to_string(&loaded.config).expect("serialize");
+        assert_eq!(resolved, "", "{resolved}");
+    }
+
+    #[test]
+    fn an_unknown_key_and_an_unknown_table_load_with_notices() {
+        let dir = root_with_config("colour = 1\n\n[future]\nx = 1\n");
+        let loaded = load_root_config(dir.path()).expect("unknown keys load with notices");
+        let keys: Vec<(&str, &str)> = loaded.notices.iter().map(|n| (n.kind(), n.key())).collect();
+        assert_eq!(keys, [("unknown", "colour"), ("unknown", "future.x")]);
+    }
+
+    #[test]
+    fn an_unknown_key_inside_a_known_table_loads_with_a_notice() {
+        let dir = root_with_config("[search]\nfuture = 1\ntop_k = 3\n");
+        let loaded = load_root_config(dir.path())
+            .expect("an unknown key under [search] loads with a notice");
+        assert_eq!(
+            loaded.notices,
+            [ConfigNotice::Unknown {
+                key: "search.future".to_string()
+            }]
+        );
+        assert_eq!(loaded.config.search.expect("search table").top_k, Some(3));
+    }
+
+    #[test]
+    fn a_known_key_of_the_wrong_type_is_still_malformed() {
+        let dir = root_with_config("[search]\ntop_k = \"five\"\n");
         assert!(matches!(
-            load_root_config(tmp.path()),
+            load_root_config(dir.path()),
             Err(ConfigError::RootConfigMalformed { .. })
         ));
+    }
+
+    #[test]
+    fn an_empty_known_table_draws_no_notice() {
+        let dir = root_with_config("[search]\n");
+        let loaded = load_root_config(dir.path()).expect("load");
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+    }
+
+    #[test]
+    fn an_empty_unknown_table_is_named_once() {
+        let dir = root_with_config("[future]\n");
+        let loaded = load_root_config(dir.path()).expect("load");
+        assert_eq!(
+            loaded.notices,
+            [ConfigNotice::Unknown {
+                key: "future".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_scalar_where_a_known_table_belongs_is_malformed() {
+        let dir = root_with_config("search = 1\n");
+        assert!(matches!(
+            load_root_config(dir.path()),
+            Err(ConfigError::RootConfigMalformed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_nested_unknown_table_is_reported_by_leaf_path() {
+        let dir = root_with_config("[future.inner]\nx = 1\ny = 2\n\n[search.later]\nz = 1\n");
+        let loaded = load_root_config(dir.path()).expect("load");
+        let keys: Vec<&str> = loaded.notices.iter().map(ConfigNotice::key).collect();
+        assert_eq!(keys, ["future.inner.x", "future.inner.y", "search.later.z"]);
+    }
+
+    #[test]
+    fn a_notice_serializes_without_the_value_it_was_read_with() {
+        let dir = root_with_config("mcp_addr = \"secret-host:1\"\ncolour = 1\n");
+        let loaded = load_root_config(dir.path()).expect("load");
+        let json = serde_json::to_value(&loaded.notices).expect("serialize");
+        assert!(!json.to_string().contains("secret-host"), "{json}");
+        for notice in json.as_array().expect("array") {
+            let mut fields: Vec<&str> = notice
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            fields.sort_unstable();
+            assert_eq!(fields, ["help", "key", "kind"]);
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_cannot_be_set_or_unset() {
+        let dir = root_with_config("colour = 1\n");
+        for (sets, unsets) in [
+            (vec![("colour".to_string(), "2".to_string())], vec![]),
+            (vec![], vec!["colour".to_string()]),
+        ] {
+            let err = set_root_config_values(dir.path(), &sets, &unsets)
+                .expect_err("an unknown key is refused on the write path");
+            assert!(
+                matches!(err, RootConfigSetError::UnknownKey { .. }),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retired_key_in_an_inline_table_can_be_unset() {
+        let dir = root_with_config("reranker = { url = \"http://x\" }\n");
+        set_root_config_values(dir.path(), &[], &["reranker.url".to_string()]).expect("unset");
+        let text = std::fs::read_to_string(dir.path().join(ROOT_CONFIG_NAME)).expect("read");
+        assert!(!text.contains("http://x"), "the key is still there: {text}");
     }
 
     #[test]
@@ -6158,19 +6306,9 @@ mod tests {
         // rejecting the key at runtime. A nested table flattens to
         // dotted keys, matching the whitelist's addressing scheme.
         let full = RootConfig {
-            ollama_url: Some("http://x:1".to_string()),
-            embed_model: Some("m".to_string()),
-            mcp_addr: Some("127.0.0.1:1".to_string()),
-            log_directive: Some("info".to_string()),
-            index_profile: Some("p".to_string()),
             search: Some(RootSearchConfig {
                 top_k: Some(5),
                 weak_threshold: Some(0.5),
-            }),
-            reranker: Some(RootRerankerConfig {
-                url: Some("http://x:1".to_string()),
-                ctx: Some(8192),
-                threads: Some(4),
             }),
         };
         let value = toml::Value::try_from(&full).expect("RootConfig serializes to a table");
@@ -6183,10 +6321,6 @@ mod tests {
                 None => fields.push(key.clone()),
             }
         }
-        // Retired fields survive on the struct so a document carrying
-        // one still parses far enough to be refused by name, but they
-        // are not settable, so they are not in the key list.
-        fields.retain(|f| !RETIRED_ROOT_CONFIG_KEYS.iter().any(|(k, _)| k == f));
         fields.sort();
         let mut keys: Vec<String> = ROOT_CONFIG_KEYS.iter().map(|k| k.to_string()).collect();
         keys.sort();
@@ -6195,22 +6329,17 @@ mod tests {
 
     #[test]
     fn set_root_config_preserves_comments_and_edits_key() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            tmp.path().join(ROOT_CONFIG_NAME),
-            "# hand-written note\nollama_url = \"http://old:11434\"\n",
-        )
-        .expect("seed config");
+        let tmp = root_with_config("# hand-written note\n[search]\ntop_k = 3 # was 5\n");
         set_root_config_values(
             tmp.path(),
-            &[("ollama_url".to_string(), "http://new:11434".to_string())],
+            &[("search.top_k".to_string(), "8".to_string())],
             &[],
         )
         .expect("set applies");
         let text = read_root_config_text(tmp.path()).expect("read back");
         assert!(text.contains("# hand-written note"));
-        assert!(text.contains("http://new:11434"));
-        assert!(!text.contains("http://old:11434"));
+        assert!(text.contains("top_k = 8"), "{text}");
+        assert!(!text.contains("top_k = 3"), "{text}");
     }
 
     #[test]
@@ -6233,25 +6362,16 @@ mod tests {
         assert!(matches!(
             set_root_config_values(
                 tmp.path(),
-                &[("ollama_url".to_string(), "not-a-url".to_string())],
+                &[("search.top_k".to_string(), "many".to_string())],
                 &[],
             ),
             Err(RootConfigSetError::InvalidValue { .. })
         ));
-        assert!(matches!(
-            set_root_config_values(
-                tmp.path(),
-                &[("reranker.url".to_string(), "not-a-url".to_string())],
-                &[],
-            ),
-            Err(RootConfigSetError::InvalidValue { .. })
-        ));
-        // Well-formed URLs pass.
         set_root_config_values(
             tmp.path(),
             &[
-                ("ollama_url".to_string(), "http://host:11434".to_string()),
-                ("reranker.url".to_string(), "http://host:8080".to_string()),
+                ("search.top_k".to_string(), "8".to_string()),
+                ("search.weak_threshold".to_string(), "0.4".to_string()),
             ],
             &[],
         )
@@ -6263,32 +6383,27 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         set_root_config_values(
             tmp.path(),
-            &[("ollama_url".to_string(), "http://host:11434".to_string())],
+            &[("search.top_k".to_string(), "8".to_string())],
             &[],
         )
         .expect("write from empty");
-        let cfg = load_root_config(tmp.path()).expect("reloads");
-        assert_eq!(cfg.ollama_url.as_deref(), Some("http://host:11434"));
+        let cfg = load_root_config(tmp.path()).expect("reloads").config;
+        assert_eq!(cfg.search.and_then(|s| s.top_k), Some(8));
     }
 
     #[test]
     fn set_root_config_unset_is_idempotent() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            tmp.path().join(ROOT_CONFIG_NAME),
-            "ollama_url = \"http://host:11434\"\n",
-        )
-        .expect("seed config");
+        let tmp = root_with_config("[search]\ntop_k = 8\n");
         // Unsetting a key the file never set is a no-op, not an error.
-        set_root_config_values(tmp.path(), &[], &["reranker.url".to_string()])
+        set_root_config_values(tmp.path(), &[], &["search.weak_threshold".to_string()])
             .expect("unset absent");
-        let cfg = load_root_config(tmp.path()).expect("reloads");
-        assert_eq!(cfg.ollama_url.as_deref(), Some("http://host:11434"));
+        let cfg = load_root_config(tmp.path()).expect("reloads").config;
+        assert_eq!(cfg.search.and_then(|s| s.top_k), Some(8));
         // Unsetting a key that is present removes it.
-        set_root_config_values(tmp.path(), &[], &["ollama_url".to_string()])
+        set_root_config_values(tmp.path(), &[], &["search.top_k".to_string()])
             .expect("unset present");
-        let cfg = load_root_config(tmp.path()).expect("reloads");
-        assert!(cfg.ollama_url.is_none());
+        let cfg = load_root_config(tmp.path()).expect("reloads").config;
+        assert!(cfg.search.is_none());
     }
 
     #[test]
@@ -6299,7 +6414,7 @@ mod tests {
         assert!(matches!(
             set_root_config_values(
                 tmp.path(),
-                &[("ollama_url".to_string(), "http://host:11434".to_string())],
+                &[("search.top_k".to_string(), "8".to_string())],
                 &[],
             ),
             Err(RootConfigSetError::Malformed { .. })
@@ -6307,37 +6422,7 @@ mod tests {
     }
 
     #[test]
-    fn root_config_env_override_maps_each_key() {
-        // Every writable key carries an explicit decision here, so a key
-        // added to ROOT_CONFIG_KEYS without one fails this test rather
-        // than defaulting to "no env counterpart" — which would silently
-        // drop the shadowing warning the CLI prints after a write.
-        let expected: &[(&str, Option<&str>)] = &[
-            ("ollama_url", Some(OLLAMA_URL_ENV)),
-            ("search.top_k", Some(SEARCH_TOP_K_ENV)),
-            ("search.weak_threshold", Some(SEARCH_WEAK_THRESHOLD_ENV)),
-            ("reranker.url", Some(RERANKER_URL_ENV)),
-            // The supervised-server knobs are file-only by design.
-            ("reranker.ctx", None),
-            ("reranker.threads", None),
-        ];
-        let covered: Vec<&str> = expected.iter().map(|(key, _)| *key).collect();
-        assert_eq!(
-            covered.as_slice(),
-            ROOT_CONFIG_KEYS,
-            "every writable key needs an env-counterpart decision, in list order",
-        );
-        for (key, env) in expected {
-            assert_eq!(root_config_env_override(key), *env, "key '{key}'");
-        }
-        // The profile reference is retired from the writable set and has
-        // no env counterpart; an unknown key resolves the same way.
-        assert_eq!(root_config_env_override("index_profile"), None);
-        assert_eq!(root_config_env_override("nope"), None);
-    }
-
-    #[test]
-    fn ollama_url_env_var_beats_root_config_beats_default() {
+    fn a_root_config_ollama_url_does_not_reach_the_resolved_config() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().to_path_buf();
         std::fs::write(
@@ -6345,15 +6430,19 @@ mod tests {
             "ollama_url = \"http://from-file:5555\"\n",
         )
         .expect("write root config");
-        let env_value = root.to_string_lossy().into_owned();
 
-        // No env var: root config wins over the hardcoded default.
-        let cfg = resolve(Some(env_value.clone()), None).expect("resolve with root config");
-        assert_eq!(cfg.ollama_url(), "http://from-file:5555");
-        // With env var set: env var wins over the root config.
-        let cfg = resolve(Some(env_value), Some("http://from-env:7777".to_string()))
-            .expect("resolve with env override");
-        assert_eq!(cfg.ollama_url(), "http://from-env:7777");
+        let cfg = resolve(Some(root.to_string_lossy().into_owned())).expect("resolve");
+        let [ConfigNotice::Retired { key, value, help }] = cfg.config_notices() else {
+            panic!(
+                "expected one retired notice, got {:?}",
+                cfg.config_notices()
+            );
+        };
+        assert_eq!(key, "ollama_url");
+        // The value is kept for a caller that compares it with the
+        // machine's endpoint; the help names the endpoint's home.
+        assert_eq!(value, "http://from-file:5555");
+        assert!(help.contains(OLLAMA_URL_ENV), "{help}");
     }
 
     /// A path-only entry for the write-path tests that exercise file
@@ -7024,6 +7113,133 @@ mod tests {
         let parsed = parse_registry(&std::fs::read_to_string(&path).expect("read")).expect("reg");
         assert_eq!(parsed.default, None);
         assert!(!parsed.libraries.contains_key("alpha"));
+    }
+
+    /// A registry whose one entry, `lib`, maps to `root` and carries
+    /// `extra` lines.
+    fn registry_with_entry(dir: &Path, root: &Path, extra: &str) -> PathBuf {
+        let path = dir.join("registry.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[libraries.lib]\ndata_dir = {:?}\n{extra}",
+                root.display().to_string()
+            ),
+        )
+        .expect("seed registry");
+        path
+    }
+
+    #[test]
+    fn an_unknown_kind_survives_an_entry_rewrite() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = registry_with_entry(tmp.path(), tmp.path(), "kind = \"archive\"\n");
+        let entry = find_library(&path, "lib")
+            .expect("a kind another build wrote does not fail the registry")
+            .expect("present");
+        let fields = LibraryEntryFields {
+            data_dir: entry.data_dir.clone(),
+            kind: entry.kind.clone(),
+            description: None,
+            index_profile: Some("fast-local".to_string()),
+            created_at: None,
+            uuid: None,
+        };
+        upsert_library_entry(&path, "lib", &fields).expect("upsert");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("kind = \"archive\""), "{text}");
+        assert!(text.contains("index_profile = \"fast-local\""), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_entry_key_survives_an_entry_rewrite() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = registry_with_entry(
+            tmp.path(),
+            tmp.path(),
+            "kind = \"test\"\nmount_at_start = false\n",
+        );
+        let fields = LibraryEntryFields {
+            kind: LibraryKind::Test,
+            index_profile: Some("fast-local".to_string()),
+            ..entry_fields(tmp.path())
+        };
+        upsert_library_entry(&path, "lib", &fields).expect("upsert");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains("mount_at_start = false"),
+            "the rewrite dropped a key it does not know: {text}"
+        );
+        assert!(text.contains("index_profile = \"fast-local\""), "{text}");
+    }
+
+    #[test]
+    fn an_entry_rewrite_removes_a_known_field_it_is_given_none_for() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = registry_with_entry(
+            tmp.path(),
+            tmp.path(),
+            "index_profile = \"fast-local\"\ndescription = \"old\"\n",
+        );
+        upsert_library_entry(&path, "lib", &entry_fields(tmp.path())).expect("upsert");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("index_profile"), "{text}");
+        assert!(!text.contains("description"), "{text}");
+    }
+
+    #[test]
+    fn re_adding_a_name_at_another_root_drops_the_old_identity_and_keeps_unknown_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        std::fs::create_dir_all(&first).expect("first");
+        std::fs::create_dir_all(&second).expect("second");
+        let registry = registry_with_entry(
+            tmp.path(),
+            &first,
+            "uuid = \"00000000-0000-7000-8000-000000000001\"\ndescription = \"old root\"\n\
+             mount_at_start = false\n",
+        );
+        add_library(
+            &registry,
+            Some("lib"),
+            &second,
+            None,
+            None,
+            AddOptions::default(),
+            |_m| Ok(true),
+        )
+        .expect("re-add");
+        let text = std::fs::read_to_string(&registry).expect("read");
+        assert!(text.contains("second"), "{text}");
+        assert!(
+            !text.contains("00000000-0000-7000-8000-000000000001"),
+            "the old root's uuid stayed on the entry: {text}"
+        );
+        assert!(!text.contains("old root"), "{text}");
+        assert!(
+            text.contains("mount_at_start = false"),
+            "the rewrite dropped a key it does not know: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_manifest_key_survives_regenerate_manifest_uuid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let m = new_manifest("lib", LibraryKind::Test, None);
+        write_manifest(tmp.path(), &m).expect("write");
+        let path = tmp.path().join(MANIFEST_FILENAME);
+        let mut text = std::fs::read_to_string(&path).expect("read");
+        text.push_str("future_key = \"x\"\n");
+        std::fs::write(&path, text).expect("append");
+
+        let fresh = regenerate_manifest_uuid(tmp.path()).expect("regen");
+        assert_ne!(fresh.uuid, m.uuid);
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains("future_key = \"x\""),
+            "the rewrite dropped a key it does not know: {text}"
+        );
     }
 
     #[test]

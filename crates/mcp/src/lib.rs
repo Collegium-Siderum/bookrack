@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use axum::response::sse::{Event, KeepAlive, Sse};
 use bookrack_core::queue::{JobState, QueueState};
-use bookrack_core::{ItemKind, KindedNodeId, NodeId, Problem};
+use bookrack_core::{DaemonIdentity, ItemKind, KindedNodeId, NodeId, Problem};
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::{LogEvent, LogStreamHandle};
 use bookrack_ops::dto::{
@@ -26,6 +26,7 @@ use bookrack_ops::dto::{
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::{Caller, OpsError, SearchOptions, reads, with_caller_override, writes};
+use bookrack_runtime::control::events::EventStreamHandle;
 use bookrack_translate::Translate;
 use eyre::WrapErr;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -541,9 +542,20 @@ pub struct SessionInfoArgs {}
 /// Response shape returned by `session.info`.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionInfoResult {
-    /// `bookrack` workspace version, taken from the binary's
-    /// `CARGO_PKG_VERSION` at build time.
+    /// A UUIDv7 the daemon drew when it started; distinct for every
+    /// start.
+    pub instance_id: String,
+    /// `bookrack` workspace version the daemon was built from.
     pub version: String,
+    /// The daemon's process id.
+    pub pid: u32,
+    /// The runtime directory holding the daemon's session lock.
+    pub runtime_dir: String,
+    /// The control-plane endpoint the daemon answers on, when it has
+    /// one.
+    pub control_sock: Option<String>,
+    /// When the daemon entered service, RFC 3339.
+    pub started_at: String,
     /// Wall-clock seconds since the daemon started.
     pub uptime_seconds: u64,
     /// Every library this session has mounted, one row each, sorted by
@@ -883,9 +895,11 @@ pub struct BookrackServer {
     registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
     info_context: LibraryInfoContext,
     started_at: Instant,
+    identity: DaemonIdentity,
     log_stream: LogStreamHandle,
     queue_state: Arc<Mutex<QueueState>>,
     shutdown_tx: broadcast::Sender<()>,
+    event_stream: EventStreamHandle,
     tool_router: ToolRouter<BookrackServer>,
 }
 
@@ -897,30 +911,39 @@ impl BookrackServer {
     /// url and takes every library's name and root from the registry;
     /// `library.info` takes only the MCP address from it and builds the
     /// rest from the selected library's handle. `started_at` stamps the daemon's birth so
-    /// `session.info` can report uptime. `log_stream` is the shared
+    /// `session.info` can report uptime; `identity` is the daemon's
+    /// own, reported by the same tool. `log_stream` is the shared
     /// in-process log fan-out the `session.logs_tail` tool reads its
     /// ring-buffer snapshot from. `queue_state` is the shared snapshot
-    /// of the ingest queue the daemon-REPL drives; a host that spawns
+    /// of the ingest queue the daemon's worker drives; a host that spawns
     /// no queue worker passes an inert default. `shutdown_tx` carries the session-wide graceful-shutdown
     /// signal so the `session.shutdown` tool can ask the daemon to
-    /// stop. Tools route each call through the registry, scoped to an
+    /// stop, and `event_stream` is where that tool publishes the
+    /// `stopping` state first. Tools route each call through the registry, scoped to an
     /// explicit `library` selector or, when the selector is absent, to
     /// the library the registry routes an unnamed call to.
+    // One handle per subsystem the tools reach, each passed once by the
+    // single caller; see `serve` for why they stay separate arguments.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
         info_context: LibraryInfoContext,
         started_at: Instant,
+        identity: DaemonIdentity,
         log_stream: LogStreamHandle,
         queue_state: Arc<Mutex<QueueState>>,
         shutdown_tx: broadcast::Sender<()>,
+        event_stream: EventStreamHandle,
     ) -> BookrackServer {
         BookrackServer {
             registry,
             info_context,
             started_at,
+            identity,
             log_stream,
             queue_state,
             shutdown_tx,
+            event_stream,
             tool_router: Self::tool_router(),
         }
     }
@@ -1722,10 +1745,11 @@ impl BookrackServer {
         // The card's identity comes from the library the handle names,
         // not from the bring-up snapshot: the counts below are this
         // handle's, and the two halves of one card describe one root.
-        // The MCP address is a property of the process and is carried
-        // over from the snapshot.
+        // The Ollama endpoint and the MCP address are properties of the
+        // process and are carried over from the snapshot.
         let ctx = bookrack_runtime::daemon::library_info_context_for(
             handle.cfg(),
+            &self.info_context.ollama_url,
             &self.info_context.mcp_addr,
         )
         .map_err(|e| report_to_mcp("library.info", e))?;
@@ -1785,7 +1809,12 @@ impl BookrackServer {
             .map(|row| row.name.clone())
             .unwrap_or_default();
         let result = SessionInfoResult {
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            instance_id: self.identity.instance_id.clone(),
+            version: self.identity.version.clone(),
+            pid: self.identity.pid,
+            runtime_dir: self.identity.runtime_dir.clone(),
+            control_sock: self.identity.control_sock.clone(),
+            started_at: self.identity.started_at.clone(),
             uptime_seconds: self.started_at.elapsed().as_secs(),
             libraries,
             default_library,
@@ -1818,7 +1847,7 @@ impl BookrackServer {
         respond_with(&SessionLogsTailResult { events, returned })
     }
 
-    /// Snapshot the daemon-REPL's ingest queue: counts by lifecycle
+    /// Snapshot the daemon's ingest queue: counts by lifecycle
     /// state plus the most recent jobs, optionally only those in one
     /// state. The filter applies before the cap, so an early failure in
     /// a long batch stays reachable.
@@ -1896,9 +1925,11 @@ impl BookrackServer {
         respond_with(&result)
     }
 
-    /// Ask the daemon to perform a graceful shutdown. Fires the
-    /// session-wide broadcast signal that the signal listener, REPL,
-    /// queue worker, and MCP listener all subscribe to; the daemon's
+    /// Ask the daemon to perform a graceful shutdown. Publishes the
+    /// `stopping` state to control-plane subscribers, then fires the
+    /// session-wide broadcast signal that the signal listener, the
+    /// control-plane socket, the queue worker, and the MCP listener all
+    /// subscribe to; the daemon's
     /// own join logic then closes everything in order.
     ///
     /// The tool returns immediately once the signal is sent — the
@@ -1915,7 +1946,7 @@ impl BookrackServer {
         &self,
         Parameters(_): Parameters<SessionShutdownArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _ = self.shutdown_tx.send(());
+        bookrack_runtime::control::events::initiate_shutdown(&self.event_stream, &self.shutdown_tx);
         respond_with(&serde_json::json!({"status": "shutting down"}))
     }
 
@@ -2674,13 +2705,13 @@ impl ServerHandler for BookrackServer {
 /// to its broadcast channel.
 ///
 /// `queue_state` is the shared snapshot of the ingest queue the
-/// daemon-REPL drives; a host that spawns no queue worker passes an
+/// daemon's worker drives; a host that spawns no queue worker passes an
 /// inert default.
 ///
 /// `shutdown_tx` is the session-wide graceful-shutdown broadcaster
-/// that the signal listener, REPL, queue worker, and this listener
-/// all subscribe to. The `session.shutdown` MCP tool calls `send` on
-/// it; this function also subscribes through `shutdown_rx` (the
+/// that the signal listener, the control-plane socket, the queue
+/// worker, and this listener all subscribe to. The `session.shutdown` MCP tool fires it, after
+/// publishing the `stopping` state on `event_stream`; this function also subscribes through `shutdown_rx` (the
 /// receiver side of the same broadcast) for its own listener loop.
 // Eight separate handles are the natural shape here: each is owned by a
 // distinct subsystem (registry, info, log fan-out, queue, shutdown
@@ -2693,9 +2724,11 @@ pub async fn serve(
     registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
     info_context: LibraryInfoContext,
     started_at: Instant,
+    identity: DaemonIdentity,
     log_stream: LogStreamHandle,
     queue_state: Arc<Mutex<QueueState>>,
     shutdown_tx: broadcast::Sender<()>,
+    event_stream: EventStreamHandle,
     listener: tokio::net::TcpListener,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> eyre::Result<()> {
@@ -2706,9 +2739,11 @@ pub async fn serve(
                 registry.clone(),
                 info_context.clone(),
                 started_at,
+                identity.clone(),
                 log_stream.clone(),
                 queue_state.clone(),
                 shutdown_tx.clone(),
+                event_stream.clone(),
             ))
         },
         LocalSessionManager::default().into(),
@@ -2791,18 +2826,22 @@ pub fn spawn_listener(
     let registry = Arc::clone(&runtime.registry);
     let info_context = runtime.info_context.clone();
     let started_at = runtime.started_at;
+    let identity = runtime.identity.clone();
     let log_stream = runtime.log_stream.clone();
     let queue_state = Arc::clone(&runtime.queue_state);
     let shutdown_tx = runtime.shutdown_tx.clone();
+    let event_stream = runtime.event_stream.clone();
     let rx = runtime.shutdown_tx.subscribe();
     Some(tokio::spawn(async move {
         serve(
             registry,
             info_context,
             started_at,
+            identity,
             log_stream,
             queue_state,
             shutdown_tx,
+            event_stream,
             listener,
             rx,
         )

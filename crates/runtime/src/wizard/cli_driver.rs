@@ -190,9 +190,8 @@ impl WizardDriver for CliWizardDriver {
             }
         }
         console.line(
-            "            Run `bookrack doctor --install-pdfium` later, or set \
-             BOOKRACK_PDFIUM_LIB. PDF ingest will fail until the library is \
-             present; EPUB and TXT still work.",
+            "            Run `bookrack setup pdfium` later. PDF ingest will fail \
+             until the library is present; EPUB and TXT still work.",
         );
         Ok(PdfiumChoice::Continue)
     }
@@ -208,7 +207,7 @@ impl WizardDriver for CliWizardDriver {
             PdfiumInstallOutcome::Failed(reason) => {
                 console.warn(&format!("      WARN: PDFium install failed: {reason}"));
                 console.warn(
-                    "            Run `bookrack doctor --install-pdfium` to retry. \
+                    "            Run `bookrack setup pdfium` to retry. \
                      PDF ingest will fail until the library is present; EPUB \
                      and TXT still work.",
                 );
@@ -281,14 +280,6 @@ impl WizardDriver for CliWizardDriver {
             "      Created {} (sources, books, logs, audit-rules)",
             summary.data_root.display()
         ));
-        if summary.config_kept {
-            console.line(&format!(
-                "      Kept existing {}",
-                summary.config_path.display()
-            ));
-        } else {
-            console.line(&format!("      Wrote {}", summary.config_path.display()));
-        }
         if summary.manifest_kept {
             console.line(&format!(
                 "      Kept existing {}",
@@ -661,8 +652,6 @@ mod tests {
     fn finalize_summary() -> FinalizeSummary {
         let root = PathBuf::from("/data/library");
         FinalizeSummary {
-            config_path: root.join("config.toml"),
-            config_kept: false,
             manifest_path: root.join("bookrack.toml"),
             manifest_kept: false,
             registry: Some(PathBuf::from("/data/registry.toml")),
@@ -788,7 +777,7 @@ mod tests {
         assert_eq!(choice, PdfiumChoice::Continue);
         assert_eq!(script.answers_left(), 0, "the question was asked once");
         assert_eq!(
-            script.times_rendered("doctor --install-pdfium"),
+            script.times_rendered("setup pdfium"),
             1,
             "the later remedy is named: {:?}",
             script.captured()
@@ -855,7 +844,7 @@ mod tests {
             script.captured()
         );
         assert_eq!(
-            script.times_rendered("doctor --install-pdfium"),
+            script.times_rendered("setup pdfium"),
             1,
             "the retry command is named: {:?}",
             script.captured()

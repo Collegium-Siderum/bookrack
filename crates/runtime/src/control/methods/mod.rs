@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use bookrack_config::Config;
 use bookrack_config::LibrarySelection;
+use bookrack_core::DaemonIdentity;
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::stream::LogStreamHandle;
@@ -129,7 +130,13 @@ pub struct MethodContext {
     pub event_stream: EventStreamHandle,
     pub write_guard: Arc<TokioMutex<()>>,
     pub shutdown_tx: broadcast::Sender<()>,
-    pub started_at_rfc3339: String,
+    /// Which daemon this is; reported by `daemon.version` and `status`.
+    pub identity: DaemonIdentity,
+    /// The process-level configuration the daemon was started with.
+    pub daemon_config: Arc<bookrack_config::DaemonConfig>,
+    /// What that configuration resolved to, row by row, as taken at
+    /// start; `daemon.config` reports it.
+    pub config_snapshot: Arc<crate::config_snapshot::ProcessSnapshot>,
     pub selection: LibrarySelection,
     /// Name of the primary (bring-up-selected) library. A single-value
     /// snapshot consumed by the `status` card and the `library.changed`
@@ -204,9 +211,9 @@ use glean::GleanSubmitParams;
 use ingest::IngestSubmitParams;
 use libraries::LibraryForkParams;
 use metadata::{
-    MetadataAckParams, MetadataAdvanceParams, MetadataApproveParams, MetadataClearParams,
-    MetadataContributorAddParams, MetadataContributorRemoveParams, MetadataReauditParams,
-    MetadataRejectParams, MetadataSetParams, MetadataVoidParams,
+    MetadataAckParams, MetadataApproveParams, MetadataClearParams, MetadataContributorAddParams,
+    MetadataContributorRemoveParams, MetadataReauditParams, MetadataRejectParams,
+    MetadataSetParams, MetadataVoidParams,
 };
 use papers_corpus::PapersCorpusRebuildParams;
 use papers_dryrun::PapersDryrunParams;
@@ -239,9 +246,12 @@ use verify::VerifyParams;
 ///
 /// 1. `kind` — `read`, `write`, or `stream`; reflected in
 ///    `daemon.methods` so clients can pick the right call surface.
-/// 2. `queue` — `queue` if the runtime routes the call through the
-///    persistent queue worker (and so a host that spawns no queue
-///    worker must short-circuit it); otherwise `no_queue`.
+/// 2. `queue` — a host that spawns no queue worker refuses the method
+///    with `-32002` before it runs. Some of these methods enqueue work
+///    for the worker (`ingest.submit`, `glean.submit`) or act on its
+///    jobs (`ingest.cancel`, `queue.retry`); the others run
+///    synchronously on the control plane, alongside whatever job the
+///    worker is running. `no_queue` methods are served on every host.
 /// 3. `shape` — handler signature: `sync` for `fn(_, _) -> Result`,
 ///    `async` for `async fn(_, _) -> Result`, `sidebar` for methods
 ///    intercepted before `dispatch_normal` (the handler is left to a
@@ -341,6 +351,7 @@ methods! {
     write no_queue sidebar process                    "daemon.shutdown",
     read  no_queue sync    unrouted                   "status" => reads::status_rpc,
     read  no_queue sync    unrouted                   "daemon.status" => reads::status_rpc,
+    read  no_queue sync    unrouted                   "daemon.config" => reads::daemon_config_rpc,
     read  no_queue async   routed(reads::DoctorGatherParams)
         "doctor.gather" => reads::doctor_gather_rpc,
     read  no_queue sync    process                    "daemon.methods" => meta::methods_rpc,
@@ -444,7 +455,6 @@ methods! {
     write no_queue async   routed(MetadataAckParams)  "metadata.ack" => metadata::ack,
     write no_queue async   routed(MetadataApproveParams) "metadata.approve" => metadata::approve,
     write no_queue async   routed(MetadataRejectParams) "metadata.reject" => metadata::reject,
-    write queue    async   routed(MetadataAdvanceParams) "metadata.advance" => metadata::advance,
 
     // book vectors / corpus / stamps
     write queue    async   routed(VectorsRebuildParams) "vectors.rebuild" => vectors::rebuild,
@@ -569,8 +579,8 @@ fn unknown_method_message(method: &str, mcp_tools: &[meta::McpToolInfo]) -> Stri
 // setting: internal -- a JSON-RPC application code callers match on, not a value to tune
 pub const QUEUE_WORKER_DISABLED: i32 = -32002;
 
-/// Returns `true` when the method routes work through the persistent
-/// queue worker. Backed by `REGISTRY.queue_bound`, which the
+/// Returns `true` when a host that spawns no queue worker refuses the
+/// method before it runs. Backed by `REGISTRY.queue_bound`, which the
 /// `methods!` macro emits in lockstep with the dispatch arm — the two
 /// cannot drift.
 fn is_queue_bound_method(method: &str) -> bool {
@@ -859,7 +869,22 @@ pub(crate) fn test_method_context(
         event_stream: EventStreamHandle::new(8, state),
         write_guard: Arc::new(TokioMutex::new(())),
         shutdown_tx,
-        started_at_rfc3339: "2026-01-01T00:00:00Z".to_string(),
+        identity: DaemonIdentity {
+            instance_id: "018f0000-0000-7000-8000-000000000000".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            runtime_dir: dir.display().to_string(),
+            control_sock: None,
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+        },
+        daemon_config: Arc::new(bookrack_config::DaemonConfig::resolve(
+            &bookrack_config::EnvSnapshot::default(),
+            &bookrack_config::DaemonFlags {
+                no_mcp: true,
+                ..bookrack_config::DaemonFlags::default()
+            },
+        )),
+        config_snapshot: Arc::default(),
         selection: LibrarySelection::default(),
         library_name: library_name.unwrap_or("default").to_string(),
         auto_registered: Vec::new(),
@@ -893,10 +918,7 @@ pub(crate) fn test_library_handle(
         dir.join("backup"),
         Caller::cli(),
     );
-    let cfg = Arc::new(Config::new(
-        dir.to_path_buf(),
-        "http://127.0.0.1:11434".to_string(),
-    ));
+    let cfg = Arc::new(Config::new(dir.to_path_buf()));
     LibraryHandle::new(name, cfg, ops)
 }
 
@@ -1102,7 +1124,6 @@ mod tests {
             "stamps.reconcile",
             "remove",
             "papers.remove",
-            "metadata.advance",
             "dryrun",
         ] {
             assert!(is_queue_bound_method(name), "{name} should be queue-bound");
@@ -1119,6 +1140,21 @@ mod tests {
             );
             assert!(!is_queue_bound_method(name), "{name} is still queue-bound");
         }
+    }
+
+    /// `metadata.advance` is not a method.
+    #[test]
+    fn the_metadata_advance_method_is_not_in_the_dispatch_table() {
+        assert!(
+            REGISTRY
+                .iter()
+                .all(|method| method.name != "metadata.advance"),
+            "metadata.advance is still dispatched"
+        );
+        assert!(
+            !is_queue_bound_method("metadata.advance"),
+            "metadata.advance is still queue-bound"
+        );
     }
 
     #[test]

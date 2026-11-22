@@ -584,9 +584,8 @@ pub fn apply_outcome(state: &mut QueueState, id: &str, outcome: JobOutcome) {
 }
 
 /// Append one job per `path` to the queue, all sharing `library`,
-/// `kind`, `priority`, `force`, `hold_for_metadata`, and
-/// `book_audit_profile`. Returns the ids of the appended jobs in the
-/// order they were inserted.
+/// `kind`, `priority`, `force`, and `book_audit_profile`. Returns the
+/// ids of the appended jobs in the order they were inserted.
 ///
 /// `book_audit_profile` overrides the book-side audit profile used by
 /// the worker for the appended jobs. It is named for the book pipeline
@@ -594,10 +593,6 @@ pub fn apply_outcome(state: &mut QueueState, id: &str, outcome: JobOutcome) {
 /// profile through `glean_params_template`; callers enqueueing
 /// paper-kind jobs must pass `None` here, and any future paper-side
 /// override needs a separate field on the job.
-// The argument list mirrors the shape of `QueueJob` itself; collapsing
-// the seven scalars into an options struct would only add an
-// intermediate type that callers immediately destructure.
-#[allow(clippy::too_many_arguments)]
 pub fn enqueue_files(
     state: &mut QueueState,
     paths: &[PathBuf],
@@ -605,7 +600,6 @@ pub fn enqueue_files(
     kind: ItemKind,
     priority: Priority,
     force: bool,
-    hold_for_metadata: bool,
     book_audit_profile: Option<String>,
 ) -> Vec<String> {
     let mut ids = Vec::with_capacity(paths.len());
@@ -619,7 +613,6 @@ pub fn enqueue_files(
             op: JobOp::Ingest(IngestJob {
                 path: path.clone(),
                 force,
-                hold_for_metadata,
                 audit_profile: book_audit_profile.clone(),
                 input: JobInput::File,
             }),
@@ -638,9 +631,10 @@ pub fn enqueue_files(
 
 /// Append one book-pipeline job whose input is the rule file at
 /// `rule`, and return its id. `source_pdf` and `allow_partial` ride on
-/// the job's input for the worker to hand to the rule ingest; a rule
-/// job is never held at the metadata gate.
-// Same trade-off as `enqueue_files`.
+/// the job's input for the worker to hand to the rule ingest.
+// The argument list mirrors the shape of `QueueJob` itself; collapsing
+// the scalars into an options struct would only add an intermediate
+// type that callers immediately destructure.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_rule(
     state: &mut QueueState,
@@ -661,7 +655,6 @@ pub fn enqueue_rule(
         op: JobOp::Ingest(IngestJob {
             path: rule,
             force,
-            hold_for_metadata: false,
             audit_profile: book_audit_profile,
             input: JobInput::Rule {
                 source_pdf,
@@ -1413,7 +1406,7 @@ mod tests {
     fn trailing_bytes_after_the_document_are_malformed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.json");
-        for version in [7, QUEUE_SCHEMA_VERSION] {
+        for version in [7, 8, QUEUE_SCHEMA_VERSION] {
             std::fs::write(
                 &path,
                 format!(
@@ -2049,7 +2042,6 @@ mod tests {
             ItemKind::Book,
             Priority::High,
             true,
-            false,
             None,
         );
         assert_eq!(ids.len(), 3);
@@ -2237,7 +2229,6 @@ mod tests {
             ItemKind::Book,
             Priority::Normal,
             false,
-            false,
             None,
         );
         let state = Arc::new(Mutex::new(initial));
@@ -2298,7 +2289,6 @@ mod tests {
             "default",
             ItemKind::Book,
             Priority::Normal,
-            false,
             false,
             None,
         );
@@ -2362,7 +2352,6 @@ mod tests {
             "default",
             ItemKind::Book,
             Priority::Normal,
-            false,
             false,
             None,
         );
@@ -2439,7 +2428,6 @@ mod tests {
             ItemKind::Book,
             Priority::Normal,
             false,
-            false,
             None,
         );
         let state = Arc::new(Mutex::new(initial));
@@ -2515,7 +2503,6 @@ mod tests {
             ItemKind::Book,
             Priority::Normal,
             false,
-            false,
             None,
         );
         let state = Arc::new(Mutex::new(initial));
@@ -2571,7 +2558,6 @@ mod tests {
             "default",
             ItemKind::Book,
             Priority::Normal,
-            false,
             false,
             None,
         );
@@ -2658,7 +2644,6 @@ mod tests {
             "default",
             ItemKind::Book,
             Priority::Normal,
-            false,
             false,
             None,
         );

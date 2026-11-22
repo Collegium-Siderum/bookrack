@@ -148,31 +148,43 @@ async fn every_knob_names_at_least_one_place_it_can_be_set() -> Result<()> {
         );
     }
 
-    // The file-only reranker knobs are the case a variable-keyed
+    // The library's own preferences are the case a variable-keyed
     // inventory would lose: they have no variable at all, and dropping
     // them would leave `config.toml` keys undocumented by the one
     // surface that claims to list every knob.
-    let ctx = knob(&inventory, "reranker.ctx").expect("no reranker.ctx entry");
+    let top_k = knob(&inventory, "search.top_k").expect("no search.top_k entry");
     assert!(
-        ctx["variable"].is_null(),
-        "reranker.ctx has no variable: {ctx}"
+        top_k["variable"].is_null(),
+        "search.top_k has no variable: {top_k}"
     );
+    assert!(
+        top_k["settable_at"]
+            .as_array()
+            .is_some_and(|sites| sites.iter().any(|s| s["layer"] == "file")),
+        "search.top_k must still name the file that sets it: {top_k}"
+    );
+
+    // The supervised rerank server's context size is the machine's: a
+    // variable sets it and no library file does.
+    let ctx = knob(&inventory, "reranker.ctx").expect("no reranker.ctx entry");
+    assert_eq!(ctx["variable"], "BOOKRACK_RERANKER_CTX", "{ctx}");
     assert!(
         ctx["settable_at"]
             .as_array()
-            .is_some_and(|sites| sites.iter().any(|s| s["layer"] == "file")),
-        "reranker.ctx must still name the file that sets it: {ctx}"
+            .is_some_and(|sites| sites.iter().all(|s| s["layer"] != "file")),
+        "reranker.ctx still names a library file: {ctx}"
     );
 
     Ok(())
 }
 
-/// The native dependencies carry the variable that points at each one.
-/// They have no priority chain, so they are not rows — but an operator
-/// asking what can be configured needs them, and leaving them out sends
-/// that reader to the source.
+/// The native dependencies are listed, and no variable points at any of
+/// them: each is found beside the executable or in this build's managed
+/// directory. They have no priority chain, so they are not rows — but a
+/// reader asking what this build locates needs them. The test-harness
+/// row that read `BOOKRACK_REQUIRE_PDFIUM` is gone with the variable.
 #[tokio::test]
-async fn the_inventory_names_every_native_dependency_and_its_variable() -> Result<()> {
+async fn the_inventory_names_every_native_dependency_and_no_variable() -> Result<()> {
     let sandbox = Sandbox::new();
     let inventory = inventory(&run(&sandbox, &["--json"], &[]).await?)?;
 
@@ -184,57 +196,42 @@ async fn the_inventory_names_every_native_dependency_and_its_variable() -> Resul
 
     for dep in deps {
         assert!(
-            dep["variable"]
-                .as_str()
-                .is_some_and(|v| v.starts_with("BOOKRACK_")),
-            "dependency {} names no variable to point it at: {dep}",
+            dep.as_object().is_some_and(|d| d.contains_key("variable")),
+            "the key stays for one release: {dep}"
+        );
+        assert!(
+            dep["variable"].is_null(),
+            "dependency {} still names a variable: {dep}",
             dep["name"]
         );
     }
+    assert!(
+        knob(&inventory, "pdfium.required").is_none(),
+        "the test-harness knob is still in the inventory"
+    );
 
     Ok(())
 }
 
-/// The two ANN knobs hold no default, and an inventory that stopped at
-/// the variable would say nothing is under it. Both renderings name the
-/// artifact that decides instead, and the human one names the command
-/// that opens it — this one reads no data root, so the file name alone
-/// would leave the reader to find the contents themselves.
+/// The ANN search overrides are request parameters, not knobs: no row
+/// of the inventory carries one, and no variable it names sets one.
 #[tokio::test]
-async fn the_ann_knobs_name_the_built_index_that_decides_them() -> Result<()> {
+async fn the_inventory_carries_no_vectors_knob() -> Result<()> {
     let sandbox = Sandbox::new();
-    let json = inventory(&run(&sandbox, &["--json"], &[]).await?)?;
-
-    for key in ["vectors.nprobes", "vectors.refine_factor"] {
-        let row = knob(&json, key).unwrap_or_else(|| panic!("no {key} entry"));
-        assert!(
-            row["default"].is_null(),
-            "{key} invents a default this build does not hold: {row}"
-        );
-        assert_eq!(
-            row["default_layer"], "manifest",
-            "{key} claims the variable is the last rung: {row}"
-        );
-        assert!(
-            row["settable_at"].as_array().is_some_and(|sites| {
-                sites.iter().any(|s| {
-                    s["layer"] == "manifest"
-                        && s["site"]
-                            .as_str()
-                            .is_some_and(|site| site.contains("vectors_meta.json"))
-                })
-            }),
-            "{key} does not name the built index that decides it: {row}"
-        );
+    let out = run(&sandbox, &["--json"], &[]).await?;
+    let json = inventory(&out)?;
+    for key in [
+        "vectors.bypass_ann",
+        "vectors.nprobes",
+        "vectors.refine_factor",
+    ] {
+        assert!(knob(&json, key).is_none(), "{key} is still a knob: {json}");
     }
-
-    let human = run(&sandbox, &[], &[]).await?;
-    let text = String::from_utf8_lossy(&human.stdout);
+    let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("index-profile current"),
-        "the inventory names an artifact and no way to read it:\n{text}"
+        !text.contains("BOOKRACK_VECTORS_"),
+        "the inventory still names a retired variable:\n{text}"
     );
-
     Ok(())
 }
 

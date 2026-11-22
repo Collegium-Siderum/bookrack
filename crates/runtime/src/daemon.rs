@@ -21,7 +21,6 @@
 //! the shared `broadcast::Sender<()>`.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,11 +30,12 @@ use chrono::{DateTime, Utc};
 
 use bookrack_catalog::Catalog;
 use bookrack_config::{
-    Config, EmbedConfig, LibraryEntry, LibraryIdentification, LibrarySelection, LogConfig,
-    McpConfig, ResolutionSource, RootIdentity, SearchConfig,
+    Config, ConfigNotice, ConsoleDefault, DaemonConfig, DaemonFlags, EmbedConfig, EnvSnapshot,
+    LibraryConfig, LibraryEntry, LibraryIdentification, LibrarySelection, ResolutionSource,
+    RootIdentity,
 };
-use bookrack_core::Problem;
 use bookrack_core::queue::QueueState;
+use bookrack_core::{DaemonIdentity, Problem};
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::WorkerGuard;
 use bookrack_obs::stream::LogStreamHandle;
@@ -80,27 +80,28 @@ pub struct RuntimeOpts {
     /// Override the runtime directory. Falls back to `BOOKRACK_RUNTIME_DIR`
     /// or the platform default.
     pub runtime_dir: Option<PathBuf>,
-    /// Override the MCP listener address; falls back to [`McpConfig::from_env`].
-    pub mcp_addr: Option<SocketAddr>,
-    /// Skip binding the MCP listener. The daemon still acquires the
-    /// tty lock and opens the registry.
-    pub no_mcp: bool,
+    /// The process-level configuration, resolved by the host before the
+    /// daemon starts: backends, pacing, the MCP listener (absent when
+    /// the daemon serves none), log directives, the state directory.
+    /// The daemon reads no environment for these itself.
+    pub daemon_config: DaemonConfig,
     /// Spawn the persistent ingest queue worker. `false` leaves the
     /// queue state inert, exposed as zero counts; the [`headless`]
     /// preset and in-process hosts use it.
     ///
     /// [`headless`]: RuntimeOpts::headless
     pub spawn_queue_worker: bool,
-    /// Observability layer configuration. The daemon-REPL profile uses
-    /// [`LogConfig::from_env`]; the headless profile uses
-    /// [`LogConfig::for_headless_daemon`].
-    pub log_config: LogConfig,
     /// [`Caller`] baked into the shared [`Ops`]: the attribution for
     /// writes that arrive without a task-scope override, i.e. through
     /// the control socket. Tool calls arriving over MCP are attributed
     /// per-call to `Caller::mcp()` by the MCP server's dispatch wrap
     /// and never read this value.
     pub caller: Caller,
+    /// Every `BOOKRACK_…` variable some knob of this build reads,
+    /// supplied by a host that links the whole knob inventory.
+    /// `daemon.config` subtracts it from the environment to report the
+    /// variables nothing reads; `None` leaves that section uncomputed.
+    pub claimed_variables: Option<std::collections::BTreeSet<String>>,
     /// MCP tool surface, as published by the live `BookrackServer`.
     /// Empty for entry points that do not bring up the MCP listener;
     /// otherwise populated by the caller from
@@ -111,17 +112,37 @@ pub struct RuntimeOpts {
 }
 
 impl RuntimeOpts {
-    /// Preset with no REPL and no queue worker: env-derived MCP
-    /// address, console layer mirroring the file directive. For
-    /// in-process hosts and tests.
+    /// Preset with no REPL, no queue worker and no MCP listener, the
+    /// console layer mirroring the file directive, resolved from the
+    /// process environment. For in-process hosts and tests.
     pub fn headless(data_dir: Option<PathBuf>, library: Option<String>) -> Self {
+        Self::headless_with_flags(
+            data_dir,
+            library,
+            DaemonFlags {
+                no_mcp: true,
+                ..DaemonFlags::default()
+            },
+        )
+    }
+
+    /// [`headless`](Self::headless) with the MCP flags the caller
+    /// gives; the console layer still mirrors the file directive.
+    pub fn headless_with_flags(
+        data_dir: Option<PathBuf>,
+        library: Option<String>,
+        flags: DaemonFlags,
+    ) -> Self {
+        let flags = DaemonFlags {
+            console: ConsoleDefault::MirrorFile,
+            ..flags
+        };
         Self {
             selection: LibrarySelection { data_dir, library },
             runtime_dir: None,
-            mcp_addr: None,
-            no_mcp: false,
+            daemon_config: DaemonConfig::resolve(&EnvSnapshot::capture(), &flags),
+            claimed_variables: None,
             spawn_queue_worker: false,
-            log_config: LogConfig::for_headless_daemon(),
             caller: Caller::cli(),
             mcp_tools: Vec::new(),
         }
@@ -134,6 +155,8 @@ impl RuntimeOpts {
 /// broadcast shutdown channel, and the on-disk queue state.
 pub struct DaemonRuntime {
     pub cfg: Arc<Config>,
+    /// The process-level configuration this daemon was started with.
+    pub daemon_config: Arc<DaemonConfig>,
     pub registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
     pub info_context: LibraryInfoContext,
     pub log_stream: LogStreamHandle,
@@ -147,6 +170,9 @@ pub struct DaemonRuntime {
     /// control-plane clients through `daemon.version` so they can
     /// derive an uptime.
     pub started_at_wall: DateTime<Utc>,
+    /// Which daemon this is: the six fields `daemon.version`, `status`,
+    /// and the MCP `session.info` tool report.
+    pub identity: DaemonIdentity,
     /// Address the MCP listener bound, or `disabled` when the session
     /// runs without one. Set from the socket's own `local_addr`, so a
     /// `port 0` configuration reports the port the kernel assigned.
@@ -238,20 +264,26 @@ impl DaemonRuntime {
                 runtime_dir.display()
             )
         })?;
+        // The lock and the control socket are recorded under an
+        // absolute path with no `.` or `..`, whatever spelling the
+        // directory was given in: a client reads the recorded socket
+        // from its own working directory.
+        let runtime_dir = bookrack_session::normalize_runtime_dir(&runtime_dir)?;
+
+        let daemon_config = Arc::new(opts.daemon_config);
+        for var in daemon_config.retired_seen() {
+            tracing::warn!(
+                variable = var.name,
+                help = var.help,
+                "a retired environment variable is set and ignored"
+            );
+        }
 
         // 2. resolve the MCP listener address up front so the lock
         //    file records a complete session record from the instant
         //    it exists. This is the *intended* address; step 3c
         //    replaces it with the one the listener actually bound.
-        let mcp_addr = if opts.no_mcp {
-            None
-        } else {
-            Some(
-                opts.mcp_addr
-                    .map(|a| a.to_string())
-                    .unwrap_or_else(|| McpConfig::from_env().addr),
-            )
-        };
+        let mcp_addr = daemon_config.mcp.as_ref().map(|mcp| mcp.addr.clone());
         let lock_path = runtime_dir.join(tty_lock_name());
         let mcp_intent = mcp_addr.clone().unwrap_or_else(|| "disabled".to_string());
 
@@ -524,8 +556,10 @@ impl DaemonRuntime {
         // span libraries: the log stream (below) and the queue
         // snapshot (step 11). Resolved once, before the subscriber
         // needs its `logs/` subdirectory.
-        let daemon_state_dir =
-            bookrack_config::daemon_state_dir().context("resolve the daemon state directory")?;
+        let daemon_state_dir = daemon_config
+            .require_daemon_state_dir()
+            .context("resolve the daemon state directory")?
+            .to_path_buf();
         std::fs::create_dir_all(&daemon_state_dir).with_context(|| {
             format!(
                 "create daemon state directory {}",
@@ -533,7 +567,7 @@ impl DaemonRuntime {
             )
         })?;
         let (obs_guard, log_stream) =
-            bookrack_obs::init(&daemon_state_dir.join("logs"), &opts.log_config);
+            bookrack_obs::init(&daemon_state_dir.join("logs"), &daemon_config.log);
         // The guard owns the non-blocking writer's background thread;
         // drop flushes buffered lines and joins the thread. Bind it
         // to `DaemonRuntime` so a `?` between here and the final
@@ -575,9 +609,7 @@ impl DaemonRuntime {
         //    alone: each handle resolves its own configuration in step
         //    6, and a primary whose profile does not resolve is skipped
         //    in 5a like any other candidate rather than refused here.
-        let embed_model = crate::profile::effective_embed_config(&cfg)
-            .map(|embed| embed.model)
-            .unwrap_or_default();
+        let embed_model = crate::profile::effective_embed_model(&cfg).unwrap_or_default();
 
         // 5a. Every candidate's embed configuration and backend, before
         //     anything expensive starts. Step 6 opens each library, and
@@ -596,7 +628,7 @@ impl DaemonRuntime {
         //     the operator waits through.
         let mut kept = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            match crate::profile::effective_embed_config(&candidate.cfg) {
+            match crate::profile::effective_embed_model(&candidate.cfg) {
                 Ok(_) => kept.push(candidate),
                 Err(err) => {
                     let err = err.wrap_err(format!(
@@ -617,7 +649,8 @@ impl DaemonRuntime {
             .iter()
             .map(|candidate| (candidate.name.clone(), Arc::clone(&candidate.cfg)))
             .collect();
-        let backend_problems = crate::backend_probe::embed_backend_problems(&mounts).await;
+        let backend_problems =
+            crate::backend_probe::embed_backend_problems(&mounts, &daemon_config).await;
         let mut candidates = Vec::with_capacity(kept.len());
         for candidate in kept {
             match backend_problems
@@ -726,6 +759,7 @@ impl DaemonRuntime {
         let events_for_rerank = event_stream.clone();
         let reranker = crate::rerank_supervisor::bring_up_reranker(
             &reference_cfg,
+            &daemon_config,
             &runtime_dir,
             Some(Arc::new(move |state: &SupervisorState| {
                 if let Some(active) = rerank_degraded_transition(state) {
@@ -751,6 +785,7 @@ impl DaemonRuntime {
             } = candidate;
             match build_library_handle(
                 Arc::clone(&lib_cfg),
+                &daemon_config,
                 &name,
                 reranker.as_ref().map(|r| &r.stage),
                 opts.caller.clone(),
@@ -813,7 +848,8 @@ impl DaemonRuntime {
         );
 
         // 9. LibraryInfoContext
-        let info_context = library_info_context(&cfg, &embed_model, &mcp_label);
+        let info_context =
+            library_info_context(&cfg, &daemon_config.ollama_url, &embed_model, &mcp_label);
 
         // 10. broadcast::channel; signal_task::spawn
         let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(8);
@@ -907,7 +943,6 @@ impl DaemonRuntime {
                             let queue::JobOp::Ingest(queue::IngestJob {
                                 path,
                                 force,
-                                hold_for_metadata,
                                 audit_profile,
                                 input,
                             }) = job.op.clone();
@@ -951,7 +986,6 @@ impl DaemonRuntime {
                                         &handle.templates().ingest,
                                         handle.cfg(),
                                         force,
-                                        false,
                                         audit_profile.as_deref(),
                                     );
                                     let rule_params = bookrack_ops::pipeline::book::RuleIngestParams {
@@ -976,7 +1010,6 @@ impl DaemonRuntime {
                                             &handle.templates().ingest,
                                             handle.cfg(),
                                             force,
-                                            hold_for_metadata,
                                             audit_profile.as_deref(),
                                         );
                                         // A source with no usable text layer
@@ -1076,6 +1109,14 @@ impl DaemonRuntime {
         // every attached client.
         let mcp_tools = Arc::new(opts.mcp_tools);
         let plan_registry = Arc::new(crate::control::plan_registry::PlanRegistry::new());
+        let identity = DaemonIdentity {
+            instance_id: uuid::Uuid::now_v7().to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            runtime_dir: runtime_dir.display().to_string(),
+            control_sock: Some(control_sock_guard.path().display().to_string()),
+            started_at: started_at_wall.to_rfc3339(),
+        };
         let method_ctx = MethodContext {
             registry: Arc::clone(&registry),
             info_context: info_context.clone(),
@@ -1084,7 +1125,16 @@ impl DaemonRuntime {
             event_stream: event_stream.clone(),
             write_guard: Arc::clone(&write_guard),
             shutdown_tx: shutdown_tx.clone(),
-            started_at_rfc3339: started_at_wall.to_rfc3339(),
+            identity: identity.clone(),
+            daemon_config: Arc::clone(&daemon_config),
+            config_snapshot: Arc::new(crate::config_snapshot::ProcessSnapshot::capture(
+                &daemon_config,
+                opts.claimed_variables.as_ref(),
+                registry
+                    .list()
+                    .map(|mounted| mounted.into_iter().map(|library| library.name).collect())
+                    .unwrap_or_default(),
+            )),
             selection: selection_for_doctor,
             library_name: library_name.clone(),
             auto_registered,
@@ -1099,6 +1149,7 @@ impl DaemonRuntime {
                 Arc::clone(&registry),
                 reranker.as_ref().map(|r| r.stage.clone()),
                 opts.caller.clone(),
+                Arc::clone(&daemon_config),
             ))),
         };
 
@@ -1133,6 +1184,7 @@ impl DaemonRuntime {
 
         Ok(Self {
             cfg,
+            daemon_config,
             registry,
             info_context,
             log_stream,
@@ -1143,6 +1195,7 @@ impl DaemonRuntime {
             lock_path,
             started_at,
             started_at_wall,
+            identity,
             mcp_label,
             mcp_listener,
             event_stream,
@@ -1162,17 +1215,18 @@ impl DaemonRuntime {
         })
     }
 
-    /// Block on the shared shutdown broadcast, then drain every
-    /// spawned task with a fixed three-second timeout.
+    /// Block on the shared shutdown broadcast, then drain the control
+    /// accept loop, the MCP task, and the queue worker, each inside
+    /// [`SESSION_TASK_JOIN_TIMEOUT`].
     ///
-    /// `repl_handle` is required because the daemon always has a
-    /// foreground task (the REPL on a TTY, an `std::thread::park` on
-    /// stdin redirection). `mcp_handle` is optional because
-    /// `--no-mcp` skips the listener entirely.
+    /// `foreground_handle` is the caller's own task, the one that keeps
+    /// the entry point alive until shutdown; it is aborted last, not
+    /// joined. `mcp_handle` is optional because `--no-mcp` skips the
+    /// listener entirely.
     pub async fn run_until_shutdown(
         self,
         mcp_handle: Option<JoinHandle<Result<()>>>,
-        repl_handle: JoinHandle<Result<()>>,
+        foreground_handle: JoinHandle<Result<()>>,
     ) -> Result<()> {
         let Self {
             shutdown_rx,
@@ -1199,34 +1253,19 @@ impl DaemonRuntime {
         // `shutdown_tx` clone. It cannot rescue that caller's attached
         // subscribers: connection tasks wake on the same broadcast and
         // flush only what is already queued, so a transition published
-        // here has already lost the race. Both in-tree entry points
+        // here has already lost the race. The three in-tree entry points
         // publish ahead of the broadcast instead; the repeat is a no-op.
         event_stream.set_stopping();
 
-        match tokio::time::timeout(Duration::from_secs(3), control_accept_handle).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => tracing::warn!(error = %err, "control accept loop returned error"),
-            Ok(Err(err)) => tracing::warn!(error = %err, "control accept loop join failed"),
-            Err(_) => tracing::warn!("control accept loop did not exit within 3s; abandoning"),
-        }
+        join_session_task("control accept loop", control_accept_handle).await;
         control_sock.cleanup();
 
         if let Some(handle) = mcp_handle {
-            match tokio::time::timeout(Duration::from_secs(3), handle).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(err))) => tracing::warn!(error = %err, "MCP task returned error"),
-                Ok(Err(err)) => tracing::warn!(error = %err, "MCP task join failed"),
-                Err(_) => tracing::warn!("MCP task did not exit within 3s; abandoning"),
-            }
+            join_session_task("MCP task", handle).await;
         }
 
         if let Some(handle) = queue_worker {
-            match tokio::time::timeout(Duration::from_secs(3), handle).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(err))) => tracing::warn!(error = %err, "queue worker returned error"),
-                Ok(Err(err)) => tracing::warn!(error = %err, "queue worker join failed"),
-                Err(_) => tracing::warn!("queue worker did not exit within 3s; abandoning"),
-            }
+            join_session_task("queue worker", handle).await;
         }
 
         // Bounded internally: TERM, the configured grace, then KILL.
@@ -1235,15 +1274,35 @@ impl DaemonRuntime {
         }
 
         signal_handle.abort();
-        // REPL thread may still be blocked on `read_line` if shutdown
-        // came from a signal; abort the join handle and let the OS
-        // reap the blocking worker on process tear-down.
-        repl_handle.abort();
+        // The caller's foreground task may not have seen the broadcast
+        // yet; abort the join handle rather than wait on it.
+        foreground_handle.abort();
 
         if signal_triggered.load(Ordering::SeqCst) {
             std::process::exit(0);
         }
         Ok(())
+    }
+}
+
+/// How long shutdown waits for one session task to end before leaving
+/// it behind.
+// setting: internal -- teardown grace window for session tasks after shutdown is signalled
+const SESSION_TASK_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Wait for the session task `name` to end, inside
+/// [`SESSION_TASK_JOIN_TIMEOUT`]. A task that returns an error, panics,
+/// or outlasts the window is logged under its name and left behind;
+/// shutdown goes on either way.
+async fn join_session_task(name: &'static str, handle: JoinHandle<Result<()>>) {
+    match tokio::time::timeout(SESSION_TASK_JOIN_TIMEOUT, handle).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => tracing::warn!(error = %err, "{name} returned error"),
+        Ok(Err(err)) => tracing::warn!(error = %err, "{name} join failed"),
+        Err(_) => tracing::warn!(
+            "{name} did not exit within {}s; abandoning",
+            SESSION_TASK_JOIN_TIMEOUT.as_secs()
+        ),
     }
 }
 
@@ -1393,20 +1452,52 @@ impl Candidate {
 /// report an error.
 pub(crate) async fn build_library_handle(
     cfg_arc: Arc<Config>,
+    daemon: &DaemonConfig,
     name: &str,
     reranker_stage: Option<&bookrack_ops::RerankStage>,
     caller: Caller,
     mount_guard: Option<MountGuard>,
 ) -> Result<Arc<LibraryHandle<OllamaEmbedClient>>> {
     let cfg = cfg_arc.as_ref();
+    for notice in cfg.config_notices() {
+        match crate::doctor::retired_endpoint_agrees(notice, daemon) {
+            Some(true) => tracing::info!(
+                library = name,
+                key = notice.key(),
+                help = notice.help(),
+                "config.toml carries a retired key naming the endpoint already in use"
+            ),
+            Some(false) => {
+                let ConfigNotice::Retired { value, .. } = notice else {
+                    continue;
+                };
+                tracing::warn!(
+                    library = name,
+                    key = notice.key(),
+                    file = value.as_str(),
+                    daemon = crate::doctor::daemon_endpoint_for(notice.key(), daemon),
+                    help = notice.help(),
+                    "config.toml names another endpoint than the daemon uses; the key is retired and ignored"
+                );
+            }
+            None => tracing::warn!(
+                library = name,
+                key = notice.key(),
+                kind = notice.kind(),
+                help = notice.help(),
+                "config.toml carries a key this build ignores"
+            ),
+        }
+    }
     // The embed model resolves per library from the index profile,
     // else the built-in default; an undefined or unloadable profile
     // refuses the handle with the repair spelled out, rather than
     // embedding under a combination the operator never declared.
-    let embed_cfg = crate::profile::effective_embed_config(cfg)
+    let (embed_cfg, declaration) = crate::profile::effective_embed_declaration(cfg, daemon)
         .context("resolve effective embed configuration")?;
+    let profile_model = declaration.map(|d| d.profile.embed.model);
     let embedder = OllamaEmbedClient::new(
-        cfg.ollama_url(),
+        &embed_cfg.ollama_url,
         &embed_cfg.model,
         embed_cfg.request_timeout,
         embed_cfg.max_retries,
@@ -1440,7 +1531,7 @@ pub(crate) async fn build_library_handle(
     // Library::open — books + papers. Papers warms unconditionally so
     // the first glean into an empty data dir lights up the read path
     // the same way the book side does.
-    let search_cfg = SearchConfig::resolve(cfg.root_config());
+    let search_cfg = LibraryConfig::resolve(cfg.root_config(), profile_model.as_deref()).search;
     let library = Library::open(
         cfg.corpus_db(),
         cfg.catalog_db(),
@@ -1452,7 +1543,7 @@ pub(crate) async fn build_library_handle(
     .await
     .context("open query library")?;
     let papers_embedder = OllamaEmbedClient::new(
-        cfg.ollama_url(),
+        &embed_cfg.ollama_url,
         &embed_cfg.model,
         embed_cfg.request_timeout,
         embed_cfg.max_retries,
@@ -1498,11 +1589,16 @@ pub(crate) async fn build_library_handle(
         ingest: build_queue_params_template(cfg, &embed_cfg),
         glean: build_glean_params_template(cfg, &embed_cfg),
     };
+    // The library's rows as this mount resolved them, kept on the
+    // handle so `daemon.config` reports what is in use rather than what
+    // the files say now.
+    let config_rows = bookrack_config::library_origins(daemon.env(), cfg, profile_model.as_deref());
     Ok(LibraryHandle::with_templates(
         name,
         Arc::clone(&cfg_arc),
         ops,
         templates,
+        config_rows,
         mount_guard,
     ))
 }
@@ -1563,7 +1659,6 @@ fn rerank_degraded_transition(state: &SupervisorState) -> Option<bool> {
 fn build_queue_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> IngestParams {
     IngestParams {
         embed: embed_cfg.clone(),
-        hold_for_metadata: false,
         force: false,
         audit_data: load_audit_data(cfg),
         audit_profile: load_audit_profile(cfg, None),
@@ -1575,7 +1670,7 @@ fn build_queue_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> IngestP
 /// Overlay the per-job overrides on top of the worker's startup
 /// [`IngestParams`] template.
 ///
-/// `force` and `hold_for_metadata` come straight off the
+/// `force` comes straight off the
 /// [`bookrack_core::queue::QueueJob`]. `audit_profile`, when present,
 /// triggers a fresh [`load_audit_profile`] for the named built-in so
 /// the override actually reaches the pipeline; when absent the
@@ -1584,12 +1679,10 @@ fn prepare_book_params(
     template: &IngestParams,
     cfg: &Config,
     force: bool,
-    hold_for_metadata: bool,
     audit_profile: Option<&str>,
 ) -> IngestParams {
     let mut params = template.clone();
     params.force = force;
-    params.hold_for_metadata = hold_for_metadata;
     if let Some(name) = audit_profile {
         params.audit_profile = load_audit_profile(cfg, Some(name));
     }
@@ -1617,8 +1710,14 @@ fn build_glean_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> GleanPa
 /// builds the card's identity from that library rather than from a
 /// bring-up snapshot of the selected one. `mcp_addr` is the exception
 /// and is passed in: the listener is a property of the process, not of
-/// any library it serves.
-pub fn library_info_context(cfg: &Config, embed_model: &str, mcp_addr: &str) -> LibraryInfoContext {
+/// any library it serves. So is `ollama_url`: the endpoint is the
+/// machine's.
+pub fn library_info_context(
+    cfg: &Config,
+    ollama_url: &str,
+    embed_model: &str,
+    mcp_addr: &str,
+) -> LibraryInfoContext {
     LibraryInfoContext {
         data_dir: cfg.data_dir().display().to_string(),
         library_name: cfg.library().map(str::to_string),
@@ -1635,7 +1734,7 @@ pub fn library_info_context(cfg: &Config, embed_model: &str, mcp_addr: &str) -> 
             .library_identification()
             .and_then(library_identification_label)
             .map(str::to_string),
-        ollama_url: cfg.ollama_url().to_string(),
+        ollama_url: ollama_url.to_string(),
         embed_model_configured: embed_model.to_string(),
         mcp_addr: mcp_addr.to_string(),
     }
@@ -1646,15 +1745,19 @@ pub fn library_info_context(cfg: &Config, embed_model: &str, mcp_addr: &str) -> 
 /// model taken from the library's effective index profile. Every front
 /// end serving `library.info` for a selected library builds the card's
 /// identity through this one function, so the identity and the counts
-/// on one card always describe the same root. `mcp_addr` is the
-/// process-wide listener address and is passed in from the bring-up
+/// on one card always describe the same root. `ollama_url` and
+/// `mcp_addr` are process-wide and are passed in from the bring-up
 /// snapshot.
 ///
 /// Fails when the library's index profile does not resolve; the error
 /// classifies as caller input through the control-plane error map.
-pub fn library_info_context_for(cfg: &Config, mcp_addr: &str) -> Result<LibraryInfoContext> {
-    let embed = crate::profile::effective_embed_config(cfg)?;
-    Ok(library_info_context(cfg, &embed.model, mcp_addr))
+pub fn library_info_context_for(
+    cfg: &Config,
+    ollama_url: &str,
+    mcp_addr: &str,
+) -> Result<LibraryInfoContext> {
+    let model = crate::profile::effective_embed_model(cfg)?;
+    Ok(library_info_context(cfg, ollama_url, &model, mcp_addr))
 }
 
 /// Map [`ResolutionSource`] onto the operator-visible label woven into
@@ -1882,12 +1985,11 @@ mod tests {
     }
 
     #[test]
-    fn prepare_book_params_threads_force_and_hold_for_metadata() {
+    fn prepare_book_params_threads_force() {
         let (cfg, _dir) = synthetic_cfg();
         let template = build_queue_params_template(&cfg, &EmbedConfig::default());
-        let params = prepare_book_params(&template, &cfg, true, true, None);
+        let params = prepare_book_params(&template, &cfg, true, None);
         assert!(params.force);
-        assert!(params.hold_for_metadata);
         // No per-job override: the template's profile passes through.
         assert_eq!(params.audit_profile.name, template.audit_profile.name);
     }
@@ -1896,7 +1998,7 @@ mod tests {
     fn prepare_book_params_overrides_audit_profile_when_set() {
         let (cfg, _dir) = synthetic_cfg();
         let template = build_queue_params_template(&cfg, &EmbedConfig::default());
-        let params = prepare_book_params(&template, &cfg, false, false, Some("strict"));
+        let params = prepare_book_params(&template, &cfg, false, Some("strict"));
         // The override resolves through `load_audit_profile`, so the
         // result must be the named built-in -- not the template's
         // baseline profile.

@@ -344,6 +344,7 @@ mod tests {
             Arc::clone(&ctx.registry),
             None,
             Caller::cli(),
+            Arc::clone(&ctx.daemon_config),
         )));
         ctx
     }
@@ -355,7 +356,6 @@ mod tests {
             library,
             ItemKind::Book,
             Priority::Normal,
-            false,
             false,
             None,
         )

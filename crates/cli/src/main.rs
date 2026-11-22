@@ -114,9 +114,9 @@ struct Cli {
     /// `<data_root>/audit-rules/audit_profile.local.toml` overlay is
     /// merged onto the shipped default; with it the overlay is
     /// bypassed and the named preset wins. Applies to `ingest`,
-    /// `dryrun`, `metadata reaudit`, `metadata advance`, and
-    /// `papers metadata reaudit`; passing the flag on any other
-    /// subcommand aborts before any RPC is sent.
+    /// `dryrun`, `metadata reaudit`, and `papers metadata reaudit`;
+    /// passing the flag on any other subcommand aborts before any RPC
+    /// is sent.
     #[arg(
         long,
         global = true,
@@ -280,13 +280,14 @@ enum Command {
     /// with a non-zero status when any row fails, so a script can
     /// branch on the result.
     ///
-    /// The three repair flags are mutually exclusive and replace the
-    /// report with the repair's own summary; `--dry-run` qualifies one
-    /// of them. The install flags run first and the report follows.
+    /// The repair flags are mutually exclusive and replace the report
+    /// with the repair's own summary; `--dry-run` qualifies one of
+    /// them. The two deprecated install flags run first and the report
+    /// follows.
     #[command(
         after_long_help = bookrack_cli_grammar::examples![
             "doctor",
-            "doctor --install-pdfium",
+            "doctor --json",
             "doctor --close-abandoned-runs --dry-run",
         ],
         group(clap::ArgGroup::new("repair").multiple(false).args([
@@ -298,15 +299,13 @@ enum Command {
         /// Deprecated: use the top-level `--json` instead.
         #[arg(long, hide = true)]
         json: bool,
-        /// Download the pinned PDFium build into the per-user managed
-        /// directory before gathering the report. PDF ingest needs the
-        /// library; the other formats do not.
+        /// Deprecated: use `bookrack setup pdfium`. Installs the pinned
+        /// PDFium build before gathering the report.
         #[arg(long)]
         install_pdfium: bool,
-        /// Download the pinned llama-server build and reranker model
-        /// into the per-user managed directories before gathering the
-        /// report. Installs whichever is missing; a no-op when both
-        /// are already in place.
+        /// Deprecated: use `bookrack setup reranker`. Installs the
+        /// pinned llama-server build and reranker model before
+        /// gathering the report.
         #[arg(long)]
         install_reranker: bool,
         /// Rename legacy-named envelope files under the books and
@@ -338,7 +337,6 @@ enum Command {
     /// library.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "ingest /path/to/book.epub",
-        "ingest /path/to/book.epub --hold-for-metadata",
         "ingest --rule /path/to/rule.toml --dry-run",
         "ingest --rule /path/to/rule.toml --source /path/to/scan.pdf",
     ])]
@@ -504,6 +502,17 @@ enum Command {
         /// wizard itself or when Ollama is intentionally offline.
         #[arg(long)]
         no_smoke: bool,
+    },
+    /// Install the native components this build manages.
+    ///
+    /// The PDF adapter's PDFium library and the reranker's llama-server
+    /// and model are not part of the binary: each is a pinned,
+    /// checksum-verified build kept in a per-user directory of its own.
+    /// With no component named, lists each one and whether it is
+    /// installed. Needs no library and no daemon.
+    Setup {
+        #[command(subcommand)]
+        component: Option<SetupComponent>,
     },
     /// Build, verify, or list distilled reference-book entries.
     ///
@@ -839,9 +848,8 @@ pub(crate) enum LibrariesAction {
     Config {
         /// Registry name whose config is read or edited.
         name: String,
-        /// `KEY=VALUE` pairs to set. Accepted keys: `ollama_url`,
-        /// `index_profile`, `search.top_k`, `search.weak_threshold`,
-        /// `reranker.url`, `reranker.ctx`, `reranker.threads`.
+        /// `KEY=VALUE` pairs to set. Accepted keys: `index_profile`,
+        /// `search.top_k`, `search.weak_threshold`.
         #[arg(value_parser = parse_key_val, value_name = "KEY=VALUE")]
         sets: Vec<(String, String)>,
         /// Key to remove from the file; accepts the same keys.
@@ -868,6 +876,38 @@ fn parse_key_val(raw: &str) -> Result<(String, String), String> {
         ));
     }
     Ok((key.to_string(), value.to_string()))
+}
+
+/// A native component `bookrack setup` installs.
+#[derive(clap::Subcommand, Debug)]
+enum SetupComponent {
+    /// Install the pinned PDFium library, which PDF ingest binds.
+    ///
+    /// Downloads the pinned release archive, verifies its checksum, and
+    /// unpacks the library into this build's managed directory; a
+    /// library already there is left alone and nothing is downloaded.
+    /// `--from` installs from a copy of that archive on this machine
+    /// instead, for a host with no network: it passes the same checksum
+    /// and replaces what is installed.
+    #[command(after_long_help = bookrack_cli_grammar::examples![
+        "setup pdfium",
+        "setup pdfium --from /path/to/pdfium-archive.tgz",
+    ])]
+    Pdfium {
+        /// A local copy of the pinned PDFium release archive.
+        #[arg(long, value_name = "ARCHIVE")]
+        from: Option<PathBuf>,
+    },
+    /// Install the pinned llama-server build and reranker model.
+    ///
+    /// Downloads whichever is missing and verifies each checksum; what
+    /// is already installed is left alone. Only a library whose index
+    /// profile enables a reranker stage uses them.
+    #[command(after_long_help = bookrack_cli_grammar::examples![
+        "setup reranker",
+        "setup reranker --json",
+    ])]
+    Reranker,
 }
 
 /// CLI mirror of [`bookrack_config::LibraryKind`], deriving clap's
@@ -1122,7 +1162,7 @@ async fn run() -> Result<()> {
     }
     // Printed ahead of every check, so a deprecated command that then
     // fails still says what replaces it.
-    if let Some(notice) = deprecation_notice(&cli.command) {
+    for notice in deprecation_notice(&cli.command) {
         eprintln!("{notice}");
     }
     // A locally resolving command keeps its selection to itself: a path
@@ -1145,7 +1185,7 @@ async fn run() -> Result<()> {
     if audit_profile.is_some() && !accepts_audit_profile(&cli.command) {
         return Err(bookrack_cli::error::BookrackCliError::LocalUserError {
             message: "--audit-profile is only consumed by `ingest`, \
-                      `dryrun`, `metadata reaudit`, `metadata advance`, and \
+                      `dryrun`, `metadata reaudit`, and \
                       `papers metadata reaudit`; remove it for this subcommand"
                 .to_string(),
         }
@@ -1186,6 +1226,17 @@ async fn run() -> Result<()> {
             return Err(bookrack_cli::error::BookrackCliError::DoctorUnhealthy.into());
         }
         return Ok(());
+    }
+    if let Command::Setup { component } = &cli.command {
+        return match component {
+            None => bookrack_cli::setup_cmd::status(json_global),
+            Some(SetupComponent::Pdfium { from }) => {
+                bookrack_cli::setup_cmd::install_pdfium(from.as_deref(), json_global).await
+            }
+            Some(SetupComponent::Reranker) => {
+                bookrack_cli::setup_cmd::install_reranker(json_global).await
+            }
+        };
     }
     if let Command::Init {
         data_dir,
@@ -1262,7 +1313,10 @@ async fn run() -> Result<()> {
     let selection = cli.selection();
     match cli.command {
         Command::Config { action } => match action {
-            ConfigAction::Effective => bookrack_cli::config_effective::run(&selection),
+            ConfigAction::Effective => {
+                let daemon = cmd::cli_client::helpers::daemon_config_view(None).await;
+                bookrack_cli::config_effective::run(&selection, &daemon)
+            }
             ConfigAction::Knobs => bookrack_cli::config_knobs::run(),
             ConfigAction::Fixed => bookrack_cli::config_fixed::run(),
         },
@@ -1510,6 +1564,7 @@ async fn run() -> Result<()> {
         Command::Quit => cmd::cli_client::quit::run(None).await,
         Command::Doctor { .. } => unreachable!("Doctor is dispatched above"),
         Command::Init { .. } => unreachable!("Init is dispatched above"),
+        Command::Setup { .. } => unreachable!("Setup is dispatched above"),
         Command::Run { .. } => unreachable!("Run is dispatched above"),
         Command::Rpc { .. } => unreachable!("Rpc is dispatched above"),
     }
@@ -1529,10 +1584,7 @@ fn accepts_audit_profile(command: &Command) -> bool {
         Command::Ingest(_) => true,
         Command::Glean(_) => true,
         Command::Dryrun(_) => true,
-        Command::Metadata { action } => matches!(
-            action,
-            WriteMetadataAction::Reaudit { .. } | WriteMetadataAction::Advance { .. }
-        ),
+        Command::Metadata { action } => matches!(action, WriteMetadataAction::Reaudit { .. }),
         Command::Papers { action } => matches!(
             action,
             PapersAction::Metadata {
@@ -1561,18 +1613,39 @@ fn accepts_audit_profile(command: &Command) -> bool {
         | Command::Status
         | Command::Quit
         | Command::Doctor { .. }
+        | Command::Setup { .. }
         | Command::Init { .. }
         | Command::Run { .. }
         | Command::Rpc { .. } => false,
     }
 }
 
-/// The warning a deprecated command prints on stderr before it runs,
-/// naming the command that replaces it; `None` for every other command.
-/// No command is in its deprecation period, so every command gets
-/// `None`.
-fn deprecation_notice(_command: &Command) -> Option<&'static str> {
-    None
+/// The warnings a deprecated form prints on stderr before it runs,
+/// each naming what replaces it; empty for every other command. One
+/// invocation can carry more than one deprecated flag, and each gets
+/// its own line.
+fn deprecation_notice(command: &Command) -> Vec<&'static str> {
+    let mut notices = Vec::new();
+    if let Command::Doctor {
+        install_pdfium,
+        install_reranker,
+        ..
+    } = command
+    {
+        if *install_pdfium {
+            notices.push(
+                "warning: `bookrack doctor --install-pdfium` is deprecated; use `bookrack setup \
+                 pdfium`",
+            );
+        }
+        if *install_reranker {
+            notices.push(
+                "warning: `bookrack doctor --install-reranker` is deprecated; use `bookrack \
+                 setup reranker`",
+            );
+        }
+    }
+    notices
 }
 
 /// Whether a set `BOOKRACK_DATA_DIR` will shadow a freshly written
@@ -1759,9 +1832,9 @@ mod tests {
             "config",
             "prod",
             "search.top_k=7",
-            "ollama_url=http://host:11434",
+            "index_profile=fast-local",
             "--unset",
-            "reranker.url",
+            "ollama_url",
             "--unset",
             "search.weak_threshold",
         ])
@@ -1775,13 +1848,13 @@ mod tests {
                     sets,
                     vec![
                         ("search.top_k".to_string(), "7".to_string()),
-                        ("ollama_url".to_string(), "http://host:11434".to_string()),
+                        ("index_profile".to_string(), "fast-local".to_string()),
                     ]
                 );
                 assert_eq!(
                     unset,
                     vec![
-                        "reranker.url".to_string(),
+                        "ollama_url".to_string(),
                         "search.weak_threshold".to_string()
                     ]
                 );
@@ -1809,9 +1882,9 @@ mod tests {
     #[test]
     fn libraries_config_rejects_a_pair_without_equals() {
         for argv in [
-            vec!["bookrack", "libraries", "config", "prod", "ollama_url"],
+            vec!["bookrack", "libraries", "config", "prod", "search.top_k"],
             vec!["bookrack", "libraries", "config", "prod", "=value"],
-            vec!["bookrack", "libraries", "config", "prod", "ollama_url="],
+            vec!["bookrack", "libraries", "config", "prod", "search.top_k="],
         ] {
             let Err(err) = Cli::try_parse_from(argv.iter().copied()) else {
                 panic!("a malformed pair must error: {argv:?}");
@@ -2096,7 +2169,6 @@ mod tests {
             vec!["bookrack", "ingest", "/tmp/x.epub"],
             vec!["bookrack", "dryrun", "/tmp/x.epub"],
             vec!["bookrack", "metadata", "reaudit", "1"],
-            vec!["bookrack", "metadata", "advance", "1"],
             vec!["bookrack", "papers", "metadata", "reaudit", "1"],
         ];
         for argv in consumers {
@@ -2191,7 +2263,6 @@ mod tests {
                 "--reason",
                 "wrong file",
             ],
-            vec!["bookrack", "metadata", "advance", "1"],
         ] {
             Cli::try_parse_from(argv.iter().copied())
                 .unwrap_or_else(|_| panic!("argv must parse: {argv:?}"));
@@ -2199,9 +2270,12 @@ mod tests {
     }
 
     #[test]
-    fn ingest_accepts_hold_for_metadata_flag() {
-        Cli::try_parse_from(["bookrack", "ingest", "/x/book.epub", "--hold-for-metadata"])
-            .expect("the flag parses");
+    fn ingest_refuses_the_retired_hold_flag() {
+        assert!(
+            Cli::try_parse_from(["bookrack", "ingest", "/x/book.epub", "--hold-for-metadata"])
+                .is_err(),
+            "--hold-for-metadata must be refused by the grammar"
+        );
     }
 
     #[test]
@@ -2231,6 +2305,15 @@ mod tests {
                 "{argv:?} must be refused by the grammar",
             );
         }
+    }
+
+    /// `metadata advance` is not part of the grammar.
+    #[test]
+    fn metadata_advance_does_not_parse() {
+        assert!(
+            Cli::try_parse_from(["bookrack", "metadata", "advance", "1"]).is_err(),
+            "metadata advance must be refused by the grammar",
+        );
     }
 
     #[test]
@@ -2422,7 +2505,7 @@ mod tests {
         // open corpus.db either (that would write tables into a store
         // verify is supposed to only read).
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::new(tmp.path().to_path_buf(), "http://localhost:0".to_string());
+        let cfg = Config::new(tmp.path().to_path_buf());
         let report = bookrack_runtime::cmd::verify::build_verify_report(&cfg);
         assert!(report.not_initialised);
         assert!(!report.books.catalog_schema_ok);
@@ -2507,7 +2590,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let data_dir = tmp.path().to_path_buf();
         std::fs::create_dir_all(data_dir.join("logs")).unwrap();
-        let cfg = Config::new(data_dir, "http://localhost:0/".to_string());
+        let cfg = Config::new(data_dir);
         let out = tmp.path().join("custom.tar.gz");
         bookrack_runtime::cmd::diagnose::run(&cfg, Some(out.clone()), 7, false).expect("collect");
         assert!(out.exists());
@@ -2568,6 +2651,7 @@ mod tests {
         "run",
         "search",
         "runs",
+        "setup",
         "show",
         "stamps",
         "status",
@@ -2586,14 +2670,14 @@ mod tests {
     /// is a new help page, and a help page is a surface commitment, so the
     /// tree's shape is pinned here rather than left to grow silently.
     const SUBCOMMAND_COUNTS: &[(&str, usize)] = &[
-        ("bookrack", 30),
+        ("bookrack", 31),
         ("bookrack audit-profile", 3),
         ("bookrack config", 3),
         ("bookrack corpus", 1),
         ("bookrack distill", 4),
         ("bookrack index-profile", 6),
         ("bookrack libraries", 12),
-        ("bookrack metadata", 10),
+        ("bookrack metadata", 9),
         ("bookrack papers", 12),
         ("bookrack papers corpus", 1),
         ("bookrack papers metadata", 10),
@@ -2603,6 +2687,7 @@ mod tests {
         ("bookrack retrieval", 2),
         ("bookrack rpc", 2),
         ("bookrack runs", 2),
+        ("bookrack setup", 2),
         ("bookrack stamps", 1),
         ("bookrack vectors", 4),
     ];
@@ -2678,6 +2763,13 @@ mod tests {
     /// deprecates it.
     const DEPRECATED: &[(&str, &str, &[&str])] = &[];
 
+    /// Flags kept through their deprecation period: an invocation that
+    /// carries the flag, and the command that replaces it.
+    const DEPRECATED_FLAGS: &[(&[&str], &str)] = &[
+        (&["doctor", "--install-pdfium"], "setup pdfium"),
+        (&["doctor", "--install-reranker"], "setup reranker"),
+    ];
+
     /// Collects `(invocation path, summary)` for every command in the
     /// tree, clap's generated `help` pseudo-subcommand excepted.
     fn summaries(cmd: &clap::Command, path: &str, out: &mut BTreeMap<String, String>) {
@@ -2746,21 +2838,73 @@ mod tests {
                     .collect()
             };
             let old = Cli::try_parse_from(argv(path)).expect("the deprecated form parses");
-            let notice = deprecation_notice(&old.command)
-                .unwrap_or_else(|| panic!("`{path}` prints no deprecation warning"));
+            let notices = deprecation_notice(&old.command);
+            let [notice] = notices.as_slice() else {
+                panic!("`{path}` prints {} deprecation warnings", notices.len());
+            };
             assert!(
                 notice.starts_with("warning: ")
                     && notice.contains(&format!("`bookrack {path}`"))
-                    && notice.contains(&format!("`bookrack {replacement}`")),
+                    && notice
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .contains(&format!("`bookrack {replacement}`")),
                 "the warning names the command and its replacement: {notice:?}"
             );
             let new = Cli::try_parse_from(argv(replacement)).expect("the replacement parses");
-            assert_eq!(
-                deprecation_notice(&new.command),
-                None,
+            assert!(
+                deprecation_notice(&new.command).is_empty(),
                 "`{replacement}` is not deprecated"
             );
         }
+    }
+
+    /// A deprecated flag warns and names its replacement, and the
+    /// replacement parses and does not warn.
+    #[test]
+    fn a_deprecated_flag_names_its_replacement_and_the_replacement_is_silent() {
+        for (argv, replacement) in DEPRECATED_FLAGS {
+            let old = Cli::try_parse_from(std::iter::once("bookrack").chain(argv.iter().copied()))
+                .expect("the deprecated form parses");
+            let notices = deprecation_notice(&old.command);
+            let [notice] = notices.as_slice() else {
+                panic!("{argv:?} prints {} deprecation warnings", notices.len());
+            };
+            let flat = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.starts_with("warning: ")
+                    && flat.contains(&format!("`bookrack {}`", argv.join(" ")))
+                    && flat.contains(&format!("`bookrack {replacement}`")),
+                "the warning names the flag and its replacement: {notice:?}"
+            );
+            let new =
+                Cli::try_parse_from(std::iter::once("bookrack").chain(replacement.split(' ')))
+                    .expect("the replacement parses");
+            assert!(
+                deprecation_notice(&new.command).is_empty(),
+                "`{replacement}` is not deprecated"
+            );
+        }
+    }
+
+    /// Two deprecated flags on one invocation each get their own line.
+    #[test]
+    fn each_deprecated_flag_on_one_invocation_is_warned_about() {
+        let cli = Cli::try_parse_from([
+            "bookrack",
+            "doctor",
+            "--install-pdfium",
+            "--install-reranker",
+        ])
+        .expect("both flags parse");
+        let notices = deprecation_notice(&cli.command);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].contains("--install-pdfium"), "{notices:?}");
+        assert!(notices[1].contains("--install-reranker"), "{notices:?}");
+
+        let plain = Cli::try_parse_from(["bookrack", "doctor"]).expect("doctor parses");
+        assert!(deprecation_notice(&plain.command).is_empty());
     }
 
     /// How an explicit library selection reaches a command: as a switch
@@ -2783,7 +2927,9 @@ mod tests {
     /// each row through the real parser and the real classifier.
     const ROUTING_CASES: &[(&[&str], Reach)] = &[
         (&["audit-profile", "list"], Reach::Local),
-        (&["config", "effective"], Reach::Routed),
+        (&["config", "effective"], Reach::Local),
+        (&["config", "knobs"], Reach::Local),
+        (&["config", "fixed"], Reach::Local),
         (&["corpus", "rebuild"], Reach::Routed),
         (&["diagnose"], Reach::Routed),
         (&["distill", "list"], Reach::Local),
@@ -2804,6 +2950,8 @@ mod tests {
             Reach::Local,
         ),
         (&["init"], Reach::Local),
+        (&["setup"], Reach::Local),
+        (&["setup", "pdfium"], Reach::Local),
         (&["libraries", "detect", "/tmp/library"], Reach::Local),
         (&["libraries", "list"], Reach::Routed),
         (&["libraries", "mount", "demo"], Reach::Routed),

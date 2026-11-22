@@ -102,9 +102,11 @@ impl Fixture {
                 serve_registry,
                 info_context,
                 Instant::now(),
+                test_identity(),
                 LogStreamHandle::default(),
                 serve_queue,
                 serve_tx,
+                test_event_stream(),
                 listener,
                 shutdown_rx,
             )
@@ -152,7 +154,12 @@ impl Fixture {
             event_stream: EventStreamHandle::new(8, state),
             write_guard: Arc::new(tokio::sync::Mutex::new(())),
             shutdown_tx: self.shutdown_tx.clone(),
-            started_at_rfc3339: "2026-01-01T00:00:00Z".to_string(),
+            identity: test_identity(),
+            config_snapshot: Arc::default(),
+            daemon_config: Arc::new(bookrack_config::DaemonConfig::resolve(
+                &bookrack_config::EnvSnapshot::default(),
+                &bookrack_config::DaemonFlags::default(),
+            )),
             selection: LibrarySelection::default(),
             library_name: "with".to_string(),
             auto_registered: Vec::new(),
@@ -670,4 +677,23 @@ async fn a_store_stamped_for_a_newer_reader_is_unusable_to_the_overlay_as_to_the
 
     client.cancel().await.expect("client shutdown");
     fx.stop().await;
+}
+
+/// A daemon identity for a server no daemon stands behind.
+fn test_identity() -> bookrack_core::DaemonIdentity {
+    bookrack_core::DaemonIdentity {
+        instance_id: "018f0000-0000-7000-8000-000000000000".to_string(),
+        version: "0.0.0-test".to_string(),
+        pid: 4242,
+        runtime_dir: "/run/bookrack-test".to_string(),
+        control_sock: None,
+        started_at: "2026-01-01T00:00:00+00:00".to_string(),
+    }
+}
+
+/// An event stream no control-plane client is attached to.
+fn test_event_stream() -> bookrack_runtime::control::events::EventStreamHandle {
+    use bookrack_runtime::control::events::{DaemonState, DaemonStateFlag, EventStreamHandle};
+
+    EventStreamHandle::new(8, Arc::new(DaemonStateFlag::new(DaemonState::Idle)))
 }

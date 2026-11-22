@@ -2664,7 +2664,7 @@ mod tests {
         let data_root = Path::new("root");
         assert_eq!(
             bookrack_config::translate_db_in(data_root),
-            bookrack_config::Config::new(data_root.to_path_buf(), String::new()).translate_db()
+            bookrack_config::Config::new(data_root.to_path_buf()).translate_db()
         );
     }
 }

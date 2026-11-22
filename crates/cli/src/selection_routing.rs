@@ -42,11 +42,17 @@ use crate::{Command, LibrariesAction};
 pub(crate) fn resolves_root_locally(command: &Command) -> bool {
     match command {
         Command::Init { .. }
+        | Command::Setup { .. }
         | Command::Run { .. }
         | Command::AuditProfile { .. }
         | Command::Distill { .. }
         | Command::Runs { .. }
         | Command::Retrieval { .. } => true,
+
+        // All three `config` verbs report from this process: the
+        // inventory and the fixed values read no root at all, and
+        // `effective` resolves the one the selection names.
+        Command::Config { .. } => true,
 
         // `apply` executes its plan through the daemon; its `--dry-run`
         // form stays offline.
@@ -80,8 +86,7 @@ pub(crate) fn resolves_root_locally(command: &Command) -> bool {
         // `ingest` is a submission to the daemon's queue.
         Command::Ingest(args) => args.dry_run,
 
-        Command::Config { .. }
-        | Command::Verify
+        Command::Verify
         | Command::Diagnose { .. }
         | Command::Rpc { .. }
         | Command::Doctor { .. }

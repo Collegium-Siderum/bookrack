@@ -8,7 +8,9 @@
 bookrack_test_support::test_group!("cmd", spec = None);
 
 mod config_effective;
+mod config_effective_daemon;
 mod config_knobs;
+mod config_notices;
 mod distill_run_lifecycle;
 mod dotenv_entry_point;
 mod error_rendering;
@@ -40,6 +42,7 @@ mod queue_short_id;
 mod queue_wait;
 mod quit_e2e;
 mod registry_absolute_roots;
+mod registry_forward_compat;
 mod removed_commands;
 mod retrieval_weak_advisory;
 mod root_identity_gate;
@@ -48,8 +51,10 @@ mod run_ready_line;
 mod sandbox_release;
 mod sandbox_rich;
 mod sandbox_session;
+mod setup_cmd;
 mod show_reference;
 mod source_scan;
 mod status_card_identity;
 mod status_registered_at_startup;
 mod verify_exit_code;
+mod version_skew;

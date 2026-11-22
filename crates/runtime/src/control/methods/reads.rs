@@ -21,9 +21,6 @@ use crate::control::events::{Event, JobOutcomeSummary, QueueTick};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::doctor;
 
-/// Workspace version reported to clients through `daemon.version`.
-const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
-
 /// Channel names emitted as part of the `events.subscribe` snapshot
 /// bundle. Their order is the order clients receive the notifications.
 pub const SNAPSHOT_CHANNELS: &[&str] = &[
@@ -63,17 +60,60 @@ pub fn snapshot_for(channel: &str, ctx: &MethodContext) -> Option<Value> {
     }
 }
 
+/// The daemon's identity: the six fields of [`DaemonIdentity`], under
+/// its field names.
+///
+/// [`DaemonIdentity`]: bookrack_core::DaemonIdentity
 pub fn daemon_version(ctx: &MethodContext) -> Value {
-    json!({
-        "version": DAEMON_VERSION,
-        "started_at": ctx.started_at_rfc3339,
-    })
+    json!(ctx.identity)
 }
 
 /// Adapter to the uniform `(params, ctx) -> Result<Value, RpcError>`
 /// signature consumed by the dispatch macro.
 pub fn daemon_version_rpc(_params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     Ok(daemon_version(ctx))
+}
+
+/// `daemon.config`: the configuration this daemon is running under.
+///
+/// The process rows are the snapshot taken at start. The library rows
+/// are read off each mounted handle, so a library shows what its mount
+/// resolved, appears when it is mounted, and disappears when it is
+/// unmounted. The mounted set at start and the queue's pause flag
+/// travel in the same reply, so a caller does not stitch them from
+/// separate calls that may straddle a change.
+pub fn daemon_config(ctx: &MethodContext) -> Value {
+    let snapshot = &ctx.config_snapshot;
+    let libraries: Vec<Value> = ctx
+        .registry
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|summary| ctx.registry.get(Some(&summary.name)).ok())
+        .map(|handle| {
+            json!({
+                "name": handle.name(),
+                "data_dir": handle.cfg().data_dir().display().to_string(),
+                "rows": handle.config_rows(),
+                "config_notices": handle.cfg().config_notices(),
+            })
+        })
+        .collect();
+    json!({
+        "identity": ctx.identity,
+        "dotenv_path": snapshot.dotenv_path,
+        "rows": snapshot.rows,
+        "retired_variables": snapshot.retired_variables,
+        "unclaimed_variables": snapshot.unclaimed_variables,
+        "libraries": libraries,
+        "mounted_at_start": snapshot.mounted_at_start,
+        "queue_paused": ctx.queue_paused.load(std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// Adapter to the uniform dispatch signature.
+pub fn daemon_config_rpc(_params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
+    Ok(daemon_config(ctx))
 }
 
 pub fn daemon_shutdown(ctx: &MethodContext) -> Value {
@@ -114,7 +154,7 @@ pub fn status(ctx: &MethodContext) -> Value {
         ),
         Err(_) => (Value::Null, Value::Null),
     };
-    json!({
+    let mut card = json!({
         "state": ctx.event_stream.current_state(),
         "queue_pending": queue_pending,
         "queue_running": queue_running,
@@ -142,7 +182,13 @@ pub fn status(ctx: &MethodContext) -> Value {
         // empty when nothing was. Not persisted: a restart on the same
         // root finds it registered and reports nothing here.
         "auto_registered": ctx.auto_registered,
-    })
+    });
+    // Which daemon is answering: the same six fields, with the same
+    // values, as `daemon.version`.
+    if let (Some(card), Value::Object(identity)) = (card.as_object_mut(), daemon_version(ctx)) {
+        card.extend(identity);
+    }
+    card
 }
 
 /// Every library this daemon has mounted, one row each, sorted by name,
@@ -211,6 +257,7 @@ pub async fn doctor_gather(ctx: &MethodContext, library: Option<&str>) -> Result
     let handle = super::select_library(ctx, library)?;
     let report = doctor::gather_with(
         Ok(handle.cfg_arc()),
+        &ctx.daemon_config,
         doctor::Reporter::Daemon {
             rerank_supervisor: ctx.rerank_supervisor.as_deref(),
             mcp_addr: ctx.info_context.mcp_addr.as_str(),
@@ -377,9 +424,12 @@ pub async fn library_info(params: &Option<Value>, ctx: &MethodContext) -> Result
     // accepted set, which the write side already reports as caller
     // input, and a flat `INTERNAL_ERROR` here would drop both the code
     // and the set.
-    let info_context =
-        crate::daemon::library_info_context_for(handle.cfg(), &ctx.info_context.mcp_addr)
-            .map_err(|e| crate::control::error_map::handler_err("library.info", e))?;
+    let info_context = crate::daemon::library_info_context_for(
+        handle.cfg(),
+        &ctx.daemon_config.ollama_url,
+        &ctx.info_context.mcp_addr,
+    )
+    .map_err(|e| crate::control::error_map::handler_err("library.info", e))?;
     let info = show_library_info(handle.ops(), info_context)
         .await
         .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("library info failed: {e}")))?;

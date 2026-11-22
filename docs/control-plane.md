@@ -14,8 +14,16 @@ not read-only: see *MCP tool surface* below.
 - Unix-likes: Unix domain socket bound at `<runtime_dir>/control.sock`.
 - Windows: named pipe bound at `\\.\pipe\bookrack-control`.
 - Discovery: clients read `<runtime_dir>/bookrack.tty.lock` and pick
-  up the `control_sock=<path>` line. The lock file's `pid=` and
-  `mcp=` lines are unchanged. The lock records no library identity at
+  up the `control_sock=<path>` line. The daemon records the path as
+  absolute, with no `.` or `..`, whatever spelling its runtime
+  directory was given in. A client accepts the line only when it names
+  the socket a daemon owning that lock binds: `control.sock`, in the
+  lock's own directory, an existing socket and not a symbolic link.
+  Any other endpoint is refused without being dialed, the refusal
+  saying the lock `records an invalid control socket`; a path of the
+  right shape with nothing behind it reads as no daemon running. The
+  lock file's `pid=` and `mcp=` lines are unchanged. The lock records
+  no library identity at
   all: a daemon mounts every registered library it can bring up, so any
   single name or root it carried would name one mount among several.
   Which libraries a daemon serves — and which it skipped, with the
@@ -44,9 +52,13 @@ not know is served alone. A library bring-up skipped — its root
 missing, its lock held elsewhere, its stores unreadable, its backend
 unusable — holds no lock: its root can be purged, repaired, or served
 by another daemon, and `bookrack libraries mount <name>` brings it in
-once it is whole. A second daemon pointed at a served root — even from
-a different runtime directory — fails to start and names the holder's
-recorded `pid=` and `role=`. `bookrack libraries remove --purge` takes
+once it is whole. A second daemon — even from a different runtime
+directory — does not take a root another process holds: it skips that
+library and reports it among `unmounted`, the reason's detail naming
+the holder's recorded `pid=` and `role=`, and serves the libraries it
+could lock. It fails to start only when it has no library left to
+serve, and then reports the lock conflict itself. `bookrack libraries
+remove --purge` takes
 the same lock before its detect gate, so purging a root a daemon is
 serving is refused (exit 2) rather than silently destroying live data.
 Eager mounting covers every registered library that came up, so a
@@ -284,8 +296,6 @@ onto.
     outside the built-in set for the pipeline being addressed, an
     `index_profile` reference naming no defined profile;
   - a `dryrun` / `papers.dryrun` path holding no supported file;
-  - `metadata.advance` against an unknown intake, a book with no
-    state row, or a book whose structure pass has not run;
   - the `library.fork` input checks — an empty name, a relative
     `data_dir`, a parent directory that does not exist, a target that
     resolves onto the source library, a name the registry already
@@ -372,6 +382,9 @@ side's rule too, because it is the opposite one.
   `show_paper`, `show_paper_toc`, `papers_export_csl`, and
   `papers_fetch_source` do this for an unknown `intake_id`;
   `read_context` and `read_span` do it for an unknown `node_id`.
+  Those two read corpus nodes, which only books and papers have:
+  `kind: "reference"` is refused with `-32602`, and the hint names
+  `reference.lookup`.
 - On every write-class method an id that resolves to nothing is an
   **error**: `-32602`, naming the id it could not resolve.
 
@@ -406,16 +419,63 @@ the kind of failure without parsing stderr.
 the common case — `bookrack rpc call <typo>` — exits with the same code
 as any other CLI usage mistake. The same code is also raised when a
 CLI version targets a daemon that has not yet shipped the method;
-the exit-code bucket does not distinguish the two.
+the exit-code bucket does not distinguish the two. The hint does: when
+a routed command is refused with `-32601` or `-32602`, the CLI asks
+the daemon its version on the same connection, and if that differs
+from its own, appends a sentence naming both to the refusal's hint —
+after the daemon's hint when there is one, in the human rendering and
+under `--json` alike. No other failure asks, and the exit code is
+unchanged.
 
 ## Methods (Phase 1)
 
-- `daemon.version` — `{ version, started_at }`.
+- `daemon.version` — the daemon's identity, `{ instance_id, version,
+  pid, runtime_dir, control_sock, started_at }`. `instance_id` is a
+  UUIDv7 drawn at start, so two starts never share one, a restart on
+  the same pid and runtime directory included; `version` is the
+  workspace version the daemon was built from; `runtime_dir` and
+  `control_sock` are the absolute paths of the directory holding the
+  session lock and of the endpoint answering this call; `started_at`
+  is RFC 3339. The `daemon.version` snapshot of `events.subscribe` and
+  `events.snapshot` is this same object. A daemon older than 0.15
+  answers with `version` and `started_at` alone.
 - `daemon.shutdown` — fires the shared shutdown broadcast; the
   response is `null` and is written before the listener stops.
+- `daemon.config` — the configuration the daemon is running under,
+  as it resolved it: `{ identity, dotenv_path, rows,
+  retired_variables, unclaimed_variables, libraries, mounted_at_start,
+  queue_paused }`. Read-only and `unrouted`.
+  - `identity` is the six fields of `daemon.version`.
+  - `rows` are the process- and machine-scoped knobs, one object per
+    knob in the shape `config effective --json` gives its rows: `key`,
+    `value`, `layer`, `site`, `shadowed`, `chain`, `reach`, `read_at`.
+    They are taken once, when the daemon starts, from the environment
+    and flags it was started with, and do not change while it runs.
+  - `libraries` holds one `{ name, data_dir, rows, config_notices }`
+    per mounted library. Its `rows` are the library-scoped knobs —
+    `data_dir`, `backup_dir`, `embed.model`, `search.top_k`,
+    `search.weak_threshold` — as they resolved when the library was
+    mounted: an edit to its `config.toml` shows only after the library
+    is unmounted and mounted again, and an unmounted library is absent.
+    `config_notices` are the keys of that file the daemon ignores, each
+    `{ kind, key, help }`.
+  - `retired_variables` lists the retired variables the daemon's
+    environment carried, each `{ key, source, help }` with `source` one
+    of `environment` and `dotenv`.
+  - `unclaimed_variables` lists the prefixed variables no knob reads,
+    each `{ key, source }`. It is `null` when the host that started the
+    daemon supplied no knob inventory to compare against, which is not
+    the same as an empty list; `bookrack run` supplies one.
+  - `dotenv_path` is the `.env` the daemon loaded, or `null`.
+  - `mounted_at_start` names the libraries mounted when the daemon
+    entered service; compare it with `libraries` for what changed
+    since. `queue_paused` is the worker's pause flag.
+  The `confirm.timeout_secs` knob is absent: it belongs to the calling
+  process, not to the daemon.
 - `daemon.status` — `{ state, queue_pending, queue_running,
   queue_worker_enabled, library, data_dir, served, unmounted,
-  auto_registered }`.
+  auto_registered }`, plus the six identity fields of `daemon.version`
+  at the top level, with the same values.
   The canonical name; `status` is a compatibility alias answered by
   the same handler.
   `state` is one of
@@ -472,8 +532,8 @@ the exit-code bucket does not distinguish the two.
   that is not bookrack answers there, or when nothing answers at an
   address the daemon reports serving.
 - `daemon.methods` — the live method table: every name this daemon
-  dispatches, with its read/write class, whether the queue worker
-  carries it, and how a library selection reaches it. Authoritative at
+  dispatches, with its read/write class, whether a daemon without a
+  queue worker refuses it, and how a library selection reaches it. Authoritative at
   runtime where this document is authoritative at review time.
 
   The selection field is one of three values, and `library_key` names
@@ -492,7 +552,7 @@ the exit-code bucket does not distinguish the two.
     each carry one library's data among the process-level rest, so
     both are `routed`.
   - `unrouted` — the method answers about the daemon itself, or about
-    every library at once: `status`, `daemon.status`,
+    every library at once: `status`, `daemon.status`, `daemon.config`,
     `events.snapshot`, `library.list`, `library.set_default`,
     `library.mount`, `library.unmount`. It has
     no key to carry a selection, so a client holding an explicit one
@@ -508,10 +568,10 @@ the exit-code bucket does not distinguish the two.
   `params.limit` optionally caps the jobs slice. Each `jobs` entry is
   the persisted row: `{ id, library, kind, priority, op,
   state, queued_at, started_at, finished_at, error, problem,
-  merged_into }`. The persistent queue schema is `v8`.
+  merged_into }`. The persistent queue schema is `v9`.
   `op` says what the job does and holds everything only that operation
-  reads — `{ type: "ingest", path, force, hold_for_metadata,
-  audit_profile, input }` for an ingest — so a client reads the source
+  reads — `{ type: "ingest", path, force, audit_profile, input }` for
+  an ingest — so a client reads the source
   path at `op.path`. `input` says what that path is: `{ type: "file" }`
   for a source the pipeline extracts directly, or `{ type: "rule",
   source_pdf, allow_partial }` for a rule file describing how plain-text
@@ -723,9 +783,10 @@ the exit-code bucket does not distinguish the two.
   its supported-format files before enqueueing; files passed
   directly are enqueued verbatim. With `recursive` omitted or
   `false`, directory paths reach the worker as-is and fail there.
-  When `hold_for_metadata` is `true`, the worker parks every book
-  whose audit verdict is `needs_work` at STRUCTURE, skipping CHUNK
-  and EMBED until a curator drives it past the metadata gate.
+  `hold_for_metadata` is retired and kept only so earlier clients are
+  served: `true` is refused with `-32602` in either form, before a
+  job is queued, and `false`, which every earlier client sends, is
+  accepted and ignored. A book is embedded as it is ingested.
   `audit_profile` resolves in three ways: absent, the daemon's startup
   profile applies; set to a built-in (`default` / `trust-source` /
   `strict`), that name rides on every enqueued job and the worker
@@ -746,8 +807,8 @@ the exit-code bucket does not distinguish the two.
   job is written; what can only be judged by reading the members — a
   unit that cannot be cut, pages `source` has and the text does not —
   fails the job instead. The two forms do not mix: `rule` beside a
-  non-empty `paths`, `recursive`, or `hold_for_metadata`, and `source`
-  or `allow_partial` without `rule`, are each `-32602`. The reply
+  non-empty `paths` or `recursive`, and `source` or `allow_partial`
+  without `rule`, are each `-32602`. The reply
   carries the one job's id in `job_ids`.
 - `ingest.cancel` — `{ job_id }` → `{ ok: true, job_id }`. Marks the
   one pending or running job whose id contains `job_id` as cancelled:
@@ -765,12 +826,12 @@ the exit-code bucket does not distinguish the two.
   structure → audit → embed). Directory paths are not expanded here.
 - `metadata.set` / `metadata.clear` / `metadata.void` /
   `metadata.reaudit` / `metadata.ack` / `metadata.approve` /
-  `metadata.reject` / `metadata.advance` — same params as the
+  `metadata.reject` — same params as the
   `bookrack metadata` REPL subcommands, plus `library?`. Each returns
   `ok: true`, `library`, and `book` with what the write recorded, in
   the field names the MCP write tools use:
   - `set` / `clear` / `void` → `{ field, audit_id, actor_kind,
-    actor_detail, changed }`; `ack` / `reject` /
+    actor_detail, changed }`; `ack` / `approve` / `reject` /
     `contributor_remove` → the same without `field`;
     `contributor_add` adds `contributor_id`. `audit_id` names the
     `metadata_audit` row the edit wrote; `changed` is false for an
@@ -778,22 +839,15 @@ the exit-code bucket does not distinguish the two.
   - `reaudit` → `{ verdict, previous_verdict, confidence,
     previous_confidence }`, the previous pair `null` when nothing was
     stored. A re-audit writes no audit row.
-  - `advance` → `{ resumed: true, chunks_written, batches }`, what the
-    resumed CHUNK→EMBED wrote.
-  - `approve` → the edit fields plus `resumed`, which says whether the
-    book was parked at the metadata gate and the approval resumed it;
-    when `true`, `chunks_written` and `batches` follow as for
-    `advance`.
 
-  `metadata.reaudit` and `metadata.advance` additionally
-  accept `audit_profile?`, which routes through the same built-in set
-  as `ingest.submit` for the re-audit they trigger, and is refused
-  with `-32602` when it names nothing in that set. The other writes
-  in this family do not call the audit and reject the field at the
-  CLI white-list; the daemon-side helper passes `None` for them.
-  `metadata.advance` resumes CHUNK→EMBED for a book held
-  at the metadata gate by `--hold-for-metadata`. `metadata.approve`
-  triggers the same resume implicitly when the book is parked. `metadata.void`
+  `metadata.reaudit` additionally accepts `audit_profile?`, which
+  routes through the same built-in set as `ingest.submit` for the
+  re-audit it triggers, and is refused with `-32602` when it names
+  nothing in that set. The other writes in this family do not call
+  the audit and reject the field at the CLI white-list; the
+  daemon-side helper passes `None` for them. `metadata.approve`
+  records the review and nothing else: a book parked at the metadata
+  gate stays there until it is ingested again. `metadata.void`
   (added post-Phase 5) writes a NULL override that suppresses a
   field's extracted value until a correct one is set;
   `metadata.clear` removes it. `metadata.reaudit` (same vintage)
@@ -924,11 +978,16 @@ the exit-code bucket does not distinguish the two.
   field, the value it replaced, and the `reason` when one was given.
 
   Every `papers.metadata.*` method runs through the same write path as
-  its book-side peer: the daemon's write mutex serializes it against a
-  concurrent ingest or glean on the same catalog, MCP is paused for the
-  duration, and a successful call broadcasts `library.changed` naming
-  the library it wrote. None of them enqueue work, so all of them serve
-  on a daemon without a queue worker.
+  its book-side peer: the daemon's write mutex makes it exclusive with
+  every other control-plane write, MCP is paused for the duration, and
+  a successful call broadcasts `library.changed` naming the library it
+  wrote. The queue worker does not take that mutex, so a curation write
+  runs alongside a queue job on the same library; the two are
+  serialized only by SQLite's write lock on the catalog they share.
+  `papers.metadata.reaudit` is the exception: it also takes the
+  library's glean lock, so it waits for a running glean job to end.
+  None of them enqueue work, so all of them serve on a daemon without a
+  queue worker.
 
 - `remove` — `{ intake_id?, sha?, dry_run?, yes?, plan_id?, library? }`.
   Exactly
@@ -1005,7 +1064,9 @@ stream and crash reports, the daemon's listening address and state
 directory — and is the same whichever library is named.
 
 Every write command takes the runtime-wide write mutex on entry; a
-second concurrent write returns `-32001 busy`. The dry-run legs —
+second concurrent write returns `-32001 busy`. The queue worker does
+not take the mutex: a write command runs alongside a queue job (see
+`working` under the `daemon.state` event). The dry-run legs —
 `dryrun`, `papers.dryrun`, and the `dry_run` legs of `remove`,
 `papers.remove`, `corpus.rebuild`, `papers.corpus_rebuild`,
 `vectors.reembed` and `papers.vectors_reembed` — take the mutex too,
@@ -1304,6 +1365,10 @@ Eighteen of the tools write:
 `session.info` reports the same served and unmounted sets as
 `daemon.status`: `libraries` and `unmounted` are read from the registry
 in one instant, with each skipped library's root and three-part reason.
+It also carries the six identity fields of `daemon.version` —
+`instance_id`, `version`, `pid`, `runtime_dir`, `control_sock`,
+`started_at` — with the daemon's own values, so an agent client and a
+control-plane client can tell they are talking to the same daemon.
 
 Every write tool runs attributed to `Caller::mcp()`, so its audit rows
 carry `actor_kind=llm` / `actor_detail=mcp` regardless of the surface
@@ -1367,7 +1432,8 @@ the tool description says which one it ran.
     through `queue.list`, not `daemon.state`.
   - `stopping` — shutdown has been signalled; terminal. Published
     before the daemon starts tearing connections down, and by whichever
-    path signalled it — `daemon.shutdown` or a platform signal — so an
+    path signalled it — `daemon.shutdown`, the MCP `session.shutdown`
+    tool, or a platform signal — so an
     attached subscriber is told why its connection is about to close
     rather than just losing it.
 - `queue.tick` — `{ current, pending, running, last_finished? }`
@@ -1484,12 +1550,17 @@ the tool description says which one it ran.
   across entry points. `LockInfo` and `peek_lock` move from the
   `bookrack-cli` `exec` module into `bookrack-session`; the new
   `bookrack_runtime::control::probe` resolves a recorded session
-  into one of `Healthy(pid, control_sock)` / `Stale` /
-  `Unprobeable` with a 2 s timeout on the connect and another on the
+  into one of `Healthy` (with the recorded pid and socket and the
+  version the daemon reported) / `Stale` / `Unprobeable` /
+  `InvalidEndpoint` with a 2 s timeout on the connect and another on the
   `daemon.version` call against the recorded socket. A second
   `bookrack run` invocation against a healthy
   lock prints `bookrack daemon already running: pid=… control_sock=…`
-  and exits zero; a held lock whose recorded daemon does not answer
+  and exits zero. When the running daemon reports another version than
+  the binary just started, a second stdout line follows, `note:
+  running daemon is version <running>; this CLI is version <cli> (run
+  'bookrack quit' before 'bookrack run' to switch)`, and the exit code
+  is still zero. A held lock whose recorded daemon does not answer
   exits with status 3, and the message points at the process holding
   it; an
   unprobeable lock (no `control_sock=` recorded) falls back to
@@ -1545,8 +1616,8 @@ the tool description says which one it ran.
   PDFium file check, Ollama probe, smoke ingest+search, finalize.
   The trait's `Result` is the only abort path — the runner does
   not auto-retry. Finalize is three writes: skeleton directories,
-  `<data_root>/config.toml`, and a merge into the platform-default
-  registry. `bookrack init` keeps its exact
+  the library's identity manifest, and a merge into the
+  platform-default registry. `bookrack init` keeps its exact
   flag set and terminal transcript; `crates/cli/src/init.rs` is a
   thin shim that pairs `CliWizardDriver` with the runner.
 - **GUI shell (first slice)** — `crates/app` ships a Tauri 2 shell

@@ -65,8 +65,10 @@ for its lifetime, and they answer different questions. The session lock
 under the runtime directory admits one daemon per runtime directory,
 and carries the lines other tools read to find the session. The
 data-root lock, `<data_root>/.bookrack.lock`, admits one writer per
-library: a second daemon pointed at a served root — even from a
-different `BOOKRACK_RUNTIME_DIR` — fails to start and names the holder.
+library: a second daemon — even from a different
+`BOOKRACK_RUNTIME_DIR` — skips a library whose root is already held,
+lists it as not mounted with the holder in the reason, and serves the
+rest; it fails to start only when no library is left for it to serve.
 Offline commands that would destroy data take it too, so `bookrack
 libraries remove --purge` refuses a root a daemon is serving rather
 than deleting it underneath. An eager daemon holds the lock on the
@@ -103,11 +105,6 @@ The command exits `5` when an awaited batch had any `Failed` or
 whose sources all end in `needs_ocr` (see below) is a success and
 exits `0`. `--no-wait` returns at queue-ack without awaiting, and so
 always exits `0`.
-
-`--hold-for-metadata` parks each book whose audit verdict is
-`needs_work` at the metadata gate instead of embedding it; a curator
-drives it past the gate with `bookrack metadata advance` (or
-`approve`) once the record is corrected.
 
 PDFium parses every PDF source, book or paper, inside the process that
 ingests it, with no sandbox around it. Advisories still open against
@@ -616,18 +613,48 @@ Each row is
 on it. Pass `--json` for a machine-readable report suitable for a bug
 attachment.
 
-Five maintenance sub-commands cover one-off repairs; `--dry-run`
-computes the plan for the last three without touching disk:
+The native components a doctor row may report missing are installed
+by `bookrack setup`, which needs no library and no daemon:
 
-- `bookrack doctor --install-pdfium` downloads the pinned PDFium
-  build, verifies its SHA-256, and unpacks it into the per-user
-  managed directory the loader searches.
-- `bookrack doctor --install-reranker` does the same for the pinned
-  reranker artifacts — the `llama-server` binary and the cross-encoder
-  model — which only a profile with a reranker stage needs. The model
-  alone is a ~610 MiB download; the row that asks for it names the size,
-  and `bookrack config fixed` reports the free-space floor the disk row
+- `bookrack setup` lists each component and whether it is installed.
+- `bookrack setup pdfium` downloads the pinned PDFium build, verifies
+  its SHA-256, and unpacks it into the per-user managed directory the
+  loader searches. A library already there is left alone and nothing is
+  downloaded. `--from <ARCHIVE>` installs from a copy of the pinned
+  release archive on this machine instead, for a host with no network;
+  the archive passes the same checksum, and one that fails it is
+  refused with nothing written.
+- `bookrack setup reranker` does the same for the pinned reranker
+  artifacts — the `llama-server` binary and the cross-encoder model —
+  which only a profile with a reranker stage needs. The model alone is
+  a ~610 MiB download; the row that asks for it names the size, and
+  `bookrack config fixed` reports the free-space floor the disk row
   warns under.
+
+Each component is looked for in two places, in this order, and
+nowhere else:
+
+1. The directory holding the `bookrack` executable. A release archive
+   ships the PDFium library there.
+2. The per-user managed directory `setup` installs into, under the
+   platform data directory. It is one directory per pinned build —
+   `bookrack/pdfium/<release tag>/` for PDFium and
+   `bookrack/llama-server/<tag>/` for llama-server — so two bookrack
+   builds on one machine each find the build they bind, and an upgrade
+   installs beside the previous copy instead of replacing it.
+
+The reranker model has only the second stop, `bookrack/models/`: model
+weights do not ship in release archives. No environment variable
+redirects any of the three searches. `bookrack config effective` shows
+where each component was found and every place that was checked.
+
+`doctor --install-pdfium` and `doctor --install-reranker` still run the
+same installs before the report and print a deprecation warning; they
+go in the next minor release.
+
+Two maintenance flags cover one-off repairs; `--dry-run` computes
+either one's plan without touching disk:
+
 - `bookrack doctor --rename-envelopes` migrates envelope files from
   older libraries into the kind-prefixed filename layout.
 - `bookrack doctor --close-abandoned-runs` closes registry rows left
@@ -638,7 +665,7 @@ computes the plan for the last three without touching disk:
   listed on an `UNREAD` line with the reason and left as it is, and
   the command exits `1`: none of that catalog's runs were judged.
 
-The last two write the catalog directly, so both are refused while a
+Both write into the library directly, so both are refused while a
 daemon is serving the library — stop it with `bookrack quit` first.
 
 When something is broken, `bookrack diagnose` bundles crash reports,

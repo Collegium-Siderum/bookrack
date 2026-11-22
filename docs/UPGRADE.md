@@ -23,7 +23,7 @@ directory, and an MCP client holds a URL — so none of them move.
    through its read-only door, so nothing is migrated by the check, and
    it reports which PDFium library will be used: the one the archive
    bundles beside the executable is searched before the per-user copy
-   `doctor --install-pdfium` manages, so an older managed copy does not
+   `setup pdfium` manages, so an older managed copy does not
    shadow it.
 4. Start it: `bookrack run`. The first open of each catalog migrates it
    forward, after taking the snapshot described under *Downgrading*.
@@ -49,18 +49,18 @@ directory it searched.
 - **The per-user managed copy.** Each build installs into, and
   searches, a directory named for its own PDFium release under the
   platform data directory — `bookrack/pdfium/chromium/8125/` for this
-  one. Run `bookrack doctor --install-pdfium` from the new build: it
+  one. Run `bookrack setup pdfium` from the new build: it
   installs beside the previous build's copy instead of replacing it, so
   a binary of the previous build still on the machine keeps loading its
   own. Builds before 0.14.0 installed the library file directly into
   `bookrack/pdfium/`; only they read that file, and it can be deleted
   once none is left. Delete the file alone, not the directory: the
   directories the newer builds install into sit inside it.
-- **`BOOKRACK_PDFIUM_LIB`.** When set, it is the only directory
-  searched: point it at a directory holding the pinned build. Unsetting
-  it sends the search to the executable's directory and then to the
-  managed copy, so make sure one of those holds the pinned build first,
-  running `doctor --install-pdfium` if neither does.
+- **`BOOKRACK_PDFIUM_LIB`.** Retired: a build from 0.15.0 on ignores
+  it and searches the executable's directory and then the managed copy.
+  Make sure one of those holds the pinned build, running `setup pdfium`
+  if neither does (`setup pdfium --from <ARCHIVE>` installs from a
+  local copy of the pinned release archive), then unset the variable.
 
 Restart the daemon afterwards. Once a load has failed, a running daemon
 does not try again.
@@ -140,11 +140,17 @@ it.
 Some version dimensions move without invalidating anything on disk, so
 they carry no runbook step:
 
-- **Queue document schema** (`QUEUE_SCHEMA_VERSION`, now `8`) — the
+- **Queue document schema** (`QUEUE_SCHEMA_VERSION`, now `9`) — the
   persistent ingest queue is versioned on its own track. An older
   document loads in a newer binary, and the first write (with a queue
   worker, the worker's start-up save) rewrites it at the newer version.
-  Version 8 splits a job row into what every job has — `id`, `library`,
+  Version 9 drops `hold_for_metadata` from `op`. A version 8 or earlier
+  document loads with one change for the hold: a job queued with it
+  that the worker would run on its own — pending, or running when the
+  daemon stopped — loads as `failed`, naming the retired hold, and
+  `bookrack queue retry` runs it as a plain ingest; every other job
+  keeps its record and loses only the field (see *Retiring the
+  metadata hold* below). Version 8 splits a job row into what every job has — `id`, `library`,
   `kind`, `priority`, the lifecycle fields — and an `op` object holding
   what one operation reads: for `"type": "ingest"`, the `path`, `force`,
   `hold_for_metadata`, and `audit_profile` that sat on the row itself
@@ -458,11 +464,10 @@ What you will see:
   library's profile instead. If you relied on it to pin a model, follow
   the migration below before upgrading, or check afterwards that the
   model still resolves the way you expect.
-- **`embed_model` or `index_profile` in a `config.toml`** makes every
-  command fail with a message naming the retired key and the way out,
-  until the line is deleted. That is deliberate: silently ignoring the
-  field would change which model a library resolves without telling
-  anyone.
+- **`embed_model` or `index_profile` in a `config.toml`** resolves to
+  nothing. The library still opens; `bookrack doctor` warns in its
+  `config.toml` row, naming the retired key and the way out, until the
+  line is deleted.
 
 Migrating, per library. Nothing here rebuilds an index or needs a
 running daemon:
@@ -470,10 +475,8 @@ running daemon:
 1. **Delete the retired lines first.** `bookrack libraries config <name>
    --unset embed_model` (and `--unset index_profile`, if the root
    carries one) removes them while leaving the rest of the file, and its
-   comments, alone. Unsetting a retired key still works — it is the cure
-   the refusal prescribes, and it reads the registry directly rather
-   than resolving a data root, which is why it works while the line is
-   still there. Every step below resolves a root, so it has to go first.
+   comments, alone. A retired line no longer stops a command, but it
+   reads as a declaration that nothing honours, so it goes first.
    Unset `BOOKRACK_EMBED_MODEL` in any shell profile or CI environment
    that exports it; it does nothing now, but a variable that does
    nothing is a trap for the next reader.
@@ -515,10 +518,9 @@ it. A reference declared in the registry entry alone keeps resolving:
 resolution reads the manifest first and the entry second, taking the
 first that names one.
 
-A reference in the root's `config.toml` does not. That key is retired,
-and every command that resolves a data root refuses the file by name
-until the line goes. One offline verb — which reads the registry
-directly rather than resolving a root — clears it:
+A reference in the root's `config.toml` does not. That key is retired:
+it is ignored, and `bookrack doctor` names it in its `config.toml` row
+until the line goes. One offline verb clears it:
 
 ```
 bookrack libraries config <name> --unset index_profile
@@ -564,14 +566,12 @@ value written inside a library was accepted, stored, and never consulted.
 Writing one succeeded, restarting the daemon changed nothing, and nothing
 said so.
 
-They are now refused by name. **A library whose `config.toml` still
-carries either line fails on every command that resolves a data root**
-until the line goes. That is the point: a hard error naming the key beats
-the silent ignore it replaces, and the error carries both the real home
-and the command that deletes the line.
+They are now reported by name. A library whose `config.toml` still
+carries either line opens as before, and `bookrack doctor` warns in its
+`config.toml` row until the line goes; the warning carries both the real
+home and the command that deletes the line.
 
-One offline verb — it reads the registry directly rather than resolving a
-root, so the cure is not blocked by the disease — clears them:
+One offline verb clears them:
 
 ```
 bookrack libraries config <name> --unset mcp_addr --unset log_directive
@@ -586,6 +586,60 @@ The knobs themselves are unchanged. Declare the listen address with
 [`.env.example`](../.env.example) documents both with their defaults.
 Nothing about the resolved values changes — only where they may be
 written.
+
+## Retiring the metadata hold
+
+A book is embedded as it is ingested. `bookrack ingest
+--hold-for-metadata` is gone, and so are `bookrack metadata advance`
+and the control-plane method `metadata.advance`; `bookrack metadata
+approve` no longer resumes a book: it records the review and nothing
+else, as `ack` and `reject` do. Its reply drops `resumed`,
+`chunks_written`, and `batches`. Metadata edits take effect without
+re-embedding, so nothing is lost by embedding first; to see a source's
+audit verdict before it enters the library, run `bookrack dryrun` on
+it.
+
+`ingest.submit` still takes `hold_for_metadata` so earlier clients are
+served: `false`, which an earlier `bookrack ingest` sends on every
+call, is accepted and ignored, and `true` is refused with `-32602`. An
+earlier client calling `metadata.advance` gets `-32601`.
+
+A job queued with the hold before the upgrade and not yet run loads as
+`failed`: `bookrack queue list` shows it naming the retired hold, and
+`bookrack queue retry --job <id>` runs it as a plain ingest. A held job
+that had already ended, or failed for another reason, keeps its record.
+
+A book an earlier build parked at the metadata gate stays parked. It
+shows as `extracted` in the `status` column of `bookrack list`, and
+`bookrack rpc call library.stats` counts it under
+`book_state_counts_by_stage.metadata`. To finish it, ingest the same
+source again, from the path the book was ingested from:
+
+```
+bookrack ingest <path>
+```
+
+The source is already registered and not yet embedded, so the run
+reuses its intake and carries it through CHUNK and EMBED. Field
+overrides and review decisions recorded while the book was parked are
+kept.
+
+`bookrack vectors reset --resume` finishes parked books too, but it
+does not take a book: it re-chunks and re-embeds every intake of the
+library still at `Extracted`, parked or not.
+
+## Diagnose bundle schema 7
+
+`manifest.json` moved from 6 to 7 because the shape of one file
+changed: `queue/queue.json` now holds each job in the version 9 shape of
+the queue document, whose `op` has no `hold_for_metadata`. As with 6,
+the rows are written in this build's shape whatever version wrote the
+document on disk, and `schema_version` inside the file stays the one
+found on disk. A pending job queued with the retired hold appears as the
+`failed` row the daemon would load it as. The scrubbing contract is
+unchanged.
+
+Nothing on disk goes stale and there is no refresh command.
 
 ## Diagnose bundle schema 6
 

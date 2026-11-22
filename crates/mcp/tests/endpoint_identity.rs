@@ -34,7 +34,7 @@ use tokio::sync::broadcast;
 /// into the OS temp dir and are never created or opened.
 fn stub_registry() -> Arc<LibraryRegistry<OllamaEmbedClient>> {
     let root = std::env::temp_dir().join("bookrack-mcp-identity-stub");
-    let cfg = Arc::new(Config::new(root, "http://127.0.0.1:1".to_string()));
+    let cfg = Arc::new(Config::new(root));
     let ops = Ops::<OllamaEmbedClient>::catalog_only(
         cfg.corpus_db(),
         cfg.catalog_db(),
@@ -72,9 +72,11 @@ async fn the_health_probe_recognises_a_real_bookrack_server() {
             stub_registry(),
             info_context,
             Instant::now(),
+            test_identity(),
             LogStreamHandle::default(),
             Arc::new(Mutex::new(QueueState::default())),
             serve_tx,
+            test_event_stream(),
             listener,
             shutdown_rx,
         )
@@ -97,4 +99,23 @@ async fn the_health_probe_recognises_a_real_bookrack_server() {
         .expect("serve winds down")
         .expect("serve task panicked")
         .expect("serve returns Ok after graceful shutdown");
+}
+
+/// A daemon identity for a server no daemon stands behind.
+fn test_identity() -> bookrack_core::DaemonIdentity {
+    bookrack_core::DaemonIdentity {
+        instance_id: "018f0000-0000-7000-8000-000000000000".to_string(),
+        version: "0.0.0-test".to_string(),
+        pid: 4242,
+        runtime_dir: "/run/bookrack-test".to_string(),
+        control_sock: None,
+        started_at: "2026-01-01T00:00:00+00:00".to_string(),
+    }
+}
+
+/// An event stream no control-plane client is attached to.
+fn test_event_stream() -> bookrack_runtime::control::events::EventStreamHandle {
+    use bookrack_runtime::control::events::{DaemonState, DaemonStateFlag, EventStreamHandle};
+
+    EventStreamHandle::new(8, Arc::new(DaemonStateFlag::new(DaemonState::Idle)))
 }

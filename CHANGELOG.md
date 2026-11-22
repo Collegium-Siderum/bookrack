@@ -153,6 +153,38 @@ release workflow extracts the matching section verbatim from this file.
   the translation store's canonical location beside the other
   per-library databases; no new environment knob.
 
+- **`bookrack setup` installs the native components this build
+  manages.** `bookrack setup pdfium` and `bookrack setup reranker`
+  download, verify, and place the pinned PDFium library and the pinned
+  llama-server and reranker model; `bookrack setup` alone lists each
+  component and whether it is installed (`--json` for a machine-readable
+  listing). `setup pdfium` downloads nothing when the library is already
+  installed. `setup pdfium --from <ARCHIVE>` installs from a local copy
+  of the pinned release archive, for a host with no network: the archive
+  passes the same checksum, and one that fails it is refused with
+  nothing written. The command needs no library and no daemon.
+- **`daemon.config` reports the configuration a running daemon uses.**
+  A read-only control-plane method returning the process-scoped knob
+  rows as the daemon resolved them at start, the library-scoped rows of
+  each mounted library as resolved when it was mounted, the retired and
+  unread variables its environment carried, the libraries mounted at
+  start, and whether the queue is paused. A library's rows change only
+  when it is unmounted and mounted again. See
+  [control-plane.md](docs/control-plane.md).
+- **`BOOKRACK_RERANKER_CTX` and `BOOKRACK_RERANKER_THREADS`** set the
+  context size and thread count of the rerank server the daemon
+  supervises. Each takes a positive integer; anything else reads as
+  unset.
+- **A daemon reports its identity on every surface that names it.**
+  `daemon.version`, `daemon.status`, the `daemon.version` event
+  snapshot, and the MCP `session.info` tool carry the same six fields
+  with the same values: `instance_id`, `version`, `pid`, `runtime_dir`,
+  `control_sock`, `started_at`. `instance_id` is a UUIDv7 drawn at
+  start, so a restart is told apart from the daemon it replaced even on
+  the same pid. Every field these surfaces already carried is
+  unchanged. `bookrack status` shows `daemon.instance_id` and
+  `daemon.runtime_dir`, and asks the daemon one question fewer to draw
+  its card.
 - **`bookrack ingest --rule <RULE>` ingests a book kept as plain-text
   files.** A rule file, written in TOML and kept beside the text, names
   the member files, says how they are cut into units — one per file, at
@@ -188,6 +220,62 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **`config effective` shows what a running daemon is using.** The
+  command reported what the calling shell would resolve, which is not
+  what a daemon started elsewhere, or earlier, runs under. With a daemon
+  running, the table now shows the daemon's values under a line naming
+  its pid and version; a row this shell would resolve differently adds
+  a `from this shell a restart would resolve …` line; a row the daemon
+  does not report is marked `(this shell)`; and a closing section shows
+  the libraries mounted at start and now, and whether the queue is
+  paused. With no daemon a first line says so. In `--json`, `rows` are
+  unchanged — still this shell's — and a new `daemon` object carries
+  the daemon's rows, each mounted library's rows, and the `differences`
+  between the two. A daemon from before 0.15 is reported as reachable
+  with no snapshot. The command still needs no daemon and exits the
+  same either way; `--library` selects what this shell resolves and is
+  not sent to the daemon.
+- **Where the backends are is the machine's setting; a library's
+  search preferences are its own.** The Ollama endpoint and the
+  reranker deployment are resolved once, from the daemon's environment,
+  and are the same for every library it serves. `search.top_k` and
+  `search.weak_threshold` are read from the library's `config.toml`
+  alone. In `config knobs` and `config effective`, `ollama_url` and
+  `reranker.url` now have reach `machine`, `reranker.ctx` and
+  `reranker.threads` reach `process`, and all four no longer carry a
+  `scope_instance`; these four and the four `embed.*` pacing rows are
+  `read_at: before_resolution`; none of them lists a `file` layer, and
+  the two `search.*` rows list no environment layer. `libraries config`
+  accepts `search.top_k`, `search.weak_threshold`, and `index_profile`,
+  and no longer notes that a variable overrides a value it wrote.
+- **`bookrack init` writes no `config.toml`.** The file's one key was
+  `ollama_url`. A new library has none and runs on the defaults.
+- **The registry and a library's manifest keep what another build
+  wrote.** A `kind` this build does not know used to make the whole
+  registry unreadable, and the manifest of that library with it; it is
+  now carried as its token and shown as written by `libraries list`.
+  Rewriting a registry entry — refreshing its cached `index_profile`,
+  re-adding a name — updates the fields this build knows and leaves any
+  other key of the entry in place. Setting or clearing a manifest's
+  `index_profile`, and regenerating its uuid, edit that one key and
+  leave the rest of the file, comments and key order included, as it
+  was. `--kind` on the command line still takes only `prod`, `test`,
+  and `scratch`.
+- **A `config.toml` key this build does not resolve is reported, not
+  refused.** A library whose `config.toml` carries a retired key
+  (`embed_model`, `index_profile`, `mcp_addr`, `log_directive`) or a key
+  this build does not know used to fail every command that resolved its
+  data root, and a daemon skipped it at start. It now opens: the key is
+  ignored, `bookrack doctor` warns in a new `config.toml` row naming
+  each such key and the way out, `bookrack config effective` lists them
+  in a `config_notices` section (always present in `--json`, as `kind`,
+  `key`, `help`), `libraries config <name>` annotates each on stderr,
+  and `libraries config <name> --json` carries them in a `notices`
+  array beside the keys. A notice never carries the value the key was
+  set to. Writing is as strict as before: an unknown key cannot be set
+  or unset, and a retired key can only be unset. A known key holding a
+  value of the wrong type is still an error. `--unset` now also removes
+  a key written inside an inline table.
 - **Catalog schema 18 keys an intake row by item kind and source
   hash.** The migration runs when the library is mounted, after the
   usual snapshot; `intake_id` values are kept. An earlier release
@@ -200,17 +288,19 @@ release workflow extracts the matching section verbatim from this file.
   `bookrack libraries remove <name> --purge`, since nothing repairs
   the catalog in place. [UPGRADE.md](docs/UPGRADE.md) gives the two
   ways forward.
-- **The queue document moves to schema 8, and a job row holds its
-  operation under `op`.** `path`, `force`, `hold_for_metadata` and
-  `audit_profile` moved from the row into `op`, beside an `input` that
-  says whether the path is a source file or a rule file; `queue.list`
-  and `bookrack queue list --json` report the row in that shape. An
-  earlier document is converted as it loads. A job queued by
-  `bookrack intake ocr` that had not finished loads as `failed`, with a
-  hint naming `bookrack ingest --rule`. An earlier release refuses a
-  schema 8 document.
-- **The diagnose bundle manifest moves to schema 6**, because
-  `queue/queue.json` inside it carries the schema 8 rows.
+- **The queue document moves to schema 9, and a job row holds its
+  operation under `op`.** `path`, `force` and `audit_profile` moved
+  from the row into `op`, beside an `input` that says whether the path
+  is a source file or a rule file; `hold_for_metadata` is not part of
+  it. `queue.list` and `bookrack queue list --json` report the row in
+  that shape. An earlier document is converted as it loads. A job
+  queued by `bookrack intake ocr` that had not finished loads as
+  `failed`, with a hint naming `bookrack ingest --rule`, and so does a
+  pending or running job queued with the metadata hold, with a hint
+  naming `bookrack queue retry`. An earlier release refuses a schema 9
+  document.
+- **The diagnose bundle manifest moves to schema 7**, because
+  `queue/queue.json` inside it carries the schema 9 rows.
 - **A dependency's source location is shown as the dependency printed
   it.** A LanceDB error names the source file it was raised in by its
   absolute path on the machine that built the binary. Since 0.13.0
@@ -344,8 +434,124 @@ release workflow extracts the matching section verbatim from this file.
   declaration and churn count of a table that was left in place. The
   file is now removed only with the table itself.
 
+- **A native component is found beside the executable or in this
+  build's managed directory, and nowhere else.** The PDFium library,
+  the llama-server executable, and the reranker model file each had a
+  variable that replaced the whole search with one path, for every
+  build on the machine at once. The search is now the release-archive
+  layout first, then the directory `bookrack setup` installs this
+  build's pin into (the model file has only the second). In
+  `config effective --json` every `native_dependencies[].override_site`
+  is `null`, and in `config knobs --json` every
+  `native_dependencies[].variable` is `null`; the human tables print
+  `-` in that column. Both keys go in the next minor release.
+- **A reranker model with no pinned download is served only by an
+  operator-run server.** `BOOKRACK_RERANKER_MODEL` was the one way to
+  hand the supervised llama-server a model file the installer does not
+  know. A profile naming such a model now needs a rerank server the
+  operator runs, named by `BOOKRACK_RERANKER_URL`; the refusal at
+  start, the `reranker model` row of `bookrack doctor`, and the note
+  `index-profile` prints all say so.
+- **A source build finds PDFium through `bookrack setup pdfium`.** The
+  test suite follows the same search: a test that needs PDFium reads
+  the managed directory, skips visibly when the library is absent, and
+  fails instead when `CI` is set. No variable of its own makes the
+  library mandatory or optional.
+
+- **`metadata approve` records the review and nothing else.** On a book
+  an earlier build parked at the metadata gate it no longer runs CHUNK
+  and EMBED, and the `metadata.approve` reply drops `resumed`,
+  `chunks_written`, and `batches`: it carries the edit fields, as `ack`
+  and `reject` do. The book-side `approve` and the MCP
+  `library.metadata.approve` tool now mean the same thing. A parked
+  book is finished by ingesting its source again; `docs/UPGRADE.md`
+  covers it.
+- **`ingest.submit` refuses `hold_for_metadata: true`.** The parameter
+  is retired in both submission forms: `true` is `-32602` before a job
+  is queued, and `false`, which every earlier client sends, is accepted
+  and ignored. A job queued with the hold before the upgrade loads as
+  `failed`, and `bookrack queue retry` runs it without the hold.
+
+### Deprecated
+
+- **`bookrack doctor --install-pdfium` and `--install-reranker`** are
+  replaced by `bookrack setup pdfium` and `bookrack setup reranker`.
+  Each still runs the same install before the report, and prints a
+  warning naming its replacement; both are removed in the next minor
+  release. Every message that pointed at one of them now points at
+  `setup`.
+- **A library's `config.toml` no longer sets the Ollama endpoint.**
+  A library whose file names another Ollama than the daemon's
+  environment does is embedded through the daemon's from this release
+  on; if nothing answers there, the library is skipped at start. `init`
+  wrote `ollama_url` into every library it created, so most files carry
+  the key: `bookrack doctor` reports it in the `config.toml` row, as a
+  line to delete when it names the endpoint already in use and as a
+  warning stating both addresses when it does not. Set
+  `BOOKRACK_OLLAMA_URL` for the daemon, then `bookrack libraries config
+  <name> --unset ollama_url`.
+- **`reranker.url`, `reranker.ctx`, and `reranker.threads` are retired
+  from `config.toml`**, and reported the same way. Their homes are
+  `BOOKRACK_RERANKER_URL`, `BOOKRACK_RERANKER_CTX`, and
+  `BOOKRACK_RERANKER_THREADS`.
+- **`BOOKRACK_SEARCH_TOP_K` and `BOOKRACK_SEARCH_WEAK_THRESHOLD` are
+  retired.** A set one is ignored and listed under `retired_variables`.
+  Set the value per library with `bookrack libraries config <name>
+  search.top_k=<n>` or `search.weak_threshold=<x>`.
+- **`BOOKRACK_PDFIUM_LIB`, `BOOKRACK_LLAMA_SERVER_BIN`,
+  `BOOKRACK_RERANKER_MODEL`, and `BOOKRACK_REQUIRE_PDFIUM` are
+  retired.** A set one is ignored and listed under `retired_variables`;
+  none of the first three redirects a search any longer. A deployment
+  that pointed `BOOKRACK_PDFIUM_LIB` at a library, or the other two at
+  a llama-server or a model file, installs the pinned build instead:
+  `bookrack setup pdfium` (`--from <ARCHIVE>` with no network) and
+  `bookrack setup reranker`. Until it does, PDF ingest fails and a
+  library whose profile enables the reranker is skipped at start; unset
+  the variable afterwards.
+- The retired keys and variables stay recognised, with their notices,
+  for this release, and are dropped from the tables in the next.
+
 ### Fixed
 
+- **`config effective` reports the embed model the library's index
+  profile declares.** The `embed.model` row always showed the
+  compiled-in default, whatever profile the selected library referenced.
+  It now carries the profile's model at the `manifest` layer, with the
+  default as the value it eclipsed. A profile reference that does not
+  resolve leaves the row at the default and says why, in a `note` field
+  on the row and a `!` line under it, and the report is still printed.
+- **The MCP `session.shutdown` tool tells subscribers the daemon is
+  stopping.** A control-plane client subscribed to `daemon.state` saw
+  its connection close with no `stopping` event when the shutdown came
+  from the MCP tool, unlike `daemon.shutdown` or a signal. The tool now
+  publishes the transition before it fires the shutdown, as the other
+  two do.
+- **A session lock is trusted only for its own control socket.** A
+  client used to dial whatever path the lock's `control_sock=` line
+  named. It now connects only to `control.sock` in the lock's own
+  directory, and only when that entry is a socket rather than a
+  symbolic link or a regular file. A lock naming anything else is
+  refused without dialing: routed commands exit 2, and `bookrack run`,
+  `bookrack status`, and the offline `doctor` repairs exit 1, each
+  saying the lock `records an invalid control socket` and why. A lock
+  left behind by a stopped daemon, whose socket is gone, reads as no
+  daemon running.
+- **The daemon records an absolute control socket.** Started with a
+  relative runtime directory, or one that climbs through `..`, the
+  daemon wrote the path as given into the session lock and the ready
+  line, so a client in another working directory dialed a different
+  path. The runtime directory is now made absolute before the lock is
+  written; a directory reached through a symbolic link keeps the
+  spelling it was given.
+- **Dropping a control-plane client closes its connection.** The
+  connection used to stay open until the daemon closed it or the
+  client process exited.
+- **`library.read_context` and `library.read_span` refuse
+  `kind: "reference"`.** The two reads accepted the kind and then
+  failed without answering: the control-plane connection closed with no
+  response, and the MCP tool call stayed open until the client gave up.
+  Both now answer `-32602`, `cannot read passages of kind "reference"`,
+  with a hint naming `reference.lookup`.
 - **`reference.overlay_set` judges its arguments before it opens the
   store.** A call refused for a payload that is not an object, or for
   a key outside the property catalog, used to create `reference.db` on
@@ -403,6 +609,21 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Removed
 
+- **`BOOKRACK_VECTORS_BYPASS_ANN`, `BOOKRACK_VECTORS_NPROBES`, and
+  `BOOKRACK_VECTORS_REFINE_FACTOR` are retired.** The ANN search
+  overrides travel on a search request (`bypass_index`, `nprobes`,
+  `refine_factor`) and nowhere else; the searches a daemon serves
+  already took them from the request alone. The three `vectors.*` rows
+  are gone from `config knobs` and `config effective`. A retired
+  variable that is still set is ignored and reported by name:
+  `config effective` lists it in a new `retired_variables` section
+  (always present in `--json`, as `key`, `source`, `help`) instead of
+  among the variables no knob reads, `bookrack doctor` shows a
+  `retired variables` row, and the daemon logs a warning when it
+  starts.
+- **The `pdfium.required` row of `config knobs` and `config
+  effective`.** It reported `BOOKRACK_REQUIRE_PDFIUM`, which only the
+  test suite read; the variable is retired and the suite reads `CI`.
 - **The `bookrack intake` command group; use `bookrack ingest --rule`
   and `bookrack find --awaiting-text`.** `intake ocr` and
   `intake list-ocr-pending` are no longer part of the grammar: typing
@@ -423,6 +644,15 @@ release workflow extracts the matching section verbatim from this file.
   arguments and runs the same pipeline. An `ingest` typed under any
   namespace opens its error with a tip naming the two submission
   verbs, `bookrack glean` and `bookrack ingest`.
+- **`bookrack metadata advance` and the control-plane method
+  `metadata.advance`.** Typing the subcommand is a usage error (exit
+  `2`); calling the method is `-32601`. A book parked at the metadata
+  gate is finished by ingesting its source again (`docs/UPGRADE.md`,
+  *Retiring the metadata hold*).
+- **`bookrack ingest --hold-for-metadata`.** A book is embedded as it
+  is ingested; typing the flag is a usage error (exit `2`). To see a
+  source's audit verdict before it enters the library, run
+  `bookrack dryrun` on it.
 
 ## [0.14.0] - 2026-11-07
 

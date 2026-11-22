@@ -6,9 +6,9 @@
 //! [`helpers::connect`]: connect translates "no daemon" into
 //! [`BookrackCliError::DaemonNotRunning`] (exit 2), while for a status
 //! card "not running" is a legal answer, not an error. The module
-//! therefore probes the session lock first — `peek_lock`,
-//! `lock_is_held`, then `control::probe` — and only connects once the
-//! probe reports a healthy daemon:
+//! therefore classifies the session lock first
+//! (`control::classify_session_lock`) and only connects once the probe
+//! reports a healthy daemon:
 //!
 //! - no lock, or a leftover lock nobody holds → short card, exit 0;
 //! - flock held but the control plane does not answer the probe
@@ -16,8 +16,12 @@
 //! - flock held but the lock names no control socket (unprobeable) →
 //!   short card with the recorded pid, exit 0 — the probe made no
 //!   verdict that the daemon is dead, so neither does the card;
-//! - healthy → one connection, three sequential RPCs
-//!   (`daemon.version`, `status`, `library.info`), full card, exit 0.
+//! - flock held but the lock cannot be read, or names a control socket
+//!   its daemon does not bind →
+//!   [`BookrackCliError::SessionLockUnreadable`], exit 1;
+//! - healthy → one connection, two sequential RPCs (`status`,
+//!   `library.info`), full card, exit 0. A daemon whose `status`
+//!   carries no identity is asked `daemon.version` as well.
 //!
 //! Identity rows (`library.name`, `library.data_dir`) come from the
 //! `status` RPC, never from the lock file's `data_dir=` /
@@ -30,7 +34,6 @@
 //! different library than `status` reports.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use bookrack_cli::error::BookrackCliError;
 use bookrack_cli::render::ctx;
@@ -38,47 +41,63 @@ use bookrack_cli::render::human::bytes_human;
 use bookrack_cli::render::table::{KvTable, flatten_into_kv};
 use bookrack_cli::render::time::uptime_from_iso;
 use bookrack_runtime::control::methods::library_key_for;
-use bookrack_runtime::control::{HealthProbe, probe};
-use bookrack_session::{LockInfo, lock_is_held, peek_lock, resolve_runtime_dir, tty_lock_name};
+use bookrack_runtime::control::{HealthProbe, SessionLockState, classify_session_lock};
+use bookrack_session::LockInfo;
 use eyre::{Context, Result};
 use serde_json::{Value, json};
 
 use super::helpers;
 
-// Parallel implementation: session-lock-classify.
 pub async fn run(runtime_dir: Option<PathBuf>) -> Result<()> {
-    let resolved = resolve_runtime_dir(runtime_dir.as_deref())
+    let state = classify_session_lock(runtime_dir.as_deref())
+        .await
         .context("resolve BOOKRACK_RUNTIME_DIR for `bookrack status`")?;
-    let lock_path = resolved.join(tty_lock_name());
-
-    let Some(info) = peek_lock(&lock_path)? else {
-        return not_running_card(&lock_path);
-    };
-    if !lock_is_held(&lock_path)? {
+    match state {
         // A crashed daemon leaves lock content behind but the kernel
         // released the flock; the next `bookrack run` takes over
         // without operator cleanup, so this is "not running", not
         // "stale".
-        return not_running_card(&lock_path);
-    }
-    match probe(&info, Duration::from_secs(2)).await {
-        HealthProbe::Stale => Err(BookrackCliError::StaleSessionLock {
-            path: lock_path,
-            pid: info.pid,
+        SessionLockState::NotHeld { lock_path } => not_running_card(&lock_path),
+        SessionLockState::Unreadable { error, .. } => {
+            Err(BookrackCliError::SessionLockUnreadable {
+                message: format!("{error:#}"),
+            }
+            .into())
         }
-        .into()),
-        HealthProbe::Unprobeable => unprobeable_card(&lock_path, &info),
-        // A daemon that exits between the probe and the connect
-        // surfaces as `DaemonNotRunning` (exit 2); no second short
-        // card for that race.
-        HealthProbe::Healthy(..) => full_card(runtime_dir.as_deref(), &lock_path, &info).await,
+        SessionLockState::Held {
+            lock_path,
+            info,
+            probe,
+        } => match probe {
+            HealthProbe::Stale => Err(BookrackCliError::StaleSessionLock {
+                path: lock_path,
+                pid: info.pid,
+            }
+            .into()),
+            HealthProbe::Unprobeable => unprobeable_card(&lock_path, &info),
+            HealthProbe::InvalidEndpoint(reason) => {
+                Err(BookrackCliError::invalid_lock_endpoint(&lock_path, &reason, None).into())
+            }
+            // A daemon that exits between the probe and the connect
+            // surfaces as `DaemonNotRunning` (exit 2); no second short
+            // card for that race.
+            HealthProbe::Healthy { .. } => {
+                full_card(runtime_dir.as_deref(), &lock_path, &info).await
+            }
+        },
     }
 }
 
 async fn full_card(runtime_dir: Option<&Path>, lock_path: &Path, info: &LockInfo) -> Result<()> {
     let client = helpers::connect(runtime_dir).await?;
-    let version = helpers::dispatch(&client, "daemon.version", Value::Null).await?;
     let status = helpers::dispatch(&client, "status", Value::Null).await?;
+    // `status` carries the daemon's identity; a daemon that predates
+    // that answers `daemon.version` with the two fields it has.
+    let identity = if status.get("version").is_some() {
+        status.clone()
+    } else {
+        helpers::dispatch(&client, "daemon.version", Value::Null).await?
+    };
     // A primary bring-up skipped is named by `status` but served by no
     // row: asking for it would be refused, so the card carries no
     // counts rather than no card.
@@ -86,7 +105,7 @@ async fn full_card(runtime_dir: Option<&Path>, lock_path: &Path, info: &LockInfo
         Some(params) => helpers::dispatch(&client, "library.info", params).await?,
         None => json!({}),
     };
-    let card = compose_card(lock_path, info, &version, &status, &library);
+    let card = compose_card(lock_path, info, &identity, &status, &library);
     let hint = card_hint(&card);
     emit_card(&card, &hint)
 }
@@ -141,22 +160,24 @@ fn primary_served_name(status: &Value) -> Option<&str> {
         .as_str()
 }
 
-/// Assemble the full card from the lock snapshot and the three RPC
+/// Assemble the full card from the lock snapshot and the daemon's RPC
 /// responses. Endpoint rows (`lock`, `pid`, `mcp`, `control`) come from
 /// the lock; everything else comes from the daemon.
 fn compose_card(
     lock_path: &Path,
     info: &LockInfo,
-    version: &Value,
+    identity: &Value,
     status: &Value,
     library: &Value,
 ) -> Value {
     let mut card = json!({
         "daemon": {
-            "version": version.get("version").cloned().unwrap_or(Value::Null),
+            "version": identity.get("version").cloned().unwrap_or(Value::Null),
+            "instance_id": identity.get("instance_id").cloned().unwrap_or(Value::Null),
+            "runtime_dir": identity.get("runtime_dir").cloned().unwrap_or(Value::Null),
             "lock": lock_path.display().to_string(),
             "pid": info.pid,
-            "uptime": version
+            "uptime": identity
                 .get("started_at")
                 .and_then(Value::as_str)
                 .map(uptime_from_iso),
@@ -533,7 +554,12 @@ mod tests {
 
     #[test]
     fn compose_card_sections_daemon_library_and_queue() {
-        let version = json!({ "version": "0.1.0", "started_at": "2026-01-01T00:00:00Z" });
+        let version = json!({
+            "version": "0.1.0",
+            "started_at": "2026-01-01T00:00:00Z",
+            "instance_id": "018f0000-0000-7000-8000-000000000000",
+            "runtime_dir": "/run",
+        });
         let status = json!({
             "state": "idle",
             "queue_pending": 1,
@@ -555,6 +581,11 @@ mod tests {
             &library,
         );
         assert_eq!(card["daemon"]["version"], "0.1.0");
+        assert_eq!(
+            card["daemon"]["instance_id"],
+            "018f0000-0000-7000-8000-000000000000"
+        );
+        assert_eq!(card["daemon"]["runtime_dir"], "/run");
         assert_eq!(card["daemon"]["pid"], 4242);
         // The lock path is on every card shape: the full card is the
         // only place a running daemon's lock file can be looked up.
