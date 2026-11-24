@@ -170,7 +170,7 @@ impl Fixture {
             auto_registered: Vec::new(),
             mcp_tools: Arc::new(Vec::new()),
             queue_worker_enabled: false,
-            rerank_supervisor: None,
+            rerank_slots: None,
             control_socket: None,
             queue_paused: Arc::new(AtomicBool::new(false)),
             log_stream: LogStreamHandle::new(8, 8),

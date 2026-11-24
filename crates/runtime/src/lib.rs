@@ -30,6 +30,7 @@ pub mod pipeline_run_helpers;
 pub mod profile;
 pub mod queue;
 pub mod render;
+pub mod rerank_slots;
 pub mod rerank_supervisor;
 pub mod reranker_install;
 pub mod rlimit;

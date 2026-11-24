@@ -106,6 +106,27 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **Each library takes its own reranker backend when it mounts.** The
+  daemon brought up one reranker stage for the whole mounted set, from
+  the registry default's profile: a library whose profile declared
+  another stage was skipped, and a reranker that could not start
+  refused the whole start. A library whose profile declares a reranker
+  now takes its backend when it is mounted, at start or through
+  `library.mount`, and gives it back when it is unmounted; one whose
+  backend cannot be had is skipped with the reason and the daemon
+  serves the rest. The reason reads `cannot mount library "<name>"`
+  when the model or `llama-server` is not installed, with `bookrack
+  setup reranker` in the hint, or when the supervised server serves
+  another model, with the library holding it in the hint; it reads
+  `could not mount library "<name>"`, retryable, when the backend does
+  not come up or the operator's server does not answer. Libraries with
+  and without a reranker are served together, libraries declaring one
+  model share its server, and each is reranked to its own profile's
+  window. The supervised `llama-server` starts when the first library
+  declaring its model mounts and stops once the last is unmounted, and
+  it serves one model at a time. `library.unmount` replies once the
+  library's hold on its backend is given back. `bookrack doctor`,
+  answered by a daemon, reports the server serving the library's model.
 - **`bookrack doctor` and `config effective` report on the process
   when no library is named.** With no `--library`, no `--data-dir`, no
   `BOOKRACK_DATA_DIR`, and no registry default, `doctor` used to fail on
@@ -419,9 +440,9 @@ release workflow extracts the matching section verbatim from this file.
   operator-run server.** `BOOKRACK_RERANKER_MODEL` was the one way to
   hand the supervised llama-server a model file the installer does not
   know. A profile naming such a model now needs a rerank server the
-  operator runs, named by `BOOKRACK_RERANKER_URL`; the refusal at
-  start, the `reranker model` row of `bookrack doctor`, and the note
-  `index-profile` prints all say so.
+  operator runs, named by `BOOKRACK_RERANKER_URL`; the reason a library
+  declaring it is not mounted, the `reranker model` row of `bookrack
+  doctor`, and the note `index-profile` prints all say so.
 - **A source build finds PDFium through `bookrack setup pdfium`.** The
   test suite follows the same search: a test that needs PDFium reads
   the managed directory, skips visibly when the library is absent, and

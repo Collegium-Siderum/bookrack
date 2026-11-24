@@ -4,7 +4,8 @@
 //!
 //! When a library's effective profile enables a reranker and no
 //! operator-run server is named by an override URL, the daemon owns
-//! the backend process: this module spawns the pinned `llama-server`
+//! the backend process. [`crate::rerank_slots`] decides when one runs
+//! and which libraries share it; this module spawns the pinned `llama-server`
 //! on a loopback ephemeral port, holds startup until its `/health`
 //! endpoint reports the model loaded, restarts it with backoff if it
 //! crashes, and tears it down — TERM, then KILL — when the daemon
@@ -34,15 +35,12 @@ use bookrack_config::reranker_model_pin::{
     RerankerModelLocation, locate_reranker_model, reranker_model_pin,
 };
 use bookrack_config::{
-    Config, DEFAULT_RERANKER_CTX, DaemonConfig, RERANKER_SERVER_BATCH_SIZE, RERANKER_URL_ENV,
-    RerankerConfig,
+    DEFAULT_RERANKER_CTX, RERANKER_SERVER_BATCH_SIZE, RERANKER_URL_ENV, RerankerConfig,
 };
 use bookrack_core::{Explain, Problem};
-use bookrack_index_profile::{RerankerKind, RerankerSpec};
 
-use crate::backend_probe::PreflightRefusal;
 use bookrack_rerank::ServerHealth;
-use eyre::{Context, bail, eyre};
+use eyre::eyre;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, watch};
@@ -51,9 +49,8 @@ use tracing::{debug, warn};
 /// Filename of the orphan-guard pid file, under the runtime directory.
 pub const LLAMA_SERVER_PID_FILENAME: &str = "llama-server.pid";
 
-/// Why the supervised server could not be brought up. Startup
-/// failures are daemon-startup failures: the profile promised a
-/// reranker, so a backend that cannot serve refuses bring-up.
+/// Why the supervised server could not be brought up. The library
+/// whose profile promised the reranker is not mounted.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RerankerSpawnError {
@@ -257,6 +254,13 @@ impl RerankSupervisor {
         self.restarts.load(Ordering::Relaxed)
     }
 
+    /// Ask supervision to stop the server without waiting for it: the
+    /// monitor task runs the same stop as [`Self::shutdown`] on its own,
+    /// and a later `shutdown` waits for it to finish. Needs no runtime.
+    pub(crate) fn request_stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
     /// Stop the server — TERM, a grace period, then KILL — remove the
     /// pid file, and end supervision. Idempotent; the second call
     /// returns once the first has finished.
@@ -266,18 +270,6 @@ impl RerankSupervisor {
             let _ = handle.await;
         }
     }
-}
-
-/// The live reranker backend behind a daemon: the stage the search
-/// ops apply, plus the supervised subprocess when this daemon owns
-/// one. In the operator-URL mode the stage points at the operator's
-/// server and `supervisor` is `None` — the two modes converge on the
-/// stage, so the query path never distinguishes them.
-pub struct RerankerRuntime {
-    /// The supervised subprocess; `None` in the operator-URL mode.
-    pub supervisor: Option<Arc<RerankSupervisor>>,
-    /// Client and candidate window for the search ops.
-    pub stage: bookrack_ops::RerankStage,
 }
 
 /// Per-request timeout for query-time rerank calls: generous enough
@@ -303,150 +295,16 @@ pub(crate) const RERANK_BACKOFF_BASE: Duration = Duration::from_millis(250);
 /// library actually applies is the profile's, which
 /// `bookrack index-profile current` reports.
 // setting: internal -- guards a spec the profile validator rejects
-const DEFAULT_TOP_K_IN: usize = 50;
+pub(crate) const DEFAULT_TOP_K_IN: usize = 50;
 // setting: internal -- the other half of the same guard
-const DEFAULT_TOP_K_OUT: usize = 10;
-
-/// Render a reranker section as the clause the refusal below reads it
-/// out with.
-fn render_reranker(spec: &RerankerSpec) -> String {
-    match spec.kind {
-        RerankerKind::None => "no reranker stage".to_string(),
-        RerankerKind::CrossEncoder => match spec.model.as_deref() {
-            Some(model) => format!("a cross-encoder stage on {model:?}"),
-            None => "a cross-encoder stage".to_string(),
-        },
-    }
-}
-
-/// The configuration bring-up serves the mounted set's reranker stage
-/// under, or the refusal naming the two libraries that disagree.
-///
-/// One supervised backend serves every mounted library, so agreement is
-/// a precondition rather than a preference. Taking the stage from the
-/// bring-up-selected library alone leaves a library that declares a
-/// cross-encoder served with no reranker at all, and nothing downstream
-/// re-reads that library's profile — the silent half of the promise
-/// [`bring_up_reranker`] documents.
-///
-/// The configuration handed back is the first agreeing mount's, not the
-/// primary's: once the set agrees every member resolves the same stage,
-/// and sourcing it from the set keeps the primary from being a special
-/// case here. `None` when no mount resolves a profile at all.
-///
-/// A library that references no profile counts as declaring no reranker
-/// — that is what it is served as — while a profile that fails to
-/// resolve is not this check's business: the step that owns resolution
-/// reports it with its own wording.
-pub fn agreed_reranker_config(
-    mounts: &[(String, Arc<Config>)],
-) -> Result<Option<&Config>, PreflightRefusal> {
-    let mut agreed: Option<(&str, RerankerSpec, &Config)> = None;
-    for (name, cfg) in mounts {
-        let Ok(spec) = reranker_spec(cfg) else {
-            continue;
-        };
-        match &agreed {
-            None => agreed = Some((name, spec, cfg)),
-            Some((first, first_spec, _)) if *first_spec != spec => {
-                return Err(PreflightRefusal {
-                    library: name.clone(),
-                    problem: disagreement_problem(first, first_spec, name, &spec),
-                });
-            }
-            Some(_) => {}
-        }
-    }
-    Ok(agreed.map(|(_, _, cfg)| cfg))
-}
-
-/// The reranker stage a library's effective index profile declares; a
-/// library referencing no profile declares none. Fails when the
-/// profile does not resolve.
-pub(crate) fn reranker_spec(cfg: &Config) -> eyre::Result<RerankerSpec> {
-    Ok(crate::profile::effective_index_profile(cfg)?
-        .map(|effective| effective.profile.reranker)
-        .unwrap_or_default())
-}
-
-/// The refusal for a library whose reranker stage differs from the one
-/// the set is served under: bring-up skips the library with it, a
-/// runtime mount refuses with it.
-pub(crate) fn disagreement_problem(
-    reference: &str,
-    reference_spec: &RerankerSpec,
-    name: &str,
-    spec: &RerankerSpec,
-) -> Problem {
-    Problem::new("cannot serve libraries whose index profiles disagree on the reranker stage")
-        .detail(format!(
-            "Library {reference:?} resolves to {}; library {name:?} resolves to {}.",
-            render_reranker(reference_spec),
-            render_reranker(spec),
-        ))
-        .hint(
-            "One reranker backend serves every mounted library, so the mounted set has to \
-             agree on it. Point the libraries at the same index profile, or serve them from \
-             separate daemons. Run `bookrack index-profile current` against each library to \
-             see what it resolves to.",
-        )
-}
-
-/// Bring up the reranker backend the mounted set's agreed profile
-/// section demands, during daemon bring-up and before the daemon
-/// serves.
-///
-/// Dispatch on the deployment mode: no backend at all when the
-/// profile enables no reranker stage; a single hard `/health` probe
-/// when [`RERANKER_URL_ENV`] names an operator-run
-/// server — the operator owns that process, so nothing is spawned and
-/// no supervisor exists; otherwise the artifacts are located and a
-/// supervised llama-server is spawned and held to readiness. Either
-/// verified mode upholds the profile's promise at startup; every
-/// failure refuses bring-up with the repair spelled out.
-///
-/// The caller passes the configuration
-/// [`agreed_reranker_config`] hands back, so the stage serving every
-/// mounted library is one the whole set resolves to.
-pub async fn bring_up_reranker(
-    cfg: &Config,
-    daemon: &DaemonConfig,
-    runtime_dir: &Path,
-    on_state: Option<StateCallback>,
-) -> eyre::Result<Option<RerankerRuntime>> {
-    let Some(effective) =
-        crate::profile::effective_index_profile(cfg).context("resolve the effective profile")?
-    else {
-        return Ok(None);
-    };
-    let spec = &effective.profile.reranker;
-    if spec.kind == RerankerKind::None {
-        return Ok(None);
-    }
-    let reranker_cfg = daemon.reranker.clone();
-    bring_up_backend(
-        &effective.profile.name,
-        spec.model.as_deref(),
-        spec.top_k_in
-            .map(|k| k as usize)
-            .unwrap_or(DEFAULT_TOP_K_IN),
-        spec.top_k_out
-            .map(|k| k as usize)
-            .unwrap_or(DEFAULT_TOP_K_OUT),
-        reranker_cfg,
-        runtime_dir,
-        on_state,
-    )
-    .await
-    .map(Some)
-}
+pub(crate) const DEFAULT_TOP_K_OUT: usize = 10;
 
 /// Whether the GGUF file a reranker tag needs was found, and when not,
 /// which of the two ways it is missing: each has a different way out,
 /// and only one of them is the managed installer.
 ///
-/// One judgement, two consumers: bring-up refuses on it through
-/// [`Explain`], and `doctor` lays it out as its own row.
+/// One judgement, two consumers: a mount refuses on it through
+/// [`Explain`]'s hint, and `doctor` lays it out as its own row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RerankerModelState {
     /// The file to load.
@@ -502,101 +360,39 @@ impl Explain for RerankerModelState {
     }
 }
 
-/// Bring-up refused because the reranker model a profile promises
-/// cannot be found. Operator input: every state it carries has a next
-/// step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RerankerModelRefusal {
-    /// The profile that promises the reranker stage.
-    pub profile: String,
-    /// How the model is missing; never [`RerankerModelState::Found`].
-    pub state: RerankerModelState,
+/// Why a supervised backend could not be started for a model.
+#[derive(Debug)]
+pub(crate) enum StartFault {
+    /// The model file is not there to load; never
+    /// [`RerankerModelState::Found`].
+    Model(RerankerModelState),
+    /// No `llama-server` binary is installed.
+    NoServer,
+    /// The server was found and did not come up.
+    Spawn(RerankerSpawnError),
 }
 
-impl std::fmt::Display for RerankerModelRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let problem = self.state.explain();
-        write!(f, "profile '{}': {}", self.profile, problem.summary)?;
-        if let Some(hint) = &problem.data.hint {
-            write!(f, ". {hint}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for RerankerModelRefusal {}
-
-impl Explain for RerankerModelRefusal {
-    fn explain(&self) -> Problem {
-        self.state.explain().detail(format!(
-            "Profile '{}' promises a cross-encoder reranker stage.",
-            self.profile
-        ))
-    }
-}
-
-/// The mode dispatch behind [`bring_up_reranker`], after the profile
-/// has resolved and demanded a reranker: operator URL → one hard
-/// probe, otherwise locate the artifacts and supervise. Factored out
-/// so the dispatch is testable without an effective profile.
-async fn bring_up_backend(
-    profile: &str,
-    model_tag: Option<&str>,
-    top_k_in: usize,
-    top_k_out: usize,
-    reranker_cfg: RerankerConfig,
+/// Locate the artifacts `model_tag` needs and start a supervised
+/// server on them, held to readiness.
+///
+/// The model is looked for first: an unpinned tag is not repaired by
+/// the installer that also provides the binary, so its fault must not
+/// hide behind the binary's.
+pub(crate) async fn start_supervised(
+    model_tag: &str,
+    reranker_cfg: &RerankerConfig,
     runtime_dir: &Path,
-    on_state: Option<StateCallback>,
-) -> eyre::Result<RerankerRuntime> {
-    let model_tag = model_tag
-        .ok_or_else(|| eyre!("profile '{profile}' enables a reranker but names no model"))?;
-    if let Some(url) = reranker_cfg.url {
-        match bookrack_rerank::probe_health(&url).await {
-            ServerHealth::Ready => Ok(RerankerRuntime {
-                supervisor: None,
-                stage: rerank_stage(&url, model_tag, top_k_in, top_k_out)?,
-            }),
-            not_ready => bail!(
-                "the rerank server at {url} is not ready ({detail}); profile '{profile}' \
-                 promises a reranker stage. Fix the server behind {RERANKER_URL_ENV}, or switch \
-                 to a profile without a reranker stage.",
-                detail = match &not_ready {
-                    ServerHealth::Starting => "still loading its model".to_string(),
-                    ServerHealth::Unreachable(detail) => detail.clone(),
-                    ServerHealth::Ready => unreachable!("matched above"),
-                },
-            ),
-        }
-    } else {
-        // The model first: an unpinned tag or a broken explicit path is
-        // not repaired by the installer that also provides the binary,
-        // so its refusal must not hide behind the binary's.
-        let model = match reranker_model_state(model_tag, locate_reranker_model(model_tag)) {
-            RerankerModelState::Found(path) => path,
-            missing => {
-                return Err(RerankerModelRefusal {
-                    profile: profile.to_string(),
-                    state: missing,
-                }
-                .into());
-            }
-        };
-        let bin = locate_llama_server().path.ok_or_else(|| {
-            eyre!(
-                "profile '{profile}' promises a reranker stage but no llama-server binary \
-                 is installed; run `bookrack setup reranker`"
-            )
-        })?;
-        let config = supervised_config(bin, model, &reranker_cfg, runtime_dir);
-        let supervisor = RerankSupervisor::start(config, on_state)
-            .await
-            .context("bring up the supervised llama-server")?;
-        let stage = rerank_stage(supervisor.base_url(), model_tag, top_k_in, top_k_out)?;
-        Ok(RerankerRuntime {
-            supervisor: Some(Arc::new(supervisor)),
-            stage,
-        })
-    }
+    on_state: StateCallback,
+) -> Result<RerankSupervisor, StartFault> {
+    let model = match reranker_model_state(model_tag, locate_reranker_model(model_tag)) {
+        RerankerModelState::Found(path) => path,
+        missing => return Err(StartFault::Model(missing)),
+    };
+    let bin = locate_llama_server().path.ok_or(StartFault::NoServer)?;
+    let config = supervised_config(bin, model, reranker_cfg, runtime_dir);
+    RerankSupervisor::start(config, Some(on_state))
+        .await
+        .map_err(StartFault::Spawn)
 }
 
 /// The supervised server's configuration: the located artifacts, the
@@ -617,9 +413,9 @@ fn supervised_config(
 }
 
 /// Build the search ops' stage: the rerank client pointed at the
-/// backend the mode dispatch selected, with the query-time transport
-/// policy pinned here.
-fn rerank_stage(
+/// backend serving the library, under the library's own model tag and
+/// window, with the query-time transport policy pinned here.
+pub(crate) fn rerank_stage(
     base_url: &str,
     model_tag: &str,
     top_k_in: usize,
@@ -938,7 +734,7 @@ fn unix_pid(pid: u32) -> Option<rustix::process::Pid> {
 /// Signal 0: existence probe, no signal delivered.
 // Parallel implementation: pid-alive.
 #[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
+pub(crate) fn process_is_alive(pid: u32) -> bool {
     unix_pid(pid).is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
 }
 
@@ -970,7 +766,7 @@ fn command_line_names_llama_server(pid: u32) -> bool {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -980,7 +776,7 @@ mod tests {
     /// command, so the pid the supervisor records and signals is the
     /// only process the fixture runs: a child forked by the shell
     /// would outlive a signal sent to the shell.
-    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    pub(crate) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write script");
@@ -993,7 +789,7 @@ mod tests {
     /// port, standing in for a ready llama-server. The fake child
     /// never listens; the supervisor's probes hit this stub because
     /// the config pins the port.
-    async fn health_stub() -> u16 {
+    pub(crate) async fn health_stub() -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind stub");
@@ -1023,18 +819,18 @@ mod tests {
     /// completes in the kernel's backlog, the request on it goes
     /// unanswered, and no other socket can bind the port in the
     /// meantime.
-    struct DeadPort {
+    pub(crate) struct DeadPort {
         _listener: std::net::TcpListener,
         port: u16,
     }
 
     impl DeadPort {
-        fn port(&self) -> u16 {
+        pub(crate) fn port(&self) -> u16 {
             self.port
         }
     }
 
-    fn dead_port() -> DeadPort {
+    pub(crate) fn dead_port() -> DeadPort {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         DeadPort {
@@ -1045,7 +841,7 @@ mod tests {
 
     /// A config with test-speed clocks, a pinned port, and a pid file
     /// in `dir`.
-    fn test_config(bin: PathBuf, port: u16, dir: &Path) -> RerankSupervisorConfig {
+    pub(crate) fn test_config(bin: PathBuf, port: u16, dir: &Path) -> RerankSupervisorConfig {
         let mut config = RerankSupervisorConfig::new(bin, dir.join("model.gguf"));
         config.port = Some(port);
         config.pid_file = Some(dir.join(LLAMA_SERVER_PID_FILENAME));
@@ -1134,7 +930,7 @@ mod tests {
         assert_eq!(pair(&bare, "--threads"), None, "the server chooses");
     }
 
-    fn recorded_pid(config: &RerankSupervisorConfig) -> u32 {
+    pub(crate) fn recorded_pid(config: &RerankSupervisorConfig) -> u32 {
         let path = config.pid_file.as_ref().expect("pid file configured");
         std::fs::read_to_string(path)
             .expect("pid file exists")
@@ -1413,84 +1209,10 @@ mod tests {
         );
     }
 
+    /// The supervised start against the real pinned artifacts; skips
+    /// cleanly where they are not installed.
     #[tokio::test]
-    async fn bring_up_backend_with_a_ready_url_probes_and_spawns_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let port = health_stub().await;
-        let cfg = RerankerConfig {
-            url: Some(format!("http://127.0.0.1:{port}")),
-            ..RerankerConfig::default()
-        };
-        let backend = bring_up_backend(
-            "p",
-            Some("Qwen3-Reranker-0.6B"),
-            50,
-            10,
-            cfg,
-            dir.path(),
-            None,
-        )
-        .await
-        .expect("operator mode brings up");
-        assert!(
-            backend.supervisor.is_none(),
-            "operator mode owns no supervisor"
-        );
-        assert_eq!(backend.stage.top_k_in, 50);
-        assert_eq!(backend.stage.top_k_out, 10);
-        assert!(
-            !dir.path().join(LLAMA_SERVER_PID_FILENAME).exists(),
-            "operator mode writes no pid file"
-        );
-    }
-
-    #[tokio::test]
-    async fn bring_up_backend_with_a_dead_url_refuses_with_the_repair() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dead = dead_port();
-        let cfg = RerankerConfig {
-            url: Some(format!("http://127.0.0.1:{}", dead.port())),
-            ..RerankerConfig::default()
-        };
-        let err = bring_up_backend(
-            "quality",
-            Some("Qwen3-Reranker-0.6B"),
-            50,
-            10,
-            cfg,
-            dir.path(),
-            None,
-        )
-        .await
-        .map(|_| ())
-        .unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("quality"), "{text}");
-        assert!(text.contains(RERANKER_URL_ENV), "{text}");
-    }
-
-    #[tokio::test]
-    async fn bring_up_backend_without_a_model_tag_refuses() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let err = bring_up_backend(
-            "p",
-            None,
-            50,
-            10,
-            RerankerConfig::default(),
-            dir.path(),
-            None,
-        )
-        .await
-        .map(|_| ())
-        .unwrap_err();
-        assert!(err.to_string().contains("names no model"), "{err}");
-    }
-
-    /// The supervised arm of the dispatch against the real pinned
-    /// artifacts; skips cleanly where they are not installed.
-    #[tokio::test]
-    async fn bring_up_backend_supervises_the_real_server_when_installed() {
+    async fn start_supervised_runs_the_real_server_when_installed() {
         if locate_llama_server().path.is_none()
             || locate_reranker_model("Qwen3-Reranker-0.6B").path.is_none()
         {
@@ -1498,26 +1220,21 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("tempdir");
-        let backend = bring_up_backend(
-            "p",
-            Some("Qwen3-Reranker-0.6B"),
-            50,
-            10,
-            RerankerConfig::default(),
+        let supervisor = start_supervised(
+            "Qwen3-Reranker-0.6B",
+            &RerankerConfig::default(),
             dir.path(),
-            None,
+            Arc::new(|_: &SupervisorState| {}),
         )
         .await
-        .expect("supervised mode brings up");
-        let supervisor = backend
-            .supervisor
-            .expect("supervised mode holds a supervisor");
+        .unwrap_or_else(|fault| panic!("supervised mode brings up: {fault:?}"));
         assert!(matches!(supervisor.state().await, SupervisorState::Ready));
         assert!(dir.path().join(LLAMA_SERVER_PID_FILENAME).exists());
         // The stage's client points at the supervised server; a real
         // call through it proves the two halves are wired together.
-        let ranked = backend
-            .stage
+        let stage = rerank_stage(supervisor.base_url(), "Qwen3-Reranker-0.6B", 50, 10)
+            .expect("the stage builds");
+        let ranked = stage
             .client
             .rerank(
                 "What animal is a panda?",

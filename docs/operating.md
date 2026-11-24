@@ -21,16 +21,16 @@ it can bring up: each one answers reads, and queue jobs route to their
 target library by name. A library that cannot come up — its root
 missing or on a volume that is not connected, its lock held by another
 process, its stores unreadable by this build, its embed backend
-unusable, or its index profile disagreeing with the rest on the
-reranker — does not stop the daemon: it is skipped with the reason, its
+unusable, or the reranker backend its index profile declares not to be
+had — does not stop the daemon: it is skipped with the reason, its
 queued jobs are marked failed with that reason, and a command naming it
 is refused with the reason and `bookrack libraries mount <name>`, which
 brings it in once it is repaired. A library whose catalog holds rows of
 the removed OCR intake path is the exception: nothing repairs it in
 place, and its reason names `bookrack libraries remove <name> --purge`
-instead. Two failures still stop the daemon:
+instead. One failure still stops the daemon:
 the library it was started under cannot be resolved (for example, its
-data root is missing), or the reranker cannot start. When no library
+data root is missing). When no library
 comes up at all, the daemon refuses: with that library's own error when
 there was one to try, naming each library with its reason when there
 were several. A root selected directly by path that the registry does
@@ -45,6 +45,17 @@ is then refused, naming the mounted libraries and `--library`, until
 it is mounted again. `bookrack libraries fork` mounts the clone it
 creates, so a forked
 library is served on the same command.
+
+A library whose index profile declares a reranker takes its backend
+when it is mounted, and a library that declares none takes nothing.
+Libraries declaring the same model share one backend, each reranked to
+its own profile's window: the daemon starts the supervised
+`llama-server` when the first of them mounts and stops it once the last
+is unmounted. That server serves one model at a time, so while it runs
+a library declaring another model is refused, naming the libraries that
+hold it; unmount those first. With `BOOKRACK_RERANKER_URL` set nothing
+is started, and each library checks that the operator's server answers
+when it mounts.
 
 `bookrack libraries list` reads the registry file, so it works with no
 daemon and always shows every registered library. When a daemon does
@@ -613,7 +624,9 @@ of dropping out of the report. A registry that does not exist yet, or
 lists no library, is one `OK` row saying so and naming `bookrack init`.
 When the effective profile enables a reranker, three more rows cover
 its backend: the `llama-server`
-binary, the reranker model, and whichever server is serving. A last row
+binary, the reranker model, and whichever server is serving; a report
+the daemon answers names the supervised server serving that library's
+model. A last row
 covers the MCP endpoint itself: it sends a real `initialize` at the
 address and checks that bookrack is what answers, so a port taken over
 by another service is reported rather than assumed healthy. With a

@@ -261,7 +261,7 @@ pub async fn doctor_gather(ctx: &MethodContext, library: Option<&str>) -> Result
         doctor::LibraryTarget::Resolved(handle.cfg_arc()),
         &ctx.daemon_config,
         doctor::Reporter::Daemon {
-            rerank_supervisor: ctx.rerank_supervisor.as_deref(),
+            rerank_slots: ctx.rerank_slots.as_deref(),
             mcp_addr: ctx.info_context.mcp_addr.as_str(),
             control_socket: ctx.control_socket.as_deref(),
         },

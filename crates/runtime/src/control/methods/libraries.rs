@@ -253,7 +253,7 @@ async fn unmount_library(
         // same lock after confirming its library is mounted, so the row
         // lands either before the count, which then refuses this
         // unmount, or after the removal, which refuses the submit.
-        let handle = {
+        let entry = {
             let queue = queue_state.lock().map_err(|_| {
                 RpcError::new(
                     INTERNAL_ERROR,
@@ -268,8 +268,12 @@ async fn unmount_library(
             mounter.unmount(&target, facts).map_err(unmount_err)?
         };
         // Outside the queue lock: the last handle going may close the
-        // library's stores.
-        drop(handle);
+        // library's stores, and giving up the last lease on a reranker
+        // backend waits for it to stop.
+        drop(entry.handle);
+        if let Some(lease) = entry.lease {
+            mounter.release(lease).await;
+        }
         tracing::info!(library = %target, "library unmounted at runtime");
         let changes = ChangeSet::announced(target.clone());
         Ok((json!({ "ok": true, "name": target }), changes))
@@ -353,7 +357,11 @@ mod tests {
             .expect("beta mounts beside alpha");
         ctx.mounter = Some(Arc::new(Mounter::new(
             Arc::clone(&ctx.registry),
-            None,
+            crate::rerank_slots::RerankSlots::new(
+                &ctx.daemon_config.reranker,
+                alpha.to_path_buf(),
+                None,
+            ),
             Arc::clone(&ctx.daemon_config),
         )));
         ctx

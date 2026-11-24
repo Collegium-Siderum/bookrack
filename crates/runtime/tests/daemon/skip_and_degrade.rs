@@ -1046,12 +1046,12 @@ async fn a_named_call_to_a_skipped_library_says_why_and_a_repair_clears_it() -> 
     join_with_deadline(runtime, repl_handle, driver).await
 }
 
-/// The reranker reference is the default when it comes up, else the
-/// first library that did: with the default skipped, a library that
-/// disagrees with the new reference is skipped — and no reranker is
-/// started for it.
+/// A skipped default decides nothing for the libraries that do come up:
+/// each takes its own reranker, so the library declaring one whose
+/// model is not installed is skipped for that reason alone, the one
+/// declaring none is served, and no backend is left running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failing_default_moves_the_reranker_reference() -> Result<()> {
+async fn a_failing_default_leaves_each_library_its_own_reranker() -> Result<()> {
     let sandbox = world();
     write_profile(sandbox, "plain", STUB_MODEL, NO_RERANKER);
     write_profile(sandbox, "reranked", STUB_MODEL, CROSS_ENCODER);
@@ -1075,11 +1075,18 @@ async fn a_failing_default_moves_the_reranker_reference() -> Result<()> {
     assert!(runtime.registry.get(Some("beta")).is_ok());
     skip_record(&runtime, "alpha")?;
     let record = skip_record(&runtime, "gamma")?;
-    let detail = record.reason().data.detail.as_deref().unwrap_or("");
-    assert!(
-        detail.contains("\"beta\"") && detail.contains("\"gamma\""),
-        "{detail}"
+    let reason = record.reason();
+    assert_eq!(
+        reason.summary, "cannot mount library \"gamma\"",
+        "{reason:?}"
     );
+    let detail = reason.data.detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains("\"reranked\"") && !detail.contains("\"beta\""),
+        "gamma is judged on its own profile alone: {detail}"
+    );
+    let held = runtime.rerank_slots.backends().await;
+    assert!(held.is_empty(), "{held:?}");
     stop(runtime).await
 }
 

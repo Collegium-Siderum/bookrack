@@ -179,6 +179,33 @@ pub type Result<T> = std::result::Result<T, RegistryError>;
 /// name leaves the map.
 pub type MountGuard = Arc<dyn Send + Sync>;
 
+/// An opaque token a host holds for a library for exactly as long as
+/// the registry serves it, such as its share of a backend the host runs
+/// for it. Unlike a [`MountGuard`] it does not ride on the handle: an
+/// unmount hands it back to the caller at once, whatever clones of the
+/// handle are still in flight. The registry never inspects it; the host
+/// recovers its own type with [`std::any::Any`].
+pub type MountLease = Box<dyn std::any::Any + Send + Sync>;
+
+/// One served library as the registry holds it: the handle every call
+/// resolves, and the lease the host took when it mounted the library.
+pub struct Mounted<E: Embedder> {
+    /// The handle calls naming the library resolve to.
+    pub handle: Arc<LibraryHandle<E>>,
+    /// What the host holds for the library while it is served.
+    pub lease: Option<MountLease>,
+}
+
+impl<E: Embedder> Mounted<E> {
+    /// A served library the host holds nothing for.
+    pub fn unleased(handle: Arc<LibraryHandle<E>>) -> Self {
+        Mounted {
+            handle,
+            lease: None,
+        }
+    }
+}
+
 /// One named library bound to the scheduler — its short name and the
 /// warm [`Ops`] that drives its catalog, corpus, and vector store.
 ///
@@ -680,7 +707,7 @@ pub struct RegistrySnapshot {
 /// The two tables behind one lock: a name is in at most one of them,
 /// and a reader sees both at the same instant.
 struct Sets<E: Embedder> {
-    mounted: HashMap<String, Arc<LibraryHandle<E>>>,
+    mounted: HashMap<String, Mounted<E>>,
     unmounted: BTreeMap<String, UnmountedLibrary>,
 }
 
@@ -750,9 +777,20 @@ impl<E: Embedder> LibraryRegistry<E> {
         default: Option<String>,
         sink: Arc<dyn ChangeSink>,
     ) -> Result<Arc<LibraryRegistry<E>>> {
-        let mut mounted: HashMap<String, Arc<LibraryHandle<E>>> = HashMap::new();
-        for handle in handles {
-            mounted.insert(handle.name().to_string(), handle);
+        Self::from_mounts_with_sink(handles.into_iter().map(Mounted::unleased), default, sink)
+    }
+
+    /// [`Self::from_handles_with_sink`] over libraries the host already
+    /// holds a lease for. Each lease stays with its library until that
+    /// library is unmounted.
+    pub fn from_mounts_with_sink(
+        mounts: impl IntoIterator<Item = Mounted<E>>,
+        default: Option<String>,
+        sink: Arc<dyn ChangeSink>,
+    ) -> Result<Arc<LibraryRegistry<E>>> {
+        let mut mounted: HashMap<String, Mounted<E>> = HashMap::new();
+        for entry in mounts {
+            mounted.insert(entry.handle.name().to_string(), entry);
         }
         if mounted.is_empty() {
             return Err(RegistryError::Empty);
@@ -776,8 +814,8 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// [`get`]: LibraryRegistry::get
     pub fn single(handle: Arc<LibraryHandle<E>>) -> Arc<LibraryRegistry<E>> {
         let name = handle.name().to_string();
-        let mut mounted: HashMap<String, Arc<LibraryHandle<E>>> = HashMap::new();
-        mounted.insert(name.clone(), handle);
+        let mut mounted: HashMap<String, Mounted<E>> = HashMap::new();
+        mounted.insert(name.clone(), Mounted::unleased(handle));
         Arc::new(LibraryRegistry {
             sets: RwLock::new(Sets {
                 mounted,
@@ -882,7 +920,7 @@ impl<E: Embedder> LibraryRegistry<E> {
         let sets = self.read_sets()?;
         match name {
             Some(key) => match sets.mounted.get(key) {
-                Some(handle) => Ok(Arc::clone(handle)),
+                Some(entry) => Ok(Arc::clone(&entry.handle)),
                 None => match sets.unmounted.get(key) {
                     Some(record) => Err(RegistryError::LibraryUnmounted {
                         name: key.to_string(),
@@ -924,14 +962,27 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// name is already served; the caller's handle is dropped in that
     /// case and nothing changes.
     pub fn mount(&self, handle: Arc<LibraryHandle<E>>) -> Result<()> {
-        let mut sets = self.write_sets()?;
-        if sets.mounted.contains_key(handle.name()) {
-            return Err(RegistryError::AlreadyMounted {
-                name: handle.name().to_string(),
-            });
+        self.mount_leased(Mounted::unleased(handle))
+            .map_err(|(err, _)| err)
+    }
+
+    /// [`Self::mount`] for a library the host holds a lease for. A
+    /// refused mount hands the lease back beside the error, so the host
+    /// can give it up in order rather than when it is dropped.
+    pub fn mount_leased(
+        &self,
+        entry: Mounted<E>,
+    ) -> std::result::Result<(), (RegistryError, Option<MountLease>)> {
+        let mut sets = match self.write_sets() {
+            Ok(sets) => sets,
+            Err(err) => return Err((err, entry.lease)),
+        };
+        let name = entry.handle.name().to_string();
+        if sets.mounted.contains_key(&name) {
+            return Err((RegistryError::AlreadyMounted { name }, entry.lease));
         }
-        sets.unmounted.remove(handle.name());
-        sets.mounted.insert(handle.name().to_string(), handle);
+        sets.unmounted.remove(&name);
+        sets.mounted.insert(name, entry);
         Ok(())
     }
 
@@ -948,20 +999,20 @@ impl<E: Embedder> LibraryRegistry<E> {
         Ok(())
     }
 
-    /// Remove a library from the mounted set and hand its handle back.
-    /// Returns [`RegistryError::LibraryUnknown`] when the name is not
-    /// mounted.
+    /// Remove a library from the mounted set and hand its handle and
+    /// lease back. Returns [`RegistryError::LibraryUnknown`] when the
+    /// name is not mounted.
     ///
     /// Removal takes the name out of routing immediately, but the
     /// library's [`MountGuard`] is released only when the last clone of
     /// the returned handle is dropped — including clones a caller
-    /// resolved before this call. Dropping the return value is
-    /// therefore a request to release, not a guarantee that the release
-    /// has happened.
-    pub fn unmount(&self, name: &str) -> Result<Arc<LibraryHandle<E>>> {
+    /// resolved before this call. Dropping the handle is therefore a
+    /// request to release, not a guarantee that the release has
+    /// happened. The lease is the caller's from here on.
+    pub fn unmount(&self, name: &str) -> Result<Mounted<E>> {
         let mut sets = self.write_sets()?;
         match sets.mounted.remove(name) {
-            Some(handle) => Ok(handle),
+            Some(entry) => Ok(entry),
             None => Err(RegistryError::LibraryUnknown {
                 name: name.to_string(),
                 available: sorted_names(&sets.mounted),
@@ -1029,7 +1080,7 @@ impl<E: Embedder> LibraryRegistry<E> {
 
 /// The mounted set as sorted summaries, with the unnamed route marked.
 fn summaries<E: Embedder>(
-    mounted: &HashMap<String, Arc<LibraryHandle<E>>>,
+    mounted: &HashMap<String, Mounted<E>>,
     default: Option<&str>,
 ) -> Vec<LibrarySummary> {
     let route = unnamed_route(mounted, default)
@@ -1037,6 +1088,7 @@ fn summaries<E: Embedder>(
         .map(|h| h.name().to_string());
     let mut out: Vec<LibrarySummary> = mounted
         .values()
+        .map(|entry| &entry.handle)
         .map(|h| LibrarySummary {
             name: h.name().to_string(),
             data_dir: h.cfg().data_dir().to_path_buf(),
@@ -1057,13 +1109,13 @@ fn summaries<E: Embedder>(
 ///    libraries and no default, or a declared default that is not
 ///    mounted, which refuses rather than landing on whatever is.
 fn unnamed_route<'a, E: Embedder>(
-    libs: &'a HashMap<String, Arc<LibraryHandle<E>>>,
+    libs: &'a HashMap<String, Mounted<E>>,
     default: Option<&str>,
 ) -> Result<&'a Arc<LibraryHandle<E>>> {
     if let Some(name) = default
-        && let Some(handle) = libs.get(name)
+        && let Some(entry) = libs.get(name)
     {
-        return Ok(handle);
+        return Ok(&entry.handle);
     }
     if libs.is_empty() {
         return Err(RegistryError::Empty);
@@ -1072,7 +1124,7 @@ fn unnamed_route<'a, E: Embedder>(
         && libs.len() == 1
         && let Some(only) = libs.values().next()
     {
-        return Ok(only);
+        return Ok(&only.handle);
     }
     Err(RegistryError::UnnamedAmbiguous {
         mounted: sorted_names(libs),
@@ -1148,7 +1200,7 @@ fn finalize_glean_pipeline_run(catalog: &Catalog, run: RunHandle, ok: bool) {
     }
 }
 
-fn sorted_names<E: Embedder>(libs: &HashMap<String, Arc<LibraryHandle<E>>>) -> Vec<String> {
+fn sorted_names<E: Embedder>(libs: &HashMap<String, Mounted<E>>) -> Vec<String> {
     let mut names: Vec<String> = libs.keys().cloned().collect();
     names.sort();
     names
@@ -1556,7 +1608,7 @@ mod tests {
         );
 
         let removed = reg.unmount("b").unwrap();
-        assert_eq!(removed.name(), "b");
+        assert_eq!(removed.handle.name(), "b");
         assert!(
             !released(&flag),
             "the caller still holds the returned handle, so the guard is still held",

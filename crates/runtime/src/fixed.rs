@@ -39,7 +39,7 @@ bookrack_core::fixed_settings! {
     "mcp.queue_status_recent" = crate::control::methods::session::SESSION_QUEUE_STATUS_RECENT,
         "recent jobs one queue-status answer carries alongside the counts",
         acts on "session.queue_status";
-    "reranker.crashloop_attempts" = crate::daemon::RERANK_CRASHLOOP_ATTEMPTS,
+    "reranker.crashloop_attempts" = crate::rerank_slots::RERANK_CRASHLOOP_ATTEMPTS,
         "respawns within one outage after which the backend counts as crash-looping",
         acts on "the degraded state doctor and the status card report";
     "reranker.install_progress_step" = crate::reranker_install::PROGRESS_STEP,

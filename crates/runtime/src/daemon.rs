@@ -7,7 +7,7 @@
 //! resolve the runtime directory, acquire the session [`TtyLock`],
 //! decide the mount set and acquire each candidate root's
 //! [`RootLock`], initialise observability, preflight each candidate's
-//! embed backend and reranker stage, build one warm handle per
+//! embed backend, take each candidate's reranker slot, build one warm handle per
 //! candidate ([`build_library_handle`]: embedding clients, catalog
 //! preflight, query [`Library`] opens, the [`Ops`] wrap), assemble
 //! the [`LibraryRegistry`] with the libraries that failed any of
@@ -46,7 +46,7 @@ use bookrack_ops::audit_overlay::{
 use bookrack_ops::pipeline::book::IngestParams;
 use bookrack_ops::pipeline::paper::GleanParams;
 use bookrack_ops::reads::info::LibraryInfoContext;
-use bookrack_ops::registry::{JobTemplates, LibraryHandle, LibraryRegistry, MountGuard};
+use bookrack_ops::registry::{JobTemplates, LibraryHandle, LibraryRegistry, MountGuard, Mounted};
 use bookrack_ops::{Ops, PapersPaths};
 use bookrack_query::Library;
 use bookrack_session::{
@@ -69,7 +69,6 @@ use crate::control::socket::{
     ControlSocketGuard, ControlSocketPath, bind as bind_control_socket, run_accept_loop,
 };
 use crate::queue;
-use crate::rerank_supervisor::SupervisorState;
 use crate::unmounted::{self, MountOccasion, Repair, Skips};
 
 /// Caller-facing bring-up options. Public fields keep construction
@@ -196,10 +195,10 @@ pub struct DaemonRuntime {
     /// through `control::methods::dispatch` without a socket
     /// round-trip.
     pub method_context: MethodContext,
-    /// The supervised llama-server behind the reranker stage, when
-    /// the effective profile enables one and no operator URL takes
-    /// over. Stopped (TERM, grace, KILL) during shutdown.
-    pub rerank_supervisor: Option<Arc<crate::rerank_supervisor::RerankSupervisor>>,
+    /// The reranker backends the mounted libraries hold, each started
+    /// when the first library declaring its model mounted. Every one
+    /// still running is stopped (TERM, grace, KILL) during shutdown.
+    pub rerank_slots: Arc<crate::rerank_slots::RerankSlots>,
     /// Drop-only field: holds the session-scoped flock. The
     /// underscore prefix marks it as "kept alive for its destructor";
     /// no caller reads it.
@@ -599,7 +598,7 @@ impl DaemonRuntime {
         //     candidate sharing an unusable backend is skipped, not
         //     only the first.
         //
-        //     Ahead of 5b on purpose: `bring_up_reranker` may spawn a
+        //     Ahead of 5b on purpose: taking a reranker slot may spawn a
         //     supervised llama-server and hold it to readiness, which
         //     is the most expensive step in the sequence. Paying for
         //     it before a bring-up that is certain to fail is waste
@@ -658,7 +657,7 @@ impl DaemonRuntime {
         }
 
         // Event stream and daemon-state flag come up before the
-        // reranker so the supervisor's state observer can drive the
+        // reranker slots so a supervisor's state observer can drive the
         // degraded source from bring-up onward. The broadcast has no
         // subscribers yet; `events.subscribe` snapshots are built per
         // connection, after everything below is loaded.
@@ -666,96 +665,52 @@ impl DaemonRuntime {
         let event_stream =
             EventStreamHandle::new(DEFAULT_EVENT_CHANNEL_CAPACITY, Arc::clone(&state_flag));
 
-        // 5b. Reranker backend, before any listener serves: an
-        //     operator URL is probed once, or a supervised
-        //     llama-server is spawned and held to readiness. Either
-        //     way a profile that promises a reranker gets a verified
-        //     backend or the daemon refuses to start.
-        //
-        //     One backend serves every mounted library, so the set has
-        //     to agree on the stage. The reference is the registry
-        //     default when it is still a candidate, else the first
-        //     candidate; a candidate whose profile disagrees with the
-        //     reference is skipped rather than served under a stage it
-        //     did not declare.
-        let reference = plan
-            .default_name
-            .as_deref()
-            .and_then(|default| {
-                candidates
-                    .iter()
-                    .position(|candidate| candidate.name == default)
-            })
-            .unwrap_or(0);
-        let reference_name = candidates[reference].name.clone();
-        let reference_cfg = Arc::clone(&candidates[reference].cfg);
-        let reference_spec = crate::rerank_supervisor::reranker_spec(&reference_cfg)
-            .with_context(|| format!("resolve the index profile of library '{reference_name}'"))?;
-        let mut kept = Vec::with_capacity(candidates.len());
+        // 5b. Each candidate's reranker slot, before any listener
+        //     serves. The table starts empty; a candidate whose profile
+        //     declares a reranker takes a slot, starting its backend
+        //     when none serves its model yet, and one whose backend
+        //     cannot come up is skipped with the reason — the rest come
+        //     up without it.
+        let events_for_rerank = event_stream.clone();
+        let rerank_slots = crate::rerank_slots::RerankSlots::new(
+            &daemon_config.reranker,
+            runtime_dir.clone(),
+            Some(Arc::new(move |active| {
+                events_for_rerank.set_degraded(DegradedCause::RerankCrashloop, active);
+            })),
+        );
+        let mut leased = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            if candidate.name == reference_name {
-                kept.push(candidate);
-                continue;
-            }
-            match crate::rerank_supervisor::reranker_spec(&candidate.cfg) {
-                Ok(spec) if spec == reference_spec => kept.push(candidate),
-                Ok(spec) => {
-                    let problem = crate::rerank_supervisor::disagreement_problem(
-                        &reference_name,
-                        &reference_spec,
-                        &candidate.name,
-                        &spec,
-                    );
-                    skips.push(
-                        &candidate.name,
-                        candidate.cfg.data_dir(),
-                        problem.clone(),
-                        Repair::InPlace,
-                        crate::backend_probe::PreflightRefusal {
-                            library: candidate.name.clone(),
+            match rerank_slots
+                .acquire_for(&candidate.name, &candidate.cfg)
+                .await
+            {
+                Ok(acquired) => leased.push((candidate, acquired)),
+                Err(problem) => skips.push(
+                    &candidate.name,
+                    candidate.cfg.data_dir(),
+                    problem.clone(),
+                    Repair::InPlace,
+                    crate::backend_probe::PreflightRefusal {
+                        library: candidate.name.clone(),
+                        problem: MountOccasion::Refusing.close(
+                            &candidate.name,
                             problem,
-                        }
-                        .into(),
-                    );
-                }
-                Err(err) => {
-                    let err = err.wrap_err(format!(
-                        "resolve the index profile of library '{}'",
-                        candidate.name
-                    ));
-                    skips.push(
-                        &candidate.name,
-                        candidate.cfg.data_dir(),
-                        crate::control::error_map::report_problem(&err),
-                        Repair::InPlace,
-                        err,
-                    );
-                }
+                            Repair::InPlace,
+                        ),
+                    }
+                    .into(),
+                ),
             }
         }
-        let candidates = kept;
-        let events_for_rerank = event_stream.clone();
-        let reranker = crate::rerank_supervisor::bring_up_reranker(
-            &reference_cfg,
-            &daemon_config,
-            &runtime_dir,
-            Some(Arc::new(move |state: &SupervisorState| {
-                if let Some(active) = rerank_degraded_transition(state) {
-                    events_for_rerank.set_degraded(DegradedCause::RerankCrashloop, active);
-                }
-            })),
-        )
-        .await
-        .context("bring up the reranker backend")?;
-        let rerank_supervisor = reranker.as_ref().and_then(|r| r.supervisor.clone());
 
         // 6.-8. One warm handle per candidate, then the registry. A
         //    library that fails to come up is skipped with its reason;
         //    its root lock went in with the call and is released with
         //    it. The skipped libraries are recorded beside the served
         //    ones, so a call naming one is refused with the reason.
-        let mut handles = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
+        let mut mounts = Vec::with_capacity(leased.len());
+        for (candidate, acquired) in leased {
             let Candidate {
                 name,
                 cfg: lib_cfg,
@@ -765,13 +720,19 @@ impl DaemonRuntime {
                 Arc::clone(&lib_cfg),
                 &daemon_config,
                 &name,
-                reranker.as_ref().map(|r| &r.stage),
+                acquired.as_ref().map(|acquired| &acquired.stage),
                 guard,
             )
             .await
             {
-                Ok(handle) => handles.push(handle),
+                Ok(handle) => mounts.push(Mounted {
+                    handle,
+                    lease: acquired.map(|acquired| acquired.lease.into_mount_lease()),
+                }),
                 Err(err) => {
+                    if let Some(acquired) = acquired {
+                        rerank_slots.release(acquired.lease).await;
+                    }
                     let err = err.wrap_err(format!("bring up library '{name}'"));
                     // The reason names the library only by the name
                     // the registry carries it under: a root selected by
@@ -794,14 +755,14 @@ impl DaemonRuntime {
                 }
             }
         }
-        if handles.is_empty() {
+        if mounts.is_empty() {
             return Err(skips.into_refusal());
         }
-        let served = handles.len();
+        let served = mounts.len();
         // Every write session reports on the event stream: an exclusive
         // one pauses MCP and raises the write source while it runs.
-        let registry = LibraryRegistry::from_handles_with_sink(
-            handles,
+        let registry = LibraryRegistry::from_mounts_with_sink(
+            mounts,
             plan.default_name.clone(),
             Arc::new(DaemonChangeSink::new(event_stream.clone())),
         )
@@ -1121,14 +1082,14 @@ impl DaemonRuntime {
             auto_registered,
             mcp_tools,
             queue_worker_enabled: opts.spawn_queue_worker,
-            rerank_supervisor: rerank_supervisor.clone(),
+            rerank_slots: Some(Arc::clone(&rerank_slots)),
             control_socket: Some(control_sock_guard.path().to_path_buf()),
             queue_paused: Arc::clone(&queue_paused),
             log_stream: log_stream.clone(),
             plan_registry,
             mounter: Some(Arc::new(crate::mount::Mounter::new(
                 Arc::clone(&registry),
-                reranker.as_ref().map(|r| r.stage.clone()),
+                Arc::clone(&rerank_slots),
                 Arc::clone(&daemon_config),
             ))),
         };
@@ -1183,7 +1144,7 @@ impl DaemonRuntime {
             signal_triggered,
             queue_paused,
             method_context: method_ctx,
-            rerank_supervisor,
+            rerank_slots,
             _tty_lock: tty_lock,
             _mounted_set: mounted_set,
             _obs_guard: obs_guard,
@@ -1215,7 +1176,7 @@ impl DaemonRuntime {
             control_accept_handle,
             control_sock,
             event_stream,
-            rerank_supervisor,
+            rerank_slots,
             // Fields not bound here stay in `self` and drop when this
             // function returns, after every binding: the log guard is
             // among them, so it outlives each drop that may still log.
@@ -1248,10 +1209,10 @@ impl DaemonRuntime {
             join_session_task("queue worker", handle).await;
         }
 
-        // Bounded internally: TERM, the configured grace, then KILL.
-        if let Some(supervisor) = rerank_supervisor {
-            supervisor.shutdown().await;
-        }
+        // Bounded internally: TERM, the configured grace, then KILL,
+        // for each backend still running. Awaited here rather than left
+        // to the leases the mounted set drops below, which only ask.
+        rerank_slots.shutdown_all().await;
 
         signal_handle.abort();
         // The caller's foreground task may not have seen the broadcast
@@ -1614,28 +1575,6 @@ fn migrate_queue_snapshot(legacy: &std::path::Path, target: &std::path::Path) ->
 
 /// Build the [`IngestParams`] template the queue worker reuses for
 /// every job.
-/// Consecutive respawn attempts within one reranker outage after
-/// which the backend counts as crash-looping. Below the threshold a
-/// restart is routine self-healing; at it, the exponential backoff
-/// has already failed twice and the outage deserves operator
-/// attention.
-// setting: reranker.crashloop_attempts
-pub(crate) const RERANK_CRASHLOOP_ATTEMPTS: u32 = 3;
-
-/// Map a supervisor state transition onto the reranker degraded
-/// cause: `Some(true)` enters, `Some(false)` exits, `None` leaves the
-/// cause untouched. Only `Ready` clears — `Starting` oscillates with
-/// `Restarting` inside one outage and must not end the condition.
-fn rerank_degraded_transition(state: &SupervisorState) -> Option<bool> {
-    match state {
-        SupervisorState::Ready => Some(false),
-        SupervisorState::Restarting { attempt, .. } if *attempt >= RERANK_CRASHLOOP_ATTEMPTS => {
-            Some(true)
-        }
-        _ => None,
-    }
-}
-
 fn build_queue_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> IngestParams {
     IngestParams {
         embed: embed_cfg.clone(),
@@ -1805,29 +1744,6 @@ async fn signal_task(
 mod tests {
     use super::*;
     use bookrack_config::LibrarySelection;
-
-    #[test]
-    fn rerank_degraded_transition_enters_at_threshold_and_exits_on_ready() {
-        let restarting = |attempt| SupervisorState::Restarting {
-            attempt,
-            next_delay: Duration::from_secs(1),
-        };
-        let table: [(SupervisorState, Option<bool>); 6] = [
-            (SupervisorState::Ready, Some(false)),
-            (SupervisorState::Starting, None),
-            (restarting(1), None),
-            (restarting(RERANK_CRASHLOOP_ATTEMPTS - 1), None),
-            (restarting(RERANK_CRASHLOOP_ATTEMPTS), Some(true)),
-            (restarting(RERANK_CRASHLOOP_ATTEMPTS + 5), Some(true)),
-        ];
-        for (state, expected) in table {
-            assert_eq!(
-                rerank_degraded_transition(&state),
-                expected,
-                "state: {state:?}"
-            );
-        }
-    }
 
     /// Build a [`Config`] rooted at a fresh temp directory so the
     /// per-job-override unit tests can call into the audit profile

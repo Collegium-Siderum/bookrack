@@ -161,10 +161,10 @@ pub struct MethodContext {
     /// dispatch routes queue-bound write methods to a
     /// `-32002 not_ready` response without invoking the handler.
     pub queue_worker_enabled: bool,
-    /// The supervised llama-server, when the effective profile enables
-    /// a reranker and no operator URL overrides the backend. `doctor.
-    /// gather` reads its state for the backend row.
-    pub rerank_supervisor: Option<Arc<crate::rerank_supervisor::RerankSupervisor>>,
+    /// The reranker backends the mounted libraries hold. `doctor.gather`
+    /// reads each one's state for the backend rows. `None` in entry
+    /// points that dispatch without library mounts.
+    pub rerank_slots: Option<Arc<crate::rerank_slots::RerankSlots>>,
     /// The control socket this daemon is answering on. `doctor.gather`
     /// names it so a report says which daemon produced it. `None` in
     /// entry points that dispatch without a bound socket.
@@ -827,7 +827,7 @@ pub(crate) fn test_method_context(
         auto_registered: Vec::new(),
         mcp_tools: Arc::new(Vec::new()),
         queue_worker_enabled: false,
-        rerank_supervisor: None,
+        rerank_slots: None,
         control_socket: None,
         queue_paused: Arc::new(AtomicBool::new(false)),
         log_stream: LogStreamHandle::new(8, 8),

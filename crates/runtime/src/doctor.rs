@@ -158,8 +158,8 @@ pub fn render_value(value: &serde_json::Value, json: bool) -> Result<bool> {
 pub enum Reporter<'a> {
     /// The daemon serving the library answered `doctor.gather`.
     Daemon {
-        /// The supervised reranker backend, when the profile enables one.
-        rerank_supervisor: Option<&'a crate::rerank_supervisor::RerankSupervisor>,
+        /// The reranker backends the daemon runs for its libraries.
+        rerank_slots: Option<&'a crate::rerank_slots::RerankSlots>,
         /// The MCP address this daemon bound.
         mcp_addr: &'a str,
         /// The control socket a client reached it on.
@@ -251,12 +251,12 @@ pub async fn gather_with(
     reporter: Reporter<'_>,
 ) -> Report {
     let mut rows = Vec::new();
-    let (rerank_supervisor, served_mcp_addr) = match &reporter {
+    let (rerank_slots, served_mcp_addr) = match &reporter {
         Reporter::Daemon {
-            rerank_supervisor,
+            rerank_slots,
             mcp_addr,
             ..
-        } => (*rerank_supervisor, Some(*mcp_addr)),
+        } => (*rerank_slots, Some(*mcp_addr)),
         Reporter::InProcess { .. } => (None, None),
     };
 
@@ -285,7 +285,13 @@ pub async fn gather_with(
         let embed_model = embed_model_for_probe(cfg.as_deref());
         push_ollama_rows(&mut rows, &daemon.ollama_url, &embed_model).await;
     }
-    push_reranker_rows(&mut rows, cfg.as_deref(), daemon, rerank_supervisor).await;
+    match (&cfg, rerank_slots) {
+        (Some(_), _) => {
+            push_reranker_rows(&mut rows, cfg.as_deref(), daemon, rerank_slots).await;
+        }
+        (None, Some(slots)) if unnamed => rows.extend(backend_rows(&slots.backends().await)),
+        (None, _) => {}
+    }
     push_mcp_endpoint_row(&mut rows, served_mcp_addr, daemon).await;
 
     Report { rows }
@@ -1829,12 +1835,13 @@ fn embed_model_for_probe(cfg: Option<&Config>) -> String {
 /// doctor does not warn about machinery the library never uses. With
 /// an operator URL configured the artifact rows are skipped too: the
 /// operator's server is the backend, and a missing managed binary
-/// would be noise.
+/// would be noise. Gathered inside the daemon, the backend row is the
+/// supervised server serving the library's model.
 async fn push_reranker_rows(
     rows: &mut Vec<Row>,
     cfg: Option<&Config>,
     daemon: &DaemonConfig,
-    supervisor: Option<&crate::rerank_supervisor::RerankSupervisor>,
+    slots: Option<&crate::rerank_slots::RerankSlots>,
 ) {
     let Some(cfg) = cfg else {
         return;
@@ -1864,12 +1871,49 @@ async fn push_reranker_rows(
             bookrack_config::reranker_model_pin::locate_reranker_model(model_tag),
         ),
     ));
-    rows.push(match supervisor {
-        Some(supervisor) => {
-            supervised_backend_row(&supervisor.state().await, supervisor.restarts())
-        }
+    let running = match slots {
+        Some(slots) => slots.supervised(model_tag).await,
+        None => None,
+    };
+    rows.push(match running.and_then(|view| view.supervised) {
+        Some((state, restarts)) => supervised_backend_row(&state, restarts),
         None => not_running_backend_row(),
     });
+}
+
+/// One row per reranker backend a daemon runs, for a report that names
+/// no library: which model each serves, from where, in what state, and
+/// for which libraries. None when no library holds a backend.
+fn backend_rows(backends: &[crate::rerank_slots::BackendView]) -> Vec<Row> {
+    backends
+        .iter()
+        .map(|backend| {
+            let held = format!("held by {}", backend.holders.join(", "));
+            let mut row = match (&backend.url, &backend.supervised) {
+                (Some(url), _) => Row {
+                    label: "reranker backend".to_string(),
+                    value: url.clone(),
+                    status: Status::Ok { note: None },
+                },
+                (None, Some((state, restarts))) => supervised_backend_row(state, *restarts),
+                (None, None) => not_running_backend_row(),
+            };
+            row.value = format!("{} ({})", backend.model, row.value);
+            row.status = match row.status {
+                Status::Ok { note: Some(note) } => Status::Ok {
+                    note: Some(format!("{note}; {held}")),
+                },
+                Status::Ok { note: None } => Status::Ok { note: Some(held) },
+                Status::Warn { note } => Status::Warn {
+                    note: format!("{note}; {held}"),
+                },
+                Status::Fail { note } => Status::Fail {
+                    note: format!("{note}; {held}"),
+                },
+            };
+            row
+        })
+        .collect()
 }
 
 fn reranker_binary_row(path: Option<std::path::PathBuf>) -> Row {
@@ -2451,6 +2495,41 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// A report naming no library lists every backend the daemon runs,
+    /// each with the model it serves and the libraries holding it.
+    #[test]
+    fn the_backend_rows_name_each_model_and_its_holders() {
+        use crate::rerank_slots::BackendView;
+        use crate::rerank_supervisor::SupervisorState;
+        let rows = backend_rows(&[
+            BackendView {
+                model: "m-a".to_string(),
+                url: None,
+                supervised: Some((SupervisorState::Ready, 0)),
+                holders: vec!["alpha".to_string(), "beta".to_string()],
+            },
+            BackendView {
+                model: "m-b".to_string(),
+                url: Some("http://127.0.0.1:9000".to_string()),
+                supervised: None,
+                holders: vec!["gamma".to_string()],
+            },
+        ]);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].label, "reranker backend");
+        assert_eq!(rows[0].value, "m-a (supervised)");
+        assert!(
+            matches!(&rows[0].status, Status::Ok { note: Some(n) } if n == "held by alpha, beta"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[1].value, "m-b (http://127.0.0.1:9000)");
+        assert!(
+            matches!(&rows[1].status, Status::Ok { note: Some(n) } if n == "held by gamma"),
+            "{rows:?}"
+        );
+        assert!(backend_rows(&[]).is_empty());
     }
 
     /// With no library named the backend is judged for reachability
@@ -3114,7 +3193,7 @@ mod tests {
         push_reporter_row(
             &mut rows,
             &Reporter::Daemon {
-                rerank_supervisor: None,
+                rerank_slots: None,
                 mcp_addr: "127.0.0.1:8391",
                 control_socket: Some(&socket),
             },
