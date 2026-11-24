@@ -9,19 +9,27 @@
 //! and no other layer asserts:
 //!
 //! * a successful tool response is one text content block whose text
-//!   is the JSON body;
+//!   is the JSON body, fields in their declared order; a tool whose
+//!   answer is always an object publishes an output schema and carries
+//!   the same value as structured content, and a tool whose answer may
+//!   be `null` or is an array publishes none and carries structured
+//!   content only beside an object — for the per-request client too;
 //! * `library.show_book` reads an unknown intake as a `null` body
 //!   rather than an error;
-//! * an unknown `library` selector, a caller-input edit fault, a
-//!   write against an unknown intake, and a malformed `kind` all
-//!   surface as `invalid_params`, while an environmental fault
-//!   surfaces as `internal_error`;
-//! * every recorded tool-call row carries `source = "mcp"` even
-//!   though the shared `Ops` was built for another surface — the
-//!   `call_tool` caller override the audit trail depends on;
+//! * an unknown or skipped `library` selector is `-32010`, the code the
+//!   control plane gives it; a caller-input edit fault, a write against
+//!   an unknown intake, a malformed `kind`, and params that do not fit
+//!   a tool all surface as `invalid_params`, while an environmental
+//!   fault surfaces as `internal_error`;
+//! * every recorded tool-call row carries `source = "mcp"`: the
+//!   shared `Ops` carries no caller, and the tool passes its own to
+//!   the read it runs;
 //! * `library.info` for a selected library reports that library's
 //!   root and name, not the ones of the library the daemon came up
 //!   on;
+//! * `library.metadata.reaudit` and `library.show_metadata_report`
+//!   grade under the library's audit overlays, read when the call
+//!   arrives;
 //! * `session.info` lists each mounted library with its own root and
 //!   default mark, and its default name follows the registry's pointer;
 //! * `session.queue_status` filters `recent` on a state before capping
@@ -30,7 +38,10 @@
 //! * a client on protocol version 2026-07-28, served one request at a
 //!   time, receives a tool's `invalid_params` in band under HTTP 200,
 //!   and a request that neither initializes nor names a session is
-//!   answered HTTP 400.
+//!   answered HTTP 400;
+//! * `initialize` advertises the tools capability alone, and the list
+//!   and completion methods of the capabilities it leaves out are
+//!   answered method-not-found.
 //!
 //! The registry carries two libraries on two roots so a card whose
 //! identity and counts came from different libraries is observable.
@@ -42,13 +53,17 @@ use std::time::{Duration, Instant};
 
 use bookrack_catalog::{Catalog, IntakeStatus, NewIntake};
 use bookrack_config::{Config, LibrarySelection};
-use bookrack_core::ItemKind;
 use bookrack_core::queue::{IngestJob, JobOp, JobState, Priority, QueueJob, QueueState};
+use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_embed::OllamaEmbedClient;
+use bookrack_extract::{Biblio, Block, BlockKind, Extraction, Provenance, TextLayerQuality, Toc};
+use bookrack_extract::{envelope_filename, write_envelope};
+use bookrack_mcp::ProcessEndpoints;
 use bookrack_obs::LogStreamHandle;
-use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
+use bookrack_ops::write_session::{ChangeSink, WriteIntent};
 use bookrack_ops::{Caller, Ops};
+use bookrack_runtime::control::jsonrpc::{BUSY, INVALID_LIBRARY};
 use bookrack_test_support::{ProcessEnv, process_env};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode, JsonObject};
@@ -69,6 +84,8 @@ struct Fixture {
     /// The registry `serve` routes through, held so a test can move the
     /// default pointer while the server runs.
     registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
+    /// What the registry's sessions told their host.
+    changes: Arc<RecordingSink>,
     /// The queue snapshot `serve` reads, held so a test can seed jobs.
     queue_state: Arc<Mutex<QueueState>>,
     addr: SocketAddr,
@@ -123,9 +140,11 @@ impl Fixture {
                 .intake_id
         };
 
-        let registry = LibraryRegistry::from_handles(
+        let changes = Arc::new(RecordingSink::default());
+        let registry = LibraryRegistry::from_handles_with_sink(
             [handle("fixture", cfg), handle("second", second_cfg)],
             Some("fixture".into()),
+            Arc::clone(&changes) as Arc<dyn ChangeSink>,
         )
         .expect("two-library registry");
 
@@ -133,17 +152,9 @@ impl Fixture {
         let addr = listener.local_addr().expect("local addr");
 
         let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
-        // The bring-up snapshot names the default library, as the
-        // daemon's does.
-        let info_context = LibraryInfoContext {
-            data_dir: root.display().to_string(),
-            library_name: Some("fixture".to_string()),
-            resolution_source: "test fixture".to_string(),
-            shadowed_default: None,
-            library_identification: None,
-            ollama_url: "http://127.0.0.1:1".to_string(),
-            embed_model_configured: "unused".to_string(),
+        let endpoints = ProcessEndpoints {
             mcp_addr: addr.to_string(),
+            ollama_url: "http://127.0.0.1:1".to_string(),
         };
         let serve_tx = shutdown_tx.clone();
         let serve_registry = registry.clone();
@@ -152,7 +163,7 @@ impl Fixture {
         let server = tokio::spawn(async move {
             bookrack_mcp::serve(
                 serve_registry,
-                info_context,
+                endpoints,
                 Instant::now(),
                 test_identity(),
                 LogStreamHandle::default(),
@@ -183,6 +194,7 @@ impl Fixture {
             catalog_db,
             intake_id,
             registry,
+            changes,
             queue_state,
             addr,
             shutdown_tx,
@@ -205,6 +217,56 @@ impl Fixture {
         intake_id
     }
 
+    /// Register one book with a cached extraction envelope, so a
+    /// re-audit has something to grade, and return its intake id.
+    fn seed_audited_book(&self, sha: &str) -> i64 {
+        let books_dir = self.root.join("books");
+        std::fs::create_dir_all(&books_dir).expect("books dir");
+        let mut catalog = Catalog::open_for_write_unbacked(&self.catalog_db).expect("open catalog");
+        let intake_id = catalog
+            .register_intake(
+                ItemKind::Book,
+                &NewIntake::new(sha).format("txt").byte_size(1),
+            )
+            .expect("register intake")
+            .into_intake()
+            .intake_id;
+        let path = books_dir.join(envelope_filename(ItemKind::Book, intake_id));
+        write_envelope(&path, &sample_extraction(), intake_id, sha).expect("write envelope");
+        catalog
+            .set_stored_path(ItemKind::Book, intake_id, &path.to_string_lossy())
+            .expect("stored path");
+        intake_id
+    }
+
+    /// Write `contents` as `file` under the default library's
+    /// `audit-rules/` overlay directory.
+    fn write_audit_rule(&self, file: &str, contents: &str) {
+        let rules = self.root.join("audit-rules");
+        std::fs::create_dir_all(&rules).expect("audit-rules dir");
+        std::fs::write(rules.join(file), contents).expect("write overlay");
+    }
+
+    /// The `flagged` count of the newest re-audit row on `intake_id`'s
+    /// pipeline trail: how many fields that re-audit flagged.
+    fn last_reaudit_flagged(&self, intake_id: i64) -> u64 {
+        let rows = Catalog::open_for_write_unbacked(&self.catalog_db)
+            .expect("reopen catalog")
+            .pipeline_audit_for_book(PartitionIdx::new(intake_id).root().get())
+            .expect("pipeline trail");
+        let summary = rows
+            .iter()
+            .rev()
+            .find(|row| row.pipeline_run_id.starts_with("reaudit-"))
+            .and_then(|row| row.metric_summary.clone())
+            .expect("a re-audit row with a metric summary");
+        let summary: serde_json::Value =
+            serde_json::from_str(&summary).expect("metric summary is JSON");
+        summary["flagged"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no flagged count: {summary}"))
+    }
+
     /// Replace the queue snapshot with `jobs`, in enqueue order.
     fn seed_queue(&self, jobs: impl IntoIterator<Item = QueueJob>) {
         let mut queue = self.queue_state.lock().expect("queue state lock");
@@ -223,6 +285,35 @@ impl Fixture {
     }
 }
 
+/// A change sink that keeps what it heard, one line per call, in order.
+#[derive(Default)]
+struct RecordingSink(Mutex<Vec<String>>);
+
+impl RecordingSink {
+    fn push(&self, line: String) {
+        self.0.lock().expect("sink lock").push(line);
+    }
+
+    /// Everything heard so far, leaving the record empty.
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().expect("sink lock"))
+    }
+}
+
+impl ChangeSink for RecordingSink {
+    fn exclusive_write_started(&self, intent: &WriteIntent) {
+        self.push(format!("started {}", intent.library));
+    }
+
+    fn library_changed(&self, library: &str) {
+        self.push(format!("changed {library}"));
+    }
+
+    fn exclusive_write_ended(&self, intent: &WriteIntent) {
+        self.push(format!("ended {}", intent.library));
+    }
+}
+
 /// Resolve the registry library `name` the way the daemon does for
 /// each library it serves.
 fn resolve(name: &str) -> Arc<Config> {
@@ -235,9 +326,7 @@ fn resolve(name: &str) -> Arc<Config> {
     )
 }
 
-/// A library handle over `cfg`. Deliberately a CLI-surface Ops: the
-/// `source = "mcp"` assertion can then only pass through the
-/// `call_tool` caller override. The configuration names the same root
+/// A library handle over `cfg`. The configuration names the same root
 /// the catalog was opened under, so the handle's two halves are one
 /// library's.
 fn handle(name: &str, cfg: Arc<Config>) -> Arc<LibraryHandle<OllamaEmbedClient>> {
@@ -247,9 +336,42 @@ fn handle(name: &str, cfg: Arc<Config>) -> Arc<LibraryHandle<OllamaEmbedClient>>
         &cfg.lancedb_dir(),
         cfg.books_dir(),
         cfg.backup_dir(),
-        Caller::cli(),
     );
     LibraryHandle::new(name, cfg, ops)
+}
+
+/// A two-block extraction with no bibliographic fields, so every
+/// field the audit grades comes from the catalog's effective view.
+fn sample_extraction() -> Extraction {
+    Extraction {
+        blocks: vec![
+            Block {
+                kind: BlockKind::Heading { level: 1 },
+                text: "Chapter One".into(),
+                source_unit: 0,
+                style: None,
+            },
+            Block {
+                kind: BlockKind::Body,
+                text: "Some sample prose for the audit body sample.".into(),
+                source_unit: 0,
+                style: None,
+            },
+        ],
+        toc: Toc::default(),
+        biblio: Biblio::default(),
+        provenance: Provenance {
+            adapter: "txt".into(),
+            extractor_version: 1,
+            text_layer_quality: TextLayerQuality::BornDigital,
+            skipped_units: vec![],
+            derived_from_sha256: None,
+            partial_pages: None,
+            source_of_structure: None,
+            fallbacks: Vec::new(),
+            rule: None,
+        },
+    }
 }
 
 /// A finished book job `job-<n>` in `state`, enqueued `n` seconds after
@@ -390,8 +512,8 @@ async fn a_tool_call_round_trips_and_is_attributed_to_the_mcp_surface() {
     assert_eq!(total, 1, "one seeded intake, got: {body}");
     assert_eq!(body["intake_count_by_format"]["epub"], 1);
 
-    // The registry's Ops carries `Caller::cli()`, so only the
-    // `call_tool` override can make the recorded source read "mcp".
+    // The handle is shared by every surface and names none, so the
+    // recorded source is the one the tool passed with the read.
     let catalog = Catalog::open_for_write_unbacked(&fx.catalog_db).expect("reopen catalog");
     let rows = catalog
         .tool_calls_for_tool("library.stats")
@@ -461,8 +583,11 @@ async fn a_passage_read_of_the_reference_kind_is_invalid_params() {
     fx.stop().await;
 }
 
+/// A `library` selector the registry does not carry is refused with
+/// the invalid-library code the control plane answers the same name
+/// with.
 #[tokio::test]
-async fn an_unknown_library_selector_is_invalid_params() {
+async fn an_unknown_library_selector_is_invalid_library() {
     let fx = Fixture::start().await;
     let client = fx.connect().await;
 
@@ -474,7 +599,7 @@ async fn an_unknown_library_selector_is_invalid_params() {
         .await
         .expect_err("an unknown library selector must be rejected");
     let data = rpc_error(err);
-    assert_eq!(data.code, ErrorCode::INVALID_PARAMS, "{}", data.message);
+    assert_eq!(data.code, ErrorCode(INVALID_LIBRARY), "{}", data.message);
     assert!(
         data.message.contains("no-such-library"),
         "the message must name the rejected selector: {}",
@@ -500,10 +625,10 @@ async fn an_unknown_library_selector_is_invalid_params() {
 
 /// A library bring-up skipped is refused by name with the reason it
 /// was skipped for, whose hint already closes with the command that
-/// mounts it, as invalid params: the agent's input names a library
+/// mounts it, as an invalid library: the agent's input names a library
 /// that is registered but not served.
 #[tokio::test]
-async fn a_library_bring_up_skipped_is_invalid_params_with_the_mount_hint() {
+async fn a_library_bring_up_skipped_is_invalid_library_with_the_mount_hint() {
     let fx = Fixture::start().await;
     fx.registry
         .record_unmounted(bookrack_ops::registry::UnmountedLibrary::new(
@@ -523,7 +648,7 @@ async fn a_library_bring_up_skipped_is_invalid_params_with_the_mount_hint() {
         .await
         .expect_err("a skipped library must be refused");
     let data = rpc_error(err);
-    assert_eq!(data.code, ErrorCode::INVALID_PARAMS, "{}", data.message);
+    assert_eq!(data.code, ErrorCode(INVALID_LIBRARY), "{}", data.message);
     assert!(
         data.message.contains("beta") && data.message.contains("not mounted"),
         "the message names the library and the fact: {}",
@@ -590,12 +715,12 @@ async fn session_info_lists_skipped_libraries_with_their_reason() {
 }
 
 /// A client that negotiates protocol version 2026-07-28 sends no
-/// `initialize` and is served one request at a time. A tool's
-/// `invalid_params` for the caller's input reaches it as a JSON-RPC
-/// error under HTTP 200: a client that treats a 4xx status as a
-/// transport failure never reads the body.
+/// `initialize` and is served one request at a time. A tool's refusal
+/// of the caller's input reaches it as a JSON-RPC error under HTTP
+/// 200: a client that treats a 4xx status as a transport failure never
+/// reads the body.
 #[tokio::test]
-async fn a_per_request_clients_invalid_params_arrives_in_band() {
+async fn a_per_request_clients_refused_input_arrives_in_band() {
     let fx = Fixture::start().await;
 
     let body = serde_json::json!({
@@ -621,10 +746,10 @@ async fn a_per_request_clients_invalid_params_arrives_in_band() {
         body.to_string(),
     )
     .await;
-    assert_eq!(status, 200, "invalid params must stay in band: {text}");
+    assert_eq!(status, 200, "a refused input must stay in band: {text}");
     assert!(
-        text.contains("-32602") && text.contains("no-such-library"),
-        "the body must carry the invalid-params error naming the selector: {text}"
+        text.contains("-32010") && text.contains("no-such-library"),
+        "the body must carry the invalid-library error naming the selector: {text}"
     );
 
     fx.stop().await;
@@ -648,6 +773,70 @@ async fn a_session_less_request_that_is_not_initialize_is_bad_request() {
         "the refusal must name the missing session: {text}"
     );
 
+    fx.stop().await;
+}
+
+/// `initialize` advertises the tools capability alone, and a method
+/// of a capability left out is answered method-not-found rather than
+/// with an empty result a client could read as support.
+#[tokio::test]
+async fn a_method_of_an_unadvertised_capability_is_method_not_found() {
+    use rmcp::model::{ArgumentInfo, CompleteRequestParams, Reference};
+
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    let capabilities = &client.peer_info().expect("initialize result").capabilities;
+    assert!(
+        capabilities.tools.is_some(),
+        "the tools capability must be advertised: {capabilities:?}"
+    );
+    assert!(
+        capabilities.prompts.is_none()
+            && capabilities.resources.is_none()
+            && capabilities.completions.is_none(),
+        "only the tools capability may be advertised: {capabilities:?}"
+    );
+
+    let completion = CompleteRequestParams::new(
+        Reference::for_prompt("unadvertised"),
+        ArgumentInfo::new("argument", ""),
+    );
+    let outcomes = [
+        ("prompts/list", client.list_prompts(None).await.map(drop)),
+        (
+            "resources/list",
+            client.list_resources(None).await.map(drop),
+        ),
+        (
+            "resources/templates/list",
+            client.list_resource_templates(None).await.map(drop),
+        ),
+        (
+            "completion/complete",
+            client.complete(completion).await.map(drop),
+        ),
+    ];
+    for (method, outcome) in outcomes {
+        let Err(err) = outcome else {
+            panic!("{method} must be refused, not answered with an empty result");
+        };
+        let data = rpc_error(err);
+        assert_eq!(
+            data.code,
+            ErrorCode::METHOD_NOT_FOUND,
+            "{method} must be method-not-found: {}",
+            data.message
+        );
+    }
+
+    let tools = client.list_all_tools().await.expect("tools/list");
+    assert!(
+        tools.iter().any(|tool| tool.name == "library.stats"),
+        "tools/list must still list the tools"
+    );
+
+    let _ = client.cancel().await;
     fx.stop().await;
 }
 
@@ -810,6 +999,201 @@ async fn a_write_tool_against_an_unknown_intake_is_invalid_params() {
         data.message.contains("999999"),
         "the message must name the rejected id: {}",
         data.message
+    );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// A `library.metadata.set` call setting the seeded book's title.
+fn set_title(intake_id: i64, value: &str) -> CallToolRequestParams {
+    call(
+        "library.metadata.set",
+        serde_json::json!({
+            "library": "fixture",
+            "intake_id": intake_id,
+            "field": "title",
+            "value": value,
+            "reason": "contract test",
+        }),
+    )
+}
+
+/// A metadata write takes the daemon's write mutex: while another
+/// session holds it the call is refused as retryable and writes
+/// nothing; once the session ends the same call lands, attributed to
+/// the MCP surface on both the audit row and the call row.
+#[tokio::test]
+async fn a_metadata_write_is_busy_while_another_write_session_is_open() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+    let node = PartitionIdx::new(fx.intake_id).root().get();
+    let audit_rows = || {
+        Catalog::open_for_write_unbacked(&fx.catalog_db)
+            .expect("reopen catalog")
+            .metadata_audit_for_node(node)
+            .expect("audit trail")
+    };
+
+    let held = fx
+        .registry
+        .begin_host_write(Caller::cli(), "fixture", None)
+        .expect("hold the write mutex");
+    let busy = rpc_error(
+        client
+            .call_tool(set_title(fx.intake_id, "Set while busy"))
+            .await
+            .expect_err("the write must wait its turn"),
+    );
+    assert_eq!(busy.code, ErrorCode(BUSY), "{busy:?}");
+    assert_eq!(
+        busy.data.as_ref().map(|data| data["retryable"].clone()),
+        Some(serde_json::json!(true)),
+        "{busy:?}"
+    );
+    assert!(
+        audit_rows().is_empty(),
+        "a busy write must not have been written"
+    );
+
+    drop(held);
+    client
+        .call_tool(set_title(fx.intake_id, "Set once free"))
+        .await
+        .expect("the write goes through once the session ends");
+    let rows = audit_rows();
+    let update = rows
+        .iter()
+        .find(|row| row.action == "update")
+        .expect("an update row");
+    assert_eq!(update.new_value.as_deref(), Some("Set once free"));
+    assert_eq!(update.actor_kind.as_str(), "llm");
+    assert_eq!(update.actor_detail.as_deref(), Some("mcp"));
+    let calls = Catalog::open_for_write_unbacked(&fx.catalog_db)
+        .expect("reopen catalog")
+        .tool_calls_for_tool("library.metadata.set")
+        .expect("tool calls");
+    let sources: Vec<&str> = calls.iter().map(|c| c.source.as_str()).collect();
+    assert_eq!(sources, ["mcp"], "only the call that ran is recorded");
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// A metadata write runs in an exclusive session the host hears start
+/// and end, and announces its library in between; a write the op
+/// refuses announces nothing.
+#[tokio::test]
+async fn a_metadata_write_announces_its_library_and_a_refused_one_does_not() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    client
+        .call_tool(set_title(fx.intake_id, "Announced"))
+        .await
+        .expect("library.metadata.set");
+    assert_eq!(
+        fx.changes.take(),
+        ["started fixture", "changed fixture", "ended fixture"]
+    );
+
+    client
+        .call_tool(call(
+            "library.metadata.set",
+            serde_json::json!({
+                "library": "fixture",
+                "intake_id": fx.intake_id,
+                "field": "not_a_field",
+                "value": "x",
+                "reason": "contract test",
+            }),
+        ))
+        .await
+        .expect_err("an unknown metadata field must be rejected");
+    assert_eq!(fx.changes.take(), ["started fixture", "ended fixture"]);
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// A `library.metadata.reaudit` call on `intake_id`.
+fn reaudit(intake_id: i64) -> CallToolRequestParams {
+    call(
+        "library.metadata.reaudit",
+        serde_json::json!({ "library": "fixture", "intake_id": intake_id }),
+    )
+}
+
+/// A re-audit grades under the library's own audit data overlay, read
+/// when the call arrives: once the overlay names the book's title as a
+/// placeholder word, the same re-audit flags one more field.
+#[tokio::test]
+async fn a_reaudit_grades_under_the_librarys_audit_data_overlay() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+    let book = fx.seed_audited_book("sha-reaudit-data");
+    client
+        .call_tool(set_title(book, "Zorblat"))
+        .await
+        .expect("library.metadata.set");
+    client
+        .call_tool(reaudit(book))
+        .await
+        .expect("re-audit under the shipped data");
+    let before = fx.last_reaudit_flagged(book);
+
+    fx.write_audit_rule(
+        "audit_data.toml",
+        "schema_version = 1\n\n[title]\nplaceholder_words = [\"zorblat\"]\n",
+    );
+    client
+        .call_tool(reaudit(book))
+        .await
+        .expect("re-audit under the overlay");
+    assert_eq!(
+        fx.last_reaudit_flagged(book),
+        before + 1,
+        "the overlay's placeholder word must flag the title on re-audit"
+    );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// A re-audit grades under the library's own audit profile overlay,
+/// read when the call arrives: once the overlay turns the placeholder
+/// check off, a title the shipped word list names is flagged no more.
+#[tokio::test]
+async fn a_reaudit_grades_under_the_librarys_audit_profile_overlay() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+    let book = fx.seed_audited_book("sha-reaudit-profile");
+    client
+        .call_tool(set_title(book, "Untitled"))
+        .await
+        .expect("library.metadata.set");
+    client
+        .call_tool(reaudit(book))
+        .await
+        .expect("re-audit under the shipped profile");
+    let before = fx.last_reaudit_flagged(book);
+    assert!(
+        before > 0,
+        "a placeholder title must be flagged to begin with"
+    );
+
+    fx.write_audit_rule(
+        "audit_profile.local.toml",
+        "schema_version = 1\n\n[title]\nplaceholder_check = false\n",
+    );
+    client
+        .call_tool(reaudit(book))
+        .await
+        .expect("re-audit under the overlay");
+    assert_eq!(
+        fx.last_reaudit_flagged(book),
+        before - 1,
+        "with the placeholder check off the title must no longer be flagged"
     );
 
     let _ = client.cancel().await;
@@ -1251,6 +1635,377 @@ async fn session_info_reports_the_daemons_identity() {
         Some(12),
         "session.info carries a field outside the contract: {body}"
     );
+}
+
+/// The published tools as pinned: one JSON line per tool — its name,
+/// description, and input schema — in name order.
+const PINNED_TOOLS: &str = include_str!("fixtures/tool_inputs.jsonl");
+
+/// Every tool publishes exactly the description and input schema
+/// pinned for it. A parameter's description is its params type's doc
+/// comment, so an edit there changes what a client reads; it fails here
+/// until the pin is updated with it, and the failure prints each
+/// drifted tool as it is published now, one line per tool.
+#[tokio::test]
+async fn every_tool_publishes_its_pinned_description_and_input_schema() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    let mut published: Vec<serde_json::Value> = client
+        .list_all_tools()
+        .await
+        .expect("tools/list")
+        .into_iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+            })
+        })
+        .collect();
+    published.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let pinned: Vec<serde_json::Value> = PINNED_TOOLS
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a pinned line is JSON"))
+        .collect();
+    let names = |tools: &[serde_json::Value]| -> Vec<String> {
+        tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name").to_owned())
+            .collect()
+    };
+    assert_eq!(names(&published), names(&pinned), "the published names");
+    let drifted: Vec<String> = published
+        .iter()
+        .zip(&pinned)
+        .filter(|(now, pin)| now != pin)
+        .map(|(now, _)| now.to_string())
+        .collect();
+    assert!(
+        drifted.is_empty(),
+        "{} tools drifted from the pin; as published now:\n{}",
+        drifted.len(),
+        drifted.join("\n")
+    );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// The tools whose answer is an object, or `null` when the addressed
+/// item does not exist.
+const NULLABLE_OBJECT_TOOLS: &[&str] = &[
+    "library.show_book",
+    "library.show_toc",
+    "library.read_context",
+    "library.read_span",
+    "library.show_metadata_audit",
+    "library.show_metadata_report",
+    "library.show_paper",
+    "library.show_paper_toc",
+    "library.show_paper_metadata_report",
+    "papers.fetch_source",
+];
+
+/// The tools whose answer is an array, or an array or `null`.
+const ARRAY_TOOLS: &[&str] = &[
+    "library.search",
+    "library.search_in_book",
+    "library.search_in_paper",
+    "library.show_audit_trail",
+    "library.show_paper_audit_trail",
+    "library.show_pipeline_trail",
+];
+
+/// The structured content a successful tool call carries, if any.
+fn structured(result: &CallToolResult) -> Option<&serde_json::Value> {
+    result.structured_content.as_ref()
+}
+
+/// A tool whose answer is always an object publishes an object-rooted
+/// output schema; a tool whose answer may be `null` or is an array
+/// publishes none.
+#[tokio::test]
+async fn only_the_tools_answering_with_an_object_publish_an_output_schema() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    let tools = client.list_all_tools().await.expect("tools/list");
+    assert_eq!(tools.len(), 53, "the published tool count");
+    let mut with_schema = 0;
+    for tool in &tools {
+        let name = tool.name.as_ref();
+        // A translate tool answers with text alone, whatever the shape
+        // of its answer.
+        let schemaless = NULLABLE_OBJECT_TOOLS.contains(&name)
+            || ARRAY_TOOLS.contains(&name)
+            || name.starts_with("translate.");
+        match &tool.output_schema {
+            Some(schema) => {
+                assert!(
+                    !schemaless,
+                    "{name} may answer with null or an array, yet publishes {schema:?}"
+                );
+                assert_eq!(
+                    schema.get("type"),
+                    Some(&serde_json::json!("object")),
+                    "{name}'s output schema is not an object root: {schema:?}"
+                );
+                with_schema += 1;
+            }
+            None => assert!(
+                schemaless,
+                "{name} answers with an object but publishes no schema"
+            ),
+        }
+    }
+    assert_eq!(
+        with_schema, 27,
+        "the tools that always answer with an object"
+    );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// An object answer arrives twice: as the text block, fields in the
+/// order the answer declares them, and as structured content holding
+/// the same value. A `null` or array answer arrives as text alone.
+#[tokio::test]
+async fn an_object_answer_carries_structured_content_and_a_null_or_array_one_does_not() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    let stats = client
+        .call_tool(call("library.stats", serde_json::json!({})))
+        .await
+        .expect("library.stats");
+    let text = stats.content[0]
+        .as_text()
+        .expect("a text block")
+        .text
+        .clone();
+    assert!(
+        text.starts_with("{\"intake_counts_by_status\":"),
+        "the text keeps the declared field order: {text}"
+    );
+    assert_eq!(
+        structured(&stats),
+        Some(&body_json(&stats)),
+        "the structured content is the text's value"
+    );
+    let card = client
+        .call_tool(call("session.info", serde_json::json!({})))
+        .await
+        .expect("session.info");
+    assert_eq!(structured(&card), Some(&body_json(&card)), "session.info");
+
+    let book = fx.seed_audited_book("sha-structured-report");
+    let found = client
+        .call_tool(call(
+            "library.show_metadata_report",
+            serde_json::json!({ "intake_id": book }),
+        ))
+        .await
+        .expect("library.show_metadata_report");
+    assert!(body_json(&found).is_object(), "{found:?}");
+    assert_eq!(structured(&found), Some(&body_json(&found)), "a found book");
+
+    for (tool, arguments) in [
+        (
+            "library.show_book",
+            serde_json::json!({ "intake_id": 999_999 }),
+        ),
+        (
+            "library.show_audit_trail",
+            serde_json::json!({ "intake_id": 999_999 }),
+        ),
+        (
+            "library.show_audit_trail",
+            serde_json::json!({ "intake_id": fx.intake_id }),
+        ),
+    ] {
+        let result = client
+            .call_tool(call(tool, arguments))
+            .await
+            .unwrap_or_else(|e| panic!("{tool}: {e:?}"));
+        let body = body_json(&result);
+        assert!(body.is_null() || body.is_array(), "{tool}: {body}");
+        assert_eq!(
+            structured(&result),
+            None,
+            "{tool} carries structured content"
+        );
+    }
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// The per-request client of protocol version 2026-07-28 is sent what
+/// the SDK would otherwise strip for an older one: the output schemas
+/// in the tool list, and structured content only beside an object.
+#[tokio::test]
+async fn a_per_request_client_sees_output_schemas_and_structured_content_on_objects_only() {
+    let fx = Fixture::start().await;
+    let headers = |method: &'static str, name: Option<&'static str>| {
+        let mut headers = vec![
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", method),
+        ];
+        if let Some(name) = name {
+            headers.push(("Mcp-Name", name));
+        }
+        headers
+    };
+    let meta = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+
+    let list = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+        "params": { "_meta": meta },
+    });
+    let (status, text) = post_raw(fx.addr, &headers("tools/list", None), list.to_string()).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(
+        text.matches("\"outputSchema\"").count(),
+        27,
+        "only the tools that always answer with an object publish a schema: {text}"
+    );
+
+    for (tool, arguments, carries) in [
+        ("library.stats", serde_json::json!({}), true),
+        (
+            "library.show_book",
+            serde_json::json!({ "intake_id": 999_999 }),
+            false,
+        ),
+        (
+            "library.show_pipeline_trail",
+            serde_json::json!({ "intake_id": 999_999 }),
+            false,
+        ),
+        (
+            "library.show_audit_trail",
+            serde_json::json!({ "intake_id": fx.intake_id }),
+            false,
+        ),
+    ] {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments, "_meta": meta },
+        });
+        let (status, text) = post_raw(
+            fx.addr,
+            &headers("tools/call", Some(tool)),
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{tool}: {text}");
+        assert!(
+            text.contains("\"result\"") && !text.contains("\"error\""),
+            "{tool} must answer, not fail: {text}"
+        );
+        assert_eq!(
+            text.contains("\"structuredContent\""),
+            carries,
+            "{tool}: {text}"
+        );
+    }
+
+    fx.stop().await;
+}
+
+/// The book report grades under the library's own audit profile
+/// overlay, read when the call arrives, as a re-audit of the book
+/// would store it.
+#[tokio::test]
+async fn the_book_report_grades_under_the_librarys_audit_profile_overlay() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+    let book = fx.seed_audited_book("sha-report-profile");
+    client
+        .call_tool(set_title(book, "Untitled"))
+        .await
+        .expect("library.metadata.set");
+    let report = || {
+        call(
+            "library.show_metadata_report",
+            serde_json::json!({ "intake_id": book }),
+        )
+    };
+    let title_flags = |body: &serde_json::Value| -> Vec<String> {
+        body["fields"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a report with fields: {body}"))
+            .iter()
+            .find(|row| row["field"] == "title")
+            .unwrap_or_else(|| panic!("a title row: {body}"))["flags"]
+            .as_array()
+            .expect("a flags array")
+            .iter()
+            .map(|flag| flag.as_str().expect("a flag string").to_owned())
+            .collect()
+    };
+
+    let shipped = body_json(&client.call_tool(report()).await.expect("the report"));
+    assert!(
+        title_flags(&shipped).contains(&"placeholder_value".to_owned()),
+        "the shipped profile flags a placeholder title: {shipped}"
+    );
+    fx.write_audit_rule(
+        "audit_profile.local.toml",
+        "schema_version = 1\n\n[title]\nplaceholder_check = false\n",
+    );
+    let overlaid = body_json(&client.call_tool(report()).await.expect("the report"));
+    assert!(
+        !title_flags(&overlaid).contains(&"placeholder_value".to_owned()),
+        "the overlay turns the placeholder check off: {overlaid}"
+    );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// Params that do not fit a tool's schema are the caller's input,
+/// refused under the tool's name in the words the control plane uses
+/// for the same refusal.
+#[tokio::test]
+async fn params_that_do_not_fit_a_tool_are_invalid_params_under_its_name() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    for (tool, arguments) in [
+        (
+            "library.show_book",
+            serde_json::json!({ "intake_id": "one" }),
+        ),
+        ("session.logs_tail", serde_json::json!({ "n": "three" })),
+    ] {
+        let data = rpc_error(
+            client
+                .call_tool(call(tool, arguments))
+                .await
+                .expect_err("params of the wrong type must be refused"),
+        );
+        assert_eq!(
+            data.code,
+            ErrorCode::INVALID_PARAMS,
+            "{tool}: {}",
+            data.message
+        );
+        assert!(
+            data.message.starts_with(&format!("invalid {tool} params:")),
+            "{tool}: {}",
+            data.message
+        );
+    }
+
+    let _ = client.cancel().await;
+    fx.stop().await;
 }
 
 /// A daemon identity for a server no daemon stands behind.

@@ -118,7 +118,8 @@ systems. bookrack is a local-first system and does not probe for it.
 - `-32601` method not found
 - `-32602` invalid params
 - `-32603` internal error
-- `-32001` busy (bookrack-specific; a write command is already in flight)
+- `-32001` busy (bookrack-specific; a write command is already in flight;
+  `data.retryable` is `true`)
 - `-32002` not ready (bookrack-specific; the runtime has not finished
   initialising the resource the method needs)
 - `-32010` invalid library (bookrack-specific; a `library` param does
@@ -157,8 +158,8 @@ systems. bookrack is a local-first system and does not probe for it.
   Both are cleared the same way, by re-running the dry-run leg and
   confirming the fresh plan.
 - `-32017` backend unavailable (bookrack-specific; an external backend
-  the call depends on could not be used — the Ollama daemon did not
-  answer, or answered that it is overloaded). Distinct from `-32001`,
+  the call depends on could not be used — the Ollama daemon or the
+  reranker did not answer, or answered that it is overloaded). Distinct from `-32001`,
   which says *this* daemon is busy: here the daemon is free and
   something it depends on is not. Retryable, so it maps to exit `4`
   rather than the exit `2` the same condition produces at bring-up.
@@ -253,6 +254,12 @@ onto.
 - **A validation refusal from the ingest or glean pipelines**
   (`-32602`): `EmptyExtraction`, `NeedsOcr`, `MissingEnvelope`,
   `EnvelopeMismatch`, `IntakeNotEmbedded`, `IntakeNotRebuildable`.
+- **A search query that is empty or only whitespace** (`-32602`):
+  `SearchError::EmptyQuery`, raised by `library.search`,
+  `library.search_in_book`, `library.search_in_paper`, and their MCP
+  tools before any library, intake, or store is read — so a side with
+  no vector store, or an intake id no catalog registers, refuses it the
+  same way. The hint asks for a non-empty phrase.
 - **A `library` parameter naming a library the registry does not
   hold** (`-32010`): `RegistryError::LibraryUnknown`, raised by any
   handler that resolves that parameter. The message names the name
@@ -276,11 +283,18 @@ onto.
   and the MCP `library` argument.
 - **An embedding model the Ollama daemon does not hold** (`-32602`):
   `EmbedError::ModelNotFound`, whether raised bare or wrapped in
-  `IngestError::Embed`, `GleanError::Embed`, or
-  `OpsError::Query(QueryError::Embed)`.
+  `IngestError::Embed`, `GleanError::Embed`,
+  `OpsError::Query(QueryError::Embed)`, or
+  `OpsError::Query(QueryError::Search(SearchError::Embed))` — the last
+  is the shape a search's own query embed fails in.
 - **An embedding backend that did not answer, or answered that it is
   overloaded** (`-32017`): `EmbedError::{Unreachable, Overloaded}`,
-  through the same four shapes.
+  through the same five shapes.
+- **A reranker that did not answer, or answered that it is overloaded
+  or still loading its model** (`-32017`):
+  `RerankError::{Unreachable, Overloaded}`, raised in
+  `OpsError::Rerank` by a search's rerank stage. A request the
+  reranker refused and a reply it could not parse stay `-32603`.
 - **A refusal the write command makes on its own, before it reaches
   ops, ingest, or glean** (`-32602`): `CmdInputError`. The command
   layer otherwise returns an untyped error, which is what the mapping
@@ -331,7 +345,9 @@ onto.
   Each carries the next step in `error.data.hint`. The mapping is
   recursive, so the code is the same whether the command raised the
   store error bare or a pipeline wrapper carried it
-  (`OpsError::Query(QueryError::Vectors(..))` included).
+  (`OpsError::Query(QueryError::Vectors(..))` and a search's
+  `OpsError::Query(QueryError::Search(SearchError::Vectors(..)))`
+  included).
 - **A store this build cannot serve** (`-32018`): a catalog or corpus
   from a newer schema or demanding a newer reader, a catalog behind
   this build's schema met by a read, which never migrates
@@ -410,9 +426,9 @@ the kind of failure without parsing stderr.
 | --- | --- | --- |
 | `0` | success | — |
 | `1` | internal / unexpected error | color-eyre fallback for unclassified errors; `-32700 parse error`, `-32600 invalid request`, `-32603 internal error`, and unknown JSON-RPC codes; `SessionLockUnreadable` (`bookrack run` on a lock it cannot interpret; an offline `doctor` repair on a lock it cannot read, or a held one naming no control socket, since neither shows the library unserved); `doctor` reported a FAIL row; `verify` judged a finding as damage (see `verify.run` below for the table); `libraries detect` returned a not-a-library or unreadable-manifest verdict |
-| `2` | user / preflight error | daemon not running or unreachable; `show` or `papers show` given an id the library does not hold (a `null` body for a book or paper, no hits for a reference entry); `--data-dir` / `--library` disagrees with the running daemon's library; `-32601 method not found`, `-32602 invalid params`, `-32010 invalid library`, `-32011 job not found`, `-32012 confirmation required`, `-32013..-32016` plan-id mismatches and plan-target drift, `-32018 state unusable` (a store from another build or with drifted stamps; the hint names the rebuild or the build to run); an offline `doctor` repair (`--close-abandoned-runs`) asked for while a daemon answers on the session lock's control socket; a locally-resolved command rejected operator input (a global `--audit-profile` on a subcommand that does not consume it, judged before any dispatch so the four subcommands that run ahead of the shared resolver — `doctor`, `init`, `run`, `rpc` — refuse it too; `libraries default` naming an unknown library, `libraries detect` given a missing or non-directory path, `libraries add`/`register` given a bad target, a name clash, or a uuid clash it cannot resolve non-interactively, `libraries remove`/`remove --purge` naming an unknown library or a `--purge` target that fails the detect gate, `config effective` given a data root that does not resolve — the report is still printed, with the failure at its head, because a configuration report that fails when the configuration is broken is useless exactly when it is needed); a command that writes to a library from the CLI process — `distill build` (dry run included), `index-profile apply` (dry run included), `libraries config` with an edit, a `doctor` repair, `libraries remove --purge` — found the library's registered data root carrying no identity manifest, or one recording another uuid, judged before anything there is read or written; a wait on queue jobs was refused — `bookrack queue wait`, or `bookrack ingest` and `bookrack glean` once they have submitted and wait — because a `--job` fragment matches no job or more than one, a selected job is pending on a paused queue, the daemon has no queue worker, or the daemon disconnected before every selected job ended (its event stream closed, or a queue read found the connection gone); the queue is read and judged when the wait attaches and again whenever the event stream goes quiet, drops events, or carries `daemon.state = degraded`, and the report of what the wait had seen still goes to stdout (the jobs that had ended as records, the rest by id under `unfinished`); a destructive command needed a confirmation and stdin could not carry one (the stream ended before any byte arrived) — distinct from a typed-in decline, which exits `0`; `bookrack run` refused to start because an external backend it needs is unusable (the embed model is not pulled, or the Ollama endpoint does not answer), or because the selected data root carries the identity of a library the registry records at another path — either check runs before any library is opened, so nothing was half-started; or because none of several registered libraries could be mounted — the refusal names each one with its reason, while a bring-up with a single library to try reports that library's failure as itself, with that error's own exit code. A registered library that fails while others come up does not stop the daemon: it is skipped with its reason and reached again through `libraries mount` once repaired, except that the library the daemon is started under must still resolve (its data root must exist) and the reranker must still start. The same judgement on a live write RPC splits: an unpulled model stays `-32602` and exit `2`, while an unreachable or overloaded backend is `-32017` and exit `4`, because a call that failed mid-session may succeed on the next attempt; `bookrack rpc call` was handed params that are not valid JSON (`RpcParamsInvalid`) or a method name carrying no namespace (`RpcMethodNotNamespaced`), both judged locally before the call is sent; `bookrack init` refused on its input or the host (`--non-interactive` without `--data-dir`, a data root inside the application bundle, a path that is not a directory, a root that already holds a library without `--force`, Ollama unreachable or the embed model not pulled) — each decided before anything is written |
+| `2` | user / preflight error | daemon not running or unreachable; `show` or `papers show` given an id the library does not hold (a `null` body for a book or paper, no hits for a reference entry); `--data-dir` / `--library` disagrees with the running daemon's library; `-32601 method not found`, `-32602 invalid params`, `-32010 invalid library`, `-32011 job not found`, `-32012 confirmation required`, `-32013..-32016` plan-id mismatches and plan-target drift, `-32018 state unusable` (a store from another build or with drifted stamps; the hint names the rebuild or the build to run); an offline `doctor` repair (`--close-abandoned-runs`) asked for while a daemon answers on the session lock's control socket; a locally-resolved command rejected operator input (a global `--audit-profile` on a subcommand that does not consume it, judged before any dispatch so the four subcommands that run ahead of the shared resolver — `doctor`, `init`, `run`, `rpc` — refuse it too; `libraries default` naming an unknown library, `libraries detect` given a missing or non-directory path, `libraries add`/`register` given a bad target, a name clash, or a uuid clash it cannot resolve non-interactively, `libraries remove`/`remove --purge` naming an unknown library or a `--purge` target that fails the detect gate, `config effective` given a data root that does not resolve — the report is still printed, with the failure at its head, because a configuration report that fails when the configuration is broken is useless exactly when it is needed); a command that writes to a library from the CLI process — `distill build` (dry run included), `index-profile apply` (dry run included), `libraries config` with an edit, a `doctor` repair, `libraries remove --purge` — found the library's registered data root carrying no identity manifest, or one recording another uuid, judged before anything there is read or written; a wait on queue jobs was refused — `bookrack queue wait`, or `bookrack ingest` and `bookrack glean` once they have submitted and wait — because a `--job` fragment matches no job or more than one, a selected job is pending on a paused queue, the daemon has no queue worker, or the daemon disconnected before every selected job ended (its event stream closed, or a queue read found the connection gone); the queue is read and judged when the wait attaches and again whenever the event stream goes quiet, drops events, or carries `daemon.state = degraded`, and the report of what the wait had seen still goes to stdout (the jobs that had ended as records, the rest by id under `unfinished`); a destructive command needed a confirmation and stdin could not carry one (the stream ended before any byte arrived) — distinct from a typed-in decline, which exits `0`; `bookrack run` refused to start because an external backend it needs is unusable (the embed model is not pulled, or the Ollama endpoint does not answer), or because the selected data root carries the identity of a library the registry records at another path — either check runs before any library is opened, so nothing was half-started; or because none of several registered libraries could be mounted — the refusal names each one with its reason, while a bring-up with a single library to try reports that library's failure as itself, with that error's own exit code. A registered library that fails while others come up does not stop the daemon: it is skipped with its reason and reached again through `libraries mount` once repaired, except that the library the daemon is started under must still resolve (its data root must exist) and the reranker must still start. The same judgement on a live write or search RPC splits: an unpulled model stays `-32602` and exit `2`, while an unreachable or overloaded backend is `-32017` and exit `4`, because a call that failed mid-session may succeed on the next attempt; `bookrack rpc call` was handed params that are not valid JSON (`RpcParamsInvalid`) or a method name carrying no namespace (`RpcMethodNotNamespaced`), both judged locally before the call is sent; `bookrack init` refused on its input or the host (`--non-interactive` without `--data-dir`, a data root inside the application bundle, a path that is not a directory, a root that already holds a library without `--force`, Ollama unreachable or the embed model not pulled) — each decided before anything is written |
 | `3` | needs operator cleanup | a held session lock whose recorded daemon does not answer (`bookrack run`, `bookrack status`, and the offline `doctor` repairs all judge it the same way); the operator finds and stops the process holding it, which releases it; the file is never removed by hand |
-| `4` | busy / not ready (retryable) | `-32001 busy`, `-32002 not ready` and `queue worker disabled`; `-32017 backend unavailable` (the Ollama daemon did not answer, or reported itself overloaded); a scripted caller can sleep and retry |
+| `4` | busy / not ready (retryable) | `-32001 busy`, `-32002 not ready` and `queue worker disabled`; `-32017 backend unavailable` (the Ollama daemon or the reranker did not answer, or reported itself overloaded); a scripted caller can sleep and retry |
 | `5` | async job batch had failures | `bookrack ingest`, `bookrack glean`, and `bookrack queue wait` return this when the wait saw every job end and at least one ended in `Failed` or `Cancelled` — for `queue wait`, a job named with `--job` that had already ended counts too. A wait refused before every job ended exits `2` instead, with the failures it had seen in the report on stdout. `Done`, `SkippedDuplicate`, and `NeedsOcr` are terminal successes and do not trigger it — a batch of scan sources that all end in `needs_ocr` returns `0`; `bookrack find --scope book --awaiting-text` lists them. The per-job summary on stdout names the offenders; `--no-wait` returns `0` because the batch is not awaited |
 
 `-32601 method not found` is grouped with the user-input bucket so
@@ -428,6 +444,11 @@ under `--json` alike. No other failure asks, and the exit code is
 unchanged.
 
 ## Methods (Phase 1)
+
+<!-- control-methods:start -->
+<!-- Every top-level entry between the control-methods anchors names
+     control-plane methods, and every method the daemon serves has one;
+     crates/mcp/tests/table_parity.rs holds the two sets equal. -->
 
 - `daemon.version` — the daemon's identity, `{ instance_id, version,
   pid, runtime_dir, control_sock, started_at }`. `instance_id` is a
@@ -474,10 +495,9 @@ unchanged.
   process, not to the daemon.
 - `daemon.status` — `{ state, queue_pending, queue_running,
   queue_worker_enabled, library, data_dir, served, unmounted,
-  auto_registered }`, plus the six identity fields of `daemon.version`
-  at the top level, with the same values.
-  The canonical name; `status` is a compatibility alias answered by
-  the same handler.
+  auto_registered, fds }`, plus the six identity fields of
+  `daemon.version` at the top level, with the same values.
+  The canonical name; `status` is its alias.
   `state` is one of
   `idle`, `writing`, `working`, `degraded`, `stopping`; see the
   `daemon.state` event for the semantics of each value.
@@ -520,6 +540,18 @@ unchanged.
   registry did not know — and is `[]` when it recorded nothing. It is
   a fact about this session, not persisted: the next start on the same
   root finds the entry in place and reports an empty list.
+
+  `fds` is the daemon's own file descriptors, `{ open, soft_limit,
+  pressure }`, read when the call is answered. `open` is the count of
+  descriptors the process holds, `null` when it could not be counted;
+  `soft_limit` is its soft `RLIMIT_NOFILE`, `null` meaning unlimited.
+  `pressure` is `high` once `open` reaches 75% of `soft_limit`
+  (`daemon.fd_pressure_percent` in `config fixed`), `normal` below that
+  or with no limit, and `unknown` when `open` is `null`. Descriptors
+  can accumulate across a long session of ingests into a library with a
+  vector index, and a restart releases them; `high` is the cue for one.
+- `status` — the compatibility alias of `daemon.status`, answered by
+  the same handler with the same body.
 - `doctor.gather` — `{ library? }` → JSON serialisation of the same
   report the `bookrack doctor` subcommand prints. The library-level
   rows — data root, store files and their stamps, open pipeline runs,
@@ -530,7 +562,10 @@ unchanged.
   the `MCP endpoint` row probes the address this session bound and not
   the one the caller's environment names, and is `fail` when a service
   that is not bookrack answers there, or when nothing answers at an
-  address the daemon reports serving.
+  address the daemon reports serving. The `fd limit` row likewise
+  counts the daemon's own open descriptors against its soft limit
+  (`412 of 8192 open`) and is `warn` when `daemon.status` would report
+  `fds.pressure` as `high`.
 - `daemon.methods` — the live method table: every name this daemon
   dispatches, with its read/write class, whether a daemon without a
   queue worker refuses it, and how a library selection reaches it. Authoritative at
@@ -649,6 +684,8 @@ unchanged.
   would delete data to report a serving problem. Such a fork still
   succeeds, with `mounted: false` and `mount_error` naming the reason;
   the repair is `library.mount` against the name the fork registered.
+  Fires `library.changed` for the source, and for the clone as well
+  when it is mounted.
 - `library.mount` — `{ name }` → `{ ok: true, name, library }`. Open the
   registered library `name` and add it to the served set, without a
   restart. `name` is a registry name, never a path: registering a root
@@ -854,8 +891,8 @@ unchanged.
   re-runs the plausibility audit from the book's cached extraction
   envelope, refreshing the stored verdict / confidence; the review
   status is untouched.
-- `metadata.contributor_add` / `metadata.contributor_remove` (same
-  vintage) — curate the contributor rows: `contributor_add` writes an
+- `metadata.contributor_add` / `metadata.contributor_remove` — curate
+  the contributor rows: `contributor_add` writes an
   `origin = "user"` attribution that re-ingest preserves and
   `find_books` matches; `contributor_remove` deletes one row by the
   `contributor_id` that `show_book` lists, whatever its origin.
@@ -989,7 +1026,8 @@ unchanged.
   None of them enqueue work, so all of them serve on a daemon without a
   queue worker.
 
-- `remove` — `{ intake_id?, sha?, dry_run?, yes?, plan_id?, library? }`.
+- `remove` / `papers.remove` — `{ intake_id?, sha?, dry_run?, yes?,
+  plan_id?, library? }`.
   Exactly
   one of `intake_id` or `sha` must be set on the dry-run leg; the
   execute leg presents the `plan_id` returned by dry-run and the
@@ -999,8 +1037,8 @@ unchanged.
   plan target drifted` when the plan resolved but its target moved
   since the dry run — the intake is gone, or its state no longer
   matches the fingerprint the plan pinned; the plan id is consumed
-  either way, so recovery is a fresh dry-run leg. Paper-side peer:
-  `papers.remove`, with the same three refusals.
+  either way, so recovery is a fresh dry-run leg. `papers.remove` is
+  the paper-side peer, with the same three refusals.
 - `dryrun` — `{ path, out?, stdout?, no_chunk?, audit_profile?,
   library? }`.
   Writes the JSONL plus a summary sidecar under `<data_root>/dryruns/`.
@@ -1055,6 +1093,14 @@ reports the source library there, next to `new_name`;
 and `library`. A daemon serving a root selected by path rather than
 by registry name reports it as `default`.
 
+Every call over the control socket is attributed to the control plane:
+the audit rows a write leaves carry `actor_kind = human` and
+`actor_detail = control_plane`, as does the `actor_detail` a write
+reply reports, and each call's row in the tool-call log carries
+`source = control_plane`. An earlier build recorded the same calls as
+`cli`; those rows are not rewritten, and the audit-trail reads report
+each row with the attribution it was written under.
+
 `diagnose.run` and `doctor.gather` take the same optional `library`,
 although neither is a write: half of what each gathers belongs to one
 library — the catalog snapshot, the audit overlay, and the bundle's
@@ -1089,13 +1135,16 @@ must carry `yes = true`.
 
 ## Methods (library read proxies)
 
-Operator-facing read pathway: each method below mirrors the MCP
-`library.*` read tool of the same name. The JSON params shape, the
-returned body, and the underlying `bookrack_ops::reads::*` call are
-identical, so `bookrack rpc call <method> '<json>'` over the control
-socket reaches the same code path agents exercise over MCP HTTP. None
-of these methods take the write mutex; they read straight from the
-catalog and corpus handles the daemon already holds.
+Operator-facing read pathway: each method below is a row of the one
+method table in `bookrack-ops` that the MCP tools are served from too —
+the `library.*` reads, `reference.lookup` and `reference.overlay_set`,
+and the book-side `metadata.*` writes. A row declares its params once
+and runs one body whichever transport the call arrived on, so `bookrack
+rpc call <method> '<json>'` over the control socket reaches the same
+code path agents exercise over MCP HTTP, and a read returns the body
+the MCP tool of the same name returns. None of the reads take the write
+mutex; they read straight from the catalog and corpus handles the
+daemon already holds.
 
 All of them accept an optional `library` param naming a mounted
 library; absent, the call is routed by the rule under *Unnamed calls*.
@@ -1105,8 +1154,10 @@ write-class handlers raise for the same parameter. Every other failure
 takes the code the shared
 mapping layer assigns (see *Error mapping* above): a node addressed
 with the wrong read shape, an `index_profile` reference naming no
-defined profile, or an embedding model the backend does not hold is
-`-32602` with its detail and hint; a store this build cannot serve is
+defined profile, an embedding model the backend does not hold, or an
+empty search query is `-32602` with its detail and hint; an embedding
+backend or a reranker that did not answer, or answered that it is
+overloaded, is `-32017`, retryable; a store this build cannot serve is
 `-32018`; a fault is `-32603`.
 
 - `library.stats` — aggregate counts over the library. Its
@@ -1160,7 +1211,10 @@ defined profile, or an embedding model the backend does not hold is
   anchor leaf or organizing node.
 - `library.show_metadata_audit` / `library.show_metadata_report` —
   stored audit verdict and the recomputed per-field plausibility
-  report.
+  report. The report grades under the library's audit profile and audit
+  data overlays under `<data_root>/audit-rules/`, read when the call
+  arrives — the rules `metadata.reaudit` stores under — so a report and
+  the re-audit it recommends agree. Nothing is written back.
 - `library.list_metadata` / `library.list_pending_reviews` —
   paginated review-queue browse. `library.list_metadata` accepts
   `title_substring`, `confidence_in` (`low` / `medium` / `high`) and
@@ -1237,6 +1291,19 @@ defined profile, or an embedding model the backend does not hold is
   sends it, because that verb defaults to `"all"`. Its `--json` wraps
   the hits this method returns as a bare array, so that payload is not
   this method's response verbatim either.
+
+  All three take the per-call ANN overrides: `bypass_index` (default
+  `false`) scans every row instead of probing the index; `nprobes`
+  sets the number of IVF partitions probed; `refine_factor` sets the
+  IVF-PQ refinement multiplier. They apply to the call alone. An
+  omitted `nprobes` or `refine_factor` falls back to the value the
+  index was built with (`vectors_meta.json`), and with no ANN index
+  present the search is exhaustive whatever they say. The overrides
+  a call set are recorded under `overrides` in the arguments of its
+  `mcp_tool_calls` row — for a `kind` `"all"` search, as one set
+  under `books` and one under `papers`; an unset one is left out. A
+  misspelt name is not refused: it is ignored, as every field these
+  methods do not know is, and so is absent from the row.
 - `library.vectors_status` — vector-store snapshot for the library.
 - `reference.lookup` — `{ library?, book, entry_key, fields?,
   min_severity?, exclude_books? }` → one keyed read over the library's
@@ -1259,10 +1326,104 @@ defined profile, or an embedding model the backend does not hold is
   the store's state; a store at a schema this build does not read, or
   stamped for a newer reader, is `-32018`, with the direction of the
   mismatch in the hint; a store that exists but cannot be inspected or
-  opened is `-32603`. The MCP tool `reference.overlay_set` answers the
-  same three states with the same code, judges its arguments before it
-  opens the store, and snapshots a store that is behind before
-  migrating it.
+  opened is `-32603`. `reference.overlay_set` answers the same three
+  states with the same code, judges its arguments before it opens the
+  store, and snapshots a store that is behind before migrating it.
+- `reference.overlay_set` — `{ library, book_slug, entry_key, overlay,
+  reason }` → `{ book_slug, entry_key, edited_at }`; layers a user edit
+  on one reference entry, the same call as the MCP tool of the same
+  name. `library` is required: a write never lands on whichever library
+  an unnamed call would be routed to. Every key of `overlay` must be a
+  property-catalog key; a key outside it, or an `overlay` that is not a
+  JSON object, is `-32602`, judged before the write mutex is asked for.
+  The edit is a write like the `metadata.*` methods: while another write
+  holds the mutex it answers `-32001` with `retryable: true` and writes
+  nothing, it pauses MCP for its duration, and once the overlay is on
+  disk it announces `library.changed`. `reason` is recorded on the
+  overlay row, and `edited_at` is the daemon's UTC time.
+
+<!-- control-methods:end -->
+
+## MCP tool surface
+
+The MCP listener publishes a fixed tool set, enumerated at daemon
+start-up by `bookrack_mcp::list_tools()` and answered over the control
+plane by `daemon.mcp_tools`. The full name list is pinned by
+`crates/mcp/tests/tool_surface.rs`, split into the read and write
+buckets below; adding, renaming, or removing a tool fails that test
+until the list is updated, which is the point at which the version
+discipline (a tool-surface change is a minor bump) applies.
+
+The tools are registered from three tables rather than written one
+by one. Thirty-nine are the rows of the ops method table that MCP carries
+— every method under *Methods (library read proxies)* except
+`papers.export_csl` — and take their name, description, and parameter
+schema from the row; their bodies are the dispatcher the control plane
+runs. The other four are the session tools, `session.info`,
+`session.logs_tail`, `session.queue_status`, and `session.shutdown`,
+whose table and bodies live in the daemon's runtime. The remaining
+ten are the `translate.*` tools, whose table and bodies live in the MCP
+server itself; the control plane does not serve them. A tool and the
+control-plane method of the same row therefore read their params from
+one type: the book-side metadata writes are the exception, whose two
+wire contracts stay apart — `book` and an optional `reason` on the
+control plane, `intake_id`, a required `library`, and a required
+`reason` over MCP.
+
+Every successful answer is one text content block holding the JSON
+body, fields in the order the result type declares them. The shape of
+the answer decides what else a tool publishes:
+
+- A tool whose answer is always a JSON object — 27 of them, the four
+  session tools included — publishes an `outputSchema` in `tools/list`
+  and carries the same value as `structuredContent` beside the text.
+- A tool whose answer is an object, or `null` when the addressed item
+  does not exist — `library.show_book`, `library.show_toc`,
+  `library.read_context`, `library.read_span`,
+  `library.show_metadata_audit`, `library.show_metadata_report`,
+  `library.show_paper`, `library.show_paper_toc`,
+  `library.show_paper_metadata_report`, `papers.fetch_source` —
+  publishes no output schema, and carries `structuredContent` only
+  when the answer is an object.
+- A tool whose answer is an array, or an array or `null` — the three
+  searches and the three trails, `library.show_audit_trail`,
+  `library.show_paper_audit_trail`, `library.show_pipeline_trail` —
+  publishes no output schema and answers with the text alone.
+- A `translate.*` tool publishes no output schema and answers with the
+  text alone, whatever the shape of its answer.
+
+A client on a protocol version before 2026-07-28 is sent the same, less
+anything the MCP SDK withholds from such a client: it strips an output
+schema or structured content whose root is not an object.
+
+<!-- mcp-tools:start -->
+<!-- Every top-level entry between the mcp-tools anchors names
+     published tools, and every published tool has one;
+     crates/mcp/tests/table_parity.rs holds the two sets equal. -->
+
+Thirty-five of the tools read:
+
+- `library.info` / `library.stats` / `library.categories` /
+  `library.vectors_status` — the library's status card, counts, tag
+  vocabulary, and vector-store snapshot.
+- `library.list_books` / `library.find_books` / `library.show_book` /
+  `library.show_toc` — the book registry and one book's record and
+  outline.
+- `library.list_papers` / `library.find_papers` / `library.show_paper` /
+  `library.show_paper_toc` / `papers.fetch_source` — the paper peers,
+  and the archived source PDF of one paper.
+- `library.search` / `library.search_in_book` /
+  `library.search_in_paper` / `library.read_context` /
+  `library.read_span` — cited passage search and passage windows.
+- `library.show_metadata_audit` / `library.show_metadata_report` /
+  `library.list_metadata` / `library.list_pending_reviews` /
+  `library.show_audit_trail` / `library.show_pipeline_trail` — book
+  metadata review.
+- `library.show_paper_metadata_report` /
+  `library.list_paper_metadata` /
+  `library.list_paper_pending_reviews` /
+  `library.show_paper_audit_trail` — paper metadata review.
+- `reference.lookup` — one keyed read over the reference store.
 - `translate.list_pending` / `translate.fetch_segment` /
   `translate.tm_search` — the read face of the translation store.
   `list_pending` names the units of one book and target language that
@@ -1307,16 +1468,8 @@ defined profile, or an embedding model the backend does not hold is
   hits, and reference citations resolve to nothing when there is no
   `reference.db`. The stores are opened read-only per call; a
   translation store this build cannot read is `-32018`.
-
-## MCP tool surface
-
-The MCP listener publishes a fixed tool set, enumerated at daemon
-start-up by `bookrack_mcp::list_tools()` and answered over the control
-plane by `daemon.mcp_tools`. The full name list is pinned by
-`crates/mcp/tests/tool_surface.rs`, split into the read and write
-buckets below; adding, renaming, or removing a tool fails that test
-until the list is updated, which is the point at which the version
-discipline (a tool-surface change is a minor bump) applies.
+- `session.info` / `session.logs_tail` / `session.queue_status` — the
+  daemon's libraries, recent log events, and queue.
 
 Eighteen of the tools write:
 
@@ -1362,6 +1515,8 @@ Eighteen of the tools write:
   than refused; the audit row is written either way.
 - `session.shutdown` — stop the daemon.
 
+<!-- mcp-tools:end -->
+
 `session.info` reports the same served and unmounted sets as
 `daemon.status`: `libraries` and `unmounted` are read from the registry
 in one instant, with each skipped library's root and three-part reason.
@@ -1369,6 +1524,11 @@ It also carries the six identity fields of `daemon.version` —
 `instance_id`, `version`, `pid`, `runtime_dir`, `control_sock`,
 `started_at` — with the daemon's own values, so an agent client and a
 control-plane client can tell they are talking to the same daemon.
+`session.queue_status` counts the whole queue by state, as `queue.list`
+does in its `summary`, and lists the ten most recently enqueued jobs,
+optionally only those in one `state`; the control plane does not serve
+the name, and a call to it there is answered `-32601` naming
+`queue.list`.
 
 Every write tool runs attributed to `Caller::mcp()`, so its audit rows
 carry `actor_kind=llm` / `actor_detail=mcp` regardless of the surface
@@ -1377,35 +1537,56 @@ that launched the daemon. The metadata write tools all require a
 
 A tool that fails answers with the error codes listed under *Error
 codes* above, in the MCP error envelope: the summary in `message`, the
-detail / hint / retryable triple in `data`. The typed ops errors the
-tools raise go through the same mapping layer as the control-plane
-methods, so `-32602`, `-32017`, and `-32018` mean on this surface
-exactly what they mean there, and a residual `-32603` is a fault to
-report rather than a state to repair. The tools keep the read proxies'
-own rule: an intake or node id that resolves to nothing is a `null`
-body (or an empty list, where the tool description says so), not an
-error.
-
-Two properties the tool set deliberately does *not* have:
+detail / hint / retryable triple in `data`. A tool's failure is judged
+where the control-plane method's is, and mapped by the same code, so
+every code means on this surface exactly what it means there: `-32602`
+for the caller's input, params that do not fit the tool's schema
+included; `-32010` for a `library` the registry does not carry, a
+library bring-up skipped, or an unnamed call the registry cannot route,
+with the names that would resolve, or the skip's own repair, in the
+hint; `-32001` for a write refused while another holds the write mutex;
+`-32017` for a backend that did not answer; `-32018` for a store this
+build cannot serve. A residual `-32603` is a fault to report rather
+than a state to repair. The tools keep the read proxies' own rule: an
+intake or node id that resolves to nothing is a `null` body (or an
+empty list, where the tool description says so), not an error.
 
 The read set includes `library.show_paper_metadata_report`,
 `library.show_paper_audit_trail`, `library.list_paper_metadata` and
 `library.list_paper_pending_reviews` — the paper peers of
 `library.show_metadata_report`, `library.show_audit_trail`,
-`library.list_metadata` and `library.list_pending_reviews`. Both run
-the built-in default audit profile rather than the overlay-resolved
-one, matching the book-side tool; the control-plane method resolves the
-overlay, so the two surfaces can grade the same paper differently and
-the tool description says which one it ran.
+`library.list_metadata` and `library.list_pending_reviews`. The two
+report tools grade under the library's audit data and audit profile
+overlays, read when the call arrives, as the control-plane methods of
+the same names and the re-audit tools do.
+`library.show_paper_metadata_report` also takes an optional
+`audit_profile` naming a built-in paper profile to grade under instead.
+The two pending-review tools take a page and a `library`, and no
+filters.
 
-- **The read tools are not side-effect free.** The four search tools
-  append a `retrieval_calls` row (and its hits) per call, so a
-  read-only data root cannot serve them.
-- **Write tools do not take the runtime write mutex.** That mutex is
-  held by control-plane write methods only (`run_write`), and
-  `mcp.availability` is an advisory broadcast, not enforcement — the
-  daemon does not reject an MCP write tool issued while an RPC write
-  session is open.
+The read tools are not side-effect free: the four search tools append
+a `retrieval_calls` row (and its hits) per call, so a read-only data
+root cannot serve them.
+
+Every write tool — the `library.metadata.*` tools and
+`reference.overlay_set` — takes the runtime write mutex the
+control-plane writes take. While another write holds the mutex the tool
+answers `-32001` with `retryable: true` and writes nothing. A
+control-plane `papers.metadata.reaudit` holds the mutex while it waits
+for a glean job on the same library, so a write tool issued meanwhile
+is refused the same way. `reference.overlay_set` judges its arguments
+before it asks for the mutex, so a malformed overlay is `-32602` either
+way; a metadata write tool judges them once it holds the mutex, as the
+control-plane methods do. A write that lands pauses MCP for its
+duration and announces `library.changed`, as a control-plane write
+does.
+
+A client built on version 1 of the MCP TypeScript SDK sees `-32001` for
+two different things: the daemon's busy refusal, and the SDK's own
+request timeout (`ErrorCode.RequestTimeout`), which it raises locally
+when no reply arrives in time. Only the daemon's refusal carries
+`data.retryable`; such a client reads that, not the code, to decide
+whether the write was refused or its answer was lost.
 
 ## Events (Phase 2)
 
@@ -1464,17 +1645,30 @@ the tool description says which one it ran.
 - `library.changed` — `{ library }` published after every successful
   write command finishes, which includes a `library.mount` or
   `library.unmount` naming the library that joined or left the served
-  set. The payload does not say *what* happened, because every
+  set, a `library.fork` naming its source and the clone it mounted,
+  and the MCP write tools — `reference.overlay_set` and the
+  `library.metadata.*` tools. The payload does not say *what* happened, because every
   subscriber's response is the same one: refresh what it believes the
   library set to be. A dry-run leg publishes none: it holds the write
   mutex but leaves every library as it found it, so a subscriber that
   refreshed would find nothing changed.
+
+  The queue worker publishes it as well, once for every job it settles
+  that names a library, whatever the outcome — `done`,
+  `skipped_duplicate`, `needs_ocr`, or `failed`, and a job marked
+  cancelled while it ran — once the job's run returns and before the
+  `queue.tick` that closes the job. It does not depend on that tick: a
+  job whose closing state could not be saved to the queue document
+  still announces its library. A queue job takes no write session, so
+  no `mcp.availability` accompanies it. A job cancelled while it is
+  still pending never reaches the worker and announces nothing.
 - `mcp.availability` — `{ paused }` published `true` at the start of
-  every control-plane write command, dry-run legs included, and
-  `false` after it returns, so subscribers can advertise the MCP write
-  surface as temporarily paused. The signal is advisory: it reports the
-  state of the runtime write mutex, which the MCP write tools do not
-  take, so a client that ignores it can still issue one mid-session.
+  every write session — every control-plane write command, dry-run
+  legs included, and every MCP write tool — and `false` after it ends,
+  so subscribers can advertise the MCP write surface as temporarily
+  paused. It reports the state of the runtime write mutex: a client
+  that ignores it and issues a write tool mid-session is refused with
+  `-32001` and `retryable: true`.
 
 ## Phase log
 

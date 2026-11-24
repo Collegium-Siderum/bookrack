@@ -42,30 +42,6 @@ reason = "transitional"
 exit = "diagnose is called through ops"
 
 [[edge]]
-from = "mcp"
-to = "refs"
-reason = "transitional"
-exit = "reference reads and writes go through ops and the write session"
-
-[[edge]]
-from = "mcp"
-to = "distill"
-reason = "transitional"
-exit = "reference reads and writes go through ops and the write session"
-
-[[edge]]
-from = "mcp"
-to = "query"
-reason = "transitional"
-exit = "ops supplies the context radius and the embedding client type"
-
-[[edge]]
-from = "mcp"
-to = "embed"
-reason = "transitional"
-exit = "ops supplies the context radius and the embedding client type"
-
-[[edge]]
 from = "runtime"
 to = "catalog"
 reason = "transitional"
@@ -151,15 +127,6 @@ exit = "diagnose is called through ops"
 
 [[file]]
 paths = [
-  "crates/mcp/src/lib.rs",
-  "crates/mcp/src/reference.rs",
-]
-reason = "transitional"
-exit = "reference reads and writes go through ops and the write session; ops supplies the context radius and the embedding client type"
-
-[[file]]
-paths = [
-  "crates/runtime/src/audit_helpers.rs",
   "crates/runtime/src/cmd/corpus.rs",
   "crates/runtime/src/cmd/diagnose.rs",
   "crates/runtime/src/cmd/dryrun.rs",
@@ -182,11 +149,9 @@ exit = "command bodies live in ops"
 
 [[file]]
 paths = [
-  "crates/runtime/src/control/error_map.rs",
   "crates/runtime/src/control/methods/diagnose.rs",
   "crates/runtime/src/control/methods/papers_metadata.rs",
   "crates/runtime/src/control/methods/papers_remove.rs",
-  "crates/runtime/src/control/methods/reads_library.rs",
   "crates/runtime/src/control/methods/remove.rs",
 ]
 reason = "transitional"
@@ -265,11 +230,11 @@ site = "crates/ops/src/pipeline/book/reset.rs::reset_and_rechunk"
 access = "write"
 
 [[write_door]]
-site = "crates/mcp/src/lib.rs::reference_overlay_set"
+site = "crates/ops/src/writes/reference.rs::write_overlay"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/recorder.rs::finish_with_retrieval"
+site = "crates/ops/src/recorder.rs::write_row"
 access = "bookkeeping"
 
 [[write_door]]
@@ -578,11 +543,11 @@ exit = "one handler takes the kind as a parameter"
 id = "control-metadata"
 summary = "metadata control-plane handlers, one file per kind"
 sites = [
-  "crates/runtime/src/control/methods/metadata.rs",
+  "crates/ops/src/methods/dispatch.rs",
   "crates/runtime/src/control/methods/papers_metadata.rs",
 ]
 reason = "transitional"
-detail = "book handlers go through cmd::metadata::run_write on a catalog-only Ops; paper handlers call the handle's ops directly; reopen exists only for papers"
+detail = "book writes run in the method table's dispatcher, one body for both transports; paper handlers call the handle's ops directly; reopen exists only for papers"
 agreement = "divergent"
 exit = "one handler takes the kind as a parameter"
 
@@ -600,10 +565,10 @@ exit = "one handler takes the kind as a parameter"
 
 [[parallel]]
 id = "control-error-map-pipeline"
-summary = "pipeline error to RPC error mapping"
+summary = "pipeline error classification"
 sites = [
-  "crates/runtime/src/control/error_map.rs::from_ingest",
-  "crates/runtime/src/control/error_map.rs::from_glean",
+  "crates/ops/src/error_class.rs::from_ingest",
+  "crates/ops/src/error_class.rs::from_glean",
 ]
 reason = "transitional"
 detail = "each maps its own pipeline's error enum, and the variants differ: EmptyExtraction on the ingest side, IntakeNotRebuildable on the glean side"
@@ -611,40 +576,13 @@ agreement = "divergent"
 exit = "the merged pipeline has one error type"
 
 [[parallel]]
-id = "control-reads-library"
-summary = "library read handlers, one per kind"
-sites = [
-  "crates/runtime/src/control/methods/reads_library.rs::find_books",
-  "crates/runtime/src/control/methods/reads_library.rs::find_papers",
-  "crates/runtime/src/control/methods/reads_library.rs::list_books",
-  "crates/runtime/src/control/methods/reads_library.rs::list_papers",
-  "crates/runtime/src/control/methods/reads_library.rs::list_metadata",
-  "crates/runtime/src/control/methods/reads_library.rs::list_paper_metadata",
-  "crates/runtime/src/control/methods/reads_library.rs::list_pending_reviews",
-  "crates/runtime/src/control/methods/reads_library.rs::list_paper_pending_reviews",
-  "crates/runtime/src/control/methods/reads_library.rs::search_in_book",
-  "crates/runtime/src/control/methods/reads_library.rs::search_in_paper",
-  "crates/runtime/src/control/methods/reads_library.rs::show_book",
-  "crates/runtime/src/control/methods/reads_library.rs::show_paper",
-  "crates/runtime/src/control/methods/reads_library.rs::show_audit_trail",
-  "crates/runtime/src/control/methods/reads_library.rs::show_paper_audit_trail",
-  "crates/runtime/src/control/methods/reads_library.rs::show_metadata_report",
-  "crates/runtime/src/control/methods/reads_library.rs::show_paper_metadata_report",
-  "crates/runtime/src/control/methods/reads_library.rs::show_toc",
-  "crates/runtime/src/control/methods/reads_library.rs::show_paper_toc",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "handlers are generated from one method table"
-
-[[parallel]]
 id = "runtime-audit-helpers"
 summary = "audit profile and audit data loaders, one per kind"
 sites = [
-  "crates/runtime/src/audit_helpers.rs::load_audit_data",
-  "crates/runtime/src/audit_helpers.rs::load_paper_audit_data",
-  "crates/runtime/src/audit_helpers.rs::load_audit_profile",
-  "crates/runtime/src/audit_helpers.rs::load_paper_audit_profile",
+  "crates/ops/src/audit_overlay.rs::load_audit_data",
+  "crates/ops/src/audit_overlay.rs::load_paper_audit_data",
+  "crates/ops/src/audit_overlay.rs::load_audit_profile",
+  "crates/ops/src/audit_overlay.rs::load_paper_audit_profile",
 ]
 reason = "transitional"
 agreement = "unverified"
@@ -739,34 +677,6 @@ sites = [
 reason = "transitional"
 agreement = "unverified"
 exit = "one entry point takes the kind"
-
-[[parallel]]
-id = "mcp-paired-read-tools"
-summary = "MCP read tools, one per kind"
-sites = [
-  "crates/mcp/src/lib.rs::library_find_books",
-  "crates/mcp/src/lib.rs::library_find_papers",
-  "crates/mcp/src/lib.rs::library_list_books",
-  "crates/mcp/src/lib.rs::library_list_papers",
-  "crates/mcp/src/lib.rs::library_list_metadata",
-  "crates/mcp/src/lib.rs::library_list_paper_metadata",
-  "crates/mcp/src/lib.rs::library_list_pending_reviews",
-  "crates/mcp/src/lib.rs::library_list_paper_pending_reviews",
-  "crates/mcp/src/lib.rs::library_search_in_book",
-  "crates/mcp/src/lib.rs::library_search_in_paper",
-  "crates/mcp/src/lib.rs::library_show_book",
-  "crates/mcp/src/lib.rs::library_show_paper",
-  "crates/mcp/src/lib.rs::library_show_audit_trail",
-  "crates/mcp/src/lib.rs::library_show_paper_audit_trail",
-  "crates/mcp/src/lib.rs::library_show_metadata_report",
-  "crates/mcp/src/lib.rs::library_show_paper_metadata_report",
-  "crates/mcp/src/lib.rs::library_show_toc",
-  "crates/mcp/src/lib.rs::library_show_paper_toc",
-]
-reason = "transitional"
-detail = "both pending-review tools accept three filter parameters and ignore them"
-agreement = "divergent"
-exit = "tools are registered from one method table"
 
 [[parallel]]
 id = "cli-item-rendering"
@@ -996,49 +906,32 @@ agreement = "divergent"
 exit = "one walk takes the accepted extensions"
 
 [[parallel]]
-id = "frontend-param-mirror"
-summary = "read parameters, declared once per front end"
+id = "metadata-write-param-mirror"
+summary = "book-side metadata write parameters, one type per transport"
 sites = [
-  "crates/mcp/src/lib.rs::SearchArgs",
-  "crates/mcp/src/lib.rs::SearchInBookArgs",
-  "crates/mcp/src/lib.rs::FindBooksArgs",
-  "crates/mcp/src/lib.rs::BookIdArgs",
-  "crates/mcp/src/lib.rs::ShowTocArgs",
-  "crates/mcp/src/lib.rs::FindPapersArgs",
-  "crates/mcp/src/lib.rs::SearchInPaperArgs",
-  "crates/mcp/src/lib.rs::ReadContextArgs",
-  "crates/mcp/src/lib.rs::ReadSpanArgs",
-  "crates/mcp/src/lib.rs::LibraryOnlyArgs",
-  "crates/mcp/src/lib.rs::MetadataPageArgs",
-  "crates/runtime/src/control/methods/reads_library.rs::SearchParams",
-  "crates/runtime/src/control/methods/reads_library.rs::SearchInBookParams",
-  "crates/runtime/src/control/methods/reads_library.rs::FindBooksParams",
-  "crates/runtime/src/control/methods/reads_library.rs::BookIdParams",
-  "crates/runtime/src/control/methods/reads_library.rs::ShowTocParams",
-  "crates/runtime/src/control/methods/reads_library.rs::FindPapersParams",
-  "crates/runtime/src/control/methods/reads_library.rs::SearchInPaperParams",
-  "crates/runtime/src/control/methods/reads_library.rs::ReadContextParams",
-  "crates/runtime/src/control/methods/reads_library.rs::ReadSpanParams",
-  "crates/runtime/src/control/methods/reads_library.rs::LibraryOnlyParams",
-  "crates/runtime/src/control/methods/reads_library.rs::PageParams",
+  "crates/ops/src/methods/params.rs::MetadataSetParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataSetParams",
+  "crates/ops/src/methods/params.rs::MetadataClearParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataClearParams",
+  "crates/ops/src/methods/params.rs::MetadataVoidParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataVoidParams",
+  "crates/ops/src/methods/params.rs::MetadataReauditParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataReauditParams",
+  "crates/ops/src/methods/params.rs::MetadataContributorAddParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataContributorAddParams",
+  "crates/ops/src/methods/params.rs::MetadataContributorRemoveParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataContributorRemoveParams",
+  "crates/ops/src/methods/params.rs::MetadataAckParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataAckParams",
+  "crates/ops/src/methods/params.rs::MetadataApproveParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataApproveParams",
+  "crates/ops/src/methods/params.rs::MetadataRejectParams",
+  "crates/ops/src/methods/params.rs::LibraryMetadataRejectParams",
 ]
 reason = "transitional"
-detail = "library.info selects its library by name on the control plane and by library over MCP"
+detail = "control-plane metadata.* uses book and optional reason while MCP library.metadata.* uses intake_id, required library and reason"
 agreement = "divergent"
-exit = "both transports read one method table"
-
-[[parallel]]
-id = "frontend-error-map"
-summary = "mapping ops and store errors to wire errors"
-sites = [
-  "crates/mcp/src/error_map.rs",
-  "crates/mcp/src/reference.rs::ReferenceError",
-  "crates/runtime/src/control/error_map.rs::classify",
-]
-reason = "transitional"
-detail = "MCP answers every registry error as invalid params and folds a reference schema mismatch into an internal error; the control plane gives each its own code"
-agreement = "divergent"
-exit = "both transports map errors in one place"
+exit = "step 7 unifies control-plane metadata.* and MCP library.metadata.* wire contracts"
 
 [[parallel]]
 id = "destructive-roundtrip"
@@ -1237,6 +1130,24 @@ reason = "transitional"
 exit = "removed by the merge commit"
 
 [[edge]]
+from = "mcp"
+to = "distill"
+reason = "transitional"
+exit = "removed by the merge commit"
+
+[[edge]]
+from = "mcp"
+to = "embed"
+reason = "transitional"
+exit = "removed by the merge commit"
+
+[[edge]]
+from = "mcp"
+to = "refs"
+reason = "transitional"
+exit = "removed by the merge commit"
+
+[[edge]]
 from = "translate"
 to = "catalog"
 reason = "transitional"
@@ -1253,6 +1164,7 @@ paths = [
   "crates/mcp/src/error_map.rs",
   "crates/mcp/src/translate.rs",
   "crates/mcp/src/translate_tm.rs",
+  "crates/mcp/src/translate_tools.rs",
   "crates/mcp/src/translate_write.rs",
 ]
 reason = "transitional"

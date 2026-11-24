@@ -214,7 +214,7 @@ pub async fn gather_with(
     push_reporter_row(&mut rows, &reporter);
     let cfg = push_data_root_row(&mut rows, resolved);
     push_pdfium_row(&mut rows);
-    push_fd_limit_row(&mut rows);
+    push_fd_limit_row(&mut rows, &reporter);
     if let Some(cfg) = &cfg {
         push_root_config_row(&mut rows, cfg.config_notices(), daemon);
         push_retired_variables_row(&mut rows, daemon.retired_seen());
@@ -252,6 +252,10 @@ pub struct RenameReport {
     /// Per-file failures, in scan order. A failure on one file does
     /// not stop the rest of the batch.
     pub failures: Vec<RenameFailure>,
+    /// Per-file moves not carried out because a file already holds the
+    /// kinded name, in scan order. Neither file is touched: a rename
+    /// would replace the kinded file with the legacy one.
+    pub target_exists: Vec<RenameAction>,
 }
 
 impl RenameReport {
@@ -280,7 +284,9 @@ pub struct RenameFailure {
 /// envelopes (`{intake_id}.bookrack-extraction.v2.json`) to the
 /// kinded form produced by `envelope_filename(kind, intake_id)`.
 /// Files already carrying a `book-` or `paper-` prefix are skipped;
-/// the operation is idempotent.
+/// the operation is idempotent. A legacy file whose kinded name is
+/// already taken is left in place beside it and listed under
+/// [`RenameReport::target_exists`].
 ///
 /// With `dry_run = true` the plan is computed and returned without
 /// touching the disk.
@@ -369,12 +375,20 @@ fn scan_envelopes(
         };
         let to_name = bookrack_extract::envelope_filename(kind, intake_id);
         let to = from.with_file_name(&to_name);
-
-        report.renamed.push(RenameAction {
+        let action = RenameAction {
             kind: kind.as_scope_str().to_string(),
             from: from.display().to_string(),
             to: to.display().to_string(),
-        });
+        };
+        // `rename` replaces an existing target. A taken name, a dangling
+        // link included, is reported and both files are left as they are;
+        // the check and the rename are two calls, not one atomic step.
+        if std::fs::symlink_metadata(&to).is_ok() {
+            report.target_exists.push(action);
+            continue;
+        }
+
+        report.renamed.push(action);
         if !dry_run && let Err(e) = std::fs::rename(&from, &to) {
             let last = report.renamed.pop().expect("pushed above");
             report.failures.push(RenameFailure {
@@ -396,9 +410,10 @@ pub fn render_rename_report(report: &RenameReport, json: bool) {
     }
     let mode = if report.dry_run { "(plan)" } else { "" };
     println!(
-        "envelope rename {mode}: {} planned, {} already prefixed, {} failed",
+        "envelope rename {mode}: {} planned, {} already prefixed, {} skipped, {} failed",
         report.renamed.len(),
         report.already_prefixed,
+        report.target_exists.len(),
         report.failures.len(),
     );
     for action in &report.renamed {
@@ -409,6 +424,14 @@ pub fn render_rename_report(report: &RenameReport, json: bool) {
         };
         println!(
             "  {verb} [{kind}] {from}  ->  {to}",
+            kind = action.kind,
+            from = action.from,
+            to = action.to,
+        );
+    }
+    for action in &report.target_exists {
+        println!(
+            "  SKIPPED [{kind}] {from}  ->  {to} (a file already has the new name)",
             kind = action.kind,
             from = action.from,
             to = action.to,
@@ -524,12 +547,35 @@ fn data_root_status(
 fn push_pdfium_row(rows: &mut Vec<Row>) {
     let filename = pdfium_library_filename();
     let location = locate_pdfium(bookrack_extract::pdfium_pin::PDFIUM_RELEASE_TAG);
+    let flat = bookrack_config::pdfium_managed_root()
+        .map(|root| root.join(filename))
+        .filter(|path| path.is_file());
+    rows.push(pdfium_row(filename, location, flat));
+}
+
+/// The `PDFium library` row for the outcome of the search. `flat` is a
+/// library file sitting directly under the managed root, where builds
+/// before 0.14.0 installed it; the search never reads it, so the row
+/// names it for what it is whichever way the search went.
+fn pdfium_row(
+    filename: &str,
+    location: bookrack_config::PdfiumLocation,
+    flat: Option<std::path::PathBuf>,
+) -> Row {
+    let flat_note = flat.map(|path| {
+        format!(
+            "{} is the copy builds before 0.14.0 installed; this build does not load it, \
+             and once no such build is left it can be deleted -- the file alone, not the \
+             directory",
+            path.display()
+        )
+    });
     match location.dir {
-        Some(dir) => rows.push(Row {
+        Some(dir) => Row {
             label: "PDFium library".to_string(),
             value: dir.join(filename).display().to_string(),
-            status: Status::Ok { note: None },
-        }),
+            status: Status::Ok { note: flat_note },
+        },
         None => {
             let searched = location
                 .probed
@@ -537,52 +583,81 @@ fn push_pdfium_row(rows: &mut Vec<Row>) {
                 .map(|d| d.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            rows.push(Row {
+            let install =
+                format!("run `bookrack setup pdfium` to install the pinned build of {filename}");
+            Row {
                 label: "PDFium library".to_string(),
                 value: format!("(missing) searched {searched}"),
                 status: Status::Fail {
-                    note: format!(
-                        "run `bookrack setup pdfium` to install the pinned build of {filename}"
-                    ),
+                    note: match flat_note {
+                        Some(flat) => format!("{install}; {flat}"),
+                        None => install,
+                    },
                 },
-            });
+            }
         }
     }
 }
 
 /// Report the soft `RLIMIT_NOFILE` after attempting the same raise the
 /// daemon performs at startup, so the row shows the limit a daemon
-/// launched from this environment would actually run with.
-fn push_fd_limit_row(rows: &mut Vec<Row>) {
-    let label = "fd limit".to_string();
-    match crate::rlimit::raise_nofile() {
-        Ok(None) => rows.push(Row {
-            label,
-            value: "unlimited".to_string(),
-            status: Status::Ok { note: None },
-        }),
-        Ok(Some(soft)) if soft >= crate::rlimit::NOFILE_TARGET => rows.push(Row {
-            label,
-            value: soft.to_string(),
-            status: Status::Ok { note: None },
-        }),
-        Ok(Some(soft)) => rows.push(Row {
-            label,
-            value: soft.to_string(),
-            status: Status::Warn {
-                note: format!(
-                    "below {}; a large ingest batch may hit `Too many open files`",
-                    crate::rlimit::NOFILE_TARGET
-                ),
-            },
-        }),
-        Err(e) => rows.push(Row {
-            label,
-            value: "(unknown)".to_string(),
-            status: Status::Warn {
-                note: format!("could not raise RLIMIT_NOFILE: {e}"),
-            },
-        }),
+/// launched from this environment would actually run with. Gathered
+/// inside the daemon, the row also counts the descriptors the daemon
+/// holds; the in-process path has no daemon's descriptors to count.
+fn push_fd_limit_row(rows: &mut Vec<Row>, reporter: &Reporter<'_>) {
+    let usage = match reporter {
+        Reporter::Daemon { .. } => Some(crate::rlimit::FdUsage::current()),
+        Reporter::InProcess { .. } => None,
+    };
+    rows.push(fd_limit_row(crate::rlimit::raise_nofile(), usage));
+}
+
+/// The `fd limit` row for the outcome of the raise and, gathered inside
+/// the daemon, the daemon's own descriptor count. High pressure outranks
+/// a limit below target: it is the condition already reached, and the
+/// one a restart clears.
+fn fd_limit_row(
+    raised: std::io::Result<Option<u64>>,
+    usage: Option<crate::rlimit::FdUsage>,
+) -> Row {
+    use crate::rlimit::{FD_PRESSURE_PERCENT, FdPressure, NOFILE_TARGET};
+
+    let limit = match &raised {
+        Ok(None) => "unlimited".to_string(),
+        Ok(Some(soft)) => soft.to_string(),
+        Err(_) => "(unknown)".to_string(),
+    };
+    let value = match (usage.and_then(|u| u.open), &raised) {
+        (Some(open), Ok(Some(soft))) => format!("{open} of {soft} open"),
+        (Some(open), Ok(None)) => format!("{open} open, unlimited"),
+        (Some(open), Err(_)) => format!("{open} open, limit (unknown)"),
+        (None, _) => limit,
+    };
+    let status = match (&raised, usage) {
+        (_, Some(u)) if u.pressure == FdPressure::High => Status::Warn {
+            note: format!(
+                "at or above {FD_PRESSURE_PERCENT}% of the soft limit; ingests into a library \
+                 with a vector index accumulate descriptors -- restart the daemon \
+                 (`bookrack quit`, then `bookrack run`) to release them"
+            ),
+        },
+        (Err(e), _) => Status::Warn {
+            note: format!("could not raise RLIMIT_NOFILE: {e}"),
+        },
+        (Ok(Some(soft)), _) if *soft < NOFILE_TARGET => Status::Warn {
+            note: format!(
+                "below {NOFILE_TARGET}; a large ingest batch may hit `Too many open files`"
+            ),
+        },
+        (Ok(_), Some(u)) if u.pressure == FdPressure::Unknown => Status::Ok {
+            note: Some("could not count the daemon's open descriptors".to_string()),
+        },
+        (Ok(_), _) => Status::Ok { note: None },
+    };
+    Row {
+        label: "fd limit".to_string(),
+        value,
+        status,
     }
 }
 
@@ -2062,6 +2137,139 @@ mod tests {
     use bookrack_core::Explain;
 
     use super::*;
+    use crate::rlimit::{FdUsage, NOFILE_TARGET};
+
+    fn pdfium_location(dir: Option<&str>) -> bookrack_config::PdfiumLocation {
+        bookrack_config::PdfiumLocation {
+            dir: dir.map(std::path::PathBuf::from),
+            probed: vec![
+                std::path::PathBuf::from("/opt/bookrack/bin"),
+                std::path::PathBuf::from("/data/bookrack/pdfium/chromium/8125"),
+            ],
+        }
+    }
+
+    #[test]
+    fn the_pdfium_row_names_a_flat_copy_an_earlier_build_left() {
+        let flat = std::path::PathBuf::from("/data/bookrack/pdfium/libpdfium.dylib");
+        let row = pdfium_row(
+            "libpdfium.dylib",
+            pdfium_location(Some("/data/bookrack/pdfium/chromium/8125")),
+            Some(flat.clone()),
+        );
+        assert_eq!(
+            row.value,
+            "/data/bookrack/pdfium/chromium/8125/libpdfium.dylib"
+        );
+        let Status::Ok { note: Some(note) } = &row.status else {
+            panic!("a found library with a flat copy beside it is OK with a note: {row:?}");
+        };
+        assert!(
+            note.starts_with(
+                "/data/bookrack/pdfium/libpdfium.dylib is the copy builds before 0.14.0 installed"
+            ),
+            "{note}"
+        );
+        assert!(note.contains("the file alone, not the directory"), "{note}");
+
+        // Missing library: the install remedy stays first, the flat
+        // copy follows it, so it is not mistaken for the library found.
+        let row = pdfium_row("libpdfium.dylib", pdfium_location(None), Some(flat));
+        let Status::Fail { note } = &row.status else {
+            panic!("a missing library fails: {row:?}");
+        };
+        assert!(note.starts_with("run `bookrack setup pdfium`"), "{note}");
+        assert!(
+            note.contains("is the copy builds before 0.14.0 installed"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn the_pdfium_row_says_nothing_of_a_flat_copy_that_is_not_there() {
+        let row = pdfium_row(
+            "libpdfium.dylib",
+            pdfium_location(Some("/data/bookrack/pdfium/chromium/8125")),
+            None,
+        );
+        assert!(matches!(row.status, Status::Ok { note: None }), "{row:?}");
+        let row = pdfium_row("libpdfium.dylib", pdfium_location(None), None);
+        assert!(
+            matches!(&row.status, Status::Fail { note } if note == "run `bookrack setup pdfium` to install the pinned build of libpdfium.dylib"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn the_fd_row_from_the_daemon_counts_its_open_descriptors() {
+        let row = fd_limit_row(
+            Ok(Some(NOFILE_TARGET)),
+            Some(FdUsage::grade(Some(412), Some(NOFILE_TARGET))),
+        );
+        assert_eq!(row.label, "fd limit");
+        assert_eq!(row.value, "412 of 8192 open");
+        assert!(matches!(row.status, Status::Ok { note: None }), "{row:?}");
+
+        let row = fd_limit_row(Ok(None), Some(FdUsage::grade(Some(412), None)));
+        assert_eq!(row.value, "412 open, unlimited");
+        assert!(matches!(row.status, Status::Ok { note: None }), "{row:?}");
+    }
+
+    #[test]
+    fn the_fd_row_warns_with_a_restart_at_high_pressure() {
+        let row = fd_limit_row(
+            Ok(Some(NOFILE_TARGET)),
+            Some(FdUsage::grade(Some(7000), Some(NOFILE_TARGET))),
+        );
+        assert_eq!(row.value, "7000 of 8192 open");
+        let Status::Warn { note } = &row.status else {
+            panic!("high pressure must warn: {row:?}");
+        };
+        assert!(
+            note.starts_with("at or above 75% of the soft limit"),
+            "{note}"
+        );
+        assert!(
+            note.contains("restart the daemon (`bookrack quit`, then `bookrack run`)"),
+            "{note}"
+        );
+        // A limit below target with the count at high pressure: the
+        // pressure is what to act on, so its note is the one shown.
+        let row = fd_limit_row(Ok(Some(256)), Some(FdUsage::grade(Some(250), Some(256))));
+        assert_eq!(row.value, "250 of 256 open");
+        let Status::Warn { note } = &row.status else {
+            panic!("high pressure must warn: {row:?}");
+        };
+        assert!(note.contains("restart the daemon"), "{note}");
+    }
+
+    #[test]
+    fn the_fd_row_from_the_daemon_says_when_it_could_not_count() {
+        let row = fd_limit_row(
+            Ok(Some(NOFILE_TARGET)),
+            Some(FdUsage::grade(None, Some(NOFILE_TARGET))),
+        );
+        assert_eq!(row.value, "8192");
+        assert!(
+            matches!(&row.status, Status::Ok { note: Some(n) } if n == "could not count the daemon's open descriptors"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn the_fd_row_in_process_reports_the_limit_alone() {
+        let row = fd_limit_row(Ok(Some(NOFILE_TARGET)), None);
+        assert_eq!(row.value, "8192");
+        assert!(matches!(row.status, Status::Ok { note: None }), "{row:?}");
+        let row = fd_limit_row(Ok(Some(256)), None);
+        assert_eq!(row.value, "256");
+        assert!(
+            matches!(&row.status, Status::Warn { note } if note.starts_with("below 8192")),
+            "{row:?}"
+        );
+        let row = fd_limit_row(Ok(None), None);
+        assert_eq!(row.value, "unlimited");
+    }
 
     /// Every note the two Ollama rows can carry, transcribed from the
     /// table as it stood before the judgement moved out. Pinning the
@@ -3724,6 +3932,43 @@ mod tests {
             "second pass should find nothing to rename"
         );
         assert_eq!(second.already_prefixed, 1);
+    }
+
+    #[test]
+    fn rename_envelopes_leaves_a_taken_kinded_name_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let books = tmp.path().join("books");
+        let papers = tmp.path().join("papers");
+        std::fs::create_dir_all(&books).unwrap();
+        std::fs::create_dir_all(&papers).unwrap();
+        let legacy = write_legacy_envelope(&books, 3);
+        let kinded = books.join(bookrack_extract::envelope_filename(
+            bookrack_core::ItemKind::Book,
+            3,
+        ));
+        std::fs::write(&kinded, b"{\"schema_version\":3}").unwrap();
+
+        let applied = rename_envelopes_in(&books, &papers, false);
+        assert_eq!(
+            std::fs::read(&kinded).unwrap(),
+            b"{\"schema_version\":3}",
+            "the kinded envelope was overwritten by the legacy one"
+        );
+        assert!(legacy.exists(), "the legacy envelope was moved");
+        assert!(applied.renamed.is_empty(), "{applied:?}");
+        assert!(applied.failures.is_empty(), "{applied:?}");
+        let skipped: Vec<_> = applied
+            .target_exists
+            .iter()
+            .map(|a| (a.from.as_str(), a.to.as_str()))
+            .collect();
+        let (from, to) = (legacy.display().to_string(), kinded.display().to_string());
+        assert_eq!(skipped, [(from.as_str(), to.as_str())]);
+
+        // The plan says the same before anything is touched.
+        let plan = rename_envelopes_in(&books, &papers, true);
+        assert!(plan.renamed.is_empty(), "{plan:?}");
+        assert_eq!(plan.target_exists.len(), 1, "{plan:?}");
     }
 
     #[test]

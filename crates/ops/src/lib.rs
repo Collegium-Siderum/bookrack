@@ -18,18 +18,24 @@
 //!   the Ollama probe cost. Search ops on this variant fail with
 //!   [`OpsError::SearchUnavailable`].
 //!
-//! Reads open the catalog read-only per call; writes (added in a later
-//! phase) open it read-write per call and record a
-//! [`bookrack_catalog::MetadataAudit`] row tagged with the [`Caller`]
-//! this [`Ops`] was built with.
+//! Reads open the catalog read-only per call and take the [`Caller`]
+//! their tool-call row is attributed to; writes run in a
+//! [`write_session::WriteSession`], which carries the caller their
+//! [`bookrack_catalog::MetadataAudit`] rows are tagged with. An [`Ops`]
+//! carries no caller of its own: one handle per library serves every
+//! surface.
 
+pub mod audit_overlay;
 pub mod dto;
+pub mod error_class;
+pub mod methods;
 pub mod pipeline;
 pub mod reads;
 pub(crate) mod recorder;
 pub mod registry;
 pub mod rule;
 pub mod settings;
+pub mod write_session;
 pub mod writes;
 
 use std::path::{Path, PathBuf};
@@ -49,7 +55,6 @@ pub use bookrack_metadata::paper::{
 };
 pub use bookrack_query::{Citation, SearchOptions};
 pub use dto::audit::Caller;
-pub use recorder::with_caller_override;
 
 /// Why an op failed.
 #[derive(Debug, thiserror::Error)]
@@ -173,6 +178,22 @@ pub enum OpsError {
         intake_id: i64,
     },
 
+    /// An audit-profile name matched no built-in profile of the side
+    /// it was sent to.
+    #[error("audit_profile {value:?} is not a supported value")]
+    UnknownAuditProfile {
+        /// The name the caller sent.
+        value: String,
+        /// The built-in names that side accepts, in their declared
+        /// order.
+        expected: Vec<String>,
+    },
+
+    /// An exclusive write session was asked for while another one
+    /// holds the write mutex.
+    #[error(transparent)]
+    WriteBusy(#[from] crate::write_session::WriteBusy),
+
     /// Catch-all for ad-hoc errors that have no dedicated variant.
     #[error(transparent)]
     Other(eyre::Report),
@@ -185,6 +206,11 @@ impl bookrack_core::Explain for OpsError {
             // remaining variants are leaves or have none yet.
             OpsError::Query(e) => e.explain(),
             OpsError::Rerank(e) => e.explain(),
+            OpsError::WriteBusy(e) => e.explain(),
+            OpsError::UnknownAuditProfile { expected, .. } => {
+                bookrack_core::Problem::new(self.to_string())
+                    .detail(format!("Supported values: {}.", expected.join(", ")))
+            }
             OpsError::NoPassagesForKind { .. } => bookrack_core::Problem::new(self.to_string())
                 .detail(
                     "Passage reads are anchored on corpus nodes, and only books and papers \
@@ -252,7 +278,6 @@ pub struct Ops<E: Embedder> {
     papers_library: Option<Library<E>>,
     papers_paths: Option<PapersPaths>,
     rerank: Option<RerankStage>,
-    caller: Caller,
 }
 
 impl<E: Embedder> Ops<E> {
@@ -265,7 +290,6 @@ impl<E: Embedder> Ops<E> {
         lancedb_dir: &Path,
         books_dir: PathBuf,
         backup_dir: PathBuf,
-        caller: Caller,
     ) -> Ops<E> {
         Ops {
             library: Some(library),
@@ -277,7 +301,6 @@ impl<E: Embedder> Ops<E> {
             papers_library: None,
             papers_paths: None,
             rerank: None,
-            caller,
         }
     }
 
@@ -316,7 +339,6 @@ impl<E: Embedder> Ops<E> {
         lancedb_dir: &Path,
         books_dir: PathBuf,
         backup_dir: PathBuf,
-        caller: Caller,
     ) -> Ops<E> {
         Ops {
             library: None,
@@ -328,22 +350,7 @@ impl<E: Embedder> Ops<E> {
             papers_library: None,
             papers_paths: None,
             rerank: None,
-            caller,
         }
-    }
-
-    /// The caller identity this `Ops` was built with.
-    pub fn caller(&self) -> &Caller {
-        &self.caller
-    }
-
-    /// The caller identity to stamp on rows recorded by the current
-    /// call: the task-scope override installed by
-    /// [`with_caller_override`] when one is active (e.g. for tool calls
-    /// arriving over MCP on a shared `Ops`), otherwise the caller this
-    /// `Ops` was built with.
-    pub fn effective_caller(&self) -> Caller {
-        recorder::caller_override().unwrap_or_else(|| self.caller.clone())
     }
 
     /// The embedding dimension the vector store was opened at, if this
@@ -540,5 +547,30 @@ mod explain_tests {
             "the wrapper's placeholder Display must not reach the summary: {}",
             p.summary
         );
+    }
+
+    /// The same delegation through the search layer, the shape a
+    /// search's own embed round trip fails in.
+    #[test]
+    fn ops_delegates_through_query_and_search_to_the_embed_leaf() {
+        let e = OpsError::Query(QueryError::Search(bookrack_search::SearchError::Embed(
+            EmbedError::ModelNotFound {
+                model: "test-model".into(),
+                reason: "model not found".into(),
+            },
+        )));
+        let p = e.explain();
+        let hint = p
+            .data
+            .hint
+            .expect("the leaf's hint must survive three wrappers");
+        assert!(hint.contains("ollama pull test-model"), "{hint}");
+        for wrapper in ["query error", "search error", "embed error"] {
+            assert!(
+                !p.summary.contains(wrapper),
+                "a wrapper's placeholder Display must not reach the summary: {}",
+                p.summary
+            );
+        }
     }
 }

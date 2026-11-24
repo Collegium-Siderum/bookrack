@@ -18,6 +18,9 @@ bookrack_core::fixed_settings! {
     "control.plan_ttl" = crate::control::plan_registry::DEFAULT_PLAN_TTL,
         "how long a dry-run plan stays presentable before it must be re-planned",
         acts on "every destructive method's execute leg, which fails with plan not found";
+    "daemon.fd_pressure_percent" = crate::rlimit::FD_PRESSURE_PERCENT,
+        "share of the soft limit, in percent, at which open descriptors count as high",
+        acts on "the status card's hint and doctor's fd limit row, which ask for a restart";
     "daemon.nofile_target" = crate::rlimit::NOFILE_TARGET,
         "open files the daemon raises its soft limit to at startup",
         acts on "a large batch ingest, which holds a file per index fragment";
@@ -33,6 +36,9 @@ bookrack_core::fixed_settings! {
     "mcp.probe_timeout" = crate::mcp_endpoint::PROBE_TIMEOUT,
         "how long the health probe waits for the MCP endpoint to answer",
         acts on "doctor and bring-up, which report the endpoint unreachable past it";
+    "mcp.queue_status_recent" = crate::control::methods::session::SESSION_QUEUE_STATUS_RECENT,
+        "recent jobs one queue-status answer carries alongside the counts",
+        acts on "session.queue_status";
     "reranker.crashloop_attempts" = crate::daemon::RERANK_CRASHLOOP_ATTEMPTS,
         "respawns within one outage after which the backend counts as crash-looping",
         acts on "the degraded state doctor and the status card report";

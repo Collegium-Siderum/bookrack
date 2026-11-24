@@ -55,7 +55,9 @@ directory it searched.
   own. Builds before 0.14.0 installed the library file directly into
   `bookrack/pdfium/`; only they read that file, and it can be deleted
   once none is left. Delete the file alone, not the directory: the
-  directories the newer builds install into sit inside it.
+  directories the newer builds install into sit inside it. `bookrack
+  doctor` names that file on its `PDFium library` row while it is
+  there.
 - **`BOOKRACK_PDFIUM_LIB`.** Retired: a build from 0.15.0 on ignores
   it and searches the executable's directory and then the managed copy.
   Make sure one of those holds the pinned build, running `setup pdfium`
@@ -627,6 +629,24 @@ kept.
 `bookrack vectors reset --resume` finishes parked books too, but it
 does not take a book: it re-chunks and re-embeds every intake of the
 library still at `Extracted`, parked or not.
+
+## Control-socket calls recorded as the control plane
+
+A call that reaches the daemon over its control socket — any `bookrack`
+command that routes through a running daemon, and `bookrack rpc call` —
+is recorded as the control plane's: the `metadata_audit` rows its edits
+leave carry `actor_detail = control_plane`, and its rows in
+`mcp_tool_calls` carry `source = control_plane`. An earlier build
+recorded the same calls as `cli`. `actor_kind` stays `human`, and MCP
+tool calls stay `llm` / `mcp`.
+
+Rows an earlier build wrote are not rewritten, so a library curated
+before and after the upgrade holds both values for the same surface.
+`library.show_audit_trail` and `library.show_paper_audit_trail` report
+each row as it was written. A query that picks out control-socket calls
+by `source` or `actor_detail` matches both `cli` and `control_plane`.
+
+Nothing on disk goes stale and there is no refresh command.
 
 ## Diagnose bundle schema 7
 

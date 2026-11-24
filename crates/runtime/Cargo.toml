@@ -10,7 +10,9 @@ bookrack-audit-profile = { path = "../audit-profile" }
 bookrack-catalog = { path = "../catalog" }
 bookrack-config = { path = "../config" }
 bookrack-control-client = { path = "../control-client" }
-bookrack-core = { path = "../core" }
+# `schema`: the session tools' results carry a `Problem` and describe
+# themselves to the MCP tool list.
+bookrack-core = { path = "../core", features = ["schema"] }
 bookrack-corpus = { path = "../corpus" }
 bookrack-dbkit = { path = "../dbkit" }
 bookrack-diagnose = { path = "../diagnose" }
@@ -21,7 +23,8 @@ bookrack-index-profile = { path = "../index-profile" }
 # the PDF adapter that consumes the library.
 bookrack-extract = { path = "../extract" }
 bookrack-metadata = { path = "../metadata" }
-bookrack-obs = { path = "../obs" }
+# `schema`: `session.logs_tail` returns log events in a typed result.
+bookrack-obs = { path = "../obs", features = ["schema"] }
 bookrack-ops = { path = "../ops" }
 bookrack-query = { path = "../query" }
 bookrack-cli-grammar = { path = "../cli-grammar" }
@@ -34,9 +37,7 @@ async-trait.workspace = true
 chrono.workspace = true
 # `cmd::libraries::CopyMode` and `cmd::audit_profile::AuditProfileAction`
 # derive clap traits so the cli `bin` consumes them directly. The
-# runtime crate hosts those definitions and re-exports the derives;
-# `cmd::metadata::WriteMetadataAction` lives in `bookrack-cli-grammar`
-# and is re-exported through `cmd::metadata`.
+# runtime crate hosts those definitions and re-exports the derives.
 clap.workspace = true
 # `pdfium_install` downloads the pinned PDFium archive over HTTPS and
 # unpacks it (gzip + tar) into the managed directory.
@@ -45,6 +46,9 @@ flate2.workspace = true
 # has no std equivalent and would otherwise be a per-platform syscall.
 fs2.workspace = true
 reqwest.workspace = true
+# The session tools' parameter and result types describe themselves to
+# the MCP tool list.
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `cmd::dryrun` hashes file contents to name per-book JSONL outputs;

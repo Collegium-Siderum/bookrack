@@ -39,11 +39,15 @@ use bookrack_core::{DaemonIdentity, Problem};
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::WorkerGuard;
 use bookrack_obs::stream::LogStreamHandle;
+use bookrack_ops::audit_overlay::{
+    load_audit_data, load_audit_profile, load_heading_patterns, load_paper_audit_data,
+    load_paper_audit_profile,
+};
 use bookrack_ops::pipeline::book::IngestParams;
 use bookrack_ops::pipeline::paper::GleanParams;
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{JobTemplates, LibraryHandle, LibraryRegistry, MountGuard};
-use bookrack_ops::{Caller, Ops, PapersPaths};
+use bookrack_ops::{Ops, PapersPaths};
 use bookrack_query::Library;
 use bookrack_session::{
     RootLock, TtyLock, is_root_lock_conflict, resolve_runtime_dir, root_lock_path, tty_lock_name,
@@ -52,15 +56,12 @@ use eyre::{Context, Result};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::audit_helpers::{
-    load_audit_data, load_audit_profile, load_heading_patterns, load_paper_audit_data,
-    load_paper_audit_profile,
-};
 use crate::control::events::{
     DEFAULT_EVENT_CHANNEL_CAPACITY, DaemonState, DaemonStateFlag, DegradedCause, Event,
     EventStreamHandle, Stage,
 };
 use crate::control::methods::MethodContext;
+use crate::control::methods::host_session::DaemonChangeSink;
 use crate::control::progress::{
     EMBED_PROGRESS_INTERVAL, EventProgressSink, ProgressSink, embed_batch_reporter,
 };
@@ -91,12 +92,6 @@ pub struct RuntimeOpts {
     ///
     /// [`headless`]: RuntimeOpts::headless
     pub spawn_queue_worker: bool,
-    /// [`Caller`] baked into the shared [`Ops`]: the attribution for
-    /// writes that arrive without a task-scope override, i.e. through
-    /// the control socket. Tool calls arriving over MCP are attributed
-    /// per-call to `Caller::mcp()` by the MCP server's dispatch wrap
-    /// and never read this value.
-    pub caller: Caller,
     /// Every `BOOKRACK_…` variable some knob of this build reads,
     /// supplied by a host that links the whole knob inventory.
     /// `daemon.config` subtracts it from the environment to report the
@@ -143,7 +138,6 @@ impl RuntimeOpts {
             daemon_config: DaemonConfig::resolve(&EnvSnapshot::capture(), &flags),
             claimed_variables: None,
             spawn_queue_worker: false,
-            caller: Caller::cli(),
             mcp_tools: Vec::new(),
         }
     }
@@ -183,12 +177,6 @@ pub struct DaemonRuntime {
     pub mcp_listener: Option<tokio::net::TcpListener>,
     /// Broadcast handle for control-plane events.
     pub event_stream: EventStreamHandle,
-    /// Process-wide write mutex held by every control-plane write
-    /// handler for the duration of its underlying business call.
-    /// Distinct from the cross-process [`TtyLock`]: this serialises
-    /// concurrent writers attached to the same daemon, while the
-    /// `TtyLock` keeps a second daemon from coming up at all.
-    pub write_guard: Arc<tokio::sync::Mutex<()>>,
     /// Discovered path of the control-plane listener, used by callers
     /// (e.g. `bookrack rpc`) that read the session lock and want to
     /// reach the control plane.
@@ -788,7 +776,6 @@ impl DaemonRuntime {
                 &daemon_config,
                 &name,
                 reranker.as_ref().map(|r| &r.stage),
-                opts.caller.clone(),
                 guard,
             )
             .await
@@ -821,8 +808,14 @@ impl DaemonRuntime {
             return Err(skips.into_refusal());
         }
         let served = handles.len();
-        let registry = LibraryRegistry::from_handles(handles, plan.default_name.clone())
-            .context("assemble the library registry")?;
+        // Every write session reports on the event stream: an exclusive
+        // one pauses MCP and raises the write source while it runs.
+        let registry = LibraryRegistry::from_handles_with_sink(
+            handles,
+            plan.default_name.clone(),
+            Arc::new(DaemonChangeSink::new(event_stream.clone())),
+        )
+        .context("assemble the library registry")?;
         for skip in skips.iter() {
             registry
                 .record_unmounted(skip.library.clone())
@@ -908,7 +901,6 @@ impl DaemonRuntime {
         }
         let queue_paused = Arc::new(AtomicBool::new(initial_queue_state.paused));
         let queue_state = Arc::new(Mutex::new(initial_queue_state));
-        let write_guard = Arc::new(tokio::sync::Mutex::new(()));
         let selection_for_doctor = LibrarySelection {
             data_dir: opts.selection.data_dir.clone(),
             library: opts.selection.library.clone(),
@@ -1123,7 +1115,6 @@ impl DaemonRuntime {
             queue_state: Arc::clone(&queue_state),
             queue_state_path: queue_state_path.clone(),
             event_stream: event_stream.clone(),
-            write_guard: Arc::clone(&write_guard),
             shutdown_tx: shutdown_tx.clone(),
             identity: identity.clone(),
             daemon_config: Arc::clone(&daemon_config),
@@ -1148,7 +1139,6 @@ impl DaemonRuntime {
             mounter: Some(Arc::new(crate::mount::Mounter::new(
                 Arc::clone(&registry),
                 reranker.as_ref().map(|r| r.stage.clone()),
-                opts.caller.clone(),
                 Arc::clone(&daemon_config),
             ))),
         };
@@ -1199,7 +1189,6 @@ impl DaemonRuntime {
             mcp_label,
             mcp_listener,
             event_stream,
-            write_guard,
             control_sock,
             signal_triggered,
             queue_paused,
@@ -1443,9 +1432,8 @@ impl Candidate {
 /// handle wraps.
 ///
 /// Inputs are one per-library [`Config`] plus process-level shared
-/// state: the reranker stage (when the daemon brought one up; it is
-/// cloned into the handle's `Ops`) and the [`Caller`] attribution
-/// baked into control-socket writes. The handle is registered under
+/// state: the reranker stage, when the daemon brought one up; it is
+/// cloned into the handle's `Ops`. The handle is registered under
 /// `name`. Every handle built here is fully serveable
 /// (`Ops::with_library`) — read, ingest, and glean paths all work,
 /// unlike an `Ops::catalog_only` handle, whose pipeline entry points
@@ -1455,7 +1443,6 @@ pub(crate) async fn build_library_handle(
     daemon: &DaemonConfig,
     name: &str,
     reranker_stage: Option<&bookrack_ops::RerankStage>,
-    caller: Caller,
     mount_guard: Option<MountGuard>,
 ) -> Result<Arc<LibraryHandle<OllamaEmbedClient>>> {
     let cfg = cfg_arc.as_ref();
@@ -1575,7 +1562,6 @@ pub(crate) async fn build_library_handle(
         &cfg.lancedb_dir(),
         cfg.books_dir(),
         cfg.backup_dir(),
-        caller,
     )
     .with_papers(papers_library, papers_paths);
     let ops = match reranker_stage {
@@ -1746,8 +1732,7 @@ pub fn library_info_context(
 /// end serving `library.info` for a selected library builds the card's
 /// identity through this one function, so the identity and the counts
 /// on one card always describe the same root. `ollama_url` and
-/// `mcp_addr` are process-wide and are passed in from the bring-up
-/// snapshot.
+/// `mcp_addr` are process-wide and are passed in by the caller.
 ///
 /// Fails when the library's index profile does not resolve; the error
 /// classifies as caller input through the control-plane error map.

@@ -14,7 +14,9 @@
 //! * a reference store at a schema newer than this build is
 //!   `state unusable` from the `reference.overlay_set` tool as it is
 //!   from the lookup tool, with the same summary, and the overlay is not
-//!   written.
+//!   written;
+//! * the overlay tool is answered busy and retryable while another
+//!   write session holds the write mutex, and writes nothing.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -25,12 +27,13 @@ use std::time::{Duration, Instant};
 use bookrack_config::{Config, LibrarySelection};
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
+use bookrack_mcp::ProcessEndpoints;
 use bookrack_obs::LogStreamHandle;
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::{Caller, Ops};
 use bookrack_refs::{NewBook, NewEntry, Refs};
-use bookrack_runtime::control::jsonrpc::{INVALID_PARAMS, Request, STATE_UNUSABLE};
+use bookrack_runtime::control::jsonrpc::{BUSY, INVALID_PARAMS, Request, STATE_UNUSABLE};
 use bookrack_runtime::control::methods::{DispatchOutcome, MethodContext, dispatch};
 use bookrack_runtime::control::plan_registry::PlanRegistry;
 use bookrack_runtime::control::{DaemonState, DaemonStateFlag, EventStreamHandle};
@@ -96,11 +99,14 @@ impl Fixture {
         let serve_tx = shutdown_tx.clone();
         let serve_registry = registry.clone();
         let serve_queue = queue_state.clone();
-        let info_context = info_context(&with_root, addr);
+        let endpoints = ProcessEndpoints {
+            mcp_addr: addr.to_string(),
+            ollama_url: "http://127.0.0.1:1".to_string(),
+        };
         let server = tokio::spawn(async move {
             bookrack_mcp::serve(
                 serve_registry,
-                info_context,
+                endpoints,
                 Instant::now(),
                 test_identity(),
                 LogStreamHandle::default(),
@@ -152,7 +158,6 @@ impl Fixture {
             queue_state: self.queue_state.clone(),
             queue_state_path: self.with_root.join("queue.json"),
             event_stream: EventStreamHandle::new(8, state),
-            write_guard: Arc::new(tokio::sync::Mutex::new(())),
             shutdown_tx: self.shutdown_tx.clone(),
             identity: test_identity(),
             config_snapshot: Arc::default(),
@@ -234,7 +239,6 @@ fn handle(name: &str, cfg: Arc<Config>) -> Arc<LibraryHandle<OllamaEmbedClient>>
         &cfg.lancedb_dir(),
         cfg.books_dir(),
         cfg.backup_dir(),
-        Caller::cli(),
     );
     LibraryHandle::new(name, cfg, ops)
 }
@@ -527,6 +531,57 @@ fn reference_snapshots(root: &Path) -> Vec<String> {
         })
         .filter(|name| name.starts_with("reference-") && name.ends_with(".bak"))
         .collect()
+}
+
+/// The `country` the control plane's lookup reads for `smith` of
+/// `book_a` in `with`.
+async fn smith_country(fx: &Fixture) -> Value {
+    let body = fx
+        .control_plane(json!({ "library": "with", "book": "book_a", "entry_key": "smith" }))
+        .await
+        .expect("lookup");
+    body["hits"][0]["payload"]["country"].clone()
+}
+
+/// While another write session holds the write mutex, the overlay tool
+/// is answered busy and retryable and writes nothing; once the session
+/// ends, the same call goes through.
+#[tokio::test]
+async fn overlay_set_is_busy_while_another_write_session_is_open() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    let held = fx
+        .registry
+        .begin_host_write(Caller::cli(), "with", None)
+        .expect("hold the write mutex");
+    let busy = rpc_error(
+        client
+            .call_tool(overlay_call("with", json!({ "country": "United Kingdom" })))
+            .await
+            .expect_err("the overlay must wait its turn"),
+    );
+    assert_eq!(busy.code, ErrorCode(BUSY), "{busy:?}");
+    assert_eq!(
+        busy.data.as_ref().map(|data| data["retryable"].clone()),
+        Some(json!(true)),
+        "{busy:?}"
+    );
+    assert_eq!(
+        smith_country(&fx).await,
+        json!("UK"),
+        "a busy overlay must not have been written"
+    );
+
+    drop(held);
+    client
+        .call_tool(overlay_call("with", json!({ "country": "United Kingdom" })))
+        .await
+        .expect("the overlay goes through once the session ends");
+    assert_eq!(smith_country(&fx).await, json!("United Kingdom"));
+
+    client.cancel().await.expect("client shutdown");
+    fx.stop().await;
 }
 
 /// An overlay whose arguments are refused is refused before the store

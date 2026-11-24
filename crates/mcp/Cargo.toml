@@ -6,22 +6,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-bookrack-query = { path = "../query" }
 bookrack-config = { path = "../config" }
 bookrack-core = { path = "../core" }
-bookrack-embed = { path = "../embed" }
 bookrack-obs = { path = "../obs" }
 bookrack-ops = { path = "../ops" }
 bookrack-runtime = { path = "../runtime" }
-# The reference-book read store opened on every `reference.lookup`
-# / `reference.overlay_set` call; phase 9 of the v2 distill rollout.
-bookrack-refs.workspace = true
-# Property-catalog validation for `reference.overlay_set` and the
-# quality-flag catalog used by `reference.lookup`'s `min_severity`
-# filter.
-bookrack-distill.workspace = true
-# The translation working store, opened read-only on every
-# `translate.*` call.
+# The translation working store behind every `translate.*` tool.
 bookrack-translate.workspace = true
 # Leaf-run reads behind `translate.fetch_segment`'s source text.
 bookrack-corpus = { path = "../corpus" }
@@ -33,11 +23,18 @@ bookrack-catalog = { path = "../catalog" }
 bookrack-vectors = { path = "../vectors" }
 # Sentence-boundary cuts for the segments `translate.plan` writes.
 bookrack-text = { path = "../text" }
-# RFC 3339 timestamps stamped on the `edited_at` overlay column.
+# The embedder the translation memory is written and searched with.
+bookrack-embed = { path = "../embed" }
+# The reference store and property catalog `translate.fetch_segment`
+# resolves glossary citations against.
+bookrack-refs.workspace = true
+bookrack-distill.workspace = true
+# RFC 3339 timestamps on the translate audit rows.
 chrono.workspace = true
-# `#[derive(thiserror::Error)]` on the `reference` module's error
-# enum; mapped to MCP errors at the tool-method layer.
+# `#[derive(thiserror::Error)]` on the translate tools' error enum.
 thiserror.workspace = true
+# The translate tools' argument and result types.
+serde.workspace = true
 rmcp.workspace = true
 axum.workspace = true
 # `BroadcastStream` adapter to fan the LogStreamHandle broadcast
@@ -47,13 +44,21 @@ axum.workspace = true
 tokio-stream.workspace = true
 tokio.workspace = true
 eyre.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# Catalog fixtures and error values the mapping tests build by hand.
-bookrack-catalog = { path = "../catalog" }
+# The client side of the protocol, for the tests that drive the server
+# through a real client session.
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+# Query-layer error values the mapping tests build by hand.
+bookrack-query = { path = "../query" }
+# Reranker error values the mapping tests build by hand.
+bookrack-rerank = { path = "../rerank" }
+# Search-layer error values the mapping tests build by hand.
+bookrack-search = { path = "../search" }
+# The cached extraction envelope a re-audit test grades a book from.
+bookrack-extract = { path = "../extract" }
 # Stamp a `user_version` the build does not read onto a fixture
 # reference store, so the schema-mismatch mapping is exercised end to
 # end.

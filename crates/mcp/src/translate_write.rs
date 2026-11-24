@@ -2588,7 +2588,7 @@ mod tests {
         assert_eq!(r.source_kind.as_deref(), Some("edited"));
 
         // The read side sees the sealed segment in the unit's history.
-        let catalogs = crate::reference::catalogs().expect("catalogs");
+        let catalogs = bookrack_ops::reads::reference::catalogs().expect("catalogs");
         let package = crate::translate::fetch_segment_logic(
             Some(&translate),
             &fx.corpus,
@@ -3557,7 +3557,7 @@ mod tests {
             ),
             "{err:?}"
         );
-        let catalogs = crate::reference::catalogs().expect("catalogs");
+        let catalogs = bookrack_ops::reads::reference::catalogs().expect("catalogs");
         let mut package = crate::translate::fetch_segment_logic(
             Some(&fx.store()),
             &fx.corpus,

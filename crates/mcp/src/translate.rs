@@ -35,10 +35,10 @@ use rmcp::schemars;
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::reference::{ReferenceError, ReferenceLookupArgs, reference_lookup_logic};
 #[cfg(test)]
 use crate::translate_tm::complete_package_tm;
 use crate::translate_tm::{TM_ABSENT, TmContext, TmQuery, search_memory, source_lang_of};
+use bookrack_ops::reads::reference::{self as reference, ReferenceError, ReferenceLookup};
 use bookrack_vectors::VectorsError;
 
 /// Neighbouring segments on each side of the fetched one when the
@@ -883,15 +883,14 @@ fn assemble_refs_hits(
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for (slug, key) in cited {
-        let args = ReferenceLookupArgs {
-            library: None,
+        let args = ReferenceLookup {
             book: slug,
             entry_key: key,
             fields: None,
             min_severity: Some(REFS_MIN_SEVERITY.to_owned()),
             exclude_books: None,
         };
-        for entry in reference_lookup_logic(refs, catalogs, &args)?.hits {
+        for entry in reference::lookup(refs, catalogs, &args)?.hits {
             if seen.insert((entry.book_slug.clone(), entry.entry_key.clone())) {
                 out.push(entry);
             }

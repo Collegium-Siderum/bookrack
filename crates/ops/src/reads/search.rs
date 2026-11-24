@@ -2,6 +2,11 @@
 
 //! Dense retrieval ops.
 //!
+//! Every function here first refuses an empty or whitespace-only query
+//! with [`bookrack_search::SearchError::EmptyQuery`], before any library,
+//! intake, or store is read, so that refusal does not depend on their
+//! state.
+//!
 //! Search requires a warm [`bookrack_query::Library`]. An [`Ops`] built
 //! with [`Ops::catalog_only`](crate::Ops::catalog_only) returns
 //! [`OpsError::SearchUnavailable`] from every function here. The
@@ -14,12 +19,13 @@ use std::path::Path;
 use bookrack_catalog::NewRetrievalCall;
 use bookrack_core::PartitionIdx;
 use bookrack_embed::Embedder;
-use bookrack_query::{Citation, Library, SearchOptions};
+use bookrack_query::{Citation, Library, QueryError, SearchOptions};
 
+use crate::Caller;
 use crate::Ops;
 use crate::OpsError;
 use crate::Result;
-use crate::recorder::{Recorder, record_call_async};
+use crate::recorder::{Recorder, record_call_with_caller_async};
 
 /// An exclusion list that names the wrong side of the library for the
 /// requested `kind`. Both control surfaces render it as an
@@ -82,12 +88,14 @@ pub fn exclusions_to_partitions(ids: &[i64]) -> Vec<PartitionIdx> {
 // Parallel implementation: ops-reads-search.
 pub async fn search<E: Embedder>(
     ops: &Ops<E>,
+    caller: &Caller,
     query: &str,
     overrides: SearchOptions,
     top_k: Option<usize>,
 ) -> Result<Vec<Citation>> {
-    let recorder = Recorder::start(
-        ops,
+    let recorder = Recorder::start_with_caller(
+        ops.catalog_db(),
+        caller,
         "library.search",
         serde_json::json!({
             "query": query,
@@ -96,6 +104,7 @@ pub async fn search<E: Embedder>(
         }),
     );
     let result = async {
+        bookrack_search::reject_empty_query(query).map_err(QueryError::from)?;
         let library = ops.library().ok_or(OpsError::SearchUnavailable)?;
         match ops.rerank_stage() {
             None => Ok(library.search_with(query, overrides, top_k).await?),
@@ -124,13 +133,15 @@ pub async fn search<E: Embedder>(
 // Parallel implementation: ops-reads-search.
 pub async fn search_in_book<E: Embedder>(
     ops: &Ops<E>,
+    caller: &Caller,
     intake_id: i64,
     query: &str,
     overrides: SearchOptions,
     top_k: Option<usize>,
 ) -> Result<Vec<Citation>> {
-    let recorder = Recorder::start(
-        ops,
+    let recorder = Recorder::start_with_caller(
+        ops.catalog_db(),
+        caller,
         "library.search_in_book",
         serde_json::json!({
             "intake_id": intake_id,
@@ -140,6 +151,7 @@ pub async fn search_in_book<E: Embedder>(
         }),
     );
     let result = async {
+        bookrack_search::reject_empty_query(query).map_err(QueryError::from)?;
         let library = ops.library().ok_or(OpsError::SearchUnavailable)?;
         let known = match crate::reads::open_book_catalog(ops)? {
             Some(catalog) => catalog.intake_by_id(intake_id)?.is_some(),
@@ -175,12 +187,14 @@ pub async fn search_in_book<E: Embedder>(
 // Parallel implementation: ops-reads-search.
 pub async fn search_paper<E: Embedder>(
     ops: &Ops<E>,
+    caller: &Caller,
     query: &str,
     overrides: SearchOptions,
     top_k: Option<usize>,
 ) -> Result<Vec<Citation>> {
-    let recorder = Recorder::start(
-        ops,
+    let recorder = Recorder::start_with_caller(
+        ops.catalog_db(),
+        caller,
         "library.search_paper",
         serde_json::json!({
             "query": query,
@@ -189,6 +203,7 @@ pub async fn search_paper<E: Embedder>(
         }),
     );
     let result = async {
+        bookrack_search::reject_empty_query(query).map_err(QueryError::from)?;
         let papers_library = ops
             .papers_library()
             .ok_or(OpsError::PapersBackendNotConfigured)?;
@@ -218,13 +233,15 @@ pub async fn search_paper<E: Embedder>(
 // Parallel implementation: ops-reads-search.
 pub async fn search_in_paper<E: Embedder>(
     ops: &Ops<E>,
+    caller: &Caller,
     intake_id: i64,
     query: &str,
     overrides: SearchOptions,
     top_k: Option<usize>,
 ) -> Result<Vec<Citation>> {
-    let recorder = Recorder::start(
-        ops,
+    let recorder = Recorder::start_with_caller(
+        ops.catalog_db(),
+        caller,
         "library.search_in_paper",
         serde_json::json!({
             "intake_id": intake_id,
@@ -234,6 +251,7 @@ pub async fn search_in_paper<E: Embedder>(
         }),
     );
     let result = async {
+        bookrack_search::reject_empty_query(query).map_err(QueryError::from)?;
         let papers_library = ops
             .papers_library()
             .ok_or(OpsError::PapersBackendNotConfigured)?;
@@ -291,13 +309,15 @@ pub async fn search_in_paper<E: Embedder>(
 /// per-store ops remain the recorded surface.
 pub async fn search_unified<E: Embedder>(
     ops: &Ops<E>,
+    caller: &Caller,
     query: &str,
     book_overrides: SearchOptions,
     paper_overrides: SearchOptions,
     top_k: Option<usize>,
 ) -> Result<Vec<Citation>> {
-    record_call_async!(
+    record_call_with_caller_async!(
         ops,
+        caller,
         "library.search.unified",
         serde_json::json!({
             "query": query,
@@ -308,6 +328,7 @@ pub async fn search_unified<E: Embedder>(
             },
         }),
         {
+            bookrack_search::reject_empty_query(query).map_err(QueryError::from)?;
             let books = ops.library().ok_or(OpsError::SearchUnavailable)?;
             let papers = ops
                 .papers_library()

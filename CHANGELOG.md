@@ -217,9 +217,107 @@ release workflow extracts the matching section verbatim from this file.
   once a book derived from it is in the library; `--status needs_ocr`
   still lists it. `library.find_books` takes the same filter as
   `awaiting_text`, on the control plane and as an MCP tool argument.
+- **A running daemon reports its open file descriptors against its
+  limit.** `daemon.status` carries an `fds` object with the open count,
+  the soft limit (`null` for none), and a `pressure` that reads `high`
+  once the count reaches 75% of the limit. `bookrack doctor`, answered
+  by a daemon, prints the count on its `fd limit` row
+  (`412 of 8192 open`) and warns at the same share; the `bookrack
+  status` card prints it on a `daemon.fds` row and, at high pressure,
+  turns its hint to a restart. Descriptors can
+  accumulate across a long session of ingests into a library with a
+  vector index; restarting the daemon releases them. See
+  [control-plane.md](docs/control-plane.md).
+
+- **`reference.overlay_set` is a control-plane method.** It layers a
+  user edit on one reference entry and takes the params the MCP tool of
+  the same name takes — `library`, `book_slug`, `entry_key`, `overlay`,
+  `reason` — answering with the same receipt. `library` is required,
+  as it is for the tool. An overlay key outside the property catalog is
+  `-32602`, judged before the write mutex is asked for; while another
+  write holds the mutex the call answers `-32001`. An edit that lands
+  announces `library.changed`. See
+  [control-plane.md](docs/control-plane.md).
+- **MCP tools whose answer is always an object publish an output
+  schema and answer with structured content.** Twenty-seven tools, the
+  four session tools among them, list an `outputSchema` in `tools/list`
+  and carry their answer as `structuredContent` beside the text block,
+  which is unchanged. A tool whose answer may be `null` carries
+  structured content only when it found the item, and publishes no
+  schema; the searches and the trails answer with the text alone. See
+  [control-plane.md](docs/control-plane.md).
 
 ### Changed
 
+- **The `library.show_metadata_report` and
+  `library.show_paper_metadata_report` reports grade under the
+  library's overlays, on both surfaces.** The book report graded
+  against the shipped audit profile and data lists on the control plane
+  and over MCP, and the paper report did over MCP, while the re-audits
+  store under the library's `audit-rules/` overlays, so a report could
+  show a flag the re-audit it recommends would not store. Both now read
+  the overlays when the call arrives. The MCP
+  `library.show_paper_metadata_report` tool takes the optional
+  `audit_profile` the control-plane method takes.
+- **An MCP tool answers a `library` it cannot serve with `-32010`.** A
+  name the registry does not carry, a library bring-up skipped, and an
+  unnamed call the registry cannot route were `-32602` over MCP and
+  `-32010` on the control plane; both surfaces now answer `-32010`, with
+  the same message and hint.
+- **An MCP tool refuses params that do not fit its schema with
+  `-32602`.** Such a call was answered with a tool result flagged as an
+  error, its text `failed to deserialize parameters: ...`; it is now a
+  JSON-RPC error worded as the control plane words the same refusal,
+  `invalid <tool> params: ...`.
+- **The MCP pending-review tools no longer list filters they ignore.**
+  `library.list_pending_reviews` and `library.list_paper_pending_reviews`
+  listed `title_substring`, `confidence_in`, and `review_status_in` in
+  their schemas and never applied them; they now list `limit`, `offset`,
+  and `library` alone.
+- **`config fixed` lists `mcp.queue_status_recent` under `runtime`.**
+  The MCP session tools' bodies live in the daemon's runtime, which owns
+  the cap on the recent jobs `session.queue_status` returns; the value
+  is unchanged.
+- **The `reference.overlay_set` MCP tool takes the daemon's write
+  mutex.** While another write holds it, the tool answers `-32001` with
+  `retryable: true` and writes nothing, instead of writing alongside it.
+  Its arguments are still judged first, so a malformed overlay is
+  `-32602` whatever else is running. Like a control-plane write, it
+  pauses MCP for its duration and announces `library.changed` once the
+  overlay is on disk. Each call now leaves a row in the tool-call log,
+  as the other write tools do, attributed to `mcp`.
+- **The MCP `library.metadata.*` write tools take the daemon's write
+  mutex.** While another write holds it — a control-plane write, a
+  `papers.metadata.reaudit` waiting for a glean job, or another write
+  tool — the tool answers `-32001` with `retryable: true` and writes
+  nothing, instead of writing alongside it. A write that lands pauses
+  MCP for its duration and announces `library.changed` for its
+  library, as a control-plane write does.
+- **Calls over the control socket are recorded as the control
+  plane's.** The audit rows a control-plane write leaves, and the
+  `actor_detail` its reply reports, carry `control_plane` instead of
+  `cli`, and each control-plane call's row in the tool-call log carries
+  `source = control_plane`. Rows an earlier build wrote keep `cli` and
+  are read back as written. See [UPGRADE.md](docs/UPGRADE.md).
+- **A busy refusal says it is retryable.** The `-32001` a write gets
+  while another holds the write mutex carries `retryable: true` in
+  `data`, with a detail and a hint, instead of a bare message.
+- **`library.fork` announces the clone it mounted.** Beside the source
+  library, the fork now publishes `library.changed` for the clone when
+  it is served on the same call, so a subscriber sees the library set
+  grow without waiting for something else to change.
+- **A queue job announces the library it worked on.** The queue worker
+  publishes `library.changed` for a job's library once it settles the
+  job, whatever the outcome, ahead of the `queue.tick` that closes it,
+  so a subscriber refreshes after an ingest or a glean as it does after
+  a control-plane write. The announcement does not pause MCP. A job
+  cancelled while still pending announces nothing.
+- **`bookrack doctor` names a PDFium library a build before 0.14.0 left
+  behind.** Those builds installed the library file directly under
+  `<platform data dir>/bookrack/pdfium/`, where no later build looks.
+  While that file is there, the `PDFium library` row says what it is
+  and that it can be deleted once no such build is left — the file
+  alone, not the directory.
 - **`config effective` shows what a running daemon is using.** The
   command reported what the calling shell would resolve, which is not
   what a daemon started elsewhere, or earlier, runs under. With a daemon
@@ -471,6 +569,14 @@ release workflow extracts the matching section verbatim from this file.
   is queued, and `false`, which every earlier client sends, is accepted
   and ignored. A job queued with the hold before the upgrade loads as
   `failed`, and `bookrack queue retry` runs it without the hold.
+- **An MCP client asking for prompts, resources, or completions is
+  answered method-not-found.** The server advertises the tools
+  capability alone, yet through `rmcp` 3.6.0 `prompts/list`,
+  `resources/list`, `resources/templates/list`, and
+  `completion/complete` answered with empty results, which a client
+  could read as support. `rmcp` 3.11.0 answers each with JSON-RPC
+  `-32601`. A client that reads the capabilities `initialize` returns
+  does not send them.
 
 ### Deprecated
 
@@ -513,6 +619,49 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **A search reports its own embed round trip and its stores with the
+  code each failure takes elsewhere.** Every failure a search met while
+  embedding its query, recalling, or citing answered `-32603` and
+  `bookrack search` exited 1, with the wrappers' names
+  (`search error: embed error: …`) leading the message. An Ollama that
+  did not answer, or answered that it is overloaded, now answers
+  `-32017` on the control socket and over MCP, with `retryable: true`,
+  and the CLI exits 4; a model the backend does not hold answers
+  `-32602` with the `ollama pull` step in the hint, and the CLI exits
+  2; and a vector store, corpus, or catalog this build cannot serve
+  answers `-32018` with its next step. The message is the failing
+  layer's own wording.
+- **An empty search query is refused the same way in every state.**
+  `library.search`, `library.search_in_book`, `library.search_in_paper`,
+  their MCP tools, and `bookrack search` refuse a query that is empty
+  or only whitespace with `-32602` and a hint, and the CLI exits 2. It
+  answered `-32603` where the search reached its embed step, and an
+  empty result where it did not — a side with no vector store, or an
+  intake id no catalog registers. The summary no longer carries the
+  remedy, which moved to the hint.
+- **A reranker that does not answer is a backend the caller may retry.**
+  A search whose rerank stage could not reach its server, or was told
+  the server is overloaded or still loading its model, answered
+  `-32603` and `bookrack search` exited 1, although the error itself
+  said the call may succeed later. It now answers `-32017` on the
+  control socket and over MCP, with `retryable: true`, and the CLI
+  exits 4. A request the reranker refused, or a reply it could not
+  parse, stays `-32603`.
+- **A book-side re-audit grades under the library's overlays.**
+  `bookrack metadata reaudit` and the control-plane `metadata.reaudit`
+  honoured the library's audit profile but graded against the shipped
+  data lists, ignoring `audit-rules/audit_data.toml`, so a placeholder
+  word, a whitelisted imprint, or a watermark token the operator had
+  added counted at ingest and not on re-audit. The MCP
+  `library.metadata.reaudit` tool ignored both overlays and ran the
+  shipped profile. Both overlays are now read when the re-audit runs,
+  on either surface.
+- **`doctor --rename-envelopes` no longer overwrites an envelope that
+  already has its kind-prefixed name.** When an item's legacy envelope
+  and its prefixed one were both present, the legacy file was renamed
+  over the other. It is now left in place beside it and reported as
+  skipped: on a `SKIPPED` line of the text report, and under
+  `target_exists` in `--json`, the dry run included.
 - **`config effective` reports the embed model the library's index
   profile declares.** The `embed.model` row always showed the
   compiled-in default, whatever profile the selected library referenced.
@@ -606,6 +755,12 @@ release workflow extracts the matching section verbatim from this file.
   store. One consequence: a paper with no abstract, in a library where
   no paper has been embedded yet, is run again on every submission,
   because nothing has stamped the store; it sends no embedding request.
+- **The MCP `library.show_paper_metadata_report` tool no longer points
+  at a write MCP does not carry.** Its description named the
+  control-plane method `papers.metadata.reaudit` as the write that
+  brings a paper's stored audit row back in line, a call no MCP client
+  can make. It now states that no tool writes paper metadata and names
+  the operator's `bookrack papers metadata reaudit` instead.
 
 ### Removed
 
@@ -653,6 +808,39 @@ release workflow extracts the matching section verbatim from this file.
   is ingested; typing the flag is a usage error (exit `2`). To see a
   source's audit verdict before it enters the library, run
   `bookrack dryrun` on it.
+
+### Security
+
+- **deps: `zstd` moves from 0.13.3 to 0.13.5 and `zstd-safe` from 7.2.4
+  to 7.4.1, clearing RUSTSEC-2026-0391, -0398, and -0403.** The two
+  releases carry the fixes back to the 0.13 and 7 series that LanceDB's
+  Arrow IPC and Lance encoding paths pull in. None of the affected APIs
+  is called or compiled on those paths, so this clears lockfile
+  advisories rather than fixing anything that reaches a binary, and the
+  three exceptions `deny.toml` held for them go.
+- **deps: `rustix` moves from 1.1.4 to 1.1.6, clearing
+  RUSTSEC-2026-0486.** The advisory covers the extended-attribute reads
+  given a zero-length buffer. bookrack calls `rustix` for process
+  signals and waits only, and the `tar` reader the installers use reads
+  no extended attributes, so nothing here reaches it.
+- **deps: `rmcp` moves from 3.6.0 to 3.11.0, clearing RUSTSEC-2026-0457
+  and -0462.** Both sit in the client half of the SDK: the OAuth
+  client's address filter, behind the `auth` feature the workspace does
+  not enable, and unbounded response buffering in the streamable-HTTP
+  client, which compiles into the binary but which only the `mcp`
+  crate's tests construct. Neither reaches the server bookrack runs, so
+  this clears lockfile advisories. The move also changes what the
+  server answers for an unadvertised capability (see *Changed*).
+- **deps: the bundled SQLite moves from 3.53.2 to 3.54.1, through
+  `rusqlite` 0.41.1, clearing RUSTSEC-2026-0459 (CVE-2026-119375).**
+  SQLite before 3.54.0 could return uninitialized page-cache memory to a
+  query when a database was opened with a sibling `-wal` file of a
+  different page size. bookrack opens only the databases under a
+  library's data root, which it writes itself, so a crafted pair could
+  reach it only through a data root copied in from elsewhere.
+  `rusqlite_migration` moves to 2.7.0, the release that takes
+  `rusqlite` 0.41. The database file format is unchanged and no
+  migration runs.
 
 ## [0.14.0] - 2026-11-07
 
