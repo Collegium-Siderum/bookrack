@@ -285,6 +285,118 @@ impl Fixture {
     }
 }
 
+/// One call of each translate write tool against the default library,
+/// with params that deserialize.
+fn translate_writes() -> Vec<CallToolRequestParams> {
+    vec![
+        call(
+            "translate.plan",
+            serde_json::json!({ "library": "fixture", "intake_id": 1, "target_lang": "zh" }),
+        ),
+        call(
+            "translate.resegment",
+            serde_json::json!({ "library": "fixture", "unit_id": 1, "new_spans": [] }),
+        ),
+        call(
+            "translate.propose",
+            serde_json::json!({
+                "library": "fixture",
+                "segment_id": 1,
+                "expected_version": 1,
+                "stage": "draft",
+                "text": "a draft",
+                "rationale": "contract test",
+            }),
+        ),
+        call(
+            "translate.seal",
+            serde_json::json!({ "library": "fixture", "segment_id": 1, "expected_version": 1 }),
+        ),
+        call(
+            "translate.import",
+            serde_json::json!({
+                "library": "fixture",
+                "unit_id": 1,
+                "fills": [],
+                "source_kind": "imported",
+            }),
+        ),
+        call(
+            "translate.tm_rebuild",
+            serde_json::json!({ "library": "fixture" }),
+        ),
+        new_term(),
+    ]
+}
+
+/// A `translate.glossary_propose` call recording one library-scoped
+/// term.
+fn new_term() -> CallToolRequestParams {
+    call(
+        "translate.glossary_propose",
+        serde_json::json!({
+            "library": "fixture",
+            "mode": "create_term",
+            "rationale": "contract test",
+            "scope": "library",
+            "source_lang": "en",
+            "source_term": "lantern",
+            "term_kind": "term",
+            "target_lang": "zh",
+            "target_term": "deng",
+        }),
+    )
+}
+
+/// Every translate write tool takes the daemon's write mutex: while
+/// another session holds it each one is refused as retryable, and none
+/// of them creates the translation store. Once the session ends a
+/// write lands inside a session of its own, which starts and ends
+/// without announcing the library.
+#[tokio::test]
+async fn a_translate_write_is_busy_while_another_write_session_is_open() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+    let translate_db = bookrack_config::translate_db_in(&fx.root);
+
+    let held = fx
+        .registry
+        .begin_host_write(Caller::cli(), "fixture", None)
+        .expect("hold the write mutex");
+    fx.changes.take();
+    for request in translate_writes() {
+        let name = request.name.to_string();
+        let busy = rpc_error(
+            client
+                .call_tool(request)
+                .await
+                .expect_err("the write must wait its turn"),
+        );
+        assert_eq!(busy.code, ErrorCode(BUSY), "{name}: {busy:?}");
+        assert_eq!(
+            busy.data.as_ref().map(|data| data["retryable"].clone()),
+            Some(serde_json::json!(true)),
+            "{name}: {busy:?}"
+        );
+    }
+    assert!(
+        !translate_db.exists(),
+        "a busy write must not have created the translation store"
+    );
+
+    drop(held);
+    fx.changes.take();
+    client
+        .call_tool(new_term())
+        .await
+        .expect("the write goes through once the session ends");
+    assert!(translate_db.exists(), "the write created the store");
+    assert_eq!(fx.changes.take(), ["started fixture", "ended fixture"]);
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
 /// A change sink that keeps what it heard, one line per call, in order.
 #[derive(Default)]
 struct RecordingSink(Mutex<Vec<String>>);

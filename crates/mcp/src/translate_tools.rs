@@ -14,13 +14,14 @@ use std::sync::Arc;
 
 use bookrack_catalog::Catalog;
 use bookrack_corpus::Corpus;
-use bookrack_ops::Caller;
 use bookrack_ops::error_class;
 use bookrack_ops::methods::dispatch::DispatchError;
 use bookrack_ops::methods::params::ParamsError;
 use bookrack_ops::methods::{SchemaFn, input_schema};
 use bookrack_ops::reads::reference;
 use bookrack_ops::registry::LibraryHandle;
+use bookrack_ops::write_session::{ChangeSet, Region, SessionRunError};
+use bookrack_ops::{Caller, OpsError};
 use bookrack_runtime::control::methods::DaemonRegistry;
 use bookrack_translate::Translate;
 use serde::Serialize;
@@ -200,6 +201,10 @@ type CallResult<T> = Result<T, TranslateCallError>;
 /// The library handle type the daemon's registry serves.
 type Handle = Arc<LibraryHandle<bookrack_embed::OllamaEmbedClient>>;
 
+fn judged(classified: error_class::ClassifiedError) -> TranslateCallError {
+    TranslateCallError::Dispatch(DispatchError::Judged(classified))
+}
+
 fn parse<T: DeserializeOwned>(name: &'static str, params: Value) -> CallResult<T> {
     serde_json::from_value(params).map_err(|e| {
         TranslateCallError::Dispatch(DispatchError::Judged(error_class::from_params(
@@ -223,28 +228,54 @@ fn text<T: Serialize>(value: &T) -> CallResult<String> {
     })
 }
 
-/// The translation store opened for writing and the corpus for
-/// reading.
-fn write_stores(handle: &Handle) -> CallResult<(Translate, Corpus)> {
-    let ops = handle.ops();
-    let translate = Translate::open(&ops.translate_db_path())?;
-    let corpus = Corpus::open_read_only(ops.corpus_db())?;
-    Ok((translate, corpus))
+/// Run `write` inside a write session on `handle`, attributed to
+/// [`Caller::mcp`]. While another session holds the write mutex the
+/// call is refused as busy and `write` does not run. A translate write
+/// changes nothing a `library.changed` subscriber reads, so the session
+/// announces no library.
+async fn in_session<F>(registry: &DaemonRegistry, handle: &Handle, write: F) -> CallResult<String>
+where
+    F: AsyncFnOnce(&Handle, &translate_write::WriteContext<'_>) -> CallResult<String>
+        + Send
+        + 'static,
+{
+    let session = registry
+        .begin_write(handle, Region::Library, Caller::mcp())
+        .map_err(|busy| judged(error_class::from_ops(&OpsError::WriteBusy(busy))))?;
+    session
+        .run_blocking(async move |s| {
+            let now = chrono::Utc::now().to_rfc3339();
+            let ctx = translate_write::WriteContext {
+                caller: s.caller(),
+                now: &now,
+            };
+            let answer = write(s.handle(), &ctx).await?;
+            Ok((answer, ChangeSet::unchanged()))
+        })
+        .await
+        .map_err(|e| match e {
+            SessionRunError::Op(e) => e,
+            SessionRunError::RefreshStore(e) => judged(error_class::from_server_fault(&e)),
+            SessionRunError::Join(e) => judged(error_class::from_server_fault(&e)),
+        })
 }
 
-/// Run `tool` for a call carrying `params`, attributed to
-/// [`Caller::mcp`], and return its answer as JSON text.
+fn open_translate(handle: &Handle) -> CallResult<Translate> {
+    Ok(Translate::open(&handle.ops().translate_db_path())?)
+}
+
+fn open_corpus(handle: &Handle) -> CallResult<Corpus> {
+    Ok(Corpus::open_read_only(handle.ops().corpus_db())?)
+}
+
+/// Run `tool` for a call carrying `params` and return its answer as
+/// JSON text. A read is attributed to nobody; a write runs in a write
+/// session attributed to [`Caller::mcp`].
 pub(crate) async fn run(
     registry: &DaemonRegistry,
     tool: &'static TranslateTool,
     params: Value,
 ) -> CallResult<String> {
-    let caller = Caller::mcp();
-    let now = chrono::Utc::now().to_rfc3339();
-    let ctx = translate_write::WriteContext {
-        caller: &caller,
-        now: &now,
-    };
     match tool.name {
         "translate.fetch_segment" => {
             let args: translate::TranslateFetchSegmentArgs = parse(tool.name, params)?;
@@ -306,66 +337,90 @@ pub(crate) async fn run(
         "translate.plan" => {
             let args: translate_write::TranslatePlanArgs = parse(tool.name, params)?;
             let handle = resolve(registry, Some(&args.library))?;
-            let (translate, corpus) = write_stores(&handle)?;
-            text(&translate_write::plan_logic(
-                &translate, &corpus, &ctx, &args,
-            )?)
+            in_session(registry, &handle, async move |handle, ctx| {
+                let translate = open_translate(handle)?;
+                let corpus = open_corpus(handle)?;
+                text(&translate_write::plan_logic(
+                    &translate, &corpus, ctx, &args,
+                )?)
+            })
+            .await
         }
         "translate.resegment" => {
             let args: translate_write::TranslateResegmentArgs = parse(tool.name, params)?;
             let handle = resolve(registry, Some(&args.library))?;
-            let (translate, corpus) = write_stores(&handle)?;
-            text(&translate_write::resegment_logic(
-                &translate, &corpus, &ctx, &args,
-            )?)
+            in_session(registry, &handle, async move |handle, ctx| {
+                let translate = open_translate(handle)?;
+                let corpus = open_corpus(handle)?;
+                text(&translate_write::resegment_logic(
+                    &translate, &corpus, ctx, &args,
+                )?)
+            })
+            .await
         }
         "translate.propose" => {
             let args: translate_write::TranslateProposeArgs = parse(tool.name, params)?;
             let handle = resolve(registry, Some(&args.library))?;
-            let (translate, _corpus) = write_stores(&handle)?;
-            text(&translate_write::propose_logic(&translate, &ctx, &args)?)
+            in_session(registry, &handle, async move |handle, ctx| {
+                let translate = open_translate(handle)?;
+                text(&translate_write::propose_logic(&translate, ctx, &args)?)
+            })
+            .await
         }
         "translate.seal" => {
             let args: translate_write::TranslateSealArgs = parse(tool.name, params)?;
             let handle = resolve(registry, Some(&args.library))?;
-            let (translate, corpus) = write_stores(&handle)?;
-            let ops = handle.ops();
-            let tm = translate_tm::tm_context(ops)?;
-            // The corpus and catalog are released before the embedder
-            // is awaited; the translation store travels into the seal.
-            let plan = {
-                let corpus = corpus;
-                let catalog = Catalog::open_read_only(ops.catalog_db())?;
-                translate_write::seal_prepare(&translate, &corpus, Some(&catalog), &ctx, &args)?
-            };
-            text(&translate_write::seal_logic(translate, plan, &tm, &ctx, &args).await?)
+            in_session(registry, &handle, async move |handle, ctx| {
+                let translate = open_translate(handle)?;
+                let ops = handle.ops();
+                let tm = translate_tm::tm_context(ops)?;
+                // The corpus and catalog are released before the
+                // embedder is awaited; the translation store travels
+                // into the seal.
+                let plan = {
+                    let corpus = open_corpus(handle)?;
+                    let catalog = Catalog::open_read_only(ops.catalog_db())?;
+                    translate_write::seal_prepare(&translate, &corpus, Some(&catalog), ctx, &args)?
+                };
+                text(&translate_write::seal_logic(translate, plan, &tm, ctx, &args).await?)
+            })
+            .await
         }
         "translate.import" => {
             let args: translate_write::TranslateImportArgs = parse(tool.name, params)?;
             let handle = resolve(registry, Some(&args.library))?;
-            let (translate, _corpus) = write_stores(&handle)?;
-            text(&translate_write::import_logic(&translate, &ctx, &args)?)
+            in_session(registry, &handle, async move |handle, ctx| {
+                let translate = open_translate(handle)?;
+                text(&translate_write::import_logic(&translate, ctx, &args)?)
+            })
+            .await
         }
         "translate.tm_rebuild" => {
             let args: translate_write::TranslateTmRebuildArgs = parse(tool.name, params)?;
             let handle = resolve(registry, Some(&args.library))?;
-            let (translate, corpus) = write_stores(&handle)?;
-            let ops = handle.ops();
-            let tm = translate_tm::tm_context(ops)?;
-            let plan = {
-                let corpus = corpus;
-                let catalog = Catalog::open_read_only(ops.catalog_db())?;
-                translate_write::tm_rebuild_prepare(&translate, &corpus, Some(&catalog), &args)?
-            };
-            text(&translate_write::tm_rebuild_logic(translate, plan, &tm, &ctx, &args).await?)
+            in_session(registry, &handle, async move |handle, ctx| {
+                let translate = open_translate(handle)?;
+                let ops = handle.ops();
+                let tm = translate_tm::tm_context(ops)?;
+                let plan = {
+                    let corpus = open_corpus(handle)?;
+                    let catalog = Catalog::open_read_only(ops.catalog_db())?;
+                    translate_write::tm_rebuild_prepare(&translate, &corpus, Some(&catalog), &args)?
+                };
+                text(&translate_write::tm_rebuild_logic(translate, plan, &tm, ctx, &args).await?)
+            })
+            .await
         }
         "translate.glossary_propose" => {
             let args: translate_write::TranslateGlossaryProposeArgs = parse(tool.name, params)?;
             let handle = resolve(registry, Some(&args.library))?;
-            let (translate, _corpus) = write_stores(&handle)?;
-            text(&translate_write::glossary_propose_logic(
-                &translate, &ctx, &args,
-            )?)
+            in_session(registry, &handle, async move |handle, ctx| {
+                let translate = open_translate(handle)?;
+                text(&translate_write::glossary_propose_logic(
+                    &translate, ctx, &args,
+                )?)
+            })
+            .await
         }
         other => Err(TranslateToolError::InvalidArgument(format!(
             "`{other}` is listed as a translate tool and has no body"
