@@ -106,6 +106,21 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **`bookrack doctor` and `config effective` report on the process
+  when no library is named.** With no `--library`, no `--data-dir`, no
+  `BOOKRACK_DATA_DIR`, and no registry default, `doctor` used to fail on
+  a `data root (none configured)` row and judge the embed model of a
+  library nobody chose. It now leaves out every library-level row — the
+  data root and its stores, `config.toml`, open runs, free disk, the
+  embed model — and reports the process and the registry: the Ollama row
+  says only whether the address answers, and warns rather than fails
+  when it does not. A registry that does not exist yet, or lists no
+  library, is one `OK` row naming `bookrack init`. The report exits `0`
+  unless a process row fails. The `retired variables` row now appears
+  whether or not a library resolved. `config effective` prints its
+  report with no problem at its head, a `data_dir` row noted `no library
+  named`, and exits `0`; a library that is named and does not resolve
+  is still exit `2`.
 - **The `library.show_metadata_report` and
   `library.show_paper_metadata_report` reports grade under the
   library's overlays, on both surfaces.** The book report graded

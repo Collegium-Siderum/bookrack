@@ -254,7 +254,11 @@ and [Retiring the process-level keys from
 resolves to on this machine, which layer supplied it, and — for the
 knobs nothing is set for — every layer each one *can* be set at. It
 needs no daemon and works when the data root does not resolve, so it
-is also the surface for diagnosing a root that will not open.
+is also the surface for diagnosing a root that will not open: the
+report is printed with the failure at its head, and the command exits
+`2`. With no library named and nothing selecting one, nothing has
+failed: the `data_dir` row has no value and the note `no library
+named`, and the command exits `0`.
 
 A running daemon resolved its configuration when it started, from the
 environment it was started under — which need not be the shell this

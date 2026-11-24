@@ -44,6 +44,20 @@ const BARE_ROOT_LABELS: [&str; 21] = [
     "MCP endpoint",
 ];
 
+/// Every row label, in report order, when no library is named and the
+/// registry holds none: the process rows and the registry's, and an
+/// embed backend probed for reachability with no model to ask about.
+const UNNAMED_LABELS: [&str; 8] = [
+    "report by",
+    "PDFium library",
+    "fd limit",
+    "daemon state",
+    "queue snapshot",
+    "registry",
+    "Ollama daemon",
+    "MCP endpoint",
+];
+
 /// The rows whose status is decided by the data root alone, so a bare
 /// root must not fail any of them whatever the host looks like.
 const STORE_LABELS: [&str; 10] = [
@@ -98,6 +112,20 @@ async fn gather_assembles_every_section_in_report_order() {
     let report = gather(&selection(root.path()), Some(runtime_dir.path())).await;
 
     assert_eq!(labels(&report), BARE_ROOT_LABELS, "{report:?}");
+}
+
+#[tokio::test]
+async fn gather_with_no_library_named_reports_the_process_and_the_registry_only() {
+    process_env(ProcessEnv::daemon());
+    let runtime_dir = tempfile::tempdir().expect("tempdir");
+
+    let report = gather(&LibrarySelection::default(), Some(runtime_dir.path())).await;
+
+    assert_eq!(labels(&report), UNNAMED_LABELS, "{report:?}");
+    for label in ["Ollama daemon", "registry"] {
+        let r = row(&report, label);
+        assert!(matches!(r.status, Status::Ok { .. }), "{r:?}");
+    }
 }
 
 #[tokio::test]

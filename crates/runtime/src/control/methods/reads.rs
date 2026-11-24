@@ -258,7 +258,7 @@ pub async fn doctor_gather(ctx: &MethodContext, library: Option<&str>) -> Result
     // session's whatever library was named.
     let handle = super::select_library(ctx, library)?;
     let report = doctor::gather_with(
-        Ok(handle.cfg_arc()),
+        doctor::LibraryTarget::Resolved(handle.cfg_arc()),
         &ctx.daemon_config,
         doctor::Reporter::Daemon {
             rerank_supervisor: ctx.rerank_supervisor.as_deref(),

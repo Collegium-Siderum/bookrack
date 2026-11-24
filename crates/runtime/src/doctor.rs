@@ -28,9 +28,10 @@
 //! status` renders. Both of those need a daemon; this command does not,
 //! which is why it stays the diagnosis of last resort.
 //!
-//! The command runs **before** `Config::resolve`, so an unconfigured
-//! install still produces a row stating that — rather than the resolver
-//! short-circuiting the very diagnosis the user needs.
+//! The report is about at most one library, named or selected; see
+//! [`LibraryTarget`]. With none, it covers the process and the registry
+//! alone, so an unconfigured install still produces a report — rather
+//! than the resolver short-circuiting the very diagnosis the user needs.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -50,7 +51,9 @@ use bookrack_index_profile::{ProfileOrigin, has_errors, resolve, validate};
 use eyre::{Context, Result};
 use serde::Serialize;
 
-use crate::backend_probe::{EmbedBackendState, check_embed_backend};
+use crate::backend_probe::{
+    EmbedBackendState, EmbedDaemonState, check_embed_backend, check_embed_daemon,
+};
 use crate::mcp_endpoint::McpEndpointState;
 use crate::wizard::enclosing_app_bundle;
 
@@ -170,6 +173,48 @@ pub enum Reporter<'a> {
     },
 }
 
+/// Which library a report covers.
+///
+/// The library-level rows — the data root, `config.toml`, the stores,
+/// open runs, free disk, the embed model, the reranker artifacts — are
+/// about one library, and a report that names none leaves them out
+/// rather than failing them. The process rows and the registry's are
+/// there in all three.
+pub enum LibraryTarget {
+    /// A library resolved; the library-level rows are about it.
+    Resolved(Arc<Config>),
+    /// A library was selected and did not resolve; the data-root row
+    /// states why, and the library-level rows that need a root are
+    /// left out.
+    Failed(ConfigError),
+    /// No library was named and nothing selected one.
+    Unnamed,
+}
+
+impl LibraryTarget {
+    /// The target `selection` resolves to in this process. A selection
+    /// that names nothing, and finds no source that selects a root, is
+    /// [`LibraryTarget::Unnamed`]; every other failure is
+    /// [`LibraryTarget::Failed`].
+    pub fn resolve(selection: &LibrarySelection) -> Self {
+        let names_nothing = selection.data_dir.is_none() && selection.library.is_none();
+        // root identity: read-only; the report probes and writes nothing
+        match Config::resolve(selection) {
+            Ok(cfg) => Self::Resolved(Arc::new(cfg)),
+            Err(ConfigError::MissingDataDir) if names_nothing => Self::Unnamed,
+            Err(err) => Self::Failed(err),
+        }
+    }
+
+    /// The resolved configuration, when there is one.
+    pub fn config(&self) -> Option<&Config> {
+        match self {
+            Self::Resolved(cfg) => Some(cfg),
+            Self::Failed(_) | Self::Unnamed => None,
+        }
+    }
+}
+
 /// Build a [`Report`] for the given selection, gathered in-process.
 /// Pure over its inputs in the sense that every observation is fresh —
 /// there is no in-process cache to invalidate between successive calls.
@@ -180,24 +225,28 @@ pub enum Reporter<'a> {
 pub async fn gather(selection: &LibrarySelection, runtime_dir: Option<&Path>) -> Report {
     let daemon = DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default());
     gather_with(
-        // root identity: read-only; the report probes and writes nothing
-        Config::resolve(selection).map(Arc::new),
+        LibraryTarget::resolve(selection),
         &daemon,
         Reporter::InProcess { runtime_dir },
     )
     .await
 }
 
-/// [`gather`] over an already-resolved configuration, from a named
-/// vantage point; see [`Reporter`]. The daemon passes the selected
-/// library handle's own configuration, so the library-level rows are
-/// about that library and not about whatever a fresh resolve would
-/// find; the in-process path resolves the selection and passes the
-/// outcome, failure included, so a broken configuration is a row.
-/// `daemon` is the process-level configuration the report is about: a
-/// daemon passes the one it was started with.
+/// [`gather`] over an already-resolved target, from a named vantage
+/// point; see [`Reporter`]. The daemon passes the selected library
+/// handle's own configuration, so the library-level rows are about that
+/// library and not about whatever a fresh resolve would find; the
+/// in-process path resolves the selection and passes the outcome,
+/// failure included, so a broken configuration is a row. `daemon` is
+/// the process-level configuration the report is about: a daemon passes
+/// the one it was started with.
+///
+/// With [`LibraryTarget::Unnamed`] the embed backend is probed for
+/// reachability alone, and a backend that does not answer is a warning:
+/// no library has said which model it embeds with, and nothing embeds
+/// until one is served.
 pub async fn gather_with(
-    resolved: Result<Arc<Config>, ConfigError>,
+    target: LibraryTarget,
     daemon: &DaemonConfig,
     reporter: Reporter<'_>,
 ) -> Report {
@@ -211,13 +260,14 @@ pub async fn gather_with(
         Reporter::InProcess { .. } => (None, None),
     };
 
+    let unnamed = matches!(target, LibraryTarget::Unnamed);
     push_reporter_row(&mut rows, &reporter);
-    let cfg = push_data_root_row(&mut rows, resolved);
+    let cfg = push_data_root_row(&mut rows, target);
     push_pdfium_row(&mut rows);
     push_fd_limit_row(&mut rows, &reporter);
+    push_retired_variables_row(&mut rows, daemon.retired_seen());
     if let Some(cfg) = &cfg {
         push_root_config_row(&mut rows, cfg.config_notices(), daemon);
-        push_retired_variables_row(&mut rows, daemon.retired_seen());
         push_store_rows(&mut rows, cfg);
         push_open_runs_row(&mut rows, cfg);
         push_disk_free_row(&mut rows, cfg);
@@ -229,8 +279,12 @@ pub async fn gather_with(
     let registry = probe_registry(list_libraries());
     push_registry_consistency_rows(&mut rows, &registry);
     push_index_profile_coherence_rows(&mut rows, &registry);
-    let embed_model = embed_model_for_probe(cfg.as_deref());
-    push_ollama_rows(&mut rows, &daemon.ollama_url, &embed_model).await;
+    if unnamed {
+        push_ollama_reachability_row(&mut rows, &daemon.ollama_url).await;
+    } else {
+        let embed_model = embed_model_for_probe(cfg.as_deref());
+        push_ollama_rows(&mut rows, &daemon.ollama_url, &embed_model).await;
+    }
     push_reranker_rows(&mut rows, cfg.as_deref(), daemon, rerank_supervisor).await;
     push_mcp_endpoint_row(&mut rows, served_mcp_addr, daemon).await;
 
@@ -442,12 +496,13 @@ pub fn render_rename_report(report: &RenameReport, json: bool) {
     }
 }
 
-fn push_data_root_row(
-    rows: &mut Vec<Row>,
-    resolved: Result<Arc<Config>, ConfigError>,
-) -> Option<Arc<Config>> {
-    match resolved {
-        Ok(cfg) => {
+/// The data-root row for `target`, and the configuration the
+/// library-level rows read. An unnamed target has no root to report on
+/// and adds no row.
+fn push_data_root_row(rows: &mut Vec<Row>, target: LibraryTarget) -> Option<Arc<Config>> {
+    match target {
+        LibraryTarget::Unnamed => None,
+        LibraryTarget::Resolved(cfg) => {
             let value = cfg.data_dir().display().to_string();
             let source = resolution_source_label(cfg.source());
             let identified = cfg
@@ -468,21 +523,7 @@ fn push_data_root_row(
             });
             Some(cfg)
         }
-        Err(ConfigError::MissingDataDir) => {
-            let registry_hint = match default_registry_path() {
-                Some(p) => format!("run `bookrack init` (writes {})", p.display()),
-                None => "run `bookrack init`".to_string(),
-            };
-            rows.push(Row {
-                label: "data root".to_string(),
-                value: "(none configured)".to_string(),
-                status: Status::Fail {
-                    note: registry_hint,
-                },
-            });
-            None
-        }
-        Err(e) => {
+        LibraryTarget::Failed(e) => {
             rows.push(Row {
                 label: "data root".to_string(),
                 value: "(unresolved)".to_string(),
@@ -1343,9 +1384,10 @@ fn manifest_error_reason(error: &ManifestError) -> String {
 #[derive(Debug, Clone)]
 enum RegistryProbe {
     /// No registry is configured, or the file it names does not exist.
-    /// Both sections stay silent: the registry is optional and the write
-    /// verbs create it on first use, so its absence is a fresh install
-    /// rather than a fault.
+    /// The registry is optional and the write verbs create it on first
+    /// use, so its absence is a fresh install rather than a fault: the
+    /// consistency section states it without a warning, and the
+    /// index-profile section stays silent.
     Absent,
     /// The registry resolved; the entries it lists, sorted by name.
     Entries(Vec<LibraryEntry>),
@@ -1400,12 +1442,17 @@ fn registry_error_reason(error: &ConfigError) -> String {
 
 /// Emit the registry–manifest consistency check. One WARN row per
 /// drifted entry, or a single OK summary when every entry agrees with its
-/// manifest. Skipped entirely when there is no registry or it is empty;
-/// a registry that exists but cannot be read is reported as its own WARN
-/// row instead of joining that silence.
+/// manifest. A registry that is absent or lists nothing is one OK row
+/// saying so, with the command that creates the first library; one that
+/// exists but cannot be read is a WARN row.
 fn push_registry_consistency_rows(rows: &mut Vec<Row>, probe: &RegistryProbe) {
     let entries = match probe {
-        RegistryProbe::Absent => return,
+        RegistryProbe::Absent => {
+            rows.push(absent_registry_row(
+                bookrack_config::registry_target_path().as_deref(),
+            ));
+            return;
+        }
         RegistryProbe::Unreadable { path, reason } => {
             rows.push(Row {
                 label: "registry".to_string(),
@@ -1422,6 +1469,13 @@ fn push_registry_consistency_rows(rows: &mut Vec<Row>, probe: &RegistryProbe) {
         RegistryProbe::Entries(entries) => entries,
     };
     if entries.is_empty() {
+        rows.push(Row {
+            label: "registry".to_string(),
+            value: "0 entries".to_string(),
+            status: Status::Ok {
+                note: Some("no library is registered; `bookrack init` creates one".to_string()),
+            },
+        });
         return;
     }
     let mut clean = true;
@@ -1444,6 +1498,32 @@ fn push_registry_consistency_rows(rows: &mut Vec<Row>, probe: &RegistryProbe) {
                 note: Some("consistent with their manifests".to_string()),
             },
         });
+    }
+}
+
+/// The registry row when no registry file exists. `path` is where the
+/// write verbs would create it; with no location at all, nothing can
+/// register a library until one is named.
+fn absent_registry_row(path: Option<&Path>) -> Row {
+    match path {
+        Some(path) => Row {
+            label: "registry".to_string(),
+            value: path.display().to_string(),
+            status: Status::Ok {
+                note: Some("not created yet; `bookrack init` creates it".to_string()),
+            },
+        },
+        None => Row {
+            label: "registry".to_string(),
+            value: "(no location)".to_string(),
+            status: Status::Warn {
+                note: format!(
+                    "the platform config directory cannot be located; set {} to the \
+                     registry file",
+                    bookrack_config::REGISTRY_ENV
+                ),
+            },
+        },
     }
 }
 
@@ -1995,6 +2075,37 @@ async fn push_ollama_rows(rows: &mut Vec<Row>, base_url: &str, embed_model: &str
     rows.extend(ollama_rows(base_url, embed_model, state));
 }
 
+/// The embed backend with no library named: one row on whether the
+/// address answers, with no model to ask about.
+async fn push_ollama_reachability_row(rows: &mut Vec<Row>, base_url: &str) {
+    let state = check_embed_daemon(base_url).await;
+    rows.push(ollama_reachability_row(base_url, state));
+}
+
+/// The pure layout half of [`push_ollama_reachability_row`]. A backend
+/// that does not answer warns rather than fails: nothing embeds until a
+/// library is served, and that library's report judges its own model.
+fn ollama_reachability_row(base_url: &str, state: EmbedDaemonState) -> Row {
+    let status = match state {
+        EmbedDaemonState::Reachable { models } => Status::Ok {
+            note: Some(format!("{} model(s) pulled", models.len())),
+        },
+        EmbedDaemonState::Unreachable => Status::Warn {
+            note: format!(
+                "unreachable within {}s -- a library embeds through it once one is served; \
+                 is Ollama running? install: https://ollama.com",
+                DEFAULT_PROBE_TIMEOUT.as_secs(),
+            ),
+        },
+        EmbedDaemonState::ProbeFailed { reason } => Status::Warn { note: reason },
+    };
+    Row {
+        label: "Ollama daemon".to_string(),
+        value: base_url.to_string(),
+        status,
+    }
+}
+
 /// The pure layout half of [`push_ollama_rows`], separated so the four
 /// outcomes can be pinned without a network.
 fn ollama_rows(base_url: &str, embed_model: &str, state: EmbedBackendState) -> [Row; 2] {
@@ -2340,6 +2451,42 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// With no library named the backend is judged for reachability
+    /// alone, and one that does not answer warns: nothing embeds until
+    /// a library is served.
+    #[test]
+    fn the_unnamed_ollama_row_warns_and_never_fails() {
+        let row = ollama_reachability_row(
+            "http://host:11434",
+            EmbedDaemonState::Reachable {
+                models: vec!["m".into(), "n".into()],
+            },
+        );
+        assert_eq!(row.label, "Ollama daemon");
+        assert_eq!(row.value, "http://host:11434");
+        assert!(
+            matches!(&row.status, Status::Ok { note: Some(n) } if n == "2 model(s) pulled"),
+            "{row:?}"
+        );
+
+        let row = ollama_reachability_row("http://host:11434", EmbedDaemonState::Unreachable);
+        assert!(
+            matches!(&row.status, Status::Warn { note } if note.starts_with("unreachable within 2s")),
+            "{row:?}"
+        );
+
+        let row = ollama_reachability_row(
+            "http://host:11434",
+            EmbedDaemonState::ProbeFailed {
+                reason: "not Ollama".to_string(),
+            },
+        );
+        assert!(
+            matches!(&row.status, Status::Warn { note } if note == "not Ollama"),
+            "{row:?}"
+        );
     }
 
     /// Silence means opposite things on the two sides of the
@@ -3413,12 +3560,12 @@ mod tests {
     }
 
     #[test]
-    fn a_registry_that_is_absent_or_uncreated_leaves_both_sections_silent() {
+    fn a_registry_that_is_absent_or_uncreated_is_one_row_and_no_fault() {
         // `Ok(None)` is "no registry is configured"; a `NotFound` read
         // failure is a configured path the write verbs have not created
-        // yet. Neither is a fault, so neither may produce a row — the
+        // yet. Neither is a fault, so neither may fail or warn — the
         // reporting above must not be bought by warning on fresh
-        // installs.
+        // installs — and the index-profile section has nothing to say.
         let listed: [Result<Option<Vec<LibraryEntry>>, ConfigError>; 2] = [
             Ok(None),
             Err(ConfigError::RegistryUnreadable {
@@ -3435,8 +3582,45 @@ mod tests {
             let mut rows = Vec::new();
             push_registry_consistency_rows(&mut rows, &probe);
             push_index_profile_coherence_rows(&mut rows, &probe);
-            assert!(rows.is_empty(), "{rows:?}");
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].label, "registry", "{rows:?}");
+            assert!(!rows[0].status.is_fail(), "{rows:?}");
         }
+    }
+
+    #[test]
+    fn an_absent_registry_names_where_init_creates_it() {
+        let row = absent_registry_row(Some(Path::new("/config/bookrack/registry.toml")));
+        assert_eq!(row.label, "registry");
+        assert_eq!(row.value, "/config/bookrack/registry.toml");
+        assert!(
+            matches!(&row.status, Status::Ok { note: Some(n) } if n == "not created yet; `bookrack init` creates it"),
+            "{row:?}"
+        );
+
+        // With no location, nothing can register a library until one
+        // is named: a warning that names the variable.
+        let row = absent_registry_row(None);
+        assert_eq!(row.value, "(no location)");
+        assert!(
+            matches!(&row.status, Status::Warn { note } if note.contains(bookrack_config::REGISTRY_ENV)),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_registry_is_one_row_saying_how_to_create_a_library() {
+        let probe = RegistryProbe::Entries(Vec::new());
+        let mut rows = Vec::new();
+        push_registry_consistency_rows(&mut rows, &probe);
+        push_index_profile_coherence_rows(&mut rows, &probe);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "registry");
+        assert_eq!(rows[0].value, "0 entries");
+        assert!(
+            matches!(&rows[0].status, Status::Ok { note: Some(n) } if n.contains("`bookrack init`")),
+            "{rows:?}"
+        );
     }
 
     /// Target stamps standing in for a clean build, and the record a

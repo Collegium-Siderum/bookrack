@@ -28,13 +28,14 @@ fn seed_dotenv(sandbox: &Sandbox) -> std::path::PathBuf {
 
 /// Run `bookrack doctor --json` with no data root of its own, so the
 /// only thing that can supply one is the seeded `.env`, and return the
-/// value of its `data root` row.
+/// value of its `data root` row, `None` when the report has none.
 ///
 /// `doctor` is the reader because it reports the root it resolved
 /// whether or not the resolution succeeded — the exit code tracks the
 /// health of the probes, which an offline sandbox fails for unrelated
-/// reasons.
-async fn resolved_root(sandbox: &Sandbox, extra: &[(&str, &str)]) -> Result<String> {
+/// reasons — and leaves the row out exactly when nothing selected a
+/// root.
+async fn resolved_root(sandbox: &Sandbox, extra: &[(&str, &str)]) -> Result<Option<String>> {
     let mut spawn = bookrack_cmd!(sandbox);
     for (key, value) in extra {
         spawn = spawn.extra_env(key, value);
@@ -53,14 +54,18 @@ async fn resolved_root(sandbox: &Sandbox, extra: &[(&str, &str)]) -> Result<Stri
             String::from_utf8_lossy(&out.stderr),
         )
     })?;
-    let row = report["rows"]
+    let rows = report["rows"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["label"] == "data root"))
-        .ok_or_else(|| eyre::eyre!("no data-root row in {report}"))?;
-    Ok(row["value"]
-        .as_str()
-        .ok_or_else(|| eyre::eyre!("no value on {row}"))?
-        .to_string())
+        .ok_or_else(|| eyre::eyre!("no rows in {report}"))?;
+    let Some(row) = rows.iter().find(|row| row["label"] == "data root") else {
+        return Ok(None);
+    };
+    Ok(Some(
+        row["value"]
+            .as_str()
+            .ok_or_else(|| eyre::eyre!("no value on {row}"))?
+            .to_string(),
+    ))
 }
 
 /// The binary loads `.env` from its own working directory.
@@ -76,7 +81,7 @@ async fn the_binary_loads_dotenv_from_its_working_directory() -> Result<()> {
 
     assert_eq!(
         resolved_root(&sandbox, &[]).await?,
-        root.display().to_string(),
+        Some(root.display().to_string()),
         "the root named in .env must be the one resolved",
     );
     Ok(())
@@ -98,15 +103,15 @@ async fn no_dotenv_makes_the_binary_ignore_a_present_dotenv() -> Result<()> {
 
     let resolved = resolved_root(&sandbox, &[("BOOKRACK_NO_DOTENV", "1")]).await?;
     assert_ne!(
-        resolved,
-        root.display().to_string(),
+        resolved.as_deref(),
+        Some(root.display().to_string().as_str()),
         "the suppressed .env still reached the binary",
     );
     assert_eq!(
-        resolved, "(none configured)",
+        resolved, None,
         "with .env suppressed and an empty registry there is nothing left \
-         to resolve from, so the run must say so rather than resolve \
-         something else",
+         to resolve from, so the run must report on no library rather \
+         than resolve something else",
     );
     Ok(())
 }

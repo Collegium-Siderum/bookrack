@@ -15,7 +15,7 @@
 //! [`bookrack_embed::EmbedError`] keeps its own wording.
 
 use bookrack_core::{Explain, Problem};
-use bookrack_embed::{DEFAULT_PROBE_TIMEOUT, ProbeReport, probe_ollama, pull_command};
+use bookrack_embed::{DEFAULT_PROBE_TIMEOUT, probe_ollama, pull_command};
 
 /// What a probe of the embed backend found.
 ///
@@ -50,26 +50,55 @@ pub enum EmbedBackendState {
     },
 }
 
-/// Probe `base_url` and judge it against `model`.
-pub async fn check_embed_backend(base_url: &str, model: &str) -> EmbedBackendState {
+/// What a probe of the embed backend found, judged against no model:
+/// whether anything answers at the address, before any library says
+/// which model it embeds with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbedDaemonState {
+    /// The daemon answered.
+    Reachable {
+        /// Every model tag the daemon reported.
+        models: Vec<String>,
+    },
+    /// Nothing answered within the probe timeout.
+    Unreachable,
+    /// Something answered, but not Ollama — or the HTTP client could
+    /// not be built at all.
+    ProbeFailed {
+        /// The probe's own error text.
+        reason: String,
+    },
+}
+
+/// Probe `base_url` without judging it against a model.
+pub async fn check_embed_daemon(base_url: &str) -> EmbedDaemonState {
     match probe_ollama(base_url).await {
-        Ok(report) if report.reachable => classify_reachable(report, model),
-        Ok(_) => EmbedBackendState::Unreachable,
-        Err(e) => EmbedBackendState::ProbeFailed {
+        Ok(report) if report.reachable => EmbedDaemonState::Reachable {
+            models: report.models,
+        },
+        Ok(_) => EmbedDaemonState::Unreachable,
+        Err(e) => EmbedDaemonState::ProbeFailed {
             reason: e.to_string(),
         },
     }
 }
 
-fn classify_reachable(report: ProbeReport, model: &str) -> EmbedBackendState {
-    if report.models.iter().any(|m| m == model) {
-        EmbedBackendState::Ready {
-            models: report.models,
-        }
+/// Probe `base_url` and judge it against `model`.
+pub async fn check_embed_backend(base_url: &str, model: &str) -> EmbedBackendState {
+    match check_embed_daemon(base_url).await {
+        EmbedDaemonState::Reachable { models } => classify_reachable(models, model),
+        EmbedDaemonState::Unreachable => EmbedBackendState::Unreachable,
+        EmbedDaemonState::ProbeFailed { reason } => EmbedBackendState::ProbeFailed { reason },
+    }
+}
+
+fn classify_reachable(models: Vec<String>, model: &str) -> EmbedBackendState {
+    if models.iter().any(|m| m == model) {
+        EmbedBackendState::Ready { models }
     } else {
         EmbedBackendState::ModelMissing {
             model: model.to_string(),
-            available: report.models,
+            available: models,
         }
     }
 }

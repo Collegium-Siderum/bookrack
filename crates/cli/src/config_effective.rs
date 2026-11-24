@@ -18,6 +18,7 @@ use bookrack_config::{Config, ForeignStatus, LibrarySelection};
 use bookrack_core::knob::{KnobOrigin, KnobReach};
 use bookrack_core::{DaemonIdentity, Problem};
 use bookrack_ops::settings::{Contributor, KNOB_CONTRIBUTORS};
+use bookrack_runtime::doctor::LibraryTarget;
 use eyre::Result;
 use serde::{Deserialize, Serialize};
 
@@ -144,11 +145,16 @@ struct RowOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     scope_instance: Option<String>,
     read_at: &'a str,
-    /// Why a layer of this row could not be read, when one could not.
-    /// The row then reports what the remaining layers resolve.
+    /// Why a layer of this row could not be read, when one could not:
+    /// the row then reports what the remaining layers resolve. On
+    /// `data_dir`, [`NO_LIBRARY_NAMED`] when no library was named.
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'a str>,
 }
+
+/// The `data_dir` row's note when no library was named and nothing
+/// selected one.
+const NO_LIBRARY_NAMED: &str = "no library named";
 
 #[derive(Serialize)]
 struct ShadowedOut<'a> {
@@ -251,16 +257,21 @@ struct ReportOut<'a> {
 ///
 /// The resolution error is carried, not propagated: a root that will
 /// not resolve is the case this command exists for, and every knob
-/// that never depended on one still has an answer to give.
+/// that never depended on one still has an answer to give. With no
+/// library named and nothing selecting one, there is no error to
+/// carry: the `data_dir` row says so and the command passes.
 ///
 /// `daemon` is what a probe for the running daemon found. With a
 /// snapshot the human table shows the daemon's values; the JSON `rows`
 /// are this shell's either way, with the daemon's under `daemon`.
 pub fn run(selection: &LibrarySelection, daemon: &DaemonView) -> Result<()> {
-    // root identity: read-only; the report reads the resolution and writes nothing
-    let resolved = Config::resolve(selection);
-    let cfg = resolved.as_ref().ok();
-    let problem = resolved.as_ref().err().map(resolution_problem);
+    let target = LibraryTarget::resolve(selection);
+    let cfg = target.config();
+    let problem = match &target {
+        LibraryTarget::Failed(err) => Some(resolution_problem(err)),
+        LibraryTarget::Resolved(_) | LibraryTarget::Unnamed => None,
+    };
+    let unnamed_note = matches!(target, LibraryTarget::Unnamed).then_some(NO_LIBRARY_NAMED);
 
     let profile = cfg.map(profile_model).unwrap_or(Ok(None));
     let rows = collect_rows(
@@ -272,7 +283,11 @@ pub fn run(selection: &LibrarySelection, daemon: &DaemonView) -> Result<()> {
     let out: Vec<RowOut<'_>> = rows
         .iter()
         .map(|r| {
-            let note = profile_note.filter(|_| r.key == "embed.model");
+            let note = match r.key.as_str() {
+                "embed.model" => profile_note,
+                "data_dir" => unnamed_note,
+                _ => None,
+            };
             row_out(r, &scope_instance, note)
         })
         .collect();

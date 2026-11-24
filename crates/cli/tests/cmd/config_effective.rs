@@ -511,6 +511,44 @@ async fn the_table_survives_a_data_root_that_does_not_exist() -> Result<()> {
     Ok(())
 }
 
+/// No library named and nothing selecting one is not a failed
+/// resolution: the report comes out with no problem stated, the
+/// `data_dir` row says no library was named, and the command passes.
+/// A name the registry does not carry is still the failure it was.
+#[tokio::test]
+async fn config_effective_with_no_library_named_exits_zero() -> Result<()> {
+    let sandbox = Sandbox::new();
+
+    let out = run(&sandbox, &["--json"], &[]).await?;
+    let report = report(&out)?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "no library named is not an error; stderr={} report={report}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        report["problem"].is_null(),
+        "no library was asked for, so nothing failed to resolve: {report}"
+    );
+    let data_dir = row(&report, "data_dir").expect("the data_dir row is present");
+    assert!(data_dir["value"].is_null(), "{data_dir}");
+    assert_eq!(data_dir["note"], "no library named", "{data_dir}");
+
+    let human = run(&sandbox, &[], &[]).await?;
+    assert_eq!(human.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        text.contains("data_dir  !  no library named"),
+        "the human report does not say no library was named:\n{text}"
+    );
+
+    let out = run(&sandbox, &["--json", "--library", "ghost"], &[]).await?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!self::report(&out)?["problem"].is_null());
+    Ok(())
+}
+
 /// Two libraries do not bleed into each other: the row reports the
 /// value of the root actually selected, and names which root that was.
 #[tokio::test]

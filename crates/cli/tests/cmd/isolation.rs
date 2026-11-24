@@ -15,24 +15,22 @@ use std::process::Stdio;
 use bookrack_test_support::{Sandbox, bookrack_cmd};
 use eyre::Result;
 
-/// A child that names no data root and no registry must report that
-/// none is configured, and must name a registry path inside the
-/// sandbox.
+/// A child that names no library and no registry must report on no
+/// library, and must name a registry path inside the sandbox.
 ///
-/// The single `data root | (none configured) | FAIL` row is the whole
-/// booklet compressed. That row is produced by exactly one arm — the
-/// `Err(ConfigError::MissingDataDir)` arm of `push_data_root_row` — so
-/// asserting it proves three leaks are absent at once: no host
-/// registry, no host data-root variable, and no `.env` reaching the
-/// child. Any one of them would have handed the child a *resolved*
-/// root and a different row.
+/// The report is the whole booklet compressed. It carries a `data root`
+/// row only when something selected a root, so the row's absence
+/// proves three leaks are absent at once: no host registry default, no
+/// host data-root variable, and no `.env` reaching the child. Any one
+/// of them would have handed the child a *resolved* root and that row.
 ///
-/// The path inside the `FAIL` note is the one the child computed for
-/// itself from `default_registry_path()`. Asserting that it lands
-/// inside the sandbox proves the `HOME` / `XDG_CONFIG_HOME`
-/// redirection survived the process boundary — an assertion that a
-/// check on an empty `libraries list` could not make, because an empty
-/// list is what a runner with no registry produces anyway.
+/// The path in the `registry` row is the one the child computed for
+/// itself from `default_registry_path()`, the file it would create.
+/// Asserting that it lands inside the sandbox proves the `HOME` /
+/// `XDG_CONFIG_HOME` redirection survived the process boundary — an
+/// assertion that a check on an empty `libraries list` could not make,
+/// because an empty list is what a runner with no registry produces
+/// anyway.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sandboxed_child_sees_no_library_and_names_the_sandbox_registry() -> Result<()> {
     let sandbox = Sandbox::new();
@@ -54,25 +52,26 @@ async fn a_sandboxed_child_sees_no_library_and_names_the_sandbox_registry() -> R
     let rows = report["rows"]
         .as_array()
         .ok_or_else(|| eyre::eyre!("no rows in the report: {report}"))?;
+
+    if let Some(row) = rows.iter().find(|row| row["label"] == "data root") {
+        panic!(
+            "the child resolved a data root, so something outside the sandbox \
+             reached it: {row}"
+        );
+    }
     let row = rows
         .iter()
-        .find(|row| row["label"] == "data root")
-        .ok_or_else(|| eyre::eyre!("no data-root row in the report: {report}"))?;
-
-    assert_eq!(
-        row["value"], "(none configured)",
-        "the child resolved a data root, so something outside the sandbox \
-         reached it: {row}",
-    );
-    let note = row["note"]
+        .find(|row| row["label"] == "registry")
+        .ok_or_else(|| eyre::eyre!("no registry row in the report: {report}"))?;
+    let path = row["value"]
         .as_str()
-        .ok_or_else(|| eyre::eyre!("the failing data-root row carries no note: {row}"))?;
-    let root = sandbox.path().display().to_string();
+        .ok_or_else(|| eyre::eyre!("the registry row carries no value: {row}"))?;
     assert!(
-        note.contains(&root),
-        "the child computed its registry path as {note:?}, outside the \
-         sandbox at {root}: the home redirection did not cross the \
-         process boundary",
+        std::path::Path::new(path).starts_with(sandbox.path()),
+        "the child computed its registry path as {path:?}, outside the \
+         sandbox at {}: the home redirection did not cross the process \
+         boundary",
+        sandbox.path().display(),
     );
     Ok(())
 }

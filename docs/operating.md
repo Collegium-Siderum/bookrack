@@ -561,6 +561,14 @@ each registry entry agrees with its on-disk identity manifest, and each
 library's referenced index profile is coherent with its built index
 stamps.
 
+The data root, everything under it, the embed model, and the reranker
+rows are about one library: the one the command selects. With no
+library named and nothing selecting one, the report leaves those rows
+out and covers the process and the registry alone. The Ollama row then
+says only whether the address answers, and one that does not is a
+`WARN`, since nothing embeds until a library is served. Such a report
+exits `0` unless a process row fails.
+
 The store rows cover the whole data root — the book catalog, corpus and
 vector store, the three paper stores, the reference store, and the
 directory a schema migration backs databases up into. A store a library
@@ -601,9 +609,10 @@ by an earlier version have no record and fall in that third case.
 
 The registry sections need a readable registry: when one is
 configured but cannot be read, they report that as a row apiece instead
-of dropping out of the report, which would be indistinguishable from an
-install that has no registry at all. When the effective profile enables
-a reranker, three more rows cover its backend: the `llama-server`
+of dropping out of the report. A registry that does not exist yet, or
+lists no library, is one `OK` row saying so and naming `bookrack init`.
+When the effective profile enables a reranker, three more rows cover
+its backend: the `llama-server`
 binary, the reranker model, and whichever server is serving. A last row
 covers the MCP endpoint itself: it sends a real `initialize` at the
 address and checks that bookrack is what answers, so a port taken over

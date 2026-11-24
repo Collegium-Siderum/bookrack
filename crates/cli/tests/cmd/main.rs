@@ -13,6 +13,7 @@ mod config_knobs;
 mod config_notices;
 mod daemon_log;
 mod distill_run_lifecycle;
+mod doctor_no_library;
 mod dotenv_entry_point;
 mod error_rendering;
 mod fixed_inventory_gate;
