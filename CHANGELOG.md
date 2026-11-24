@@ -88,6 +88,19 @@ release workflow extracts the matching section verbatim from this file.
   reply instead of refused, so an agent can resolve the collision
   itself. The reply lists the term's renderings afterwards, and every
   call leaves one audit row.
+- **mcp: the translate write tools take the daemon's write mutex.**
+  `translate.plan`, `translate.resegment`, `translate.propose`,
+  `translate.seal`, `translate.import`, `translate.tm_rebuild`, and
+  `translate.glossary_propose` each run inside a write session, as the
+  metadata write tools do. While another write holds the mutex the
+  tool answers `-32001` with `retryable: true` and creates nothing;
+  `translate.seal` and `translate.tm_rebuild` hold it while the embed
+  backend answers. A translate write pauses MCP for its duration and
+  announces no library. A translate tool naming a library the registry
+  does not serve answers `-32010`, and a reference-store failure met
+  while resolving a glossary citation takes the code the reference
+  tools answer with. The tools answer with their JSON text alone and
+  publish no output schema.
 
 - **translate: prompt skeletons and the dispatcher brief.** The crate
   ships four translator skeletons, one per task mode (draft, review)

@@ -1568,9 +1568,9 @@ The read tools are not side-effect free: the four search tools append
 a `retrieval_calls` row (and its hits) per call, so a read-only data
 root cannot serve them.
 
-Every write tool — the `library.metadata.*` tools and
-`reference.overlay_set` — takes the runtime write mutex the
-control-plane writes take. While another write holds the mutex the tool
+Every write tool — the `library.metadata.*` tools,
+`reference.overlay_set`, and the seven `translate.*` write tools —
+takes the runtime write mutex the control-plane writes take. While another write holds the mutex the tool
 answers `-32001` with `retryable: true` and writes nothing. A
 control-plane `papers.metadata.reaudit` holds the mutex while it waits
 for a glean job on the same library, so a write tool issued meanwhile
@@ -1579,7 +1579,12 @@ before it asks for the mutex, so a malformed overlay is `-32602` either
 way; a metadata write tool judges them once it holds the mutex, as the
 control-plane methods do. A write that lands pauses MCP for its
 duration and announces `library.changed`, as a control-plane write
-does.
+does. A translate write pauses MCP the same way and announces no
+library: nothing a `library.changed` subscriber reads has moved.
+`translate.seal` and `translate.tm_rebuild` hold the mutex while the
+embed backend answers, so every other write is refused for as long as
+that takes. A translate tool naming a library the registry does not
+serve answers `-32010`, as every other tool does.
 
 A client built on version 1 of the MCP TypeScript SDK sees `-32001` for
 two different things: the daemon's busy refusal, and the SDK's own

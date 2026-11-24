@@ -397,6 +397,47 @@ async fn a_translate_write_is_busy_while_another_write_session_is_open() {
     fx.stop().await;
 }
 
+/// A translate tool naming a library the registry does not serve is
+/// refused as every other tool is: the invalid-library code, with the
+/// served names in the hint.
+#[tokio::test]
+async fn a_translate_tool_naming_an_unknown_library_is_an_invalid_library() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    for request in [
+        call(
+            "translate.list_pending",
+            serde_json::json!({ "library": "ghost", "intake_id": 1, "target_lang": "zh" }),
+        ),
+        call(
+            "translate.tm_rebuild",
+            serde_json::json!({ "library": "ghost" }),
+        ),
+    ] {
+        let name = request.name.to_string();
+        let refused = rpc_error(
+            client
+                .call_tool(request)
+                .await
+                .expect_err("an unknown library must be refused"),
+        );
+        assert_eq!(
+            refused.code,
+            ErrorCode(INVALID_LIBRARY),
+            "{name}: {refused:?}"
+        );
+        let hint = refused.data.as_ref().map(|data| data["hint"].to_string());
+        assert!(
+            hint.as_deref().is_some_and(|hint| hint.contains("fixture")),
+            "{name}: the hint names a served library: {refused:?}"
+        );
+    }
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
 /// A change sink that keeps what it heard, one line per call, in order.
 #[derive(Default)]
 struct RecordingSink(Mutex<Vec<String>>);
