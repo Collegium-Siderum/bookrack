@@ -46,6 +46,7 @@ mod search_backend_failure;
 mod skip_and_degrade;
 mod submit_library_routing;
 mod unknown_library_is_symmetric;
+mod unmounted_records;
 mod unnamed_routing;
 mod unusable_vector_ingest;
 mod vector_reset_failure;

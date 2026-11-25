@@ -167,10 +167,11 @@ pub fn status(ctx: &MethodContext) -> Value {
         "library": ctx.info_context.library_name,
         "data_dir": ctx.info_context.data_dir,
         "served": served,
-        // The registered libraries bring-up did not mount, each with
-        // its root and the three-part reason; `[]` when every one came
-        // up. Read in the same instant as `served`, so a mount landing
-        // between two reads cannot show one name in both lists.
+        // The registered libraries this daemon does not serve — skipped
+        // at bring-up, unmounted, or refused by a mount — each with its
+        // root and the three-part reason; `[]` when none is. Read in the
+        // same instant as `served`, so a mount landing between two
+        // reads cannot show one name in both lists.
         "unmounted": unmounted,
         // This process's open descriptors against its soft limit, read
         // now: they accumulate while the daemon runs, so a value cached
@@ -215,7 +216,7 @@ fn served_rows(ctx: &MethodContext, summaries: Vec<LibrarySummary>) -> Value {
     Value::Array(rows)
 }
 
-/// The registered libraries bring-up did not mount, one row each,
+/// The registered libraries the daemon does not serve, one row each,
 /// sorted by name: `{ name, data_dir, reason }`, the reason in the four
 /// flat fields a `Problem` serializes to.
 fn unmounted_rows(unmounted: &[UnmountedLibrary]) -> Value {

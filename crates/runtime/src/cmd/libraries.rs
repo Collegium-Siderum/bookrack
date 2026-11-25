@@ -22,20 +22,20 @@ use crate::cmd::input_error::CmdInputError;
 use crate::render;
 
 /// What a running daemon says about the registered libraries: the ones
-/// it serves, and the ones bring-up did not mount with the reason each
-/// was skipped for. Built by the client from `daemon.status` and read
+/// it serves, and the ones it does not with the reason it recorded for
+/// each. Built by the client from `daemon.status` and read
 /// by the listing; a daemon that predates the unmounted list reports an
 /// empty one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaemonLibraries {
     /// Names of the libraries the daemon serves.
     pub served: Vec<String>,
-    /// Each library the daemon did not mount, with its reason.
+    /// Each library the daemon does not serve, with its reason.
     pub unmounted: Vec<(String, Problem)>,
 }
 
 impl DaemonLibraries {
-    /// The reason `name` was not mounted, when the daemon skipped it.
+    /// The reason `name` is not served, when the daemon recorded one.
     pub fn skipped(&self, name: &str) -> Option<&Problem> {
         self.unmounted
             .iter()

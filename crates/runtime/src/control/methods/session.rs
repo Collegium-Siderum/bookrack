@@ -96,9 +96,10 @@ pub struct SessionInfoResult {
     /// tool call without a `library` selector resolves to — or empty
     /// when no row carries the mark.
     pub default_library: String,
-    /// The registered libraries bring-up did not mount, one row each,
-    /// sorted by name, each with its root and the reason; empty when
-    /// every registered library came up. Read in the same instant as
+    /// The registered libraries the daemon does not serve — skipped at
+    /// bring-up, unmounted, or refused by a mount — one row each, sorted
+    /// by name, each with its root and the reason; empty when there are
+    /// none. Read in the same instant as
     /// `libraries`, so no name appears in both.
     pub unmounted: Vec<SessionUnmounted>,
     /// MCP listener address (`host:port`), or `disabled` when the
@@ -132,7 +133,7 @@ pub struct SessionUnmounted {
     pub name: String,
     /// The data root the registry records for it (rendered).
     pub data_dir: String,
-    /// Why bring-up did not mount it.
+    /// Why the daemon does not serve it.
     pub reason: SessionProblem,
 }
 

@@ -200,11 +200,11 @@ pub async fn retry(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
 
 /// The refusal of a retry naming job `id`, whose row is against
 /// `library`, which `cause` says the registry does not serve. The
-/// summary names the job and the library; the detail is the bring-up
-/// reason for a library bring-up skipped, and the mounted names for one
-/// the registry does not carry. The hint names the mount and the retry
-/// once each: a skip's own hint already closes with the mount, so only
-/// the retry follows it.
+/// summary names the job and the library; the detail is the recorded
+/// reason for a library the daemon recorded as not served, and the
+/// mounted names for one the registry does not carry. The hint names
+/// the mount and the retry once each: a record's own hint already
+/// closes with the mount, so only the retry follows it.
 fn unmounted_retry(id: &str, library: &str, cause: Option<&RegistryError>) -> Problem {
     let next =
         format!("`bookrack libraries mount {library}`, then `bookrack queue retry --job {id}`.");
@@ -213,10 +213,7 @@ fn unmounted_retry(id: &str, library: &str, cause: Option<&RegistryError>) -> Pr
     ));
     match cause {
         Some(RegistryError::LibraryUnmounted { reason, .. }) => {
-            let detail = match &reason.data.detail {
-                Some(detail) => format!("Bring-up skipped it: {}. {detail}", reason.summary),
-                None => format!("Bring-up skipped it: {}.", reason.summary),
-            };
+            let detail = bookrack_ops::registry::not_mounted_detail(reason);
             let hint = match &reason.data.hint {
                 Some(hint) => {
                     format!("{hint} Once it is mounted, run `bookrack queue retry --job {id}`.")
@@ -610,7 +607,7 @@ mod tests {
     /// A `job_id` retry of a row whose library is not mounted is refused
     /// with `INVALID_LIBRARY` and changes nothing. The refusal names the
     /// job and the library rather than calling the library unknown,
-    /// carries the bring-up reason when there is one, and its hint names
+    /// carries the recorded reason when there is one, and its hint names
     /// the mount once and the retry once: after the record's own hint,
     /// which already closes with the mount, only the retry is added.
     #[tokio::test]

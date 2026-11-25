@@ -121,7 +121,7 @@ systems. bookrack is a local-first system and does not probe for it.
 - `-32002` not ready (bookrack-specific; the runtime has not finished
   initialising the resource the method needs)
 - `-32010` invalid library (bookrack-specific; a `library` param does
-  not exist in the registry or names a library bring-up did not mount,
+  not exist in the registry or names a library the daemon does not serve,
   or a call naming none has no single library to go to — see *Unnamed
   calls* below). Raised by every
   handler that resolves that parameter — the write class, the
@@ -262,13 +262,19 @@ onto.
   hold** (`-32010`): `RegistryError::LibraryUnknown`, raised by any
   handler that resolves that parameter. The message names the name
   that did not resolve; the names that would are in `error.data.hint`.
-- **A `library` parameter naming a library bring-up did not mount**
-  (`-32010`): `RegistryError::LibraryUnmounted`, raised by any handler
-  that resolves that parameter. The message names the library and the
-  fact; `error.data.detail` carries the reason it was skipped and
-  `error.data.hint` the hint bring-up recorded for it, unchanged: that
-  reason's next step, closed with `bookrack libraries mount <name>`.
-  A reason recorded without a hint gets the mount command alone. One
+- **A `library` parameter naming a registered library the daemon does
+  not serve** (`-32010`): `RegistryError::LibraryUnmounted`, raised by
+  any handler that resolves that parameter. The daemon records a reason
+  when bring-up skips a library, when `library.unmount` takes one out
+  (`unmounted by the operator`), and when `library.mount` refuses one,
+  the last replacing whatever was recorded before. The message names
+  the library and the fact; `error.data.detail` carries the recorded
+  reason and `error.data.hint` the hint recorded with it, unchanged:
+  that reason's next step, closed with `bookrack libraries mount
+  <name>`. A reason recorded without a hint gets the mount command
+  alone. A name the registry file no longer carries is dropped from the
+  record when the record is read, and is then an unknown library; a
+  registry file that is missing or cannot be read drops nothing. One
   reason has no mount to close with: a catalog holding rows of the
   removed OCR intake path is not repaired in place, so its hint is the
   removal of the library and stands as it is — on the record, on
@@ -520,14 +526,17 @@ unchanged.
   the last mounted library cannot be unmounted, and a bring-up with no
   library to serve refuses rather than coming up.
 
-  `unmounted` lists the registered libraries bring-up did not mount,
+  `unmounted` lists the registered libraries the daemon does not
+  serve — skipped at bring-up, unmounted, or refused by a mount —
   sorted by name, each `{ name, data_dir, reason }` with `reason` in
   the four flat fields a three-part diagnostic serializes to —
-  `summary`, `detail`, `hint`, `retryable`. It is `[]` when every
-  registered library came up, and `null` with `served` when the
-  registry could not be read. Both lists come from one read, so no
-  name is in both; a successful `library.mount` moves a name from
-  `unmounted` to `served`.
+  `summary`, `detail`, `hint`, `retryable`. It is `[]` when there is
+  none, and `null` with `served` when the registry could not be read.
+  Both lists come from one read, so no name is in both; a successful
+  `library.mount` moves a name from `unmounted` to `served`, and
+  `library.unmount` moves it back. A library removed from the registry
+  file while the daemon runs is not listed; a registry file that is
+  missing or cannot be read leaves the list as it was.
 
   `fds` is the daemon's own file descriptors, `{ open, soft_limit,
   pressure }`, read when the call is answered. `open` is the count of
@@ -648,10 +657,11 @@ unchanged.
   row in another state (the message names that state); `-32011` for a
   `job_id` that matches no row or more than one; `-32010` for a `job_id`
   that resolves to a retryable row whose library is not mounted, with
-  the job and the library in the message, the bring-up reason in
-  `data.detail` when bring-up skipped the library, and the mount and the
-  retry to run in `data.hint`, each named once: after the skip's own
-  hint, which already closes with the mount, only the retry follows.
+  the job and the library in the message, the recorded reason in
+  `data.detail` when the daemon recorded one for the library, and the
+  mount and the retry to run in `data.hint`, each named once: after the
+  record's own hint, which already closes with the mount, only the
+  retry follows.
   The state check comes first. Emits one `queue.tick`.
 - `library.list` — array of `{ name, default, dimension }` entries,
   one per mounted library: the daemon's served set.
@@ -697,6 +707,9 @@ unchanged.
   <name>`, said once. A
   library bring-up skipped is mounted the same way once repaired, and a
   success clears its record, so a call naming it resolves from then on.
+  A refusal of a library the registry carries is recorded as the reason
+  it is not served, in place of the one recorded before, so a call
+  naming it afterwards carries this refusal's reason and hint.
   Being a write, it takes the
   write mutex — a concurrent write sees `-32001 busy` for the second or
   so a mount takes — and fires `library.changed` on success.
@@ -716,7 +729,10 @@ unchanged.
   see the root free polls for it rather than assuming the return. The
   library's hold on its reranker backend is given back before the
   reply: a supervised backend no other mounted library holds is stopped
-  first — TERM, then KILL after the grace.
+  first — TERM, then KILL after the grace. The library is recorded as
+  not served, with the reason `unmounted by the operator` and the mount
+  command as its hint, so a call naming it is refused with that reason
+  rather than as an unknown name.
   Fires `library.changed`.
 - `library.set_default` — `{ name }` → `{ ok: true, name }`. Move
   the registry's default-library pointer to `name`. The change is
@@ -1433,7 +1449,7 @@ Eleven of the tools write:
 
 `session.info` reports the same served and unmounted sets as
 `daemon.status`: `libraries` and `unmounted` are read from the registry
-in one instant, with each skipped library's root and three-part reason.
+in one instant, with each unserved library's root and three-part reason.
 It also carries the six identity fields of `daemon.version` —
 `instance_id`, `version`, `pid`, `runtime_dir`, `control_sock`,
 `started_at` — with the daemon's own values, so an agent client and a
@@ -1456,9 +1472,10 @@ where the control-plane method's is, and mapped by the same code, so
 every code means on this surface exactly what it means there: `-32602`
 for the caller's input, params that do not fit the tool's schema
 included; `-32010` for a `library` the registry does not carry, a
-library bring-up skipped, or an unnamed call the registry cannot route,
-with the names that would resolve, or the skip's own repair, in the
-hint; `-32001` for a write refused while another holds the write mutex;
+library the daemon does not serve, or an unnamed call the registry
+cannot route, with the names that would resolve, or the recorded
+reason's own repair, in the hint; `-32001` for a write refused while
+another holds the write mutex;
 `-32017` for a backend that did not answer; `-32018` for a store this
 build cannot serve. A residual `-32603` is a fault to report rather
 than a state to repair. The tools keep the read proxies' own rule: an

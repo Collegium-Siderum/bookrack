@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Libraries bring-up decided not to serve.
+//! Registered libraries a daemon does not serve, and why.
 //!
-//! Each skip is recorded as an [`UnmountedLibrary`] with its reason,
-//! and the causes travel beside the records so a bring-up that ends
-//! with nothing to serve can refuse with the one cause it had, or name
-//! every library when it had several. The wording here reaches
-//! operators through `status`, queue rows, and `bookrack run`'s
-//! refusal, so it is built from `format!` and `String::from` alone:
-//! nothing in this file flattens an error chain into a bare string.
+//! A library is recorded as an [`UnmountedLibrary`] with its reason when
+//! bring-up skips it, when an operator unmounts it, and when a runtime
+//! mount of it fails. For bring-up's skips the causes travel beside the
+//! records, so a bring-up that ends with nothing to serve can refuse
+//! with the one cause it had, or name every library when it had
+//! several. The wording here reaches operators through `status`, queue
+//! rows, and `bookrack run`'s refusal, so it is built from `format!`
+//! and `String::from` alone: nothing in this file flattens an error
+//! chain into a bare string.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -206,6 +208,13 @@ impl Skips {
         libraries.sort_by(|a, b| a.name().cmp(b.name()));
         NoServableLibrary { libraries }.into()
     }
+}
+
+/// The reason a library an operator unmounted is not served: nothing
+/// to repair, so the hint is the mount alone.
+pub(crate) fn unmounted_by_operator(name: &str) -> Problem {
+    Problem::new("unmounted by the operator")
+        .hint(format!("Run `bookrack libraries mount {name}`."))
 }
 
 /// The reason a library whose registry entry does not resolve is not

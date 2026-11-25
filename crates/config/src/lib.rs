@@ -890,6 +890,13 @@ pub fn list_libraries_at(path: &Path) -> Result<Vec<LibraryEntry>, ConfigError> 
     Ok(library_entries(&load_registry_at(path)?))
 }
 
+/// [`list_libraries_at`] for a reader that has to tell a registry that
+/// is not there from one that lists nothing: `Ok(None)` when no file is
+/// at `path`.
+pub fn list_libraries_at_if_present(path: &Path) -> Result<Option<Vec<LibraryEntry>>, ConfigError> {
+    Ok(read_registry_at(path)?.map(|registry| library_entries(&registry)))
+}
+
 /// Project a parsed [`Registry`] into a sorted entry list. Pure so the
 /// projection can be tested without touching the filesystem.
 fn library_entries(registry: &Registry) -> Vec<LibraryEntry> {
@@ -3112,9 +3119,19 @@ pub fn find_library_by_uuid(registry: &Registry, uuid: &str) -> Option<LibraryEn
 /// missing file resolves to an empty registry so the caller can check a
 /// fresh location without a separate branch.
 fn load_registry_at(path: &Path) -> Result<Registry, ConfigError> {
+    Ok(read_registry_at(path)?.unwrap_or_else(|| Registry {
+        default: None,
+        libraries: std::collections::HashMap::new(),
+    }))
+}
+
+/// Read and parse the registry at `path`; `Ok(None)` when no file is
+/// there. A file that is there but cannot be read or parsed is the
+/// matching error.
+fn read_registry_at(path: &Path) -> Result<Option<Registry>, ConfigError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(ConfigError::RegistryUnreadable {
                 path: path.to_path_buf(),
@@ -3122,10 +3139,12 @@ fn load_registry_at(path: &Path) -> Result<Registry, ConfigError> {
             });
         }
     };
-    parse_registry(&text).map_err(|source| ConfigError::RegistryMalformed {
-        path: path.to_path_buf(),
-        source,
-    })
+    parse_registry(&text)
+        .map(Some)
+        .map_err(|source| ConfigError::RegistryMalformed {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 /// Path of the sibling lock file guarding a registry's write window:
@@ -3551,14 +3570,7 @@ fn load_default_registry() -> Result<Option<Registry>, ConfigError> {
     let Some(path) = default_registry_path() else {
         return Ok(None);
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(ConfigError::RegistryUnreadable { path, source }),
-    };
-    let registry =
-        parse_registry(&text).map_err(|source| ConfigError::RegistryMalformed { path, source })?;
-    Ok(Some(registry))
+    read_registry_at(&path)
 }
 
 /// Filename of the PDFium dynamic library on this platform.
@@ -6143,6 +6155,46 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(text.contains("kind = \"archive\""), "{text}");
         assert!(text.contains("index_profile = \"fast-local\""), "{text}");
+    }
+
+    /// A missing file is `None`, an empty one lists nothing, and a file
+    /// that does not parse is the registry error rather than either.
+    #[test]
+    fn listing_a_registry_if_present_tells_a_missing_file_from_an_empty_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("registry.toml");
+        assert!(
+            list_libraries_at_if_present(&path)
+                .expect("a missing file is not an error")
+                .is_none()
+        );
+        assert!(
+            list_libraries_at(&path).expect("read").is_empty(),
+            "the plain listing still reads a missing file as empty"
+        );
+
+        std::fs::write(&path, "").expect("write");
+        assert_eq!(
+            list_libraries_at_if_present(&path)
+                .expect("read")
+                .map(|e| e.len()),
+            Some(0)
+        );
+
+        upsert_library_entry(&path, "lib", &entry_fields(tmp.path())).expect("upsert");
+        let names: Vec<String> = list_libraries_at_if_present(&path)
+            .expect("read")
+            .expect("present")
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["lib"]);
+
+        std::fs::write(&path, "libraries = [[[").expect("write");
+        assert!(matches!(
+            list_libraries_at_if_present(&path),
+            Err(ConfigError::RegistryMalformed { .. })
+        ));
     }
 
     /// The entry's `mount_at_start` on disk after each of the three

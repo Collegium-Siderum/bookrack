@@ -87,8 +87,9 @@ pub enum RegistryError {
         default: Option<String>,
     },
 
-    /// The named library is registered but the host decided not to
-    /// serve it; `reason` is why, as recorded at that decision.
+    /// The named library is registered but the host does not serve it;
+    /// `reason` is why, as the host recorded it: bring-up skipping the
+    /// library, an unmount, or a mount that failed.
     #[error("library {name:?} is registered but not mounted: {}", .reason.summary)]
     LibraryUnmounted {
         /// The name the caller asked for.
@@ -137,12 +138,7 @@ impl Explain for RegistryError {
             // it; one without a hint gets that step alone.
             Self::LibraryUnmounted { name, reason } => {
                 Problem::new(format!("library {name:?} is registered but not mounted"))
-                    .detail(match &reason.data.detail {
-                        Some(detail) => {
-                            format!("Bring-up skipped it: {}. {detail}", reason.summary)
-                        }
-                        None => format!("Bring-up skipped it: {}.", reason.summary),
-                    })
+                    .detail(not_mounted_detail(reason))
                     .hint(match &reason.data.hint {
                         Some(hint) => hint.clone(),
                         None => format!("Run `bookrack libraries mount {name}`."),
@@ -166,6 +162,17 @@ impl Explain for RegistryError {
             // A poisoned lock is a bug: there is no next step to write.
             Self::DefaultLockPoisoned | Self::LibsLockPoisoned => Problem::from_error_chain(self),
         }
+    }
+}
+
+/// The evidence a refusal naming an unserved library gives: the
+/// recorded reason's summary, then the reason's own detail when it has
+/// one. Shared by every refusal that carries such a record, so each
+/// words the reason alike.
+pub fn not_mounted_detail(reason: &Problem) -> String {
+    match &reason.data.detail {
+        Some(detail) => format!("It is not mounted: {}. {detail}", reason.summary),
+        None => format!("It is not mounted: {}.", reason.summary),
     }
 }
 
@@ -654,7 +661,8 @@ pub struct LibrarySummary {
     pub is_default: bool,
 }
 
-/// A registered library the host decided not to serve, and why.
+/// A registered library the host does not serve, and why: bring-up
+/// skipped it, an operator unmounted it, or a mount of it failed.
 ///
 /// The host closes the reason's hint, when it has one, with the step
 /// that serves the library again before it records the reason; a call
@@ -725,10 +733,13 @@ struct Sets<E: Embedder> {
 /// [`get`]'s rule.
 ///
 /// Beside the mounted set the registry keeps the libraries the host
-/// decided not to serve, each with its reason
-/// ([`record_unmounted`]). A call naming one of them is refused with
+/// does not serve, each with its reason ([`record_unmounted`],
+/// [`unmount_and_record`]). A call naming one of them is refused with
 /// that reason, and [`mount`] clears the record when the library comes
-/// up after all.
+/// up after all. A registry built with the path of the on-disk registry
+/// file follows that file when it reads the records: a library the file
+/// no longer carries leaves them, as an unknown name. A file that is
+/// missing or cannot be read prunes nothing.
 ///
 /// Held behind an `Arc` and shared across the REPL task, the MCP
 /// server, and the queue worker. Routing in this phase is "look up
@@ -745,11 +756,15 @@ struct Sets<E: Embedder> {
 /// [`mount`]: LibraryRegistry::mount
 /// [`unmount`]: LibraryRegistry::unmount
 /// [`record_unmounted`]: LibraryRegistry::record_unmounted
+/// [`unmount_and_record`]: LibraryRegistry::unmount_and_record
 pub struct LibraryRegistry<E: Embedder> {
     sets: RwLock<Sets<E>>,
     default: RwLock<Option<String>>,
     write_guard: Arc<AsyncMutex<()>>,
     sink: Arc<dyn ChangeSink>,
+    /// The on-disk registry the unmounted records are pruned against;
+    /// `None` reads no file and prunes nothing.
+    registry_path: Option<PathBuf>,
 }
 
 impl<E: Embedder> LibraryRegistry<E> {
@@ -777,16 +792,26 @@ impl<E: Embedder> LibraryRegistry<E> {
         default: Option<String>,
         sink: Arc<dyn ChangeSink>,
     ) -> Result<Arc<LibraryRegistry<E>>> {
-        Self::from_mounts_with_sink(handles.into_iter().map(Mounted::unleased), default, sink)
+        Self::from_mounts_with_sink(
+            handles.into_iter().map(Mounted::unleased),
+            default,
+            sink,
+            None,
+        )
     }
 
     /// [`Self::from_handles_with_sink`] over libraries the host already
     /// holds a lease for. Each lease stays with its library until that
     /// library is unmounted.
+    ///
+    /// `registry_path` is the on-disk registry the host serves from:
+    /// the records of unserved libraries are pruned against it when
+    /// they are read. `None` reads no file.
     pub fn from_mounts_with_sink(
         mounts: impl IntoIterator<Item = Mounted<E>>,
         default: Option<String>,
         sink: Arc<dyn ChangeSink>,
+        registry_path: Option<PathBuf>,
     ) -> Result<Arc<LibraryRegistry<E>>> {
         let mut mounted: HashMap<String, Mounted<E>> = HashMap::new();
         for entry in mounts {
@@ -803,6 +828,7 @@ impl<E: Embedder> LibraryRegistry<E> {
             default: RwLock::new(default),
             write_guard: Arc::new(AsyncMutex::new(())),
             sink,
+            registry_path,
         }))
     }
 
@@ -824,6 +850,7 @@ impl<E: Embedder> LibraryRegistry<E> {
             default: RwLock::new(Some(name)),
             write_guard: Arc::new(AsyncMutex::new(())),
             sink: Arc::new(NoopChangeSink),
+            registry_path: None,
         })
     }
 
@@ -914,8 +941,13 @@ impl<E: Embedder> LibraryRegistry<E> {
     ///
     /// A name recorded as not served is
     /// [`RegistryError::LibraryUnmounted`], carrying the reason; a name
-    /// in neither table is [`RegistryError::LibraryUnknown`].
+    /// in neither table is [`RegistryError::LibraryUnknown`]. A record
+    /// whose name the registry file no longer carries is dropped first,
+    /// so its name is unknown.
     pub fn get(&self, name: Option<&str>) -> Result<Arc<LibraryHandle<E>>> {
+        if let Some(key) = name {
+            self.prune_unregistered(Some(key))?;
+        }
         let default = self.read_default()?;
         let sets = self.read_sets()?;
         match name {
@@ -1020,6 +1052,23 @@ impl<E: Embedder> LibraryRegistry<E> {
         }
     }
 
+    /// [`Self::unmount`] that records the library as not served for
+    /// `reason`, at the root its handle is open on, in the same step: a
+    /// reader sees the name in one table or the other, never in
+    /// neither.
+    pub fn unmount_and_record(&self, name: &str, reason: Problem) -> Result<Mounted<E>> {
+        let mut sets = self.write_sets()?;
+        let Some(entry) = sets.mounted.remove(name) else {
+            return Err(RegistryError::LibraryUnknown {
+                name: name.to_string(),
+                available: sorted_names(&sets.mounted),
+            });
+        };
+        let record = UnmountedLibrary::new(name, entry.handle.cfg().data_dir(), reason);
+        sets.unmounted.insert(name.to_string(), record);
+        Ok(entry)
+    }
+
     /// Read the current default-library name; `None` when the registry
     /// declares none.
     pub fn default_name(&self) -> Result<Option<String>> {
@@ -1040,8 +1089,10 @@ impl<E: Embedder> LibraryRegistry<E> {
         Ok(summaries(&sets.mounted, default.as_deref()))
     }
 
-    /// The libraries recorded as not served, sorted by name.
+    /// The libraries recorded as not served, sorted by name, less those
+    /// the registry file no longer carries.
     pub fn unmounted(&self) -> Result<Vec<UnmountedLibrary>> {
+        self.prune_unregistered(None)?;
         Ok(self.read_sets()?.unmounted.values().cloned().collect())
     }
 
@@ -1053,12 +1104,54 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// [`list`]: LibraryRegistry::list
     /// [`unmounted`]: LibraryRegistry::unmounted
     pub fn snapshot(&self) -> Result<RegistrySnapshot> {
+        self.prune_unregistered(None)?;
         let default = self.read_default()?;
         let sets = self.read_sets()?;
         Ok(RegistrySnapshot {
             mounted: summaries(&sets.mounted, default.as_deref()),
             unmounted: sets.unmounted.values().cloned().collect(),
         })
+    }
+
+    /// Drop the records whose names the registry file no longer
+    /// carries: every record, or only the one for `only`.
+    ///
+    /// The file is read only when there is a record to judge, and
+    /// outside the lock; the write lock is taken only when a record has
+    /// to go. A record replaced while the file was being read is left
+    /// alone: it was written after the read, so the read cannot judge
+    /// it. A file that is missing or cannot be read prunes nothing.
+    fn prune_unregistered(&self, only: Option<&str>) -> Result<()> {
+        let Some(path) = self.registry_path.as_deref() else {
+            return Ok(());
+        };
+        let judged: Vec<UnmountedLibrary> = {
+            let sets = self.read_sets()?;
+            match only {
+                Some(name) => sets.unmounted.get(name).cloned().into_iter().collect(),
+                None => sets.unmounted.values().cloned().collect(),
+            }
+        };
+        if judged.is_empty() {
+            return Ok(());
+        }
+        let Some(registered) = registered_names(path) else {
+            return Ok(());
+        };
+        let stale: Vec<UnmountedLibrary> = judged
+            .into_iter()
+            .filter(|record| !registered.contains(record.name()))
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let mut sets = self.write_sets()?;
+        for record in stale {
+            if sets.unmounted.get(record.name()) == Some(&record) {
+                sets.unmounted.remove(record.name());
+            }
+        }
+        Ok(())
     }
 
     /// Number of mounted libraries. A poisoned map reads as zero, the
@@ -1075,6 +1168,24 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// [`single`]: LibraryRegistry::single
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// The names the registry file at `path` carries; `None` when there is
+/// no file there or it cannot be read, which judges no record.
+fn registered_names(path: &Path) -> Option<std::collections::HashSet<String>> {
+    // root identity: registry
+    match bookrack_config::list_libraries_at_if_present(path) {
+        Ok(Some(entries)) => Some(entries.into_iter().map(|entry| entry.name).collect()),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::debug!(
+                error = %bookrack_core::error_chain(&err),
+                path = %path.display(),
+                "registry unreadable; unmounted records kept",
+            );
+            None
+        }
     }
 }
 
@@ -1818,5 +1929,168 @@ mod tests {
         assert_eq!(mounted, vec![("a", false), ("b", true)]);
         assert_eq!(snapshot.unmounted.len(), 1);
         assert_eq!(snapshot.unmounted[0].name(), "c");
+    }
+
+    /// A registry over `mounted` that prunes against the registry file
+    /// at `path`, with each of `recorded` on its unmounted record.
+    fn registry_following(
+        path: &Path,
+        mounted: &[&str],
+        recorded: &[&str],
+    ) -> std::sync::Arc<LibraryRegistry<FakeEmbedder>> {
+        let reg = LibraryRegistry::from_mounts_with_sink(
+            mounted
+                .iter()
+                .map(|name| super::Mounted::unleased(handle(name))),
+            None,
+            std::sync::Arc::new(crate::write_session::NoopChangeSink),
+            Some(path.to_path_buf()),
+        )
+        .unwrap();
+        for name in recorded {
+            reg.record_unmounted(super::UnmountedLibrary::new(
+                *name,
+                format!("/disk/library/{name}"),
+                bookrack_core::Problem::new("root locked"),
+            ))
+            .unwrap();
+        }
+        reg
+    }
+
+    /// Write a registry file carrying exactly `names`.
+    fn write_registry(path: &Path, names: &[&str]) {
+        let mut text = String::new();
+        for name in names {
+            text.push_str(&format!(
+                "[libraries.{name}]\ndata_dir = \"/disk/library/{name}\"\n"
+            ));
+        }
+        std::fs::write(path, text).expect("write the registry");
+    }
+
+    fn recorded_names(reg: &LibraryRegistry<FakeEmbedder>) -> Vec<String> {
+        reg.unmounted()
+            .unwrap()
+            .iter()
+            .map(|record| record.name().to_string())
+            .collect()
+    }
+
+    /// Every reader of the record follows the file: the listing, the
+    /// snapshot, and a call naming the library, which is then unknown.
+    #[test]
+    fn a_record_the_registry_file_no_longer_carries_is_dropped_on_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("registry.toml");
+        write_registry(&path, &["a", "kept"]);
+        let reg = registry_following(&path, &["a"], &["gone", "kept"]);
+
+        assert!(matches!(
+            reg.get(Some("gone")),
+            Err(RegistryError::LibraryUnknown { name, available }) if name == "gone" && available == ["a"]
+        ));
+        assert!(matches!(
+            reg.get(Some("kept")),
+            Err(RegistryError::LibraryUnmounted { name, .. }) if name == "kept"
+        ));
+        assert_eq!(recorded_names(&reg), ["kept"]);
+
+        let reg = registry_following(&path, &["a"], &["gone", "kept"]);
+        let snapshot = reg.snapshot().unwrap();
+        let names: Vec<&str> = snapshot.unmounted.iter().map(|r| r.name()).collect();
+        assert_eq!(names, ["kept"]);
+        assert_eq!(
+            recorded_names(&reg),
+            ["kept"],
+            "the record is cleared, not hidden"
+        );
+    }
+
+    /// A file that is missing or does not parse judges nothing, and a
+    /// registry built without a path never reads one.
+    #[test]
+    fn an_unreadable_or_missing_registry_file_prunes_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("registry.toml");
+        let reg = registry_following(&path, &["a"], &["b"]);
+        assert_eq!(recorded_names(&reg), ["b"], "a missing file prunes nothing");
+
+        std::fs::write(&path, "libraries = [[[").expect("write");
+        assert_eq!(
+            recorded_names(&reg),
+            ["b"],
+            "a malformed file prunes nothing"
+        );
+        assert!(matches!(
+            reg.get(Some("b")),
+            Err(RegistryError::LibraryUnmounted { .. })
+        ));
+
+        write_registry(&path, &["a"]);
+        assert!(
+            recorded_names(&reg).is_empty(),
+            "a readable file prunes again"
+        );
+
+        let unbound = LibraryRegistry::from_handles([handle("a")], None).unwrap();
+        unbound
+            .record_unmounted(super::UnmountedLibrary::new(
+                "b",
+                "/disk/library/b",
+                bookrack_core::Problem::new("root locked"),
+            ))
+            .unwrap();
+        assert_eq!(recorded_names(&unbound), ["b"]);
+    }
+
+    /// Unmounting with a reason moves the name from one table to the
+    /// other in one step, recorded at the root the handle was open on.
+    #[test]
+    fn unmount_and_record_moves_the_library_to_the_record() {
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], None).unwrap();
+        let entry = reg
+            .unmount_and_record(
+                "b",
+                bookrack_core::Problem::new("unmounted by the operator"),
+            )
+            .expect("b is mounted");
+        assert_eq!(entry.handle.name(), "b");
+        let records = reg.unmounted().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name(), "b");
+        assert_eq!(records[0].data_dir(), Path::new("/dev/null/b"));
+        assert_eq!(records[0].reason().summary, "unmounted by the operator");
+        assert!(matches!(
+            reg.get(Some("b")),
+            Err(RegistryError::LibraryUnmounted { .. })
+        ));
+
+        assert!(matches!(
+            reg.unmount_and_record("b", bookrack_core::Problem::new("again")),
+            Err(RegistryError::LibraryUnknown { .. })
+        ));
+        assert_eq!(
+            reg.unmounted().unwrap()[0].reason().summary,
+            "unmounted by the operator",
+            "a refused unmount leaves the record as it was"
+        );
+    }
+
+    /// The detail names the recorded reason without claiming who
+    /// decided it, then the reason's own detail.
+    #[test]
+    fn a_not_mounted_detail_states_the_reason_and_its_evidence() {
+        let bare = bookrack_core::Problem::new("unmounted by the operator");
+        assert_eq!(
+            super::not_mounted_detail(&bare),
+            "It is not mounted: unmounted by the operator."
+        );
+        let with_detail =
+            bookrack_core::Problem::new("cannot lock the root").detail("Held by pid 7.");
+        assert_eq!(
+            super::not_mounted_detail(&with_detail),
+            "It is not mounted: cannot lock the root. Held by pid 7."
+        );
     }
 }

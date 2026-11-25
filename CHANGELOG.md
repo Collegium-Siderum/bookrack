@@ -542,6 +542,19 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **A library the daemon stopped serving is named as not mounted, with
+  why.** A library taken out with `bookrack libraries unmount`, or one
+  a runtime `libraries mount` refused, was answered as an unknown name
+  (`no library named "<name>"`) by every call naming it, and was missing
+  from the `unmounted` list of `bookrack status` and `session.info`.
+  Both are now recorded like a library bring-up skipped: a call naming
+  one answers `-32010` with the reason — `unmounted by the operator`, or
+  the refused mount's own reason and hint, replacing any recorded
+  before — and the `libraries mount` command. A library removed from
+  the registry while the daemon runs no longer stays on that list until
+  a restart; a registry file that cannot be read leaves the list as it
+  was. The `status` card's hint for such a library no longer asks to
+  fix something first.
 - **A search reports its own embed round trip and its stores with the
   code each failure takes elsewhere.** Every failure a search met while
   embedding its query, recalling, or citing answered `-32603` and

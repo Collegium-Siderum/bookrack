@@ -493,12 +493,15 @@ pointing at `bookrack doctor` for the health probes the card
 deliberately skips (embedder and reranker reachability involve network
 round-trips; status stays fast). The identity rows come from the
 daemon over RPC, so they name what is actually served, not what a lock
-file once recorded. When bring-up skipped a registered library, the
-card carries a `library.unmounted` section — one line per skipped library, its root
-and the reason — and the hint names the `libraries mount` command that
-brings it in once repaired; when the skipped library is the one the
-daemon was started under, the card keeps its identity rows and shows no
-counts for it. When the open descriptors reach 75% of the limit, the
+file once recorded. When the daemon does not serve a registered
+library — bring-up skipped it, an operator unmounted it, or a mount of
+it was refused — the card carries a `library.unmounted` section, one
+line per such library with its root and the reason, and the hint names
+the `libraries mount` command, which serves the library or answers with
+what to repair first. A library removed from the registry while the
+daemon runs drops out of the section. When the skipped library is the
+one the daemon was started under, the card keeps its identity rows and
+shows no counts for it. When the open descriptors reach 75% of the limit, the
 `daemon.fds` row says so and the hint asks for a restart (see *Long
 ingestions*).
 

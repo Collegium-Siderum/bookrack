@@ -55,8 +55,9 @@ the library's name.
 `--library <name>` travels as itself. A daemon mounts every registered
 library it could bring up, so any served one is reachable; a name the
 registry does not hold is refused by the daemon as caller input, and
-one bring-up skipped is refused with the reason and the `libraries
-mount` command that brings it in once repaired.
+one it does not serve — skipped at bring-up, unmounted, or refused by a
+mount — is refused with the recorded reason and the `libraries mount`
+command that brings it in.
 
 ## The library registry
 

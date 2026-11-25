@@ -954,6 +954,7 @@ mod tests {
                 }],
                 None,
                 Arc::new(bookrack_ops::write_session::NoopChangeSink),
+                None,
             )
             .expect("one library");
             (registry, slots)

@@ -11,6 +11,12 @@
 //! root's exclusive lock, take the library's reranker slot, open the
 //! handle, and put it in the registry.
 //!
+//! Both directions keep the registry's record of the libraries it does
+//! not serve current: an unmount records the library as unmounted by
+//! the operator, and a refused mount records its reason, replacing the
+//! one the record held. A call naming the library then reads why it is
+//! not served rather than finding the name unknown.
+//!
 //! The root lock travels as the handle's
 //! [`bookrack_ops::registry::MountGuard`], so unmounting hands the lock
 //! to the last caller still holding the handle rather than dropping it
@@ -25,7 +31,9 @@ use std::sync::Arc;
 use bookrack_config::{Config, DaemonConfig, LibrarySelection};
 use bookrack_core::Problem;
 use bookrack_embed::OllamaEmbedClient;
-use bookrack_ops::registry::{LibraryRegistry, MountGuard, MountLease, Mounted, RegistryError};
+use bookrack_ops::registry::{
+    LibraryRegistry, MountGuard, MountLease, Mounted, RegistryError, UnmountedLibrary,
+};
 use bookrack_session::{RootLock, is_root_lock_conflict, root_lock_path};
 
 use crate::backend_probe::PreflightRefusal;
@@ -179,7 +187,20 @@ impl Mounter {
     /// on-disk registry: resolution goes through
     /// [`Config::resolve`]'s named-selection branch, so the root is the
     /// one the registry declares.
+    ///
+    /// A refusal of a registered library is recorded as the reason it
+    /// is not served, worded as the control plane answers the mount;
+    /// see [`Self::record_refusal`].
     pub async fn mount(&self, name: &str) -> Result<(), MountRefusal> {
+        let result = self.open_and_mount(name).await;
+        if let Err(refusal) = &result {
+            self.record_refusal(name, refusal);
+        }
+        result
+    }
+
+    /// The steps of [`Self::mount`], each refusing on its own.
+    async fn open_and_mount(&self, name: &str) -> Result<(), MountRefusal> {
         if self.is_mounted(name) {
             return Err(RegistryError::AlreadyMounted {
                 name: name.to_string(),
@@ -247,6 +268,29 @@ impl Mounter {
         Ok(())
     }
 
+    /// Record why a mount of `name` was refused, replacing whatever the
+    /// record held for the library, so a call naming it reads this
+    /// mount's reason. A refusal the registry worded — the name is
+    /// already mounted — records nothing, and neither does a name the
+    /// registry file does not carry, or a file that cannot be read: such
+    /// a name is an unknown library and stays one.
+    fn record_refusal(&self, name: &str, refusal: &MountRefusal) {
+        let Some(reason) = crate::control::error_map::mount_record_reason(name, refusal) else {
+            return;
+        };
+        let Ok(Some(entry)) = crate::identity_check::registry_entry(name) else {
+            return;
+        };
+        let record = UnmountedLibrary::new(name, entry.data_dir, reason);
+        if let Err(err) = self.registry.record_unmounted(record) {
+            tracing::warn!(
+                library = %name,
+                error = %bookrack_core::error_chain(&err),
+                "could not record why a mount was refused",
+            );
+        }
+    }
+
     /// Take a library out of the served set and hand its entry back.
     ///
     /// Dropping the returned handle asks for the root lock to be
@@ -269,6 +313,9 @@ impl Mounter {
     /// unnamed call by what is mounted, and refuses it while the
     /// declared default is not, so taking the default out costs the
     /// unnamed route rather than breaking it.
+    ///
+    /// The library leaves the served set and enters the record of
+    /// unserved libraries in one step, as unmounted by the operator.
     pub fn unmount(
         &self,
         name: &str,
@@ -339,7 +386,9 @@ impl Mounter {
             });
         }
 
-        Ok(self.registry.unmount(name)?)
+        Ok(self
+            .registry
+            .unmount_and_record(name, crate::unmounted::unmounted_by_operator(name))?)
     }
 
     /// Refuse a root another mounted library already serves, with the

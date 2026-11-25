@@ -723,10 +723,14 @@ impl DaemonRuntime {
         let served = mounts.len();
         // Every write session reports on the event stream: an exclusive
         // one pauses MCP and raises the write source while it runs.
+        // The record of unserved libraries follows the registry file the
+        // write verbs edit, so an entry removed while the daemon runs
+        // leaves it.
         let registry = LibraryRegistry::from_mounts_with_sink(
             mounts,
             plan.default_name.clone(),
             Arc::new(DaemonChangeSink::new(event_stream.clone())),
+            bookrack_config::registry_target_path(),
         )
         .context("assemble the library registry")?;
         for skip in skips.iter() {

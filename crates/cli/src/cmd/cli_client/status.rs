@@ -212,17 +212,17 @@ fn compose_card(
         }
         card["library"]["served"] = served;
     }
-    // And for the libraries bring-up did not mount: a section only when
-    // there is one, each with its root and reason.
+    // And for the libraries the daemon does not serve: a section only
+    // when there is one, each with its root and reason.
     if let Some(unmounted) = unmounted_libraries(status) {
         card["library"]["unmounted"] = unmounted;
     }
     card
 }
 
-/// The libraries bring-up did not mount, keyed by name, each
-/// `{ data_dir, reason }`; `None` when every registered library came up
-/// or the daemon predates the field.
+/// The libraries the daemon does not serve, keyed by name, each
+/// `{ data_dir, reason }`; `None` when it serves every registered
+/// library or predates the field.
 fn unmounted_libraries(status: &Value) -> Option<Value> {
     let rows = status.get("unmounted")?.as_array()?;
     let mut out = serde_json::Map::new();
@@ -298,15 +298,17 @@ fn card_hint(card: &Value) -> String {
             "a store could not be read -- run '{verify}' for the per-store schema check"
         );
     }
-    // A library bring-up skipped has its own next step: the reason
-    // under `unmounted` says what to repair, and the mount command
-    // brings it in afterwards.
+    // A library the daemon does not serve has its own next step: the
+    // mount command serves it, or — for one skipped or refused with a
+    // repair to make — answers with that repair. An unmounted library
+    // has nothing to fix, so the hint does not presume one.
     if let Some(unmounted) = card["library"].get("unmounted").and_then(Value::as_object)
         && !unmounted.is_empty()
     {
         let names: Vec<&str> = unmounted.keys().map(String::as_str).collect();
         return format!(
-            "a registered library is not mounted -- fix it, then 'bookrack libraries mount {}'",
+            "a registered library is not mounted -- 'bookrack libraries mount {}' serves it, \
+             or says what to repair first",
             names.join(" ")
         );
     }
@@ -517,7 +519,8 @@ fn for_human(card: &Value) -> Value {
     human
 }
 
-/// One `<name>: <root>: <summary>` entry per library bring-up skipped.
+/// One `<name>: <root>: <summary>` entry per library the daemon does
+/// not serve.
 fn unmounted_rows(unmounted: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
     let mut rows = serde_json::Map::new();
     for (name, row) in unmounted {
@@ -872,10 +875,11 @@ mod tests {
         );
     }
 
-    /// A library bring-up skipped gets a section with its root and
-    /// reason, a human line that reads `<root>: <summary>`, and a hint
-    /// naming the mount command; a daemon that skipped nothing, or
-    /// predates the field, gets neither.
+    /// A library the daemon does not serve gets a section with its root
+    /// and reason, a human line that reads `<root>: <summary>`, and a
+    /// hint naming the mount command without presuming a repair; a
+    /// daemon that serves every registered library, or predates the
+    /// field, gets neither.
     #[test]
     fn a_skipped_library_gets_a_section_a_line_and_the_mount_hint() {
         let status = json!({
@@ -914,8 +918,11 @@ mod tests {
             human["library"]["unmounted"]["beta"], "/data/beta: cannot read the catalog",
             "{human}"
         );
-        let hint = card_hint(&card);
-        assert!(hint.contains("bookrack libraries mount beta"), "{hint}");
+        assert_eq!(
+            card_hint(&card),
+            "a registered library is not mounted -- 'bookrack libraries mount beta' serves it, \
+             or says what to repair first"
+        );
 
         let mut quiet = status.clone();
         quiet["unmounted"] = json!([]);
