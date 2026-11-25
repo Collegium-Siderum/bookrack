@@ -740,6 +740,7 @@ pub(crate) enum LibrariesAction {
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "libraries add demo /path/to/library",
         "libraries add demo /path/to/library --yes",
+        "libraries add demo /path/to/library --no-mount-at-start",
     ])]
     Add {
         /// Registry name to record the root under. Wins over the
@@ -757,6 +758,14 @@ pub(crate) enum LibrariesAction {
         /// copied data root registers as a distinct library.
         #[arg(long)]
         new_uuid: bool,
+        /// Leave the library out of the set a daemon mounts when it
+        /// starts; `libraries mount` brings it in. Recorded on the entry.
+        #[arg(long, conflicts_with = "mount_at_start")]
+        no_mount_at_start: bool,
+        /// Mount the library when a daemon starts, as an entry does by
+        /// default: puts back an entry that says otherwise.
+        #[arg(long)]
+        mount_at_start: bool,
         /// Skip the manifest-write confirmation prompt.
         #[arg(long)]
         yes: bool,
@@ -787,6 +796,14 @@ pub(crate) enum LibrariesAction {
         /// Re-mint the root's identity uuid before registering.
         #[arg(long)]
         new_uuid: bool,
+        /// Leave the library out of the set a daemon mounts when it
+        /// starts; `libraries mount` brings it in. Recorded on the entry.
+        #[arg(long, conflicts_with = "mount_at_start")]
+        no_mount_at_start: bool,
+        /// Mount the library when a daemon starts, as an entry does by
+        /// default: puts back an entry that says otherwise.
+        #[arg(long)]
+        mount_at_start: bool,
         /// Skip the manifest-write confirmation prompt.
         #[arg(long)]
         yes: bool,
@@ -1457,6 +1474,8 @@ async fn run() -> Result<()> {
                     kind,
                     description,
                     new_uuid,
+                    no_mount_at_start,
+                    mount_at_start,
                     yes,
                 } => bookrack_cli::libraries_local::add(
                     Some(name),
@@ -1464,6 +1483,7 @@ async fn run() -> Result<()> {
                     kind.map(Into::into),
                     description,
                     new_uuid,
+                    mount_at_start_choice(mount_at_start, no_mount_at_start),
                     yes,
                 ),
                 LibrariesAction::Register {
@@ -1472,6 +1492,8 @@ async fn run() -> Result<()> {
                     kind,
                     description,
                     new_uuid,
+                    no_mount_at_start,
+                    mount_at_start,
                     yes,
                 } => bookrack_cli::libraries_local::add(
                     name,
@@ -1479,6 +1501,7 @@ async fn run() -> Result<()> {
                     kind.map(Into::into),
                     description,
                     new_uuid,
+                    mount_at_start_choice(mount_at_start, no_mount_at_start),
                     yes,
                 ),
                 LibrariesAction::Remove { name, purge, yes } => {
@@ -1606,6 +1629,17 @@ fn deprecation_notice(command: &Command) -> Vec<&'static str> {
         }
     }
     notices
+}
+
+/// The entry's `mount_at_start` a `libraries add` or `register` asks
+/// for: one of the two exclusive flags, or neither, which leaves the
+/// entry as it is.
+fn mount_at_start_choice(mount_at_start: bool, no_mount_at_start: bool) -> Option<bool> {
+    match (mount_at_start, no_mount_at_start) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        (false, false) => None,
+    }
 }
 
 #[cfg(test)]

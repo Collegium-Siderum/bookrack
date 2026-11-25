@@ -777,6 +777,7 @@ mod tests {
             index_profile: None,
             created_at: None,
             uuid: None,
+            mount_at_start: true,
         };
 
         assert_eq!(

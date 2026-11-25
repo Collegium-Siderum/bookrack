@@ -90,6 +90,15 @@ pub struct RegistryEntryTable {
     /// Stable library uuid, cached from the identity manifest.
     #[serde(default)]
     pub uuid: Option<String>,
+    /// Whether a daemon mounts the library when it starts. Absent means
+    /// it does: only `false` is ever written.
+    #[serde(default = "mounts_at_start")]
+    pub mount_at_start: bool,
+}
+
+/// The value of an entry's `mount_at_start` when the key is absent.
+fn mounts_at_start() -> bool {
+    true
 }
 
 /// What a library is for. Advisory today; carried so tooling can
@@ -190,6 +199,15 @@ impl RawRegistryEntry {
         match self {
             RawRegistryEntry::Path(_) => None,
             RawRegistryEntry::Table(t) => t.uuid.as_deref(),
+        }
+    }
+
+    /// Whether a daemon mounts the library when it starts. A legacy
+    /// bare-path entry, and a table without the key, say it does.
+    pub fn mount_at_start(&self) -> bool {
+        match self {
+            RawRegistryEntry::Path(_) => true,
+            RawRegistryEntry::Table(t) => t.mount_at_start,
         }
     }
 }

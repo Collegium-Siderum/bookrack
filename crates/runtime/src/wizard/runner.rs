@@ -162,6 +162,7 @@ pub(super) async fn register_existing_library(root: &Path) -> Result<RegisterSum
         AddOptions {
             new_uuid: false,
             default_when_absent: true,
+            mount_at_start: None,
         },
         // The root carries a manifest, so none is written and this is
         // never asked.
@@ -469,6 +470,7 @@ fn write_default_registry(data_root: &Path, manifest: &LibraryManifest) -> Resul
         index_profile: None,
         created_at: manifest.created_at.clone(),
         uuid: Some(manifest.uuid.clone()),
+        mount_at_start: None,
     };
     upsert_library_entry_claiming_default(&path, "default", &entry)
         .with_context(|| format!("register {} into registry", data_root.display()))?;

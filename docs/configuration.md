@@ -62,7 +62,8 @@ mount` command that brings it in once repaired.
 
 The registry maps short names to data roots and records the machine's
 `default`. Its entries are metadata-bearing tables — `data_dir`,
-`kind`, `description`, `index_profile`, `uuid`, `created_at` — and the
+`kind`, `description`, `index_profile`, `uuid`, `created_at`,
+`mount_at_start` — and the
 legacy bare-path form (`name = "/path"`) stays permanently readable; a
 write rewrites the file into the table form atomically. Entries record
 absolute roots: a relative path given to a registry verb, or to the
@@ -112,7 +113,13 @@ bookrack libraries fork <name> --data-dir <p>  # clone into a sibling library
 one (previewed and confirmed first, unless `--yes`); `--new-uuid`
 re-mints the identity so a copied root registers as a distinct library.
 When the registry records no `default`, the entry they write becomes
-it, and the command says so. `remove` never deletes data unless
+it, and the command says so. `--no-mount-at-start` records
+`mount_at_start = false` on the entry; `--mount-at-start` removes it
+again, since an entry without the key reads as `true`. Running `add`
+or `register` on an entry with neither flag, and every other registry
+write, leaves the key as it is, and `libraries list` shows it as a
+column. A daemon does not read it yet: it mounts every registered
+library at start. `remove` never deletes data unless
 `--purge` is given, which is gated on a detect verdict and a typed
 confirmation. `scan --register` brings every confirmed root it finds
 into the registry — turning `scan --volumes --register` into a

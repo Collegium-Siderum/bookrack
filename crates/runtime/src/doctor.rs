@@ -2708,6 +2708,7 @@ mod tests {
             index_profile: None,
             created_at: None,
             uuid: uuid.map(str::to_string),
+            mount_at_start: true,
         }
     }
 

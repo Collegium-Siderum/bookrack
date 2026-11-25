@@ -27,7 +27,7 @@ async fn clearing_the_cached_profile_removes_only_that_field() {
     // the root as a valid basic string.
     let registry = sandbox.write_registry(&format!(
         "default = \"lib\"\n\n[libraries.lib]\ndata_dir = {}\nkind = \"archive\"\n\
-         index_profile = \"cached\"\nmount_at_start = false\n",
+         index_profile = \"cached\"\nretention = \"keep\"\n",
         serde_json::to_string(&root.display().to_string()).expect("quote the root"),
     ));
 
@@ -60,7 +60,7 @@ async fn clearing_the_cached_profile_removes_only_that_field() {
         "the kind is kept: {after}"
     );
     assert!(
-        after.contains("mount_at_start = false"),
+        after.contains("retention = \"keep\""),
         "a key this build does not know is kept: {after}"
     );
 }

@@ -825,6 +825,9 @@ pub struct LibraryEntry {
     pub created_at: Option<String>,
     /// Cached library uuid, when set.
     pub uuid: Option<String>,
+    /// Whether a daemon mounts the library when it starts; `true` when
+    /// the entry does not say.
+    pub mount_at_start: bool,
 }
 
 /// Read the library registry and return every entry, sorted by name.
@@ -902,6 +905,7 @@ fn library_entries(registry: &Registry) -> Vec<LibraryEntry> {
             index_profile: raw.index_profile().map(str::to_string),
             created_at: raw.created_at().map(str::to_string),
             uuid: raw.uuid().map(str::to_string),
+            mount_at_start: raw.mount_at_start(),
         })
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2668,6 +2672,12 @@ pub struct LibraryEntryFields {
     pub created_at: Option<String>,
     /// Stable library uuid.
     pub uuid: Option<String>,
+    /// Whether a daemon mounts the library when it starts. `None` leaves
+    /// the entry's existing value as it is, so a write that is not about
+    /// starting never resets an operator's choice; `Some(false)` records
+    /// `false`, and `Some(true)` removes the key, since an absent key
+    /// already means `true` to this build and to an older one.
+    pub mount_at_start: Option<bool>,
 }
 
 impl LibraryEntryFields {
@@ -2680,8 +2690,9 @@ impl LibraryEntryFields {
     }
 
     /// Write the entry's fields into `table`: `data_dir` and `kind`
-    /// always, each optional field when set, and removed when not. Any
-    /// other key of `table` is left alone.
+    /// always, each optional field when set, and removed when not;
+    /// `mount_at_start` as its own field says. Any other key of `table`
+    /// is left alone.
     fn update_toml_table(&self, table: &mut toml::Table) {
         table.insert(
             "data_dir".to_string(),
@@ -2704,6 +2715,15 @@ impl LibraryEntryFields {
                 None => {
                     table.remove(key);
                 }
+            }
+        }
+        match self.mount_at_start {
+            None => {}
+            Some(true) => {
+                table.remove("mount_at_start");
+            }
+            Some(false) => {
+                table.insert("mount_at_start".to_string(), toml::Value::Boolean(false));
             }
         }
     }
@@ -2754,6 +2774,9 @@ pub struct AddOptions {
     /// for a bulk sweep, where which root the walk reached first is no
     /// basis for choosing one.
     pub default_when_absent: bool,
+    /// The entry's `mount_at_start`, as [`LibraryEntryFields`] takes it:
+    /// `None` keeps what an existing entry records.
+    pub mount_at_start: Option<bool>,
 }
 
 /// The result of an [`add_library`] call: either a completed
@@ -2932,6 +2955,7 @@ where
         index_profile,
         created_at,
         uuid: uuid.clone(),
+        mount_at_start: opts.mount_at_start,
     };
     let became_default =
         write_library_entry(registry_path, &key, &fields, opts.default_when_absent)?;
@@ -5422,6 +5446,7 @@ mod tests {
             index_profile: None,
             created_at: None,
             uuid: None,
+            mount_at_start: None,
         }
     }
 
@@ -5774,6 +5799,7 @@ mod tests {
             index_profile: Some("qwen3-0.6b-default".to_string()),
             created_at: Some("2026-06-30T12:00:00Z".to_string()),
             uuid: Some("01890a5d-0000-7000-8000-000000000000".to_string()),
+            mount_at_start: None,
         };
         let claimed = upsert_library_entry_claiming_default(&path, "prod", &entry).expect("upsert");
         let registry = parse_registry(&std::fs::read_to_string(&path).expect("read"))
@@ -6111,11 +6137,67 @@ mod tests {
             index_profile: Some("fast-local".to_string()),
             created_at: None,
             uuid: None,
+            mount_at_start: None,
         };
         upsert_library_entry(&path, "lib", &fields).expect("upsert");
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(text.contains("kind = \"archive\""), "{text}");
         assert!(text.contains("index_profile = \"fast-local\""), "{text}");
+    }
+
+    /// The entry's `mount_at_start` on disk after each of the three
+    /// writes, and what the read side makes of it: `false` is written as
+    /// `false`, `true` as no key, and `None` leaves whatever the entry
+    /// said — an operator's `false` survives a write that is not about
+    /// starting.
+    #[test]
+    fn mount_at_start_is_written_only_as_false_and_kept_by_a_write_that_does_not_name_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("registry.toml");
+        let read = |path: &Path| {
+            list_libraries_at(path)
+                .expect("read")
+                .into_iter()
+                .find(|entry| entry.name == "lib")
+                .expect("the entry")
+                .mount_at_start
+        };
+        let write = |value: Option<bool>| {
+            let fields = LibraryEntryFields {
+                mount_at_start: value,
+                ..entry_fields(tmp.path())
+            };
+            upsert_library_entry(&path, "lib", &fields).expect("upsert");
+            std::fs::read_to_string(&path).expect("read the file")
+        };
+
+        let text = write(None);
+        assert!(!text.contains("mount_at_start"), "{text}");
+        assert!(read(&path), "an entry without the key mounts at start");
+
+        let text = write(Some(false));
+        assert!(text.contains("mount_at_start = false"), "{text}");
+        assert!(!read(&path));
+
+        let text = write(None);
+        assert!(
+            text.contains("mount_at_start = false"),
+            "a write that does not name the key reset it: {text}"
+        );
+        assert!(!read(&path));
+
+        let text = write(Some(true));
+        assert!(!text.contains("mount_at_start"), "{text}");
+        assert!(read(&path));
+    }
+
+    /// A legacy bare-path entry carries no table to say otherwise, so it
+    /// mounts at start like an entry without the key.
+    #[test]
+    fn a_bare_path_entry_mounts_at_start() {
+        let registry = parse_registry("[libraries]\nlegacy = \"/roots/legacy\"\n").expect("parses");
+        let entries = library_entries(&registry);
+        assert!(entries[0].mount_at_start);
     }
 
     #[test]
@@ -6124,7 +6206,7 @@ mod tests {
         let path = registry_with_entry(
             tmp.path(),
             tmp.path(),
-            "kind = \"test\"\nmount_at_start = false\n",
+            "kind = \"test\"\nretention = \"keep\"\n",
         );
         let fields = LibraryEntryFields {
             kind: LibraryKind::Test,
@@ -6134,7 +6216,7 @@ mod tests {
         upsert_library_entry(&path, "lib", &fields).expect("upsert");
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(
-            text.contains("mount_at_start = false"),
+            text.contains("retention = \"keep\""),
             "the rewrite dropped a key it does not know: {text}"
         );
         assert!(text.contains("index_profile = \"fast-local\""), "{text}");
@@ -6165,7 +6247,7 @@ mod tests {
             tmp.path(),
             &first,
             "uuid = \"00000000-0000-7000-8000-000000000001\"\ndescription = \"old root\"\n\
-             mount_at_start = false\n",
+             retention = \"keep\"\n",
         );
         add_library(
             &registry,
@@ -6185,7 +6267,7 @@ mod tests {
         );
         assert!(!text.contains("old root"), "{text}");
         assert!(
-            text.contains("mount_at_start = false"),
+            text.contains("retention = \"keep\""),
             "the rewrite dropped a key it does not know: {text}"
         );
     }

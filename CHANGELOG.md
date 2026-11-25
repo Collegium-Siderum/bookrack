@@ -10,6 +10,15 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Added
 
+- **A registry entry carries `mount_at_start`.** `bookrack libraries
+  add` and `libraries register` take `--no-mount-at-start`, which writes
+  `mount_at_start = false` on the entry, and `--mount-at-start`, which
+  removes it; an entry without the key reads as `true`. Running either
+  command again on the entry with neither flag, and every other registry
+  write, keeps the entry's value. `libraries list` shows a
+  `mount_at_start` column, and `--json` carries the field on every
+  entry. The daemon does not read it yet: it still mounts every
+  registered library at start.
 - **`bookrack setup` installs the native components this build
   manages.** `bookrack setup pdfium` and `bookrack setup reranker`
   download, verify, and place the pinned PDFium library and the pinned

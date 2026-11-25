@@ -190,6 +190,7 @@ where
         index_profile: None,
         created_at: manifest.created_at.clone(),
         uuid: Some(manifest.uuid.clone()),
+        mount_at_start: None,
     };
     upsert_library_entry_claiming_default(registry_path, new_name, &entry)
         .with_context(|| format!("register '{}' in {}", new_name, registry_path.display()))?;
@@ -413,6 +414,7 @@ mod tests {
             index_profile: None,
             created_at: source_manifest.created_at.clone(),
             uuid: Some(source_manifest.uuid.clone()),
+            mount_at_start: None,
         };
         upsert_library_entry(&registry_path, "source-lib", &entry).expect("register source");
 
@@ -455,6 +457,7 @@ mod tests {
             index_profile: None,
             created_at: Some("2020-01-01T00:00:00Z".to_string()),
             uuid: None,
+            mount_at_start: None,
         };
         upsert_library_entry(&registry_path, "taken", &entry).expect("register source");
         let occupied = dir.path().join("occupied");

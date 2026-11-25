@@ -306,6 +306,7 @@ mod tests {
             created_at: None,
             uuid: None,
             is_default: false,
+            mount_at_start: true,
         }
     }
 

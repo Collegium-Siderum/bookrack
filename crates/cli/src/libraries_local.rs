@@ -206,13 +206,15 @@ fn scan_register(outcome: &ScanOutcome, kind: Option<LibraryKind>) -> Result<()>
 /// `libraries add <name> <path>` and `libraries register <path>`: register
 /// an existing data root, writing an identity manifest first when the
 /// root has none. `key` is `Some` for `add` (and `register --name`),
-/// `None` for a bare `register` (the name is derived).
+/// `None` for a bare `register` (the name is derived). `mount_at_start`
+/// is the entry's value to record, `None` to keep what it records.
 pub fn add(
     key: Option<String>,
     path: PathBuf,
     kind: Option<LibraryKind>,
     description: Option<String>,
     new_uuid: bool,
+    mount_at_start: Option<bool>,
     yes: bool,
 ) -> Result<()> {
     let registry_path = registry_path()?;
@@ -240,6 +242,7 @@ pub fn add(
         AddOptions {
             new_uuid,
             default_when_absent: true,
+            mount_at_start,
         },
         confirm,
     )
@@ -528,6 +531,7 @@ pub fn config(name: String, sets: Vec<(String, String)>, unset: Vec<String>) -> 
                 index_profile: value.clone(),
                 created_at: entry.created_at.clone(),
                 uuid: entry.uuid.clone(),
+                mount_at_start: None,
             };
             upsert_library_entry(&registry_path, &name, &fields).map_err(config_error)?;
             true

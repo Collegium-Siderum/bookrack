@@ -354,6 +354,7 @@ pub fn register_root(registry: &Path, name: &str, root: &Path) {
             index_profile: manifest.index_profile,
             created_at: manifest.created_at,
             uuid: Some(manifest.uuid),
+            mount_at_start: None,
         },
         None => LibraryEntryFields {
             data_dir: root.to_path_buf(),
@@ -362,6 +363,7 @@ pub fn register_root(registry: &Path, name: &str, root: &Path) {
             index_profile: None,
             created_at: None,
             uuid: None,
+            mount_at_start: None,
         },
     };
     bookrack_config::upsert_library_entry(registry, name, &fields)

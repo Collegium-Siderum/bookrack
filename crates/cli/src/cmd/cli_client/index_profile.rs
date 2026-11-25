@@ -334,6 +334,7 @@ fn declare_target(plan: &ApplyPlan, name: &str) -> Result<()> {
                 index_profile: Some(name.to_string()),
                 created_at: entry.created_at.clone(),
                 uuid: entry.uuid.clone(),
+                mount_at_start: None,
             };
             upsert_library_entry(&registry_path, &entry.name, &fields).with_context(|| {
                 format!(

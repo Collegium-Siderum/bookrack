@@ -51,6 +51,7 @@ fn register(sandbox: &Sandbox, name: &str, root: &Path, uuid: &str) {
             index_profile: None,
             created_at: None,
             uuid: Some(uuid.to_string()),
+            mount_at_start: None,
         },
     )
     .expect("seed the registry entry");
