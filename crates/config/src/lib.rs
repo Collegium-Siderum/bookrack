@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use bookrack_core::knob::{
-    Candidate, DotenvSupply, KnobOrigin, KnobReach, Layer, ReadAt, env_layers, resolve_knob,
+    Candidate, DotenvSupply, KnobOrigin, KnobReach, Layer, ReadAt, resolve_knob,
 };
 
 pub mod advice_record;
@@ -61,9 +61,6 @@ bookrack_core::fixed_settings! {
         "tokens one physical batch of the supervised rerank server holds",
         acts on "a rerank call, which fails outright on a pair larger than this";
 }
-
-/// Environment variable naming the data root (an absolute directory).
-pub const DATA_DIR_ENV: &str = "BOOKRACK_DATA_DIR";
 
 /// Environment variable naming the library registry file (TOML). Optional;
 /// only `--library` selection needs it. See [`registry`].
@@ -444,70 +441,20 @@ pub struct Config {
     source: ResolutionSource,
     root_config: RootConfig,
     config_notices: Vec<ConfigNotice>,
-    shadowed_default: Option<ShadowedDefault>,
-    library_identification: Option<LibraryIdentification>,
-    unusable_registry: Option<UnusableRegistry>,
-}
-
-/// A registry `default` library that a path-class resolution silently
-/// overrides.
-///
-/// When the data root is won by a path — the `--data-dir` flag,
-/// [`DATA_DIR_ENV`], or the portable exe-neighbour layout — a registry
-/// `default = "<name>"` set by the operator has no effect on which root
-/// is served, yet stays on disk. This records the eclipsed default so
-/// `bookrack doctor` and `library.info` can surface it, instead of the
-/// operator having to infer the eclipse from [`ResolutionSource`] alone.
-/// The precedence itself is unchanged: the path source still wins.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShadowedDefault {
-    /// The registry name the eclipsed `default` points at.
-    pub name: String,
-    /// The data root that name maps to — the root that would have been
-    /// served had no path source pre-empted it.
-    pub data_dir: PathBuf,
-}
-
-/// A registry that could not be read, on a resolution that did not need
-/// it.
-///
-/// A root fixed by the `--data-dir` flag, [`DATA_DIR_ENV`], or the
-/// portable layout consults no registry, so an unreadable one must not
-/// veto it. The resolution succeeds; what it loses is the annotation
-/// layer — [`Config::shadowed_default`] and
-/// [`Config::library_identification`] simply have no input — and the
-/// failure is recorded here for a front end to render.
-///
-/// `None` means the registry loaded, there was none to load, or the
-/// failure was fatal: a rung that consumes the registry raises it
-/// instead of recording it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnusableRegistry {
-    /// The file that could not be read.
-    pub path: PathBuf,
-    /// Why it could not be used. Carried as text because
-    /// [`ConfigError`] is not `Clone` and [`Config`] is.
-    pub reason: String,
 }
 
 /// How the data root in a resolved [`Config`] was selected.
 ///
 /// Surfaced to operators by `bookrack doctor` so the precedence ladder
 /// inside [`Config::resolve`] is no longer a black box: a wrong root is
-/// diagnosed by reading the source, not by guessing.
+/// diagnosed by reading the source, not by guessing. Every rung names a
+/// library in a registry; a root is never selected by its path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolutionSource {
-    /// Won by the `--data-dir` CLI flag.
-    DataDirFlag,
     /// Won by `--library <name>`, with the path looked up in the
     /// registry — the [`REGISTRY_ENV`] one when set, else the
     /// platform-default one.
     LibraryFlag,
-    /// Won by the [`DATA_DIR_ENV`] environment variable.
-    EnvVar,
-    /// Won by a `bookrack-data` directory next to the running binary —
-    /// the portable layout a self-contained tarball ships with.
-    PortableExeNeighbor,
     /// Won by the registry's `default = "<name>"` entry — the registry
     /// named by [`REGISTRY_ENV`].
     RegistryDefault,
@@ -530,11 +477,8 @@ impl ResolutionSource {
     /// a rung that can win, it is the mark of a [`Config::new`] that
     /// never climbed. A row for such a config reports that one source
     /// alone, because no other could have applied.
-    pub(crate) const LADDER: [ResolutionSource; 6] = [
-        ResolutionSource::DataDirFlag,
+    pub(crate) const LADDER: [ResolutionSource; 3] = [
         ResolutionSource::LibraryFlag,
-        ResolutionSource::EnvVar,
-        ResolutionSource::PortableExeNeighbor,
         ResolutionSource::RegistryDefault,
         ResolutionSource::DefaultRegistryDefault,
     ];
@@ -546,12 +490,7 @@ impl ResolutionSource {
     /// particular one — the same division every other knob's row uses.
     pub(crate) fn as_layer(self) -> (Layer, &'static str) {
         match self {
-            ResolutionSource::DataDirFlag => (Layer::Flag, "--data-dir"),
             ResolutionSource::LibraryFlag => (Layer::Flag, "--library"),
-            ResolutionSource::EnvVar => (Layer::Environment, DATA_DIR_ENV),
-            ResolutionSource::PortableExeNeighbor => {
-                (Layer::Platform, "bookrack-data beside the executable")
-            }
             ResolutionSource::RegistryDefault => {
                 (Layer::Registry, "the registry named by the environment")
             }
@@ -563,39 +502,11 @@ impl ResolutionSource {
     }
 }
 
-/// How a resolved [`Config`]'s library name was determined — a second
-/// axis orthogonal to [`ResolutionSource`], which records how the *root*
-/// was chosen rather than who the root is.
-///
-/// A registry-class source (`--library` or a registry `default`) carries
-/// its name straight from the selection, reported as
-/// [`LibraryIdentification::Selected`]. A path-class root — the
-/// `--data-dir` flag, [`DATA_DIR_ENV`], or the portable layout — is
-/// anonymous at selection time; [`Config::resolve`] matches it back
-/// against the registry, claiming a name by manifest uuid
-/// ([`LibraryIdentification::ManifestUuid`]) or, failing that, by path
-/// ([`LibraryIdentification::Path`]). A root that matches no entry stays
-/// anonymous and has no identification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LibraryIdentification {
-    /// The name came directly from the registry selection: `--library`
-    /// or a registry `default` entry.
-    Selected,
-    /// A path-class root was claimed by matching its manifest uuid to a
-    /// registry entry.
-    ManifestUuid,
-    /// A path-class root was claimed by matching its path to a registry
-    /// entry — the root has no manifest, or its uuid matched no entry.
-    Path,
-}
-
-/// How the data root to operate on was selected on the command line.
-/// Both fields default to `None`; resolution then falls back to the
-/// data-root variable and finally the registry's default library.
+/// How the library to operate on was selected on the command line.
+/// With no name, resolution falls back to the registry's default
+/// library.
 #[derive(Debug, Default, Clone)]
 pub struct LibrarySelection {
-    /// An explicit data root, from `--data-dir`. Wins over everything.
-    pub data_dir: Option<PathBuf>,
     /// A registry library name, from `--library`.
     pub library: Option<String>,
 }
@@ -603,15 +514,16 @@ pub struct LibrarySelection {
 /// Why configuration resolution failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    /// No source selected a data root: no flag, no env var, no portable
-    /// layout, and no registry default. The wizard creates one.
+    /// No source selected a data root: no `--library` and no registry
+    /// default. The wizard creates one.
     #[error(
         "no library configured: run `bookrack init` to set one up, \
-         or pass --data-dir, or set {DATA_DIR_ENV}"
+         or pass --library <name>"
     )]
     MissingDataDir,
     /// The selected data root is not an existing directory — usually a
-    /// typo in a flag, the registry, or the data-root variable.
+    /// registry entry whose root was moved or is on a volume that is
+    /// not mounted.
     #[error("the data root {} is not an existing directory", .0.display())]
     DataDirNotFound(PathBuf),
     /// `--library` names a library the registry does not define.
@@ -693,24 +605,12 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// Resolve configuration from the environment, loading a `.env`
-    /// file first if one is present.
-    ///
-    /// Equivalent to [`Config::resolve`] with an empty selection: the
-    /// data root comes from the data-root variable (or the registry's
-    /// default library, if one is set).
-    pub fn load() -> Result<Config, ConfigError> {
-        // root identity: read-only; forwards to the resolver, each caller of load is marked
-        Config::resolve(&LibrarySelection::default())
-    }
-
     /// Resolve the data root and everything derived from it, reading the
     /// process environment.
     ///
     /// The precedence ladder lives in [`select_root`]; what this
-    /// function adds is the environment it reads and the two
-    /// annotations it attaches afterwards — the eclipsed registry
-    /// `default` and the name claimed for a path-class root.
+    /// function adds is the environment it reads: which registry to
+    /// consult.
     ///
     /// [`REGISTRY_ENV`], when it carries a non-blank value, names the
     /// only registry consulted: the platform-default one is not read.
@@ -721,42 +621,15 @@ impl Config {
     /// environment it set.
     pub fn resolve(selection: &LibrarySelection) -> Result<Config, ConfigError> {
         let registries = load_registries(std::env::var(REGISTRY_ENV).ok(), load_default_registry);
-        let registry = registries.env;
-        let default_registry = registries.platform_default;
-        let portable = portable_data_dir();
         let selected = select_root(
             selection,
-            std::env::var(DATA_DIR_ENV).ok(),
-            registry.as_ref(),
-            portable,
-            default_registry.as_ref(),
+            registries.env.as_ref(),
+            registries.platform_default.as_ref(),
         );
-        let (resolved, deferred) = raise_deferred_registry_failure(selected, registries.failure)?;
-        let mut config = finish(resolved)?;
-        config.unusable_registry = deferred.as_ref().and_then(unusable_registry_record);
-        // A path-class resolution can leave a registry `default` set but
-        // ineffective. Detecting it here — after the root is chosen —
-        // enriches the Config without touching which root won.
-        config.shadowed_default = detect_shadowed_default(
-            config.source,
-            &config.data_dir,
-            registry.as_ref(),
-            default_registry.as_ref(),
-        );
-        // A path-class root arrives anonymous; claim its registry name by
-        // manifest uuid, then by path. Orthogonal to the shadow above and
-        // never fails — an unmatched or unreadable root stays anonymous.
-        let (identified, identification) = identify_library(
-            config.source,
-            &config.data_dir,
-            registry.as_ref(),
-            default_registry.as_ref(),
-        );
-        if identified.is_some() {
-            config.library = identified;
-        }
-        config.library_identification = identification;
-        Ok(config)
+        finish(raise_deferred_registry_failure(
+            selected,
+            registries.failure,
+        )?)
     }
 
     /// A configuration for `data_dir` taken as given: no registry is
@@ -768,9 +641,6 @@ impl Config {
             source: ResolutionSource::Explicit,
             root_config: RootConfig::default(),
             config_notices: Vec::new(),
-            shadowed_default: None,
-            library_identification: None,
-            unusable_registry: None,
         }
     }
 
@@ -791,11 +661,9 @@ impl Config {
         &self.data_dir
     }
 
-    /// The registry library name the data root was selected from, when
-    /// the resolution went through the registry (`--library` or the
-    /// registry's `default`). `None` when the root came directly from a
-    /// path (the `--data-dir` flag, [`DATA_DIR_ENV`], or
-    /// [`Config::new`]).
+    /// The registry library name the data root was selected from: the
+    /// `--library` name or the registry's `default`. `None` only for a
+    /// [`Config::new`].
     pub fn library(&self) -> Option<&str> {
         self.library.as_deref()
     }
@@ -805,36 +673,6 @@ impl Config {
     /// won, instead of guessing.
     pub fn source(&self) -> ResolutionSource {
         self.source
-    }
-
-    /// The registry `default` library eclipsed by a path-class
-    /// resolution, when one is set but has no effect on the served root.
-    /// `None` when the default won, no default is set, or the served
-    /// root already matches the default's root. Surfaced by `bookrack
-    /// info` and `bookrack doctor` so a silently-overridden default is
-    /// visible instead of inferred.
-    pub fn shadowed_default(&self) -> Option<&ShadowedDefault> {
-        self.shadowed_default.as_ref()
-    }
-
-    /// The registry that could not be read on a resolution that did not
-    /// need it. `None` when the registry loaded, when there was none to
-    /// load, or when the failure was fatal — a rung that consumes the
-    /// registry raises the error rather than recording it here. See
-    /// [`UnusableRegistry`].
-    pub fn unusable_registry(&self) -> Option<&UnusableRegistry> {
-        self.unusable_registry.as_ref()
-    }
-
-    /// How the resolved library name was determined — `Selected` for a
-    /// registry selection, `ManifestUuid` or `Path` when a path-class
-    /// root was claimed against the registry after selection. `Some`
-    /// exactly when [`Config::library`] is, and `None` for an anonymous
-    /// path-class root or [`Config::new`]. The second axis alongside
-    /// [`Config::source`]: source says how the root was chosen,
-    /// identification says who the root turned out to be.
-    pub fn library_identification(&self) -> Option<LibraryIdentification> {
-        self.library_identification
     }
 
     /// Directory of user-provided original book files awaiting intake.
@@ -994,9 +832,9 @@ pub struct LibraryEntry {
 /// Resolves the registry file the same way the write verbs do (see
 /// [`registry_target_path`]): [`REGISTRY_ENV`] wins when set;
 /// otherwise the platform-default registry is read when it exists.
-/// Returns `Ok(None)` when neither names a registry — the registry is
-/// optional, and a binary that resolves through [`DATA_DIR_ENV`] alone
-/// has no registry to list. A registry named by [`REGISTRY_ENV`] that
+/// Returns `Ok(None)` when neither names a registry — a host where
+/// nothing has been registered yet has no registry to list. A registry
+/// named by [`REGISTRY_ENV`] that
 /// is missing, malformed, or unreadable surfaces as the matching
 /// error; a missing platform-default file is simply `Ok(None)`.
 pub fn list_libraries() -> Result<Option<Vec<LibraryEntry>>, ConfigError> {
@@ -1177,6 +1015,12 @@ const RETIRED_VECTORS_HELP: &str = "the ANN search overrides are per-request onl
 /// name rather than left among the variables no knob reads. No entry
 /// names a variable the knob inventory still carries.
 pub const RETIRED_ENV_VARS: &[RetiredVariable] = &[
+    RetiredVariable {
+        name: "BOOKRACK_DATA_DIR",
+        help: "a library is selected by its registry name -- pass `--library <name>`, \
+               registering the root first with `bookrack libraries register <path>`, then \
+               unset the variable",
+    },
     RetiredVariable {
         name: "BOOKRACK_VECTORS_BYPASS_ANN",
         help: RETIRED_VECTORS_HELP,
@@ -1703,7 +1547,6 @@ pub const MCP_SERVER_NAME: &str = "bookrack";
 pub const SITE_ENV_CONSTANTS: &[&str] = &[
     NO_DOTENV_ENV,
     REGISTRY_ENV,
-    DATA_DIR_ENV,
     OLLAMA_URL_ENV,
     BACKUP_DIR_ENV,
     DAEMON_STATE_DIR_ENV,
@@ -2443,39 +2286,26 @@ pub(crate) fn unrooted_backup_dir_knob(
 ///
 /// Derived from the source the resolution already recorded rather than
 /// re-walking the ladder, so this row and `library.info` cannot
-/// disagree about which rung won. `env` is what the data-root variable
-/// holds; when a flag outranked it, the row reports it as a losing
-/// layer.
-pub(crate) fn data_dir_knob(
-    data_dir: &Path,
-    source: ResolutionSource,
-    env: Option<String>,
-    dotenv: Option<DotenvSupply<'_>>,
-) -> KnobOrigin {
+/// disagree about which rung won.
+pub(crate) fn data_dir_knob(data_dir: &Path, source: ResolutionSource) -> KnobOrigin {
     resolve_knob(
         "data_dir",
         KnobReach::Process,
         ReadAt::DuringResolution,
-        data_dir_candidates(Some((data_dir, source)), env_trimmed(env), dotenv),
+        data_dir_candidates(Some((data_dir, source))),
     )
 }
 
-/// The data root when resolution did not reach one.
-///
-/// The ladder is the same, and the environment rung still reports what
-/// it was pointed at: that value was read, and an operator debugging a
-/// failed resolution needs to see it. Whether the resolution succeeded
-/// is a separate question, answered by the error rather than by this
-/// row.
-pub(crate) fn unresolved_data_dir_knob(
-    env: Option<String>,
-    dotenv: Option<DotenvSupply<'_>>,
-) -> KnobOrigin {
+/// The data root when resolution did not reach one: the same ladder,
+/// with no rung holding a value. Whether the resolution failed or named
+/// nothing is a separate question, answered by the caller rather than
+/// by this row.
+pub(crate) fn unresolved_data_dir_knob() -> KnobOrigin {
     resolve_knob(
         "data_dir",
         KnobReach::Process,
         ReadAt::DuringResolution,
-        data_dir_candidates(None, env_trimmed(env), dotenv),
+        data_dir_candidates(None),
     )
 }
 
@@ -2484,37 +2314,10 @@ pub(crate) fn unresolved_data_dir_knob(
 ///
 /// The whole ladder rather than just the winner, so the row names the
 /// places a root can be selected from even when one already was. A
-/// rung below the winner whose value would have to be computed — the
-/// directory beside the executable, a registry's default — offers
-/// nothing: resolution short-circuits, so what it would have produced
-/// was never computed and must not be guessed at here.
-///
-/// The environment rung is read, not computed: the variable holds what
-/// it holds whichever rung won. `env_read` carries that text, trimmed,
-/// on every path, so a root a flag outranked is reported as the losing
-/// layer it is; with the variable itself the winner, the resolved root
-/// is the rung's value instead.
-///
-/// A variable the dotenv file supplied is the file's value wearing the
-/// environment's clothes — the loader wrote it into the process
-/// environment, so it is indistinguishable to whoever reads it. The
-/// rung therefore draws its layers through [`env_layers`], the same
-/// call every other variable's row goes through, so a root set in the
-/// file is credited to the file whether it won or lost, and a file
-/// line the real environment beat is reported as the losing layer it
-/// is.
-///
-/// A rung whose variable is unset or blank offers nothing, and is not
-/// split into two silent layers that would name a file that decided
-/// nothing. A line the file wrote and the real environment eclipsed is
-/// still reported there: the loader recorded that discard when it read
-/// the file, so the silent rung carries it as a
-/// [`Candidate::discarded`], which is reported and can never be taken.
-fn data_dir_candidates(
-    resolved: Option<(&Path, ResolutionSource)>,
-    env_read: Option<String>,
-    dotenv: Option<DotenvSupply<'_>>,
-) -> Vec<Candidate> {
+/// rung below the winner offers nothing: resolution short-circuits, so
+/// what a registry's default would have produced was never computed
+/// and must not be guessed at here.
+fn data_dir_candidates(resolved: Option<(&Path, ResolutionSource)>) -> Vec<Candidate> {
     let winner = resolved.map(|(_, source)| source);
     let value = resolved.map(|(dir, _)| dir.display().to_string());
 
@@ -2525,27 +2328,10 @@ fn data_dir_candidates(
 
     ResolutionSource::LADDER
         .iter()
-        .flat_map(|source| {
+        .map(|source| {
             let (layer, site) = source.as_layer();
             let held = (Some(*source) == winner).then(|| value.clone()).flatten();
-            match source {
-                ResolutionSource::EnvVar => match held.or_else(|| env_read.clone()) {
-                    Some(read) => env_layers(dotenv, DATA_DIR_ENV, Some(read)),
-                    // The eclipsed rung goes below the environment and
-                    // above the platform rung that follows, which is
-                    // the order `Layer` already declares.
-                    None => {
-                        let mut rungs = vec![Candidate::of(layer, site, None)];
-                        if let Some(load) = dotenv
-                            && let Some(value) = load.eclipsed(DATA_DIR_ENV)
-                        {
-                            rungs.push(Candidate::discarded(Layer::Dotenv, load.path, value));
-                        }
-                        rungs
-                    }
-                },
-                _ => vec![Candidate::of(layer, site, held)],
-            }
+            Candidate::of(layer, site, held)
         })
         .collect()
 }
@@ -2614,63 +2400,31 @@ struct Resolved {
 
 /// Pick the data root by precedence, without checking that the chosen
 /// path exists. Pure over its inputs so the precedence rules can be
-/// tested without mutating the environment, writing registry files, or
-/// touching the running executable's directory.
+/// tested without mutating the environment or writing registry files.
 ///
-/// Two levels decide it. An explicit target names a root or a library
-/// outright; a default pointer is what a registry supplies when nothing
-/// was named. Any explicit target beats any default pointer, and within
-/// a level the order below settles ties. Highest first:
+/// Every rung names a library; a root is never selected by its path.
+/// Highest first:
 ///
-/// Explicit targets —
-/// 1. the `--data-dir` flag,
-/// 2. the `--library` flag (looked up in the registry, then the
+/// 1. the `--library` flag (looked up in the registry, then the
 ///    platform-default registry),
-/// 3. the data-root environment variable,
-/// 4. a `bookrack-data` directory probed beside the running binary.
-///
-/// Default pointers —
-/// 5. the registry's default library,
-/// 6. the platform-default registry's default library.
+/// 2. the registry's default library,
+/// 3. the platform-default registry's default library.
 ///
 /// Both registries are parameters because the function is pure, not
 /// because both are ever populated at once: [`Config::resolve`] passes
-/// at most one of them, so rungs 2 and 6 fall back to the second table
+/// at most one of them, so rungs 1 and 3 fall back to the second table
 /// only in tests that construct one directly.
 fn select_root(
     selection: &LibrarySelection,
-    env_data_dir: Option<String>,
     registry: Option<&Registry>,
-    portable_dir: Option<PathBuf>,
     default_registry: Option<&Registry>,
 ) -> Result<Resolved, ConfigError> {
-    if let Some(dir) = &selection.data_dir {
-        return Ok(Resolved {
-            data_dir: dir.clone(),
-            source: ResolutionSource::DataDirFlag,
-            library: None,
-        });
-    }
     if let Some(name) = &selection.library {
         let data_dir = lookup_library_either(registry, default_registry, name)?;
         return Ok(Resolved {
             data_dir,
             source: ResolutionSource::LibraryFlag,
             library: Some(name.clone()),
-        });
-    }
-    if let Some(dir) = env_trimmed(env_data_dir) {
-        return Ok(Resolved {
-            data_dir: PathBuf::from(dir),
-            source: ResolutionSource::EnvVar,
-            library: None,
-        });
-    }
-    if let Some(dir) = portable_dir {
-        return Ok(Resolved {
-            data_dir: dir,
-            source: ResolutionSource::PortableExeNeighbor,
-            library: None,
         });
     }
     if let Some(registry) = registry
@@ -2713,9 +2467,8 @@ fn lookup_library(registry: &Registry, name: &str) -> Result<PathBuf, ConfigErro
 }
 
 /// Look up a named library across both registries, the [`REGISTRY_ENV`]
-/// one before the platform-default one — the same precedence the bypass
-/// enrichments apply — so a name carried by both resolves to the env
-/// registry's entry. With neither registry present the error is
+/// one before the platform-default one, so a name carried by both
+/// resolves to the env registry's entry. With neither registry present the error is
 /// [`ConfigError::RegistryNotConfigured`]; with a name neither carries,
 /// [`ConfigError::UnknownLibrary`] lists the sorted union of both
 /// registries' names.
@@ -2746,221 +2499,6 @@ fn lookup_library_either(
         name: name.to_string(),
         available,
     })
-}
-
-/// Detect a registry `default` library eclipsed by a path-class
-/// resolution. Pure over its inputs — a bypass enrichment run after
-/// [`select_root`] chose the root, so it never influences which root
-/// wins and never fails.
-///
-/// A shadow exists only when the root was won by a path source
-/// ([`ResolutionSource::DataDirFlag`], [`ResolutionSource::EnvVar`], or
-/// [`ResolutionSource::PortableExeNeighbor`]) *and* a registry sets a
-/// `default` that resolves to a root other than `resolved_dir`. A
-/// `--library` selection and the two registry-default rungs are the
-/// operator's intent or the default already winning, so neither shadows.
-/// The default is looked up registry-first, then the platform-default
-/// registry, matching [`select_root`]'s 5th and 6th rungs.
-fn detect_shadowed_default(
-    source: ResolutionSource,
-    resolved_dir: &Path,
-    registry: Option<&Registry>,
-    default_registry: Option<&Registry>,
-) -> Option<ShadowedDefault> {
-    match source {
-        ResolutionSource::DataDirFlag
-        | ResolutionSource::EnvVar
-        | ResolutionSource::PortableExeNeighbor => {}
-        ResolutionSource::LibraryFlag
-        | ResolutionSource::RegistryDefault
-        | ResolutionSource::DefaultRegistryDefault
-        | ResolutionSource::Explicit => return None,
-    }
-    let (name, data_dir) = registry
-        .and_then(registry_default_root)
-        .or_else(|| default_registry.and_then(registry_default_root))?;
-    if data_dir == resolved_dir {
-        None
-    } else {
-        Some(ShadowedDefault { name, data_dir })
-    }
-}
-
-/// The registry's `default` library name paired with its resolved root,
-/// or `None` when no default is set or it names an entry the registry
-/// does not carry. Pure over the registry.
-fn registry_default_root(registry: &Registry) -> Option<(String, PathBuf)> {
-    let name = registry.default.clone()?;
-    let data_dir = lookup_library(registry, &name).ok()?;
-    Some((name, data_dir))
-}
-
-/// Determine the resolved root's library name and how it was identified,
-/// run after [`select_root`] and [`finish`]. Pure over its inputs and,
-/// like [`detect_shadowed_default`], a bypass enrichment that never fails
-/// and never changes which root won.
-///
-/// A registry-class source (`--library`, either registry `default`) has
-/// its name already in hand from selection, so this reports
-/// [`LibraryIdentification::Selected`] without re-deriving it (the name
-/// component is `None`, leaving the selected name untouched). A
-/// path-class source is anonymous, so the effective root's manifest is
-/// matched back against the registry: an `Ok(Some(_))` manifest is tried
-/// by uuid first ([`LibraryIdentification::ManifestUuid`]); an absent
-/// manifest, or a uuid that matches no entry, falls back to a path match
-/// ([`LibraryIdentification::Path`]). A uuid the registry records at
-/// another path yields no claim: the root is the same library by
-/// identity and another place on disk, and naming it would redirect
-/// every registry-aware surface to the recorded root. A manifest that
-/// fails to read yields no claim either — the root stays anonymous
-/// rather than being claimed on shaky identity. The registry is
-/// consulted before the platform-default registry, matching
-/// [`select_root`]'s precedence.
-fn identify_library(
-    source: ResolutionSource,
-    resolved_dir: &Path,
-    registry: Option<&Registry>,
-    default_registry: Option<&Registry>,
-) -> (Option<String>, Option<LibraryIdentification>) {
-    match source {
-        ResolutionSource::LibraryFlag
-        | ResolutionSource::RegistryDefault
-        | ResolutionSource::DefaultRegistryDefault => {
-            return (None, Some(LibraryIdentification::Selected));
-        }
-        ResolutionSource::Explicit => return (None, None),
-        ResolutionSource::DataDirFlag
-        | ResolutionSource::EnvVar
-        | ResolutionSource::PortableExeNeighbor => {}
-    }
-    let registries: Vec<&Registry> = [registry, default_registry].into_iter().flatten().collect();
-    match load_manifest(resolved_dir) {
-        Ok(Some(manifest)) => match claim_root_by_uuid(&registries, &manifest.uuid, resolved_dir) {
-            UuidClaim::Named(name) => (Some(name), Some(LibraryIdentification::ManifestUuid)),
-            UuidClaim::Elsewhere { .. } => (None, None),
-            UuidClaim::NoMatch => claim_root_by_path(&registries, resolved_dir),
-        },
-        Ok(None) => claim_root_by_path(&registries, resolved_dir),
-        Err(_) => (None, None),
-    }
-}
-
-/// What a manifest uuid says about a root once matched against the
-/// registries. Shared by [`identify_library`] and [`identify_root_in`],
-/// so the resolver and the routing translation never disagree on
-/// whether a hit at another path counts as a claim.
-enum UuidClaim {
-    /// An entry carries the uuid and points at this root.
-    Named(String),
-    /// An entry carries the uuid and points somewhere else.
-    Elsewhere { name: String, entry_root: PathBuf },
-    /// No entry carries the uuid.
-    NoMatch,
-}
-
-/// Match `uuid` against the registries, registry before platform
-/// default, and compare the hit's recorded root with `root`.
-fn claim_root_by_uuid(registries: &[&Registry], uuid: &str, root: &Path) -> UuidClaim {
-    for reg in registries {
-        if let Some(entry) = find_library_by_uuid(reg, uuid) {
-            return if same_root(&entry.data_dir, root) {
-                UuidClaim::Named(entry.name)
-            } else {
-                UuidClaim::Elsewhere {
-                    name: entry.name,
-                    entry_root: entry.data_dir,
-                }
-            };
-        }
-    }
-    UuidClaim::NoMatch
-}
-
-/// What a data root turns out to be, once matched against the library
-/// registry.
-///
-/// A path is not something a daemon serving several libraries can be
-/// asked for, so a client holding one has to turn it into a registry
-/// name before it can route. This is that translation, and its three
-/// outcomes are the three things the caller has to say differently.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RootIdentity {
-    /// The root is a registered library's, matched by manifest uuid or
-    /// by path, and the entry points at this same place.
-    Named {
-        name: String,
-        by: LibraryIdentification,
-    },
-    /// The root's manifest carries the uuid of a registered library
-    /// whose entry points somewhere else. Reported rather than
-    /// followed: the two are the same library by identity and
-    /// different places on disk, and acting on the registered one
-    /// would silently redirect a caller who named a path.
-    UuidElsewhere { name: String, entry_root: PathBuf },
-    /// No entry in any registry matches this root.
-    Unregistered,
-}
-
-/// Match `root` against the library registry the environment names.
-///
-/// Reads [`REGISTRY_ENV`] and the platform-default registry in the same
-/// precedence [`Config::resolve`] uses, so a caller translating a path
-/// selection reaches the same entries the resolver would. An
-/// unreadable registry answers [`RootIdentity::Unregistered`]: the
-/// question here is which entry claims this root, and no readable
-/// entries means none does.
-pub fn identify_root(root: &Path) -> RootIdentity {
-    let registries = load_registries(std::env::var(REGISTRY_ENV).ok(), load_default_registry);
-    let loaded: Vec<&Registry> = [
-        registries.env.as_ref(),
-        registries.platform_default.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    identify_root_in(&loaded, root)
-}
-
-/// [`identify_root`] against registries already in hand. Pure.
-fn identify_root_in(registries: &[&Registry], root: &Path) -> RootIdentity {
-    if let Ok(Some(manifest)) = load_manifest(root) {
-        match claim_root_by_uuid(registries, &manifest.uuid, root) {
-            UuidClaim::Named(name) => {
-                return RootIdentity::Named {
-                    name,
-                    by: LibraryIdentification::ManifestUuid,
-                };
-            }
-            UuidClaim::Elsewhere { name, entry_root } => {
-                return RootIdentity::UuidElsewhere { name, entry_root };
-            }
-            UuidClaim::NoMatch => {}
-        }
-    }
-    match claim_root_by_path(registries, root) {
-        (Some(name), Some(by)) => RootIdentity::Named { name, by },
-        _ => RootIdentity::Unregistered,
-    }
-}
-
-/// Claim a registry name for `resolved_dir` by matching an entry's data
-/// root to it, registry before platform-default registry. Both sides are
-/// canonicalized best-effort before comparison — a failure to
-/// canonicalize (a nonexistent or unreadable path) falls back to a raw
-/// comparison — so a mount alias or symlink still matches.
-fn claim_root_by_path(
-    registries: &[&Registry],
-    resolved_dir: &Path,
-) -> (Option<String>, Option<LibraryIdentification>) {
-    for reg in registries {
-        if let Some(entry) = library_entries(reg)
-            .into_iter()
-            .find(|entry| same_root(&entry.data_dir, resolved_dir))
-        {
-            return (Some(entry.name), Some(LibraryIdentification::Path));
-        }
-    }
-    (None, None)
 }
 
 /// Whether two paths name the same root, comparing canonicalized forms
@@ -3008,9 +2546,6 @@ fn finish(resolved: Resolved) -> Result<Config, ConfigError> {
         source,
         root_config,
         config_notices,
-        shadowed_default: None,
-        library_identification: None,
-        unusable_registry: None,
     })
 }
 
@@ -3542,8 +3077,7 @@ pub fn find_library(path: &Path, name: &str) -> Result<Option<LibraryEntry>, Con
 /// Look up one registry entry by manifest uuid, returning `None` when no
 /// entry carries a matching uuid. The uuid-keyed counterpart to
 /// [`find_library`]: [`add_library`] uses it to detect a uuid already
-/// registered under another name, and [`Config::resolve`] to claim a
-/// path-class root's registry name.
+/// registered under another name.
 pub fn find_library_by_uuid(registry: &Registry, uuid: &str) -> Option<LibraryEntry> {
     library_entries(registry)
         .into_iter()
@@ -3855,42 +3389,21 @@ fn load_registries(
 /// verdicts [`select_root`] can reach to two:
 /// [`ConfigError::RegistryNotConfigured`], from a `--library` that had
 /// no table to look in, and [`ConfigError::MissingDataDir`], from
-/// falling off the end past rungs 5 and 6. Both are symptoms of the
-/// read failure, and both are replaced by it, so the caller is told the
-/// registry could not be read rather than that no library is
+/// falling off the end past the two default rungs. Both are symptoms of
+/// the read failure, and both are replaced by it, so the caller is told
+/// the registry could not be read rather than that no library is
 /// configured. [`ConfigError::UnknownLibrary`] cannot occur: naming it
-/// requires a table that parsed.
-///
-/// A resolution that succeeded keeps the failure and hands it back, for
-/// the caller to record as an [`UnusableRegistry`].
+/// requires a table that parsed, and every rung consumes the registry,
+/// so no resolution succeeds past a failed read.
 fn raise_deferred_registry_failure(
     selected: Result<Resolved, ConfigError>,
     deferred: Option<ConfigError>,
-) -> Result<(Resolved, Option<ConfigError>), ConfigError> {
+) -> Result<Resolved, ConfigError> {
     match selected {
-        Ok(resolved) => Ok((resolved, deferred)),
         Err(symptom @ (ConfigError::RegistryNotConfigured | ConfigError::MissingDataDir)) => {
             Err(deferred.unwrap_or(symptom))
         }
-        Err(other) => Err(other),
-    }
-}
-
-/// Render a registry read failure as the record a [`Config`] carries.
-///
-/// `None` for anything that is not a registry read failure: those are
-/// raised, never recorded.
-fn unusable_registry_record(error: &ConfigError) -> Option<UnusableRegistry> {
-    match error {
-        ConfigError::RegistryUnreadable { path, source } => Some(UnusableRegistry {
-            path: path.clone(),
-            reason: format!("cannot be read: {source}"),
-        }),
-        ConfigError::RegistryMalformed { path, .. } => Some(UnusableRegistry {
-            path: path.clone(),
-            reason: "does not parse".to_string(),
-        }),
-        _ => None,
+        other => other,
     }
 }
 
@@ -3912,21 +3425,19 @@ fn load_registry(path: Option<String>) -> Result<Option<Registry>, ConfigError> 
     Ok(Some(registry))
 }
 
-/// Directory name probed beside the running binary as a portable-mode
-/// data root. A self-contained tarball that ships with a
-/// `bookrack-data/` subdirectory next to the binary is then movable
-/// (and the directory remains writable) without any environment
-/// configuration.
+/// Directory name the setup wizard probes beside the running binary.
+/// A self-contained tarball may ship with a `bookrack-data/`
+/// subdirectory next to the binary; the wizard offers it as the data
+/// root to create, or, when it already carries an identity manifest,
+/// offers to register it. It is never selected by resolution: a library
+/// is reached by its registry name.
 pub const PORTABLE_DATA_NAME: &str = "bookrack-data";
 
-/// Probe for a portable-mode data root beside the running binary.
+/// Probe for a `bookrack-data` directory beside the running binary.
 ///
 /// Returns `Some(<exe_dir>/bookrack-data)` when that directory exists,
-/// and `None` otherwise. The directory must already exist — a missing
-/// one is treated as the user opting out of portable mode; the resolver
-/// then falls through to the next precedence rung. A failure to locate
-/// the executable returns `None` too, so the resolver continues rather
-/// than treating it as an error.
+/// and `None` otherwise. A failure to locate the executable returns
+/// `None` too: the wizard then has nothing to offer from beside it.
 pub fn portable_data_dir() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -4125,13 +3636,21 @@ mod tests {
     use super::*;
     use crate::registry::RawRegistryEntry;
 
-    /// The env-only resolution path (empty selection, no registry, no
-    /// portable layout, no platform-default registry), exercising
-    /// [`select_root`] + [`finish`] without touching the process
-    /// environment.
-    fn resolve(data_dir: Option<String>) -> Result<Config, ConfigError> {
-        let root = select_root(&LibrarySelection::default(), data_dir, None, None, None)?;
-        finish(root)
+    /// Resolve `--library <name>` against a registry that maps `name`
+    /// to `root`, exercising [`select_root`] + [`finish`] without
+    /// touching the process environment.
+    fn resolve_named(name: &str, root: &str) -> Result<Config, ConfigError> {
+        let mut table = toml::map::Map::new();
+        table.insert(name.to_string(), toml::Value::String(root.to_string()));
+        let mut top = toml::map::Map::new();
+        top.insert("libraries".to_string(), toml::Value::Table(table));
+        let registry =
+            parse_registry(&toml::to_string(&toml::Value::Table(top)).expect("serialize"))
+                .expect("the registry parses");
+        let selection = LibrarySelection {
+            library: Some(name.to_string()),
+        };
+        finish(select_root(&selection, Some(&registry), None)?)
     }
 
     /// A two-entry registry with `prod` the default, for selection tests.
@@ -4146,80 +3665,33 @@ mod tests {
     }
 
     #[test]
-    fn a_relative_data_root_resolves_against_the_working_directory() {
-        // `.` is the one relative path guaranteed to exist from any
-        // working directory, and it exercises the same join as `./lib`.
-        let selection = LibrarySelection {
-            data_dir: Some(PathBuf::from(".")),
-            library: None,
-        };
-        let root = select_root(&selection, None, None, None, None).expect("selects");
-        let cfg = finish(root).expect("resolves");
-        let cwd = std::env::current_dir().expect("cwd");
-        assert!(
-            cfg.data_dir().is_absolute(),
-            "data root should be absolute, got {}",
-            cfg.data_dir().display()
-        );
-        assert_eq!(cfg.data_dir(), cwd.as_path());
-        assert_eq!(cfg.source(), ResolutionSource::DataDirFlag);
-    }
-
-    #[test]
-    fn missing_data_dir_is_an_error() {
-        assert!(matches!(resolve(None), Err(ConfigError::MissingDataDir)));
-        // Whitespace-only counts as unset.
-        assert!(matches!(
-            resolve(Some("   ".to_string())),
-            Err(ConfigError::MissingDataDir)
-        ));
-    }
-
-    #[test]
     fn nonexistent_data_dir_is_an_error() {
-        let bogus = "this_path_does_not_exist_zzz/bookrack".to_string();
         assert!(matches!(
-            resolve(Some(bogus)),
+            resolve_named("ghost", "this_path_does_not_exist_zzz/bookrack"),
             Err(ConfigError::DataDirNotFound(_))
         ));
     }
 
-    /// Explicit targets among themselves: the flag outranks every other
-    /// explicit target, and with it the default-pointer level below.
+    /// A registry entry recorded relative is joined to the working
+    /// directory, so every path reported downstream is absolute.
     #[test]
-    fn data_dir_flag_wins_over_everything() {
-        let selection = LibrarySelection {
-            data_dir: Some(PathBuf::from("/explicit/root")),
-            library: Some("test".to_string()),
-        };
-        let resolved = select_root(
-            &selection,
-            Some("/env/root".to_string()),
-            Some(&sample_registry()),
-            None,
-            None,
-        )
-        .expect("the flag resolves");
-        assert_eq!(resolved.data_dir, PathBuf::from("/explicit/root"));
-        assert_eq!(resolved.source, ResolutionSource::DataDirFlag);
-        assert_eq!(resolved.library, None);
+    fn a_relative_data_root_resolves_against_the_working_directory() {
+        // `.` is the one relative path guaranteed to exist from any
+        // working directory, and it exercises the same join as `./lib`.
+        let cfg = resolve_named("here", ".").expect("resolves");
+        let cwd = std::env::current_dir().expect("cwd");
+        assert_eq!(cfg.data_dir(), cwd.as_path());
+        assert_eq!(cfg.source(), ResolutionSource::LibraryFlag);
     }
 
     #[test]
     fn library_flag_looks_up_the_registry() {
         let selection = LibrarySelection {
-            data_dir: None,
             library: Some("test".to_string()),
         };
-        // Wins over the data-root variable.
-        let resolved = select_root(
-            &selection,
-            Some("/env/root".to_string()),
-            Some(&sample_registry()),
-            None,
-            None,
-        )
-        .expect("the library resolves");
+        // Wins over the registry default, which names `prod`.
+        let resolved =
+            select_root(&selection, Some(&sample_registry()), None).expect("the library resolves");
         assert_eq!(resolved.data_dir, PathBuf::from("/roots/test"));
         assert_eq!(resolved.source, ResolutionSource::LibraryFlag);
         assert_eq!(resolved.library.as_deref(), Some("test"));
@@ -4228,10 +3700,9 @@ mod tests {
     #[test]
     fn unknown_library_is_an_error() {
         let selection = LibrarySelection {
-            data_dir: None,
             library: Some("staging".to_string()),
         };
-        match select_root(&selection, None, Some(&sample_registry()), None, None) {
+        match select_root(&selection, Some(&sample_registry()), None) {
             Err(ConfigError::UnknownLibrary { name, available }) => {
                 assert_eq!(name, "staging");
                 // sample_registry holds `prod` and `test`, sorted.
@@ -4274,11 +3745,10 @@ mod tests {
     #[test]
     fn library_without_a_registry_is_an_error() {
         let selection = LibrarySelection {
-            data_dir: None,
             library: Some("prod".to_string()),
         };
         assert!(matches!(
-            select_root(&selection, Some("/env/root".to_string()), None, None, None),
+            select_root(&selection, None, None),
             Err(ConfigError::RegistryNotConfigured)
         ));
     }
@@ -4288,10 +3758,9 @@ mod tests {
         // No BOOKRACK_REGISTRY file: the platform-default registry
         // serves the `--library` lookup.
         let selection = LibrarySelection {
-            data_dir: None,
             library: Some("prod".to_string()),
         };
-        let resolved = select_root(&selection, None, None, None, Some(&sample_registry()))
+        let resolved = select_root(&selection, None, Some(&sample_registry()))
             .expect("the default registry serves --library");
         assert_eq!(resolved.data_dir, PathBuf::from("/roots/prod"));
         assert_eq!(resolved.source, ResolutionSource::LibraryFlag);
@@ -4306,17 +3775,10 @@ mod tests {
         )
         .expect("env registry parses");
         let selection = LibrarySelection {
-            data_dir: None,
             library: Some("prod".to_string()),
         };
-        let resolved = select_root(
-            &selection,
-            None,
-            Some(&env_registry),
-            None,
-            Some(&sample_registry()),
-        )
-        .expect("the env registry wins");
+        let resolved = select_root(&selection, Some(&env_registry), Some(&sample_registry()))
+            .expect("the env registry wins");
         assert_eq!(resolved.data_dir, PathBuf::from("/env-roots/prod"));
     }
 
@@ -4328,17 +3790,10 @@ mod tests {
         )
         .expect("env registry parses");
         let selection = LibrarySelection {
-            data_dir: None,
             library: Some("prod".to_string()),
         };
-        let resolved = select_root(
-            &selection,
-            None,
-            Some(&env_registry),
-            None,
-            Some(&sample_registry()),
-        )
-        .expect("the default registry serves the name the env registry lacks");
+        let resolved = select_root(&selection, Some(&env_registry), Some(&sample_registry()))
+            .expect("the default registry serves the name the env registry lacks");
         assert_eq!(resolved.data_dir, PathBuf::from("/roots/prod"));
     }
 
@@ -4351,16 +3806,9 @@ mod tests {
         )
         .expect("env registry parses");
         let selection = LibrarySelection {
-            data_dir: None,
             library: Some("ghost".to_string()),
         };
-        match select_root(
-            &selection,
-            None,
-            Some(&env_registry),
-            None,
-            Some(&sample_registry()),
-        ) {
+        match select_root(&selection, Some(&env_registry), Some(&sample_registry())) {
             Err(ConfigError::UnknownLibrary { name, available }) => {
                 assert_eq!(name, "ghost");
                 // Sorted union: `prod` appears in both registries once.
@@ -4373,385 +3821,17 @@ mod tests {
         }
     }
 
-    /// Explicit target over default pointer: the variable, near the
-    /// bottom of the explicit level, still beats the registry default.
-    #[test]
-    fn data_root_variable_wins_over_the_registry_default() {
-        let selection = LibrarySelection::default();
-        let resolved = select_root(
-            &selection,
-            Some("/env/root".to_string()),
-            Some(&sample_registry()),
-            None,
-            None,
-        )
-        .expect("the variable resolves");
-        assert_eq!(resolved.data_dir, PathBuf::from("/env/root"));
-        assert_eq!(resolved.source, ResolutionSource::EnvVar);
-        assert_eq!(resolved.library, None);
-    }
-
     /// Default pointers: the registry default answers only once every
     /// explicit target has abstained.
     #[test]
     fn registry_default_is_the_last_resort() {
         let selection = LibrarySelection::default();
-        // No flag, no data-root variable: fall to the registry default.
-        let resolved = select_root(&selection, None, Some(&sample_registry()), None, None)
-            .expect("the default resolves");
+        // No flag: fall to the registry default.
+        let resolved =
+            select_root(&selection, Some(&sample_registry()), None).expect("the default resolves");
         assert_eq!(resolved.data_dir, PathBuf::from("/roots/prod"));
         assert_eq!(resolved.source, ResolutionSource::RegistryDefault);
         assert_eq!(resolved.library.as_deref(), Some("prod"));
-    }
-
-    #[test]
-    fn env_path_shadows_a_default_that_points_elsewhere() {
-        // The env variable won the root, but the registry still names
-        // `prod` (/roots/prod) as default: an eclipse the operator
-        // should be able to see.
-        let shadow = detect_shadowed_default(
-            ResolutionSource::EnvVar,
-            Path::new("/env/root"),
-            Some(&sample_registry()),
-            None,
-        )
-        .expect("an eclipsed default is detected");
-        assert_eq!(shadow.name, "prod");
-        assert_eq!(shadow.data_dir, PathBuf::from("/roots/prod"));
-    }
-
-    #[test]
-    fn data_dir_flag_shadows_like_the_env_variable() {
-        let shadow = detect_shadowed_default(
-            ResolutionSource::DataDirFlag,
-            Path::new("/explicit/root"),
-            Some(&sample_registry()),
-            None,
-        )
-        .expect("the flag eclipses the default too");
-        assert_eq!(shadow.name, "prod");
-    }
-
-    #[test]
-    fn portable_layout_shadows_like_the_env_variable() {
-        let shadow = detect_shadowed_default(
-            ResolutionSource::PortableExeNeighbor,
-            Path::new("/portable/bookrack-data"),
-            Some(&sample_registry()),
-            None,
-        )
-        .expect("the portable layout eclipses the default too");
-        assert_eq!(shadow.name, "prod");
-        assert_eq!(shadow.data_dir, PathBuf::from("/roots/prod"));
-    }
-
-    #[test]
-    fn no_shadow_when_the_default_root_equals_the_resolved_root() {
-        // The env variable points at the very root the default names:
-        // no conflict, so nothing is eclipsed.
-        assert_eq!(
-            detect_shadowed_default(
-                ResolutionSource::EnvVar,
-                Path::new("/roots/prod"),
-                Some(&sample_registry()),
-                None,
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn no_shadow_for_an_explicit_library_selection() {
-        // `--library` is the operator naming a root outright; it never
-        // reads as an eclipse.
-        assert_eq!(
-            detect_shadowed_default(
-                ResolutionSource::LibraryFlag,
-                Path::new("/roots/test"),
-                Some(&sample_registry()),
-                None,
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn no_shadow_when_no_default_is_set() {
-        let registry = parse_registry("[libraries]\nprod = \"/roots/prod\"\n")
-            .expect("registry without a default parses");
-        assert_eq!(
-            detect_shadowed_default(
-                ResolutionSource::EnvVar,
-                Path::new("/env/root"),
-                Some(&registry),
-                None,
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn shadow_takes_the_registry_default_over_the_platform_default() {
-        // Both registries set a default; the primary registry wins, in
-        // step with select_root's 5th-before-6th precedence.
-        let default_registry = parse_registry(
-            "default = \"platform\"\n\
-             [libraries]\n\
-             platform = \"/roots/platform\"\n",
-        )
-        .expect("platform-default registry parses");
-        let shadow = detect_shadowed_default(
-            ResolutionSource::EnvVar,
-            Path::new("/env/root"),
-            Some(&sample_registry()),
-            Some(&default_registry),
-        )
-        .expect("a shadow is detected");
-        assert_eq!(shadow.name, "prod");
-        assert_eq!(shadow.data_dir, PathBuf::from("/roots/prod"));
-    }
-
-    #[test]
-    fn shadow_falls_to_the_platform_default_when_the_registry_has_none() {
-        let registry = parse_registry("[libraries]\nprod = \"/roots/prod\"\n")
-            .expect("registry without a default parses");
-        let default_registry = parse_registry(
-            "default = \"platform\"\n\
-             [libraries]\n\
-             platform = \"/roots/platform\"\n",
-        )
-        .expect("platform-default registry parses");
-        let shadow = detect_shadowed_default(
-            ResolutionSource::EnvVar,
-            Path::new("/env/root"),
-            Some(&registry),
-            Some(&default_registry),
-        )
-        .expect("the platform default is eclipsed");
-        assert_eq!(shadow.name, "platform");
-        assert_eq!(shadow.data_dir, PathBuf::from("/roots/platform"));
-    }
-
-    #[test]
-    fn identify_claims_a_path_class_root_by_manifest_uuid() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        let manifest = new_manifest("birth-name", LibraryKind::Prod, None);
-        write_manifest(root, &manifest).expect("write manifest");
-        // The entry records the root under another name; the uuid
-        // match claims that name.
-        let registry = parse_registry(&format!(
-            "[libraries.hammer]\ndata_dir = \"{}\"\nuuid = \"{}\"\n",
-            root.display(),
-            manifest.uuid
-        ))
-        .expect("registry parses");
-        let (name, id) = identify_library(ResolutionSource::EnvVar, root, Some(&registry), None);
-        assert_eq!(name.as_deref(), Some("hammer"));
-        assert_eq!(id, Some(LibraryIdentification::ManifestUuid));
-    }
-
-    /// A root whose manifest uuid the registry records at another path
-    /// is not claimed: it is the same library by identity and another
-    /// place on disk, and naming it would redirect every registry-aware
-    /// surface to the recorded root while the operator typed this one.
-    #[test]
-    fn identify_does_not_claim_a_uuid_the_registry_places_elsewhere() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        let manifest = new_manifest("birth-name", LibraryKind::Prod, None);
-        write_manifest(root, &manifest).expect("write manifest");
-        let registry = parse_registry(&format!(
-            "[libraries.hammer]\ndata_dir = \"/roots/elsewhere\"\nuuid = \"{}\"\n",
-            manifest.uuid
-        ))
-        .expect("registry parses");
-        let (name, id) = identify_library(ResolutionSource::EnvVar, root, Some(&registry), None);
-        assert_eq!(
-            (name.as_deref(), id),
-            (None, None),
-            "a relocated identity must stay anonymous"
-        );
-    }
-
-    #[test]
-    fn identify_falls_back_to_a_path_match_when_no_manifest() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        let registry = parse_registry(&format!(
-            "[libraries.hammer]\ndata_dir = \"{}\"\n",
-            root.display()
-        ))
-        .expect("registry parses");
-        let (name, id) =
-            identify_library(ResolutionSource::DataDirFlag, root, Some(&registry), None);
-        assert_eq!(name.as_deref(), Some("hammer"));
-        assert_eq!(id, Some(LibraryIdentification::Path));
-    }
-
-    #[test]
-    fn identify_yields_nothing_when_neither_uuid_nor_path_matches() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        let registry = parse_registry(
-            "[libraries.other]\ndata_dir = \"/roots/other\"\nuuid = \"unrelated-uuid\"\n",
-        )
-        .expect("registry parses");
-        let (name, id) = identify_library(
-            ResolutionSource::PortableExeNeighbor,
-            root,
-            Some(&registry),
-            None,
-        );
-        assert_eq!(name, None);
-        assert_eq!(id, None);
-    }
-
-    #[test]
-    fn identify_makes_no_claim_when_the_manifest_is_unreadable() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        // A file whose magic does not match makes load_manifest return
-        // Err; even a path entry pointing at this root does not rescue it.
-        std::fs::write(root.join(MANIFEST_FILENAME), "format = \"not-bookrack\"\n")
-            .expect("write foreign manifest");
-        let registry = parse_registry(&format!(
-            "[libraries.hammer]\ndata_dir = \"{}\"\n",
-            root.display()
-        ))
-        .expect("registry parses");
-        let (name, id) = identify_library(ResolutionSource::EnvVar, root, Some(&registry), None);
-        assert_eq!(name, None);
-        assert_eq!(id, None);
-    }
-
-    #[test]
-    fn identify_reports_selected_for_a_registry_source_without_reading_disk() {
-        // A registry-class source keeps its selected name; passing a
-        // nonexistent root and no registries proves no manifest is read.
-        let (name, id) = identify_library(
-            ResolutionSource::LibraryFlag,
-            Path::new("/does/not/exist"),
-            None,
-            None,
-        );
-        assert_eq!(name, None);
-        assert_eq!(id, Some(LibraryIdentification::Selected));
-    }
-
-    #[test]
-    fn identify_reports_nothing_for_an_explicit_config() {
-        let (name, id) = identify_library(
-            ResolutionSource::Explicit,
-            Path::new("/anywhere"),
-            None,
-            None,
-        );
-        assert_eq!(name, None);
-        assert_eq!(id, None);
-    }
-
-    #[test]
-    fn identify_prefers_the_registry_over_the_platform_default() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        let manifest = new_manifest("birth-name", LibraryKind::Prod, None);
-        write_manifest(root, &manifest).expect("write manifest");
-        // Both registries record this root under different names; the
-        // primary registry wins, in step with select_root's precedence.
-        let registry = parse_registry(&format!(
-            "[libraries.primary]\ndata_dir = \"{}\"\nuuid = \"{}\"\n",
-            root.display(),
-            manifest.uuid
-        ))
-        .expect("registry parses");
-        let default_registry = parse_registry(&format!(
-            "[libraries.platform]\ndata_dir = \"{}\"\nuuid = \"{}\"\n",
-            root.display(),
-            manifest.uuid
-        ))
-        .expect("platform-default registry parses");
-        let (name, id) = identify_library(
-            ResolutionSource::EnvVar,
-            root,
-            Some(&registry),
-            Some(&default_registry),
-        );
-        assert_eq!(name.as_deref(), Some("primary"));
-        assert_eq!(id, Some(LibraryIdentification::ManifestUuid));
-    }
-
-    /// A root whose manifest uuid names a registered library that
-    /// lives somewhere else is reported, not followed. Following it
-    /// would answer for a different directory than the one the caller
-    /// typed — the same library by identity, another place on disk.
-    #[test]
-    fn a_uuid_registered_at_another_root_is_reported_rather_than_followed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().join("moved");
-        std::fs::create_dir_all(&root).expect("create the moved root");
-        std::fs::write(
-            root.join(MANIFEST_FILENAME),
-            "format = \"bookrack-library\"\nformat_version = 1\nuuid = \"uuid-a\"\nname = \"a\"\n",
-        )
-        .expect("write a manifest");
-        let registry =
-            parse_registry("[libraries.a]\ndata_dir = \"/roots/a\"\nuuid = \"uuid-a\"\n")
-                .expect("parse the registry");
-
-        let identity = identify_root_in(&[&registry], &root);
-        assert_eq!(
-            identity,
-            RootIdentity::UuidElsewhere {
-                name: "a".to_string(),
-                entry_root: PathBuf::from("/roots/a"),
-            }
-        );
-    }
-
-    /// The same uuid at the root the registry records is an ordinary
-    /// match. Without this the case above would pass for a matcher
-    /// that reported every uuid hit as a mismatch.
-    #[test]
-    fn a_uuid_at_its_registered_root_is_a_plain_match() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().join("home");
-        std::fs::create_dir_all(&root).expect("create the root");
-        std::fs::write(
-            root.join(MANIFEST_FILENAME),
-            "format = \"bookrack-library\"\nformat_version = 1\nuuid = \"uuid-a\"\nname = \"a\"\n",
-        )
-        .expect("write a manifest");
-        let registry = parse_registry(&format!(
-            "[libraries.a]\ndata_dir = \"{}\"\nuuid = \"uuid-a\"\n",
-            root.display()
-        ))
-        .expect("parse the registry");
-
-        assert_eq!(
-            identify_root_in(&[&registry], &root),
-            RootIdentity::Named {
-                name: "a".to_string(),
-                by: LibraryIdentification::ManifestUuid,
-            }
-        );
-    }
-
-    /// A root no entry claims stays unregistered — the caller has to
-    /// hear that rather than be handed a neighbour's name.
-    #[test]
-    fn a_root_no_entry_claims_is_unregistered() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().join("stranger");
-        std::fs::create_dir_all(&root).expect("create the root");
-        let registry =
-            parse_registry("[libraries.a]\ndata_dir = \"/roots/a\"\nuuid = \"uuid-a\"\n")
-                .expect("parse the registry");
-
-        assert_eq!(
-            identify_root_in(&[&registry], &root),
-            RootIdentity::Unregistered
-        );
     }
 
     #[test]
@@ -4771,7 +3851,7 @@ mod tests {
     #[test]
     fn no_source_at_all_is_missing_data_dir() {
         assert!(matches!(
-            select_root(&LibrarySelection::default(), None, None, None, None),
+            select_root(&LibrarySelection::default(), None, None),
             Err(ConfigError::MissingDataDir)
         ));
     }
@@ -4782,13 +3862,7 @@ mod tests {
             .expect("registry without a default parses");
         assert!(registry.default.is_none());
         assert!(matches!(
-            select_root(
-                &LibrarySelection::default(),
-                None,
-                Some(&registry),
-                None,
-                None,
-            ),
+            select_root(&LibrarySelection::default(), Some(&registry), None),
             Err(ConfigError::MissingDataDir)
         ));
     }
@@ -5494,12 +4568,8 @@ mod tests {
             "missing init pointer: {rendered}"
         );
         assert!(
-            rendered.contains("--data-dir"),
-            "missing data-dir option: {rendered}"
-        );
-        assert!(
-            rendered.contains(DATA_DIR_ENV),
-            "missing env var name: {rendered}"
+            rendered.contains("--library"),
+            "missing the selection flag: {rendered}"
         );
     }
 
@@ -5635,17 +4705,11 @@ mod tests {
         assert!(loaded.platform_default.is_none());
     }
 
-    /// The four cases the replacement rule has to get right. Kills both
-    /// of the one-line implementations: "always raise the deferred
-    /// failure" fails the third row, "always swallow it" fails the
-    /// first two.
+    /// The cases the replacement rule has to get right. Kills both of
+    /// the one-line implementations: "always raise the deferred failure"
+    /// fails the success row, "always swallow it" fails the first two.
     #[test]
     fn a_deferred_failure_replaces_the_symptom_the_ladder_reported() {
-        let resolved = || Resolved {
-            data_dir: PathBuf::from("/roots/alpha"),
-            source: ResolutionSource::DataDirFlag,
-            library: None,
-        };
         let deferred = || ConfigError::RegistryMalformed {
             path: PathBuf::from("/registry.toml"),
             source: toml::from_str::<toml::Value>("= not toml").expect_err("malformed"),
@@ -5663,13 +4727,16 @@ mod tests {
             );
         }
 
-        let (root, carried) = raise_deferred_registry_failure(Ok(resolved()), Some(deferred()))
-            .expect("a pinned root survives");
-        assert_eq!(root.source, ResolutionSource::DataDirFlag);
-        assert!(
-            carried.is_some(),
-            "the failure must be handed back to record"
-        );
+        let resolved = raise_deferred_registry_failure(
+            Ok(Resolved {
+                data_dir: PathBuf::from("/roots/alpha"),
+                source: ResolutionSource::LibraryFlag,
+                library: Some("alpha".to_string()),
+            }),
+            None,
+        )
+        .expect("a resolved root passes through");
+        assert_eq!(resolved.source, ResolutionSource::LibraryFlag);
 
         let untouched = raise_deferred_registry_failure(
             Err(ConfigError::UnknownLibrary {
@@ -5680,37 +4747,6 @@ mod tests {
         )
         .expect_err("an unrelated error passes through");
         assert!(matches!(untouched, ConfigError::UnknownLibrary { .. }));
-    }
-
-    /// The record names the file and says why, in the same words
-    /// `doctor` uses for a registry it probed directly. Anything that is
-    /// not a registry read failure records nothing: those are raised.
-    #[test]
-    fn an_unusable_registry_record_names_the_file_and_the_reason() {
-        let unreadable = ConfigError::RegistryUnreadable {
-            path: PathBuf::from("/registry.toml"),
-            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-        };
-        let record = unusable_registry_record(&unreadable).expect("a record");
-        assert_eq!(record.path, PathBuf::from("/registry.toml"));
-        assert!(
-            record.reason.starts_with("cannot be read: "),
-            "{}",
-            record.reason,
-        );
-
-        let malformed = ConfigError::RegistryMalformed {
-            path: PathBuf::from("/registry.toml"),
-            source: toml::from_str::<toml::Value>("= not toml").expect_err("malformed"),
-        };
-        assert_eq!(
-            unusable_registry_record(&malformed)
-                .expect("a record")
-                .reason,
-            "does not parse",
-        );
-
-        assert_eq!(unusable_registry_record(&ConfigError::MissingDataDir), None);
     }
 
     /// Any value that is not one of the four falsy words turns the
@@ -5952,52 +4988,14 @@ mod tests {
         assert_eq!(registry_target_path_from(None, None), None);
     }
 
-    /// Both levels in one: the portable layout, the lowest explicit
-    /// target, beats the registry default; among explicit targets the
-    /// variable outranks it.
-    #[test]
-    fn portable_data_dir_beats_registry_default_but_loses_to_env_var() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let portable = tmp.path().to_path_buf();
-        // With no env var, the portable layout wins over the registry.
-        let resolved = select_root(
-            &LibrarySelection::default(),
-            None,
-            Some(&sample_registry()),
-            Some(portable.clone()),
-            None,
-        )
-        .expect("portable resolves");
-        assert_eq!(resolved.data_dir, portable);
-        assert_eq!(resolved.source, ResolutionSource::PortableExeNeighbor);
-        assert_eq!(resolved.library, None);
-        // With the env var set, the env var still wins.
-        let resolved = select_root(
-            &LibrarySelection::default(),
-            Some("/env/root".to_string()),
-            Some(&sample_registry()),
-            Some(portable),
-            None,
-        )
-        .expect("env wins");
-        assert_eq!(resolved.data_dir, PathBuf::from("/env/root"));
-        assert_eq!(resolved.source, ResolutionSource::EnvVar);
-    }
-
     /// Default pointers: the platform-default registry's default is the
     /// last pointer before nothing resolves at all.
     #[test]
     fn default_registry_is_the_last_resort_before_missing_data_dir() {
-        // No flag, no env var, no portable layout, no explicit registry:
-        // the platform-default registry takes over.
-        let resolved = select_root(
-            &LibrarySelection::default(),
-            None,
-            None,
-            None,
-            Some(&sample_registry()),
-        )
-        .expect("default registry resolves");
+        // No flag and no explicit registry: the platform-default
+        // registry takes over.
+        let resolved = select_root(&LibrarySelection::default(), None, Some(&sample_registry()))
+            .expect("default registry resolves");
         assert_eq!(resolved.data_dir, PathBuf::from("/roots/prod"));
         assert_eq!(resolved.source, ResolutionSource::DefaultRegistryDefault);
         assert_eq!(resolved.library.as_deref(), Some("prod"));
@@ -6018,9 +5016,7 @@ mod tests {
         .expect("explicit registry parses");
         let resolved = select_root(
             &LibrarySelection::default(),
-            None,
             Some(&explicit),
-            None,
             Some(&sample_registry()),
         )
         .expect("explicit wins");
@@ -6402,7 +5398,7 @@ mod tests {
         )
         .expect("write root config");
 
-        let cfg = resolve(Some(root.to_string_lossy().into_owned())).expect("resolve");
+        let cfg = resolve_named("main", &root.to_string_lossy()).expect("resolve");
         let [ConfigNotice::Retired { key, value, help }] = cfg.config_notices() else {
             panic!(
                 "expected one retired notice, got {:?}",

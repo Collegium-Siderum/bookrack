@@ -8,20 +8,16 @@ authoritative, commented list of every environment variable is
 
 ## Data-root resolution order
 
-bookrack chooses its data root from six sources on two levels. An
-**explicit target** (1–4) names a root or a library outright; a
-**default pointer** (5–6) is what a registry supplies when nothing was
-named. Any explicit target beats any default pointer; within a level,
-the order below settles ties. Highest first:
+bookrack selects a library by its registry name, and the library's
+data root is the one its registry entry records. A root is never
+selected by its path: one that is not registered yet is registered
+first, with `bookrack libraries register <path>`. Three sources, highest
+first:
 
-1. `--data-dir <path>` flag
-2. `--library <name>` flag (looked up in the registry named by
+1. `--library <name>` flag (looked up in the registry named by
    `BOOKRACK_REGISTRY`)
-3. `BOOKRACK_DATA_DIR` environment variable
-4. A `bookrack-data/` directory next to the running binary (the
-   portable layout)
-5. The `default` entry of the registry named by `BOOKRACK_REGISTRY`
-6. The `default` entry of the platform-default registry at
+2. The `default` entry of the registry named by `BOOKRACK_REGISTRY`
+3. The `default` entry of the platform-default registry at
    `<config_dir>/bookrack/registry.toml` — **only when
    `BOOKRACK_REGISTRY` is unset or blank**; a variable that names a
    registry makes that registry the only one consulted, and this rung
@@ -33,69 +29,34 @@ the order below settles ties. Highest first:
    | Linux | `$XDG_CONFIG_HOME`, or `~/.config` if unset |
    | Windows | `%APPDATA%` (the Roaming AppData directory) |
 
-`bookrack init` writes step 6's registry file by default, and so does
-a daemon brought up on a path-class root that carries an identity
-manifest the registry does not know (see the registry section below).
-When a path-class source (1, 3, or 4) wins while a registry `default`
-is also set, `bookrack doctor` and the `library.info` method state both facts —
-which source selected the root, and where the registry default
-points — so a default that did not decide the root is visible rather
-than silently passed over. It is a statement, not a verdict: on a
-daemon serving the registry, an unnamed call still reaches that
-default while it is mounted (see [operating.md](operating.md)). A
-`default` naming no registered library still counts as declared: an
-unnamed call is then refused with the mounted names and `--library` in
-the reply, rather than routed to another library.
+`bookrack init` writes step 3's registry file by default. A `default`
+naming no registered library still counts as declared: an unnamed call
+is then refused with the mounted names and `--library` in the reply,
+rather than routed to another library.
 
-A path-class root whose manifest identity the registry records at
-another path is claimed by no name: it is one library in two places,
-and `bookrack doctor` shows it as unregistered rather than under the
-recorded entry. `bookrack run` refuses such a root and names both
-paths. `libraries add <name> <path>` re-registers a library that
-moved; `--new-uuid` gives a copy an identity of its own.
+`BOOKRACK_DATA_DIR` is retired: a value set in the environment or in
+`.env` selects nothing, and is reported as retired by `bookrack config
+effective`, `bookrack doctor`, and the daemon's log at start. The
+`bookrack-data/` directory beside the binary is not a source either;
+`bookrack init` offers to create a library there or, when it already
+holds one, to register it.
 
-A registry that cannot be read is fatal only to a resolution that
-needed it. A root fixed by `--data-dir`, `BOOKRACK_DATA_DIR`, or the
-portable layout never consults the registry, so an unreadable or
-malformed one does not veto it: the resolution succeeds and the
-annotations that would have come from the registry — the registry
-default the selection passed over, the library name claimed for a
-path-class root — are simply absent. A selection that does need the
-registry (`--library`, or
-falling through to a `default`) still fails, and it fails naming the
-registry rather than reporting that no library is configured.
+Every source reads the registry, so a registry that cannot be read
+fails the resolution, and it fails naming the registry rather than
+reporting that no library is configured.
 
 ## Selecting a library on a running daemon
 
 The order above chooses a data root for a command that resolves one
 itself. A command that routes through a running daemon does not: the
 daemon already serves its libraries, and what travels with the call is
-a library *name*.
+the library's name.
 
-- `--library <name>` travels as itself. A daemon mounts every
-  registered library it could bring up, so any served one is reachable;
-  a name the registry does not hold is refused by the daemon as caller
-  input, and one bring-up skipped is refused with the reason and the
-  `libraries mount` command that brings it in once repaired.
-- `--data-dir <path>` and `BOOKRACK_DATA_DIR` name a place on disk,
-  which is not a name a daemon can be asked for, so the registry
-  translates: the entry whose manifest identity matches the root wins,
-  then the entry whose path matches.
-- A root **no entry claims** has no registry name. The daemon is asked
-  which roots it serves; if that root is among them, the call goes out
-  under the name the daemon serves it as — `default` for the root a
-  daemon came up on by path — and lands there even when a registered
-  library is mounted beside it. If the daemon serves something else,
-  the command is refused and names both roots. A root the daemon came
-  up on stays the subject of `bookrack status` when selected this way:
-  the card is not refused as it would be for `--library`.
-- A root whose manifest identity belongs to an entry pointing
-  **somewhere else** is refused without asking any daemon: two
-  directories claim one library, and acting on either answers for the
-  other.
-
-An unreadable registry therefore does veto a routed command that
-selected by path, where it does not veto the same path on a local one.
+`--library <name>` travels as itself. A daemon mounts every registered
+library it could bring up, so any served one is reachable; a name the
+registry does not hold is refused by the daemon as caller input, and
+one bring-up skipped is refused with the reason and the `libraries
+mount` command that brings it in once repaired.
 
 ## The library registry
 
@@ -104,9 +65,10 @@ The registry maps short names to data roots and records the machine's
 `kind`, `description`, `index_profile`, `uuid`, `created_at` — and the
 legacy bare-path form (`name = "/path"`) stays permanently readable; a
 write rewrites the file into the table form atomically. Entries record
-absolute roots: a relative path given to a registry verb, or to
-`--data-dir`, is resolved against the working directory at the time it
-is written, never when it is read back. Every data root
+absolute roots: a relative path given to a registry verb, or to the
+`--data-dir` of `init` and `libraries fork`, is resolved against the
+working directory at the time it is written, never when it is read
+back. Every data root
 also carries a self-describing `bookrack-library.toml` manifest naming
 its stable identity and the index profile it runs under, so the registry
 is a regenerable cache over the manifests rather than the sole record of
@@ -128,8 +90,7 @@ The commands that write to a library without a daemon — `distill
 build`, `index-profile apply`, `libraries config` with an edit, the
 `doctor` repairs, and `libraries remove --purge` — refuse the same roots
 the same way, before they read or write anything there, with a hint
-that ends in running the command again. A root given by path is
-checked against the entry registered at that path.
+that ends in running the command again.
 
 Every registry verb resolves locally with no running daemon, so it
 works during a fresh install or a recovery:
@@ -162,19 +123,6 @@ write that merely refreshes an entry (`index-profile apply`,
 call only while the library it names is mounted; with no pointer, the
 only mounted library takes the call, and with several the call is
 refused until one is named.
-
-The daemon is a registry writer too. `bookrack run` on a path-class
-root (`--data-dir`, `BOOKRACK_DATA_DIR`, the portable layout) that
-carries an identity manifest the registry does not know registers it
-under the manifest's name before deciding what to serve, so the daemon
-comes up serving the whole registry exactly as it would had
-`libraries add` run first; the `default` pointer is not touched, so an
-unnamed call still reaches whatever it pointed at. A root without a
-manifest, a manifest that cannot be read, or a manifest name another
-root already holds leaves the registry alone and the daemon serves
-that root by itself, saying why in its log. `bookrack status` reports
-what a session registered on a `registered_at_startup` row, and
-`daemon.status` carries it as `auto_registered`.
 
 ## Per-library settings: `config.toml`
 
@@ -340,6 +288,7 @@ says what replaces it.
 
 | Variable | Replaced by |
 |---|---|
+| `BOOKRACK_DATA_DIR` | `--library <name>`, after `bookrack libraries register <path>` for a root not registered yet |
 | `BOOKRACK_SEARCH_TOP_K`, `BOOKRACK_SEARCH_WEAK_THRESHOLD` | `search.top_k` and `search.weak_threshold` in the library's `config.toml` |
 | `BOOKRACK_VECTORS_BYPASS_ANN`, `BOOKRACK_VECTORS_NPROBES`, `BOOKRACK_VECTORS_REFINE_FACTOR` | `bypass_index`, `nprobes`, and `refine_factor` on a search request |
 | `BOOKRACK_PDFIUM_LIB` | `bookrack setup pdfium` |
@@ -386,19 +335,11 @@ shown as a layer that offered a value and lost. It lost at load time,
 so it stays lost — a variable that is set but blank, or set to text the
 knob cannot parse, offers nothing itself and still does not hand the
 file's line its chance back. The value in that case comes from the
-built-in default, and the table shows the file's line beneath it. This
-holds for the data root as well, on both halves:
-a `BOOKRACK_DATA_DIR` written into `.env` wins rung 3 of the ladder
-above and is credited to the file, and one the real environment already
-carried leaves the file's line reported as a layer that lost. Both
-hold whichever rung the root came from. A `--data-dir` or `--library`
-flag stops the walk above rung 3, which decides where the root comes
-from and not what the variable holds: a `BOOKRACK_DATA_DIR` the flag
-outranked is shown as a layer that offered a value and lost, credited
-to the environment when the shell set it and to the file when `.env`
-did. The rungs below rung 3 — the portable layout and the two registry
-defaults — are not shown once a higher rung has won: resolution never
-computed what they would have produced.
+built-in default, and the table shows the file's line beneath it. The
+data root has no variable of its own: its row names `--library` and
+the two registry defaults, and the rungs below the one that won are not
+shown, because resolution never computed what they would have
+produced.
 
 ### How far `.env` reaches
 
@@ -563,9 +504,9 @@ bookrack libraries config <name> index_profile=<profile>
 ```
 
 Five read-only verbs resolve locally with no daemon. `current` needs a
-library and takes it from the ordinary selection — `--data-dir`,
-`--library`, `BOOKRACK_DATA_DIR`, then the registry default — so it
-reports on the same root every other command would use:
+library and takes it from the ordinary selection — `--library`, then
+the registry default — so it reports on the same root every other
+command would use:
 
 ```sh
 bookrack index-profile list                 # built-ins + user profiles
@@ -623,16 +564,14 @@ bookrack index-profile apply <profile> [--library <name>] [--dry-run]
 the ANN index, reconciling stamps — so it derives an action plan and needs
 a daemon already serving that library. It prints the plan and asks before
 running it; `--dry-run` prints and exits, offline. It selects its library
-the same way `current` does, `--data-dir` included. It is the preferred
+the same way `current` does. It is the preferred
 front door for switching the embedding model or the ANN shape; use
 `libraries config` above when you only mean to declare a profile the
 library already matches.
 
-A data root the registry does not carry is a valid target for both
-verbs: the manifest owns the profile reference, so `current` reports it
-and `apply` declares it. There is simply no registry entry to refresh,
-and `apply` says so instead of minting one — `libraries add` registers
-a root.
+The manifest owns the profile reference, so `current` reports it and
+`apply` declares it, refreshing the registry entry's cached copy in the
+same write.
 
 ## The metadata audit profile
 

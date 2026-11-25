@@ -316,34 +316,3 @@ async fn a_lone_library_holding_retired_labels_exits_two_naming_its_removal() {
         "the hint names the removal of the library: {stderr}"
     );
 }
-
-/// The same catalog under a root selected by path: the refusal points
-/// at the root, and never at a library called `default`.
-#[tokio::test]
-async fn a_path_selected_root_holding_retired_labels_is_not_told_to_remove_default() {
-    let sandbox = Sandbox::new();
-    let root = sandbox.data_root("unregistered-root");
-    retire_catalog(&root);
-    let root_arg = root.display().to_string();
-
-    let output = Command::from(
-        bookrack_cmd!(&sandbox)
-            .ollama_url(EmbedStub::shared().url())
-            .build(),
-    )
-    .args(["--data-dir", &root_arg, "run"])
-    .output()
-    .await
-    .expect("run bookrack run");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-    assert_a_three_part_refusal_with_no_report(output.status.code(), &stderr);
-    assert!(
-        !stderr.contains("remove default"),
-        "a path-selected root has no library name to remove: {stderr}"
-    );
-    assert!(
-        stderr.contains("`bookrack libraries list`"),
-        "the hint names the listing that carries the library's name: {stderr}"
-    );
-}

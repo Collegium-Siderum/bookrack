@@ -4,8 +4,8 @@
 //!
 //! The two library-selecting verbs — `current` and `apply` — resolve
 //! their data root through the shared resolver, so the whole precedence
-//! ladder applies: `--data-dir`, `--library`, the data-root variable,
-//! the portable layout, then a registry `default`. These tests drive the
+//! ladder applies: `--library`, then a registry `default`. These tests
+//! drive the
 //! real binary and assert on the root it names, because the failure mode
 //! being pinned is silent: a verb that ignored a selector answered a
 //! question about a different library without saying so.
@@ -47,15 +47,13 @@ impl World {
         }
     }
 
-    /// Run the binary against this world's registry. `data_dir_env` sets
-    /// the data-root variable; `None` leaves it unset.
-    fn run(&self, args: &[&str], data_dir_env: Option<&Path>) -> Output {
-        let spawn = bookrack_cmd!(&self.sandbox);
-        let spawn = match data_dir_env {
-            Some(dir) => spawn.data_dir_env(dir),
-            None => spawn,
-        };
-        spawn.build().args(args).output().expect("spawn bookrack")
+    /// Run the binary against this world's registry.
+    fn run(&self, args: &[&str]) -> Output {
+        bookrack_cmd!(&self.sandbox)
+            .build()
+            .args(args)
+            .output()
+            .expect("spawn bookrack")
     }
 
     fn registry_text(&self) -> String {
@@ -78,30 +76,25 @@ fn stdout_of(output: &Output, what: &str) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// A registry carrying `beta` as its default, so any verb that reads the
-/// default alone lands on `beta` and an assertion naming `alpha` fails.
-const BETA_IS_DEFAULT: &str = "default = \"beta\"\n\
+/// A registry carrying `alpha` and `beta`, with `beta` the default, so
+/// any verb that reads the default alone lands on `beta` and an
+/// assertion naming `alpha` fails.
+const ALPHA_AND_BETA_IS_DEFAULT: &str = "default = \"beta\"\n\
+     [libraries.alpha]\n\
+     data_dir = \"{alpha}\"\n\
+     kind = \"test\"\n\
      [libraries.beta]\n\
      data_dir = \"{beta}\"\n\
      kind = \"test\"\n";
 
-/// `--data-dir` selects the library `current` reports on. It sits at the
+/// `--library` selects the library `current` reports on. It sits at the
 /// top of the ladder, so it wins over a registry `default` naming another
 /// root — rather than being accepted and dropped.
 #[test]
-fn the_data_dir_flag_wins_over_the_registry_default() {
-    let world = World::new(BETA_IS_DEFAULT);
-    let out = world.run(
-        &[
-            "index-profile",
-            "current",
-            "--json",
-            "--data-dir",
-            world.alpha.to_str().expect("utf-8 path"),
-        ],
-        None,
-    );
-    let stdout = stdout_of(&out, "current --data-dir");
+fn the_library_flag_wins_over_the_registry_default() {
+    let world = World::new(ALPHA_AND_BETA_IS_DEFAULT);
+    let out = world.run(&["--library", "alpha", "index-profile", "current", "--json"]);
+    let stdout = stdout_of(&out, "current --library alpha");
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("current --json is JSON");
     assert_eq!(
         value["data_dir"],
@@ -110,8 +103,8 @@ fn the_data_dir_flag_wins_over_the_registry_default() {
     );
     assert_eq!(
         value["registered"],
-        serde_json::json!(false),
-        "alpha is not a registry entry: {stdout}",
+        serde_json::json!(true),
+        "alpha is a registry entry: {stdout}",
     );
     assert!(
         !stdout.contains("beta"),
@@ -119,78 +112,40 @@ fn the_data_dir_flag_wins_over_the_registry_default() {
     );
 }
 
-/// The same for the data-root variable, on both verbs, with a registry
-/// that has no default at all: the variable stands on its own, and a
-/// machine with an empty registry is not a machine where these verbs
-/// stop working.
+/// The same on both verbs with a registry that has no default at all:
+/// the flag stands on its own, and a machine with no default is not a
+/// machine where these verbs stop working.
 #[test]
-fn the_data_root_variable_alone_resolves_both_verbs() {
-    let world = World::new("");
+fn the_library_flag_alone_resolves_both_verbs() {
+    let world = World::new(
+        "[libraries.alpha]\n\
+         data_dir = \"{alpha}\"\n\
+         kind = \"test\"\n",
+    );
 
     let stdout = stdout_of(
-        &world.run(&["index-profile", "current"], Some(&world.alpha)),
-        "current under the data-root variable",
+        &world.run(&["--library", "alpha", "index-profile", "current"]),
+        "current --library alpha",
     );
     assert!(
         stdout.contains(&format!("library: alpha ({})", world.alpha.display())),
-        "current must name the variable's root: {stdout}",
-    );
-    assert!(
-        stdout.contains("not in the registry"),
-        "an unregistered root must be reported as one: {stdout}",
+        "current must name the flag's root: {stdout}",
     );
 
     let stdout = stdout_of(
-        &world.run(
-            &["index-profile", "apply", "qwen3-0.6b-default", "--dry-run"],
-            Some(&world.alpha),
-        ),
-        "apply --dry-run under the data-root variable",
+        &world.run(&[
+            "--library",
+            "alpha",
+            "index-profile",
+            "apply",
+            "qwen3-0.6b-default",
+            "--dry-run",
+        ]),
+        "apply --dry-run --library alpha",
     );
     assert!(
         stdout.contains(&format!("library: alpha ({})", world.alpha.display())),
-        "the plan must be derived against the variable's root: {stdout}",
-    );
-}
-
-/// Executing `apply` on a root the registry does not carry writes the
-/// declaration the manifest owns and leaves the registry alone: there is
-/// no cached copy to refresh, and minting an entry is `libraries add`'s
-/// decision, not this command's.
-#[test]
-fn apply_declares_into_an_unregistered_root_without_touching_the_registry() {
-    let world = World::new("");
-    let stdout = stdout_of(
-        &world.run(
-            &["index-profile", "apply", "qwen3-0.6b-default", "--yes"],
-            Some(&world.alpha),
-        ),
-        "apply on an unregistered root",
-    );
-    assert!(
-        stdout.contains("declared: index_profile = 'qwen3-0.6b-default' (library manifest)"),
-        "the manifest declaration is the point of the command: {stdout}",
-    );
-    assert!(
-        stdout.contains("the registry does not carry this data root"),
-        "the skipped cache refresh must be said out loud: {stdout}",
-    );
-
-    let manifest = world
-        .manifest_text(&world.alpha)
-        .expect("apply mints a manifest for a root that had none");
-    assert!(
-        manifest.contains("index_profile = \"qwen3-0.6b-default\""),
-        "the manifest must carry the declaration: {manifest}",
-    );
-    assert!(
-        manifest.contains("name = \"alpha\""),
-        "a minted manifest is named after the root it describes: {manifest}",
-    );
-    assert_eq!(
-        world.registry_text(),
-        "",
-        "an unregistered root must not gain a registry entry",
+        "the plan must be derived against the flag's root: {stdout}",
     );
 }
 
@@ -205,10 +160,14 @@ fn apply_does_not_set_an_absent_registry_default() {
          kind = \"test\"\n",
     );
     stdout_of(
-        &world.run(
-            &["index-profile", "apply", "qwen3-0.6b-default", "--yes"],
-            Some(&world.alpha),
-        ),
+        &world.run(&[
+            "--library",
+            "alpha",
+            "index-profile",
+            "apply",
+            "qwen3-0.6b-default",
+            "--yes",
+        ]),
         "apply on a registered root with no default",
     );
     let registry = world.registry_text();
@@ -234,10 +193,7 @@ fn apply_refreshes_the_cached_copy_for_a_registered_root() {
          kind = \"test\"\n",
     );
     let stdout = stdout_of(
-        &world.run(
-            &["index-profile", "apply", "qwen3-0.6b-default", "--yes"],
-            None,
-        ),
+        &world.run(&["index-profile", "apply", "qwen3-0.6b-default", "--yes"]),
         "apply on the registry default",
     );
     assert!(

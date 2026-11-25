@@ -54,7 +54,7 @@ fn register_beta(sandbox: &Sandbox, alpha: &Path, beta: &Path) {
 }
 
 async fn start(runtime_root: &Path) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     DaemonRuntime::start(opts).await
 }
@@ -305,7 +305,7 @@ async fn unmount_refuses_a_library_with_queued_work() -> Result<()> {
         Some("alpha"),
         &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
     );
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
@@ -402,7 +402,7 @@ async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
         Some("alpha"),
         &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
     );
-    let mut opts = RuntimeOpts::headless(None, Some("beta".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     assert_eq!(
@@ -465,55 +465,6 @@ async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
         .await?;
         let resp = recv(&mut reader).await?;
         assert_eq!(library_names(&resp)?, ["beta"], "{resp}");
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":99,"method":"daemon.shutdown"}"#,
-        )
-        .await?;
-        let _ = recv(&mut reader).await?;
-        Ok::<(), eyre::Report>(())
-    });
-    join_with_deadline(runtime, repl_handle, driver).await
-}
-
-/// A root selected by path is the library the daemon came up under
-/// too, under its in-memory key; mounting a registered library beside
-/// it does not make it unmountable.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unmount_refuses_the_path_selected_root_the_daemon_came_up_under() -> Result<()> {
-    let (sandbox, alpha, beta) = world();
-    register_beta(sandbox, &alpha, &beta);
-    let anonymous = tempfile::tempdir()?;
-    let runtime_root = tempfile::tempdir()?;
-    let mut opts = RuntimeOpts::headless(Some(anonymous.path().to_path_buf()), None);
-    opts.runtime_dir = Some(runtime_root.path().to_path_buf());
-    let runtime = DaemonRuntime::start(opts).await?;
-    assert_eq!(
-        runtime.registry.len(),
-        1,
-        "a path-selected root is served alone"
-    );
-
-    let sock = runtime.control_sock.path.clone();
-    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
-
-    let driver = tokio::spawn(async move {
-        let (mut reader, mut w) = connect(&sock).await?;
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":1,"method":"library.mount","params":{"name":"beta"}}"#,
-        )
-        .await?;
-        let resp = recv(&mut reader).await?;
-        assert_eq!(resp["result"]["ok"], Value::Bool(true), "{resp}");
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"library.unmount","params":{"name":"default"}}"#,
-        )
-        .await?;
-        assert_refused_as_primary(&recv(&mut reader).await?);
 
         send(
             &mut w,

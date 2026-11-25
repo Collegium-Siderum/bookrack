@@ -21,8 +21,8 @@ use eyre::{Context, Result};
 
 use super::runner::validate_unused_or_force;
 use super::{
-    DataRootHint, FinalizeSummary, OllamaStep, PdfiumChoice, PdfiumInstallOutcome, PdfiumReport,
-    SmokeOutcome, WizardDriver, WizardError,
+    DataRootChoice, DataRootHint, FinalizeSummary, MountOutcome, OllamaStep, PdfiumChoice,
+    PdfiumInstallOutcome, PdfiumReport, RegisterSummary, SmokeOutcome, WizardDriver, WizardError,
 };
 use crate::backend_probe::EmbedBackendState;
 
@@ -108,15 +108,21 @@ impl CliWizardDriver {
 impl WizardDriver for CliWizardDriver {
     /// Step 1: pick the data root.
     ///
-    /// In interactive mode this is the only prompt the wizard issues.
-    /// It carries a Press-Enter default: an existing portable layout
-    /// beside the running binary when there is one, otherwise the
-    /// platform's suggested root. Only a host whose data directory
-    /// cannot be located leaves the prompt without one, and there an
-    /// empty answer is the one remaining way to fail. Validation runs
-    /// before the choice is echoed, so a refused root never renders a
-    /// `Using` line.
-    async fn step_data_root(&self, hint: DataRootHint) -> Result<PathBuf> {
+    /// In interactive mode this is the only prompt the wizard issues
+    /// for a new library. It carries a Press-Enter default: an existing
+    /// portable layout beside the running binary when there is one,
+    /// otherwise the platform's suggested root. Only a host whose data
+    /// directory cannot be located leaves the prompt without one, and
+    /// there an empty answer is the one remaining way to fail.
+    /// Validation runs before the choice is echoed, so a refused root
+    /// never renders a `Using` line.
+    ///
+    /// A portable layout that already carries a library's manifest is
+    /// offered for registration first; accepting ends the question.
+    /// Declined, it is no longer the default: the root it names holds a
+    /// library already, and the question goes on as for a host without
+    /// one. `--data-dir` and `--non-interactive` never see the offer.
+    async fn step_data_root(&self, hint: DataRootHint) -> Result<DataRootChoice> {
         let console = &*self.console;
         print_intro(console);
         console.line("[1/5] Data root");
@@ -124,15 +130,37 @@ impl WizardDriver for CliWizardDriver {
             let abs = absolutise(path)?;
             validate_unused_or_force(&abs, hint.force)?;
             console.line(&format!("      Using {}", abs.display()));
-            return Ok(abs);
+            return Ok(DataRootChoice::Create(abs));
         }
         if hint.non_interactive {
             return Err(WizardError::DataRootRequired.into());
         }
+        if let Some(portable) = &hint.portable
+            && let Some(manifest) = &portable.manifest
+        {
+            console.line(&format!(
+                "      Library \"{}\" is already set up at {}.",
+                manifest.name,
+                portable.path.display()
+            ));
+            let answer = console.prompt("      Register it and finish? [Y/n]: ")?;
+            if answer.is_empty()
+                || answer.eq_ignore_ascii_case("y")
+                || answer.eq_ignore_ascii_case("yes")
+            {
+                return Ok(DataRootChoice::RegisterPortable(portable.path.clone()));
+            }
+        }
         // A discovered layout outranks a suggested one: something is
-        // already there, and defaulting past it would strand it.
-        let offered = hint.portable.as_ref().or(hint.default_root.as_ref());
-        let question = match (&hint.portable, &hint.default_root) {
+        // already there, and defaulting past it would strand it. One
+        // that holds a library was just offered as itself.
+        let portable = hint
+            .portable
+            .as_ref()
+            .filter(|portable| portable.manifest.is_none())
+            .map(|portable| &portable.path);
+        let offered = portable.or(hint.default_root.as_ref());
+        let question = match (portable, &hint.default_root) {
             (Some(portable), _) => {
                 console.line(&format!(
                     "      Portable layout detected at {}.",
@@ -151,7 +179,7 @@ impl WizardDriver for CliWizardDriver {
             match self.answer_data_root(&question, offered, hint.force) {
                 Ok(abs) => {
                     console.line(&format!("      Using {}", abs.display()));
-                    return Ok(abs);
+                    return Ok(DataRootChoice::Create(abs));
                 }
                 // The last reason stands as the failure: re-asking is a
                 // convenience, and running out of tries must not reword
@@ -163,6 +191,38 @@ impl WizardDriver for CliWizardDriver {
                 }
             }
         }
+    }
+
+    /// The close of a run that registered the library beside the
+    /// binary: what was written, whether it is served, then the
+    /// closing hints.
+    async fn step_registered(&self, summary: &RegisterSummary) -> Result<()> {
+        let console = &*self.console;
+        console.line(&format!(
+            "      Registered \"{}\" in {}",
+            summary.name,
+            summary.registry.display()
+        ));
+        match &summary.mount {
+            MountOutcome::Mounted => {
+                console.line("      The running daemon serves it now.");
+            }
+            MountOutcome::NotRunning => {
+                console
+                    .line("      The daemon is not running; it serves the library once started.");
+            }
+            MountOutcome::Failed(reason) => {
+                console.warn(&format!(
+                    "      WARN: the running daemon did not mount it: {reason}"
+                ));
+                console.warn(&format!(
+                    "            Run `bookrack libraries mount {}` to try again.",
+                    summary.name
+                ));
+            }
+        }
+        print_success(console, &summary.data_root);
+        Ok(())
     }
 
     /// Step 2: report the PDFium search. Warn-only: ingest of EPUB and
@@ -297,8 +357,9 @@ impl WizardDriver for CliWizardDriver {
             }
             None => {
                 console.warn(&format!(
-                    "      WARN: could not locate the platform config directory. \
-                     Set BOOKRACK_DATA_DIR=\"{}\" so other shells find this library.",
+                    "      WARN: could not locate the platform config directory, so the \
+                     library is not registered. Set BOOKRACK_REGISTRY to a registry file, \
+                     then run `bookrack libraries register {}`.",
                     summary.data_root.display(),
                 ));
             }
@@ -357,6 +418,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
+    use super::super::PortableLayout;
     use super::*;
 
     /// Answers the scripted console hands back, and everything the
@@ -453,7 +515,7 @@ mod tests {
             .await
             .expect("pressing Enter takes the offered default");
 
-        assert_eq!(chosen, expected);
+        assert_eq!(chosen, DataRootChoice::Create(expected.clone()));
         assert_eq!(
             script.times_rendered("/opt/state/bookrack/library"),
             2,
@@ -463,7 +525,7 @@ mod tests {
         );
         // The guard is the oracle for the offer: whatever the driver
         // hands back on Enter has to be a root the wizard would accept.
-        validate_unused_or_force(&chosen, false)
+        validate_unused_or_force(&expected, false)
             .expect("the offered default must pass the data-root guard");
     }
 
@@ -475,19 +537,170 @@ mod tests {
         let driver = scripted_driver(&script);
         let portable = PathBuf::from("/media/stick/bookrack/bookrack-data");
         let hint = DataRootHint {
-            portable: Some(portable.clone()),
+            portable: Some(PortableLayout {
+                path: portable.clone(),
+                manifest: None,
+            }),
             ..interactive_hint(Some("/opt/state/bookrack/library"))
         };
 
         let chosen = driver.step_data_root(hint).await.expect("Enter");
 
-        assert_eq!(chosen, portable);
+        assert_eq!(chosen, DataRootChoice::Create(portable));
         assert_eq!(
             script.times_rendered("/opt/state/bookrack/library"),
             0,
             "the suggested root must not be mentioned: {:?}",
             script.captured()
         );
+    }
+
+    /// A portable layout that carries a manifest, as step 1 finds a
+    /// library already built beside the binary.
+    fn portable_library(path: &str, name: &str) -> PortableLayout {
+        PortableLayout {
+            path: PathBuf::from(path),
+            manifest: Some(bookrack_config::new_manifest(
+                name,
+                bookrack_config::LibraryKind::Prod,
+                None,
+            )),
+        }
+    }
+
+    /// A library already built beside the binary is offered for
+    /// registration, by the name its manifest carries, and accepting
+    /// ends the question: no root is asked for and none is echoed.
+    #[tokio::test]
+    async fn a_library_beside_the_binary_is_offered_for_registration() {
+        let script = Script::with_answers([""]);
+        let driver = scripted_driver(&script);
+        let hint = DataRootHint {
+            portable: Some(portable_library("/media/stick/bookrack-data", "stick")),
+            ..interactive_hint(Some("/opt/state/bookrack/library"))
+        };
+
+        let chosen = driver.step_data_root(hint).await.expect("Enter accepts");
+
+        assert_eq!(
+            chosen,
+            DataRootChoice::RegisterPortable(PathBuf::from("/media/stick/bookrack-data"))
+        );
+        assert_eq!(
+            script.times_rendered("\"stick\""),
+            1,
+            "the offer names the library: {:?}",
+            script.captured()
+        );
+        assert_eq!(
+            script.times_rendered("Press Enter to use"),
+            0,
+            "an accepted registration asks for no root: {:?}",
+            script.captured()
+        );
+        assert_eq!(script.answers_left(), 0);
+    }
+
+    /// Declining the registration goes on to the root question, and the
+    /// layout that holds a library is not its default: Enter takes the
+    /// platform's suggested root instead.
+    #[tokio::test]
+    async fn a_declined_registration_asks_for_a_root_without_offering_the_library() {
+        let script = Script::with_answers(["n", ""]);
+        let driver = scripted_driver(&script);
+        let hint = DataRootHint {
+            portable: Some(portable_library("/media/stick/bookrack-data", "stick")),
+            ..interactive_hint(Some("/opt/state/bookrack/library"))
+        };
+
+        let chosen = driver.step_data_root(hint).await.expect("Enter");
+
+        assert_eq!(
+            chosen,
+            DataRootChoice::Create(PathBuf::from("/opt/state/bookrack/library"))
+        );
+        assert_eq!(
+            script.times_rendered("Portable layout detected"),
+            0,
+            "the declined library must not come back as the default: {:?}",
+            script.captured()
+        );
+    }
+
+    /// A run without prompts has no one to offer the registration to:
+    /// `--data-dir` naming the layout is a root like any other, judged
+    /// by the same guard.
+    #[tokio::test]
+    async fn a_non_interactive_run_is_never_offered_the_registration() {
+        let script = Script::with_answers([]);
+        let driver = CliWizardDriver {
+            non_interactive: true,
+            console: Box::new(ScriptedConsole(Arc::clone(&script))),
+        };
+        let layout = tempfile::tempdir().expect("tempdir");
+        let hint = DataRootHint {
+            portable: Some(PortableLayout {
+                path: layout.path().to_path_buf(),
+                manifest: portable_library("/unused", "stick").manifest,
+            }),
+            default_root: None,
+            data_dir: Some(layout.path().to_path_buf()),
+            non_interactive: true,
+            force: false,
+        };
+
+        let chosen = driver.step_data_root(hint).await.expect("--data-dir");
+
+        assert_eq!(chosen, DataRootChoice::Create(layout.path().to_path_buf()));
+        assert_eq!(
+            script.times_rendered("Register it"),
+            0,
+            "no offer without a prompt: {:?}",
+            script.captured()
+        );
+    }
+
+    /// What a registration run closes with: where the entry went,
+    /// whether it is served, and the first steps.
+    #[tokio::test]
+    async fn the_registration_close_says_where_the_entry_went_and_whether_it_is_served() {
+        for (mount, says) in [
+            (MountOutcome::Mounted, "serves it now"),
+            (MountOutcome::NotRunning, "once started"),
+            (
+                MountOutcome::Failed("root is locked".to_string()),
+                "libraries mount stick",
+            ),
+        ] {
+            let script = Script::with_answers([]);
+            let driver = scripted_driver(&script);
+            driver
+                .step_registered(&RegisterSummary {
+                    name: "stick".to_string(),
+                    data_root: PathBuf::from("/media/stick/bookrack-data"),
+                    registry: PathBuf::from("/data/registry.toml"),
+                    mount,
+                })
+                .await
+                .expect("the close only reports");
+            let captured = script.captured();
+            assert!(
+                captured
+                    .iter()
+                    .any(|l| l.contains("Registered \"stick\" in /data/registry.toml")),
+                "{captured:?}"
+            );
+            assert!(captured.iter().any(|l| l.contains(says)), "{captured:?}");
+            assert_eq!(
+                offered_commands(&captured),
+                [
+                    "bookrack run",
+                    "bookrack ingest /path/to/book.epub",
+                    "bookrack search \"your question\"",
+                ],
+                "{captured:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -500,7 +713,7 @@ mod tests {
             .await
             .expect("a typed path");
 
-        assert_eq!(chosen, PathBuf::from("/srv/books"));
+        assert_eq!(chosen, DataRootChoice::Create(PathBuf::from("/srv/books")));
     }
 
     /// The only remaining way for an empty answer to fail: a host whose
@@ -549,7 +762,7 @@ mod tests {
             .await
             .expect("the second answer is accepted");
 
-        assert_eq!(chosen, empty.path().to_path_buf());
+        assert_eq!(chosen, DataRootChoice::Create(empty.path().to_path_buf()));
         let captured = script.captured();
         assert!(
             captured
@@ -574,7 +787,7 @@ mod tests {
             .await
             .expect("the second answer is accepted");
 
-        assert_eq!(chosen, PathBuf::from("/srv/books"));
+        assert_eq!(chosen, DataRootChoice::Create(PathBuf::from("/srv/books")));
         assert_eq!(
             script.times_rendered("Press Enter to use"),
             2,

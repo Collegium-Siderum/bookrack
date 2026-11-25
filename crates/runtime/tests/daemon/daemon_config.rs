@@ -53,7 +53,7 @@ async fn start(runtime_root: &Path, extra: &[(&str, &str)]) -> Result<DaemonRunt
     for (name, value) in extra {
         env = env.with_var(*name, *value);
     }
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
     opts.daemon_config = DaemonConfig::resolve(
         &env,
         &DaemonFlags {

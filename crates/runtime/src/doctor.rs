@@ -39,10 +39,9 @@ use std::sync::Arc;
 use bookrack_catalog::Catalog;
 use bookrack_config::{
     Config, ConfigError, ConfigNotice, DEFAULT_EMBED_MODEL, DaemonConfig, DaemonFlags, EnvSnapshot,
-    LibraryEntry, LibraryIdentification, LibrarySelection, ManifestError, ProfileRefDrift,
-    ProfileRefOrigin, ResolutionSource, ShadowedDefault, default_registry_path,
-    effective_profile_reference, list_libraries, load_manifest, locate_pdfium,
-    pdfium_library_filename, profile_reference_drift,
+    LibraryEntry, LibrarySelection, ManifestError, ProfileRefDrift, ProfileRefOrigin,
+    ResolutionSource, default_registry_path, effective_profile_reference, list_libraries,
+    load_manifest, locate_pdfium, pdfium_library_filename, profile_reference_drift,
 };
 use bookrack_core::bytes_human;
 use bookrack_corpus::IndexStamps;
@@ -197,7 +196,7 @@ impl LibraryTarget {
     /// [`LibraryTarget::Unnamed`]; every other failure is
     /// [`LibraryTarget::Failed`].
     pub fn resolve(selection: &LibrarySelection) -> Self {
-        let names_nothing = selection.data_dir.is_none() && selection.library.is_none();
+        let names_nothing = selection.library.is_none();
         // root identity: read-only; the report probes and writes nothing
         match Config::resolve(selection) {
             Ok(cfg) => Self::Resolved(Arc::new(cfg)),
@@ -511,17 +510,7 @@ fn push_data_root_row(rows: &mut Vec<Row>, target: LibraryTarget) -> Option<Arc<
         LibraryTarget::Resolved(cfg) => {
             let value = cfg.data_dir().display().to_string();
             let source = resolution_source_label(cfg.source());
-            let identified = cfg
-                .library_identification()
-                .and_then(library_identification_label)
-                .zip(cfg.library())
-                .map(|(label, name)| format!("identified as '{name}' by {label}"));
-            let status = data_root_status(
-                source,
-                cfg.shadowed_default(),
-                identified.as_deref(),
-                enclosing_app_bundle(cfg.data_dir()).as_deref(),
-            );
+            let status = data_root_status(source, enclosing_app_bundle(cfg.data_dir()).as_deref());
             rows.push(Row {
                 label: "data root".to_string(),
                 value,
@@ -545,48 +534,21 @@ fn push_data_root_row(rows: &mut Vec<Row>, target: LibraryTarget) -> Option<Arc<
 /// Judge the resolved data root. `bundle` is the macOS application
 /// bundle the root sits inside, if any; the wizard refuses such a path,
 /// so this is the only surface that reaches a root established before
-/// the guard existed. It leads the note when both warnings hold: a
-/// registry default the selection passed over may mean the wrong
-/// library is served, a bundled root loses the library outright on the
-/// next upgrade. The default is stated as a fact — which source chose
-/// the root, where the default points — because on a daemon serving the
-/// registry an unnamed call still reaches that default.
-fn data_root_status(
-    source: &str,
-    shadowed: Option<&ShadowedDefault>,
-    identified: Option<&str>,
-    bundle: Option<&Path>,
-) -> Status {
-    let suffix = identified
-        .map(|note| format!("; {note}"))
-        .unwrap_or_default();
-    let shadow_note = shadowed.map(|shadowed| {
-        format!(
-            "resolved via {source}; the registry default '{}' points at {}, which was \
-             not consulted; unset it or pass --library {} to serve the registered library",
-            shadowed.name,
-            shadowed.data_dir.display(),
-            shadowed.name,
-        )
-    });
-    let bundle_note = bundle.map(|bundle| {
-        format!(
-            "the data root sits inside the application bundle {}; upgrading \
-             replaces the whole bundle, and every book, index, and log under \
-             it goes with it -- move the root outside the bundle and rerun \
-             `bookrack init`, or point --data-dir at a root outside it",
-            bundle.display(),
-        )
-    });
-    match (bundle_note, shadow_note) {
-        (Some(bundle), Some(shadow)) => Status::Warn {
-            note: format!("{bundle}; {shadow}{suffix}"),
+/// the guard existed: a bundled root loses the library outright on the
+/// next upgrade.
+fn data_root_status(source: &str, bundle: Option<&Path>) -> Status {
+    match bundle {
+        Some(bundle) => Status::Warn {
+            note: format!(
+                "the data root sits inside the application bundle {}; upgrading \
+                 replaces the whole bundle, and every book, index, and log under \
+                 it goes with it -- move the root outside the bundle, then point \
+                 the library at it with `bookrack libraries add <name> <path>`",
+                bundle.display(),
+            ),
         },
-        (Some(note), None) | (None, Some(note)) => Status::Warn {
-            note: format!("{note}{suffix}"),
-        },
-        (None, None) => Status::Ok {
-            note: Some(format!("resolved via {source}{suffix}")),
+        None => Status::Ok {
+            note: Some(format!("resolved via {source}")),
         },
     }
 }
@@ -2205,26 +2167,10 @@ fn ollama_rows(base_url: &str, embed_model: &str, state: EmbedBackendState) -> [
 
 fn resolution_source_label(source: ResolutionSource) -> &'static str {
     match source {
-        ResolutionSource::DataDirFlag => "--data-dir flag",
         ResolutionSource::LibraryFlag => "--library flag",
-        ResolutionSource::EnvVar => "BOOKRACK_DATA_DIR env",
-        ResolutionSource::PortableExeNeighbor => "portable layout",
         ResolutionSource::RegistryDefault => "registry default",
         ResolutionSource::DefaultRegistryDefault => "default registry default",
         ResolutionSource::Explicit => "explicit",
-    }
-}
-
-/// Render a [`LibraryIdentification`] as the note appended to the data
-/// root row, or `None` when there is nothing worth surfacing.
-/// `Selected` yields `None`: a registry selection is already conveyed by
-/// the resolution source, so only a path-class root claimed after the
-/// fact carries a note.
-fn library_identification_label(id: LibraryIdentification) -> Option<&'static str> {
-    match id {
-        LibraryIdentification::Selected => None,
-        LibraryIdentification::ManifestUuid => Some("manifest uuid"),
-        LibraryIdentification::Path => Some("path"),
     }
 }
 
@@ -3960,68 +3906,20 @@ mod tests {
     }
 
     #[test]
-    fn data_root_status_is_ok_when_nothing_is_shadowed() {
-        let status = data_root_status("--data-dir flag", None, None, None);
+    fn data_root_status_is_ok_outside_a_bundle() {
+        let status = data_root_status("--library flag", None);
         match status {
             Status::Ok { note } => {
-                assert_eq!(note.as_deref(), Some("resolved via --data-dir flag"));
+                assert_eq!(note.as_deref(), Some("resolved via --library flag"));
             }
             other => panic!("expected Ok, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn data_root_status_appends_the_identification_note() {
-        let status = data_root_status(
-            "BOOKRACK_DATA_DIR env",
-            None,
-            Some("identified as 'hammer' by manifest uuid"),
-            None,
-        );
-        match status {
-            Status::Ok { note } => {
-                assert_eq!(
-                    note.as_deref(),
-                    Some(
-                        "resolved via BOOKRACK_DATA_DIR env; identified as 'hammer' by manifest uuid"
-                    )
-                );
-            }
-            other => panic!("expected Ok, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn data_root_status_carries_identification_alongside_a_shadow() {
-        let shadowed = ShadowedDefault {
-            name: "eval-data".to_string(),
-            data_dir: std::path::PathBuf::from("/roots/eval-data"),
-        };
-        let status = data_root_status(
-            "BOOKRACK_DATA_DIR env",
-            Some(&shadowed),
-            Some("identified as 'hammer' by path"),
-            None,
-        );
-        match status {
-            Status::Warn { note } => {
-                assert!(
-                    note.contains("registry default 'eval-data'"),
-                    "missing shadow: {note}"
-                );
-                assert!(
-                    note.ends_with("identified as 'hammer' by path"),
-                    "missing identification: {note}"
-                );
-            }
-            other => panic!("expected Warn, got {other:?}"),
         }
     }
 
     #[test]
     fn data_root_status_warns_when_the_root_is_inside_a_bundle() {
         let bundle = std::path::PathBuf::from("/Applications/Bookrack.app");
-        let status = data_root_status("--data-dir flag", None, None, Some(&bundle));
+        let status = data_root_status("--library flag", Some(&bundle));
         let Status::Warn { note } = status else {
             panic!("a root inside a bundle must warn");
         };
@@ -4030,91 +3928,9 @@ mod tests {
             "missing the bundle: {note}"
         );
         assert!(
-            note.contains("bookrack init"),
+            note.contains("bookrack libraries add"),
             "missing the way out: {note}"
         );
-    }
-
-    /// The two warnings are independent, and the bundle one leads: a
-    /// default the selection passed over may mean the wrong library is
-    /// served, a bundled root loses the library on the next upgrade.
-    #[test]
-    fn data_root_status_leads_with_the_bundle_when_both_warnings_hold() {
-        let shadowed = ShadowedDefault {
-            name: "eval-data".to_string(),
-            data_dir: std::path::PathBuf::from("/roots/eval-data"),
-        };
-        let bundle = std::path::PathBuf::from("/Applications/Bookrack.app");
-        let status = data_root_status(
-            "BOOKRACK_DATA_DIR env",
-            Some(&shadowed),
-            Some("identified as 'hammer' by path"),
-            Some(&bundle),
-        );
-        let Status::Warn { note } = status else {
-            panic!("expected Warn");
-        };
-        let bundle_at = note
-            .find("/Applications/Bookrack.app")
-            .expect("missing the bundle");
-        let shadow_at = note
-            .find("registry default 'eval-data'")
-            .expect("missing the shadow");
-        assert!(bundle_at < shadow_at, "bundle must lead: {note}");
-        assert!(
-            note.ends_with("identified as 'hammer' by path"),
-            "missing identification: {note}"
-        );
-    }
-
-    #[test]
-    fn library_identification_label_hides_a_registry_selection() {
-        assert_eq!(
-            library_identification_label(LibraryIdentification::Selected),
-            None
-        );
-        assert_eq!(
-            library_identification_label(LibraryIdentification::ManifestUuid),
-            Some("manifest uuid")
-        );
-        assert_eq!(
-            library_identification_label(LibraryIdentification::Path),
-            Some("path")
-        );
-    }
-
-    /// The row states facts, not a verdict: which source selected the
-    /// root, and where the default it passed over points. "Shadowed"
-    /// would be wrong on a daemon serving the registry, where an unnamed
-    /// call still reaches that default.
-    #[test]
-    fn data_root_status_states_the_facts_when_a_registry_default_was_passed_over() {
-        let shadowed = ShadowedDefault {
-            name: "eval-data".to_string(),
-            data_dir: std::path::PathBuf::from("/roots/eval-data"),
-        };
-        let status = data_root_status("BOOKRACK_DATA_DIR env", Some(&shadowed), None, None);
-        match status {
-            Status::Warn { note } => {
-                assert!(
-                    note.contains("the registry default 'eval-data' points at /roots/eval-data"),
-                    "missing name and path: {note}"
-                );
-                assert!(
-                    note.starts_with("resolved via BOOKRACK_DATA_DIR env"),
-                    "missing source: {note}"
-                );
-                assert!(
-                    !note.contains("shadowed"),
-                    "the row must state facts, not a verdict: {note}"
-                );
-                assert!(
-                    note.contains("pass --library eval-data"),
-                    "missing remedy: {note}"
-                );
-            }
-            other => panic!("expected Warn, got {other:?}"),
-        }
     }
 
     #[test]

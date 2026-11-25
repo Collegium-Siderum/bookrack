@@ -76,8 +76,7 @@ pub enum IndexProfileAction {
     /// disagree. Offline and read-only.
     ///
     /// The library is the one the global selection resolves to:
-    /// `--data-dir`, `--library`, the data-root variable, the portable
-    /// layout, then the registry default.
+    /// `--library`, then the registry default.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "index-profile current",
         "index-profile current --json",
@@ -526,12 +525,9 @@ impl ProfileTarget {
 /// Resolve the library a profile verb operates on from a CLI selection.
 ///
 /// The root comes from [`Config::resolve`], so these verbs sit on the
-/// same precedence ladder as every other command: `--data-dir`, then
-/// `--library`, then the data-root variable, then the portable layout,
-/// then a registry `default`. The registry entry is then looked up by
-/// the name the resolver settled on — which for a path-class root is the
-/// entry it was matched to by manifest uuid or by path — so a root the
-/// registry does not carry resolves without an entry instead of failing.
+/// same precedence ladder as every other command: `--library`, then a
+/// registry `default`. The registry entry is then looked up by the name
+/// the resolver settled on.
 fn resolve_target(selection: &LibrarySelection) -> Result<ProfileTarget> {
     // root identity: gated; plan_apply judges the target right after, current only reads
     let config = Config::resolve(selection)?;

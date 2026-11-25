@@ -18,7 +18,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use bookrack_config::{DATA_DIR_ENV, MCP_ADDR_ENV, NO_DOTENV_ENV, OLLAMA_URL_ENV, REGISTRY_ENV};
+use bookrack_config::{
+    MCP_ADDR_ENV, NO_DOTENV_ENV, OLLAMA_URL_ENV, REGISTRY_ENV, RETIRED_ENV_VARS,
+};
 use bookrack_session::{CONTROL_SOCKET_NAME, endpoint_matches, endpoint_path_matches};
 use serde_json::Value;
 use tokio::process::Command;
@@ -268,10 +270,14 @@ fn check_environment(input: &Input<'_>) -> Vec<Finding> {
             },
         }
     }
-    if env.contains_key(OsStr::new(DATA_DIR_ENV)) {
-        finding(format!(
-            "{DATA_DIR_ENV} is set; the tool routes through the registry"
-        ));
+    for retired in RETIRED_ENV_VARS {
+        if env.contains_key(OsStr::new(retired.name)) {
+            finding(format!(
+                "{} is set; it is a retired variable, which the child reports and ignores",
+                retired.name
+            ));
+            allowed.push(retired.name);
+        }
     }
     allowed.extend([MCP_ADDR_ENV, OLLAMA_URL_ENV, NO_DOTENV_ENV]);
     match env.get(OsStr::new(MCP_ADDR_ENV)) {
@@ -475,14 +481,16 @@ pub fn check_dotenv(cwd: &Path, placed: Option<&PlacedDotenv>) -> Vec<Finding> {
     findings
 }
 
-/// T5: no portable data layer beside the copied binary.
+/// T5: no portable data layer beside the copied binary: `bookrack init`
+/// would offer it, as the root to create or the library to register, in
+/// place of what the sandbox laid out.
 fn check_portable_layer(dir: &Path) -> Vec<Finding> {
     let layer = dir.join("run").join("bin").join("bookrack-data");
     if std::fs::symlink_metadata(&layer).is_ok() {
         vec![Finding::new(
             Rule::T5PortableLayer,
             format!(
-                "{} exists; a portable layer would outrank the sandbox's configuration",
+                "{} exists; `bookrack init` would offer it in place of the sandbox's layout",
                 layer.display()
             ),
         )]
@@ -578,9 +586,6 @@ pub struct BinaryView<'a> {
 
 /// The command T7 runs: `config effective --json`, carrying the global
 /// `--library` the caller's command line carried and nothing else.
-/// `--data-dir` is never passed on: T8 judges its value, and the
-/// subcommand-level flag of the same name on `init` and `libraries
-/// fork` would clash with it.
 pub fn t7_command(stripped: &Stripped) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["config", "effective", "--json"]
         .into_iter()
@@ -748,7 +753,7 @@ mod tests {
             ("XDG_CONFIG_HOME", "/host/.config"),
             ("XDG_RUNTIME_DIR", "/run/user/501"),
             ("PATH", "/usr/bin"),
-            (DATA_DIR_ENV, "/host/library"),
+            ("BOOKRACK_DATA_DIR", "/host/library"),
             (REGISTRY_ENV, "/host/registry.toml"),
             (RUNTIME_DIR_ENV, "/host/runtime"),
             (DAEMON_STATE_DIR_ENV, "/host/state"),
@@ -1063,9 +1068,19 @@ mod tests {
             set(&mut hostile.env, key, "/host/elsewhere");
             assert_trips(&hostile.check(), Rule::T1Environment, key);
         }
-        let mut data_dir = Fixture::new();
-        set(&mut data_dir.env, DATA_DIR_ENV, "/host/library");
-        assert_trips(&data_dir.check(), Rule::T1Environment, DATA_DIR_ENV);
+        for retired in RETIRED_ENV_VARS {
+            let mut fixture = Fixture::new();
+            set(&mut fixture.env, retired.name, "/host/library");
+            let findings = fixture.check();
+            assert_trips(&findings, Rule::T1Environment, retired.name);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.detail.contains(retired.name) && f.detail.contains("retired")),
+                "{} trips without saying it is retired: {findings:?}",
+                retired.name
+            );
+        }
 
         let mut unknown = Fixture::new();
         set(&mut unknown.env, "BOOKRACK_SOMETHING_NEW", "1");

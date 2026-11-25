@@ -31,7 +31,7 @@ const LIBRARY: &str = "main";
 /// serve it by that name from `runtime_dir`.
 fn build_opts(sandbox: &Sandbox, data_dir: &Path, runtime_dir: PathBuf) -> RuntimeOpts {
     sandbox.write_registry_entries(None, &[(LIBRARY, data_dir)]);
-    let mut opts = RuntimeOpts::headless(None, Some(LIBRARY.to_string()));
+    let mut opts = RuntimeOpts::headless(Some(LIBRARY.to_string()));
     opts.runtime_dir = Some(runtime_dir);
     opts
 }

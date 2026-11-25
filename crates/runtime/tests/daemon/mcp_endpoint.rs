@@ -30,7 +30,6 @@ use tokio::net::{TcpListener, TcpStream};
 fn opts_serving_mcp(data_dir: PathBuf, runtime_dir: PathBuf, mcp_addr: &str) -> RuntimeOpts {
     crate::common::register_library(&data_dir);
     let mut opts = RuntimeOpts::headless_with_flags(
-        None,
         Some(crate::common::LIBRARY.to_string()),
         DaemonFlags {
             mcp_addr: Some(mcp_addr.to_string()),

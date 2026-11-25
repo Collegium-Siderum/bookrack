@@ -67,6 +67,23 @@ directory it searched.
 Restart the daemon afterwards. Once a load has failed, a running daemon
 does not try again.
 
+### A library selected by its path
+
+From 0.15.0 a library is selected by its registry name alone. The global
+`--data-dir` flag is gone, `BOOKRACK_DATA_DIR` is retired and ignored,
+and a `bookrack-data/` directory beside the binary is no longer served
+unless it is registered. A root an earlier build reached that way and
+the registry does not carry has to be registered once before the new
+build serves it: `bookrack libraries register <path>` records it under
+the name its manifest carries. Earlier builds registered such a root
+themselves when a daemon started on it, so `bookrack libraries list`
+usually shows it already.
+
+A launcher or service unit that exported the variable now starts the
+daemon on the registry's libraries instead of that root: name the
+library with `--library <name>` on its command line, then unset the
+variable.
+
 ## Compatibility model in one paragraph
 
 Each on-disk store records the build parameters of the data it holds:

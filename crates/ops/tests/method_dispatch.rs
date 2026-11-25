@@ -73,8 +73,6 @@ impl HostContext for Host {
             data_dir: cfg.data_dir().display().to_string(),
             library_name: Some("alpha".to_owned()),
             resolution_source: "explicit".to_owned(),
-            shadowed_default: None,
-            library_identification: None,
             ollama_url: "http://127.0.0.1:9".to_owned(),
             embed_model_configured: "test-model".to_owned(),
             mcp_addr: "disabled".to_owned(),

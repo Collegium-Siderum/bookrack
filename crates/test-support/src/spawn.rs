@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use bookrack_config::{DATA_DIR_ENV, MCP_ADDR_ENV, OLLAMA_URL_ENV, REGISTRY_ENV};
+use bookrack_config::{MCP_ADDR_ENV, OLLAMA_URL_ENV, REGISTRY_ENV};
 use bookrack_session::RUNTIME_DIR_ENV;
 
 use crate::sandbox::Sandbox;
@@ -51,7 +51,6 @@ pub struct Spawn {
     locations: Vec<(&'static str, PathBuf)>,
     cwd: PathBuf,
     library: Option<String>,
-    data_dir_env: Option<PathBuf>,
     registry: Option<PathBuf>,
     ollama_url: Option<String>,
     extra: Vec<(OsString, OsString)>,
@@ -70,7 +69,6 @@ impl Spawn {
             locations: sandbox.host_vars(),
             cwd: sandbox.cwd(),
             library: None,
-            data_dir_env: None,
             registry: Some(sandbox.registry_path()),
             ollama_url: None,
             extra: Vec::new(),
@@ -92,14 +90,6 @@ impl Spawn {
     /// [`Sandbox::name_data_dir`].
     pub fn library(mut self, name: impl Into<String>) -> Spawn {
         self.library = Some(name.into());
-        self
-    }
-
-    /// Set `BOOKRACK_DATA_DIR` on the child, for a test whose subject
-    /// is how that variable selects a root. Every other test names its
-    /// library with [`Spawn::library`].
-    pub fn data_dir_env(mut self, path: impl AsRef<Path>) -> Spawn {
-        self.data_dir_env = Some(path.as_ref().to_path_buf());
         self
     }
 
@@ -212,9 +202,8 @@ impl Spawn {
     /// tripwires read back.
     ///
     /// `set` is assembled by key, later entries overriding earlier
-    /// ones: the locations, then the MCP address, then the data root
-    /// [`Spawn::data_dir_env`] names, the registry and the embedder,
-    /// then [`Spawn::extra_env`]. The library [`Spawn::library`] names
+    /// ones: the locations, then the MCP address, then the registry and
+    /// the embedder, then [`Spawn::extra_env`]. The library [`Spawn::library`] names
     /// is an argument, not an environment variable, so it is not part
     /// of the plan. A key named by
     /// [`Spawn::without_env`] is taken out of `set` and put in `remove`,
@@ -238,9 +227,6 @@ impl Spawn {
         // a test that has nothing to do with MCP starts at all. A test
         // about the address passes `--mcp-addr`, which outranks this.
         assign(MCP_ADDR_ENV.into(), "127.0.0.1:0".into());
-        if let Some(path) = self.data_dir_env {
-            assign(DATA_DIR_ENV.into(), path.into());
-        }
         if let Some(path) = self.registry {
             assign(REGISTRY_ENV.into(), path.into());
         }
@@ -351,6 +337,10 @@ mod tests {
         Spawn::__with_bin("/nonexistent/bookrack", sandbox)
     }
 
+    /// The data-root variable earlier releases read: a host may still
+    /// export it, and it must stop at the builder like any other name.
+    const RETIRED_DATA_DIR: &str = "BOOKRACK_DATA_DIR";
+
     /// A parent process carrying the hostile shape this crate exists to
     /// cut off, including two names the builder has never heard of.
     fn hostile_host() -> impl Iterator<Item = (OsString, OsString)> {
@@ -358,7 +348,7 @@ mod tests {
             ("HOME", "/host/home"),
             ("XDG_RUNTIME_DIR", "/run/user/501"),
             ("PATH", "/usr/bin"),
-            (DATA_DIR_ENV, "/host/library"),
+            (RETIRED_DATA_DIR, "/host/library"),
             (REGISTRY_ENV, "/host/registry.toml"),
             (RUNTIME_DIR_ENV, "/host/runtime"),
             (DAEMON_STATE_DIR_ENV, "/host/state"),
@@ -537,16 +527,16 @@ mod tests {
         }
     }
 
-    /// A child selects no data root by default: the host's
+    /// A child selects no data root by default: the host's retired
     /// `BOOKRACK_DATA_DIR` is swept like any other name and the builder
-    /// sets none of its own, so a test reaches a library only by naming
-    /// it.
+    /// sets nothing in its place, so a test reaches a library only by
+    /// naming it.
     #[test]
     fn the_default_selects_no_data_root() {
         let sandbox = Sandbox::new();
         let cmd = spawn(&sandbox).build_from(hostile_host());
         assert_eq!(
-            envs(&cmd).get(DATA_DIR_ENV),
+            envs(&cmd).get(RETIRED_DATA_DIR),
             Some(&None),
             "the child carries a data root nobody named",
         );
@@ -564,26 +554,9 @@ mod tests {
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(args, ["--library", "main", "search", "--", "--library"]);
         assert_eq!(
-            envs(&cmd).get(DATA_DIR_ENV),
+            envs(&cmd).get(RETIRED_DATA_DIR),
             Some(&None),
             "naming a library set a data root as well",
-        );
-    }
-
-    /// The data-root variable reaches the child only when a test asks
-    /// for it by name, and with the value it named.
-    #[test]
-    fn the_data_root_variable_is_set_only_when_named() {
-        let sandbox = Sandbox::new();
-        let root = sandbox.data_root("alpha");
-        let envs = envs(
-            &spawn(&sandbox)
-                .data_dir_env(&root)
-                .build_from(hostile_host()),
-        );
-        assert_eq!(
-            envs.get(DATA_DIR_ENV),
-            Some(&Some(root.to_string_lossy().into_owned())),
         );
     }
 

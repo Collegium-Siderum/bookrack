@@ -40,32 +40,14 @@ static SELECTED: OnceLock<Option<Selected>> = OnceLock::new();
 /// The library a daemon-routed invocation acts on, once settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
-    /// The name the daemon serves the library under: a registry name,
-    /// or the in-memory key of a root selected by path.
+    /// The registry name the daemon serves the library under.
     pub name: String,
-    /// Whether the selection is the root the daemon came up under,
-    /// reached by path. A process-level method reports on that very
-    /// root, so the selection is honoured by leaving such a call alone
-    /// rather than refusing it; a routed method still gets the name.
-    pub bring_up_root: bool,
 }
 
 impl Selected {
-    /// A selection by registry name, or by a path the registry claims.
+    /// A selection by registry name.
     pub fn named(name: impl Into<String>) -> Selected {
-        Selected {
-            name: name.into(),
-            bring_up_root: false,
-        }
-    }
-
-    /// A path selection the daemon answered is the root it came up
-    /// under, served as `name`.
-    pub fn bring_up_root(name: impl Into<String>) -> Selected {
-        Selected {
-            name: name.into(),
-            bring_up_root: true,
-        }
+        Selected { name: name.into() }
     }
 }
 
@@ -88,13 +70,6 @@ pub fn pending() -> Option<&'static LibrarySelection> {
 /// Install the library this invocation names, once, before any call
 /// goes out. A second call is ignored, mirroring [`crate::render::init`]:
 /// the selection is a property of the process, not of a call site.
-///
-/// A selection expressed as a path arrives here already translated:
-/// into the registry name that claims the root, or into the key the
-/// daemon serves the root under when no entry claims it. The
-/// translation is [`crate::path_sugar`] and the daemon's `status`; it
-/// happens once a connection exists, because its last question — is
-/// this a root you serve? — is the daemon's to answer.
 pub fn init(selected: Option<Selected>) {
     let _ = SELECTED.set(selected);
 }
@@ -125,12 +100,6 @@ pub fn apply_selection(
     };
     let name = selected.name.as_str();
     if refuses_library(method) {
-        // A process-level method reports on the daemon, and the daemon
-        // is the one that came up on this root: the selection did not
-        // fall away, so the call goes out as written.
-        if selected.bring_up_root {
-            return Ok(params);
-        }
         return Err(BookrackCliError::LibraryNotRoutable {
             problem: not_routable(name, method),
         });
@@ -190,24 +159,6 @@ mod tests {
 
     fn named(name: &str) -> Option<Selected> {
         Some(Selected::named(name))
-    }
-
-    /// The root the daemon came up under, selected by path, is the
-    /// subject of a process-level method already: the call goes out as
-    /// written. A routed method still gets the name, and a selection
-    /// reached any other way is refused as before.
-    #[test]
-    fn the_bring_up_root_passes_process_methods_through_and_names_routed_ones() {
-        let root = Selected::bring_up_root("default");
-        let params = apply_selection(Some(&root), "status", json!({}))
-            .expect("the bring-up root is what status reports on");
-        assert_eq!(params, json!({}));
-
-        let params = apply_selection(Some(&root), "library.info", json!({})).unwrap();
-        assert_eq!(params, json!({"name": "default"}));
-
-        apply_selection(Some(&Selected::named("default")), "status", json!({}))
-            .expect_err("a selection reached by name is still refused on status");
     }
 
     /// The key comes from the registry, not from this module:

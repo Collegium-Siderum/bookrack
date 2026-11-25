@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A registry that cannot be read is fatal only where it is needed.
+//! A registry that cannot be read is reported as itself.
 //!
 //! `BOOKRACK_REGISTRY` points at a file this binary never creates, so
-//! every resolution below starts from a registry read failure. What
-//! differs is whether the resolution needed the registry at all.
+//! every resolution below starts from a registry read failure. Every
+//! rung of the ladder reads the registry, so the failure reaches the
+//! caller whatever was selected, and it is the read failure that does,
+//! not the symptom a rung reported for want of a table.
 
-use bookrack_config::{Config, LibrarySelection, ResolutionSource};
+use bookrack_config::{Config, LibrarySelection};
 use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
 
 /// The registry variable names this, and nothing creates it.
@@ -16,48 +18,12 @@ fn world() -> &'static Sandbox {
     process_env(ProcessEnv::isolated().registry_absent(MISSING))
 }
 
-/// A root fixed by `--data-dir` consults no registry, so an unreadable
-/// one must not veto it. What it loses is the annotation layer, and the
-/// loss is recorded rather than silent.
-///
-/// Before the deferral this was the `?` on the registry load: the whole
-/// resolution failed with `RegistryUnreadable` even though nothing in
-/// it was going to read a registry.
-#[test]
-fn a_pinned_root_survives_an_unreadable_registry() {
-    let sandbox = world();
-    let root = sandbox.data_root("explicit");
-    let config = Config::resolve(&LibrarySelection {
-        data_dir: Some(root.clone()),
-        library: None,
-    })
-    .unwrap_or_else(|e| panic!("a root named by the flag must not be vetoed by the registry: {e}"));
-
-    assert_eq!(config.source(), ResolutionSource::DataDirFlag);
-    assert_eq!(config.data_dir(), root.as_path());
-
-    let record = config
-        .unusable_registry()
-        .expect("the read failure must be recorded, not dropped");
-    assert_eq!(record.path, sandbox.path().join(MISSING));
-    assert!(
-        record.reason.starts_with("cannot be read: "),
-        "the record must say why: {}",
-        record.reason,
-    );
-    assert_eq!(config.shadowed_default(), None);
-    assert_eq!(config.library_identification(), None);
-}
-
-/// A guardrail, not a red-then-green test: this passes before the
-/// deferral and after it. A naive "defer everything" implementation
-/// makes it fail, which is the point — `--library` has no table to look
-/// in, so the failure has to reach the caller.
+/// `--library` has no table to look in, so the failure has to reach the
+/// caller, naming the file it could not read.
 #[test]
 fn a_library_selection_still_fails_on_an_unreadable_registry() {
     world();
     let err = Config::resolve(&LibrarySelection {
-        data_dir: None,
         library: Some("anything".to_string()),
     })
     .expect_err("a selection that needs the registry must fail");

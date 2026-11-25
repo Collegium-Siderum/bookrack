@@ -229,21 +229,25 @@ mod tests {
         assert_eq!(child_side, expected, "the child side's locations");
     }
 
-    /// Neither preset selects a data root: the variable is not among
-    /// the ones the process side sets, so the sweep removes a value the
-    /// host carries and a library is reached only by name.
+    /// Neither preset sets a retired variable — the data-root one
+    /// earlier releases selected a root by among them — so the sweep
+    /// removes a value the host carries and a library is reached only
+    /// by name.
     #[test]
-    fn no_preset_selects_a_data_root() {
+    fn no_preset_sets_a_retired_variable() {
         let sandbox = Sandbox::new();
         for spec in [ProcessEnv::isolated(), ProcessEnv::daemon()] {
             let names: Vec<&str> = planned(&spec, &sandbox)
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect();
-            assert!(
-                !names.contains(&bookrack_config::DATA_DIR_ENV),
-                "{spec:?} sets the data root: {names:?}"
-            );
+            for retired in bookrack_config::RETIRED_ENV_VARS {
+                assert!(
+                    !names.contains(&retired.name),
+                    "{spec:?} sets the retired {}: {names:?}",
+                    retired.name
+                );
+            }
         }
     }
 

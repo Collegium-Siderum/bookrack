@@ -159,8 +159,8 @@ impl Explain for OfflineWriteRefusal {
 
 /// Refuse a write to the root `config` resolved, when the registry
 /// entry that root belongs to caches a uuid the root does not carry.
-/// The entry is the one the resolution named, or, for a path-class root
-/// it left unnamed, the one whose data root is that path. A root no
+/// The entry is the one the resolution named, or, for a configuration
+/// built directly with no name, the one whose data root is that path. A root no
 /// entry claims either way has nothing to compare and passes.
 ///
 /// A registry that cannot be read is an error, not a pass: the

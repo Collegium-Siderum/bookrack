@@ -78,7 +78,7 @@ async fn the_two_diagnostics_act_on_the_library_named_or_defaulted() -> Result<(
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     let sock = runtime.control_sock.path.clone();

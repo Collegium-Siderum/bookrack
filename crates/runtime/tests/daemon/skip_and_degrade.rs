@@ -124,7 +124,7 @@ fn repair_catalog(root: &Path) {
 }
 
 async fn start(library: &str, runtime_root: &Path, worker: bool) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(None, Some(library.to_string()));
+    let mut opts = RuntimeOpts::headless(Some(library.to_string()));
     opts.spawn_queue_worker = worker;
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     DaemonRuntime::start(opts).await
@@ -1440,47 +1440,6 @@ async fn a_lone_library_holding_retired_labels_refuses_naming_it() -> Result<()>
     assert_eq!(refusal.library, "beta");
     let hint = refusal.problem.data.hint.as_deref().unwrap_or_default();
     assert_names_the_removal_and_no_retry(hint, "beta");
-    Ok(())
-}
-
-/// A root selected by path has no registry name: the reason points at
-/// the root and at the listing that names it, and never at a library
-/// called `default`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_root_selected_by_path_is_not_told_to_remove_default() -> Result<()> {
-    let sandbox = world();
-    let root = sandbox.data_root("unregistered-root");
-    retire_catalog(&root);
-    let runtime_root = tempfile::tempdir()?;
-
-    let mut opts = RuntimeOpts::headless(Some(root.clone()), None);
-    opts.runtime_dir = Some(runtime_root.path().to_path_buf());
-    let err = match DaemonRuntime::start(opts).await {
-        Ok(runtime) => {
-            stop(runtime).await?;
-            panic!("bring-up with no servable library must refuse");
-        }
-        Err(err) => err,
-    };
-    let refusal = err
-        .downcast_ref::<bookrack_runtime::backend_probe::PreflightRefusal>()
-        .unwrap_or_else(|| panic!("the refusal carries a worded reason: {err:#}"));
-    let hint = refusal.problem.data.hint.as_deref().unwrap_or_default();
-    assert!(
-        !hint.contains("remove default"),
-        "a path-selected root has no library name to remove: {hint}"
-    );
-    assert!(
-        hint.contains(&format!("'{}'", root.display())),
-        "the hint points at the root: {hint}"
-    );
-    assert!(
-        hint.contains("`bookrack libraries list`"),
-        "the hint names the listing that carries the library's name: {hint}"
-    );
-    for retry in NO_RETRY {
-        assert!(!hint.contains(retry), "{hint}");
-    }
     Ok(())
 }
 

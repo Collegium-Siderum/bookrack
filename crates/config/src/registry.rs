@@ -4,12 +4,10 @@
 //!
 //! Each library is an independent data root — its own intake store,
 //! databases, and vector store. The registry gives those roots short
-//! names so a caller can select one with `--library <name>` instead of
-//! re-exporting the data-root variable. The file lives at the
-//! platform-default path `bookrack init` writes, unless the
-//! `BOOKRACK_REGISTRY` environment variable overrides it; it is
-//! optional, and a caller resolving through an explicit data-root path
-//! never needs one.
+//! names, and a caller selects one with `--library <name>`: a root is
+//! reached through its registry entry, never by its path. The file
+//! lives at the platform-default path `bookrack init` writes, unless the
+//! `BOOKRACK_REGISTRY` environment variable overrides it.
 //!
 //! An entry is read in one of two forms, and both parse in every
 //! version of bookrack: a bare string is the legacy format and stays
@@ -39,8 +37,7 @@ use serde::{Deserialize, Serialize};
 /// A parsed registry: named libraries and an optional default.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Registry {
-    /// Library used when no `--library`, `--data-dir`, or data-root
-    /// variable selects one. Optional.
+    /// Library used when no `--library` selects one. Optional.
     #[serde(default)]
     pub default: Option<String>,
     /// Named libraries, each mapping to an absolute data root in one of

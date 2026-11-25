@@ -35,20 +35,27 @@ pub const READ_ONLY_RPC: [&str; 12] = [
 
 /// The top-level flags `bookrack` accepts anywhere, with whether each
 /// takes a value. None has a short form.
-const GLOBAL_FLAGS: [(&str, bool); 6] = [
+const GLOBAL_FLAGS: [(&str, bool); 5] = [
     ("--library", true),
-    ("--data-dir", true),
     ("--audit-profile", true),
     ("--json", false),
     ("--quiet", false),
     ("--no-color", false),
 ];
 
+/// The subcommand flags whose value is a location whatever it looks
+/// like, keyed by the subcommand path that carries them: a bare word
+/// there is a directory under the cwd, not a name, so it is judged as a
+/// path.
+const SUBCOMMAND_PATH_FLAGS: [(&[&str], &str); 2] = [
+    (&["init"], "--data-dir"),
+    (&["libraries", "fork"], "--data-dir"),
+];
+
 /// A command line with its global flags taken out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stripped {
     pub library: Option<String>,
-    pub data_dir: Option<String>,
     pub audit_profile: Option<String>,
     pub json: bool,
     pub quiet: bool,
@@ -58,7 +65,7 @@ pub struct Stripped {
     pub rest: Vec<String>,
 }
 
-/// Take the six global flags out of `argv`.
+/// Take the five global flags out of `argv`.
 ///
 /// A flag that takes a value accepts `--flag=value` or the next item;
 /// one at the end of the line, or followed by a bare `--`, has no
@@ -109,7 +116,6 @@ pub fn strip_globals(argv: &[OsString]) -> Result<Stripped, Finding> {
         };
         match flag {
             "--library" => out.library = value,
-            "--data-dir" => out.data_dir = value,
             "--audit-profile" => out.audit_profile = value,
             "--json" => out.json = true,
             "--quiet" => out.quiet = true,
@@ -193,9 +199,6 @@ pub fn check(argv: &[OsString], cwd: &Path, host: &Path) -> Vec<Finding> {
         Err(finding) => return vec![finding],
     };
     let mut findings = Vec::new();
-    if let Some(value) = &stripped.data_dir {
-        judge_value("--data-dir", value, true, cwd, host, &mut findings);
-    }
     if let Some(value) = &stripped.library {
         judge_value("--library", value, false, cwd, host, &mut findings);
     }
@@ -205,7 +208,35 @@ pub fn check(argv: &[OsString], cwd: &Path, host: &Path) -> Vec<Finding> {
     if stripped.rest.first().is_some_and(|sub| sub == "rpc") {
         check_rpc(&stripped.rest, cwd, host, &mut findings);
     } else {
-        for item in &stripped.rest {
+        let path_flag = SUBCOMMAND_PATH_FLAGS
+            .iter()
+            .find(|(path, _)| {
+                path.len() <= stripped.rest.len()
+                    && path
+                        .iter()
+                        .zip(&stripped.rest)
+                        .all(|(want, got)| want == got)
+            })
+            .map(|(_, flag)| *flag);
+        let mut items = stripped.rest.iter();
+        while let Some(item) = items.next() {
+            if let Some(flag) = path_flag {
+                if item == flag {
+                    // A missing value is clap's to refuse; there is
+                    // nothing here to judge.
+                    if let Some(value) = items.next() {
+                        judge_value(flag, value, true, cwd, host, &mut findings);
+                    }
+                    continue;
+                }
+                if let Some(value) = item
+                    .strip_prefix(flag)
+                    .and_then(|rest| rest.strip_prefix('='))
+                {
+                    judge_value(flag, value, true, cwd, host, &mut findings);
+                    continue;
+                }
+            }
             let value = assigned_value(item).unwrap_or(item);
             judge_value(item, value, false, cwd, host, &mut findings);
         }
@@ -277,8 +308,9 @@ fn collect_strings(value: &serde_json::Value, out: &mut Vec<String>) {
 
 /// Judge one value: refuse a `~` or a foreign scheme, pass a URL or a
 /// bare word, and resolve a path against `cwd` to see whether it stays
-/// inside `host`. `always_path` is `--data-dir`, whose value is a
-/// location whatever it looks like.
+/// inside `host`. `always_path` marks a flag from
+/// [`SUBCOMMAND_PATH_FLAGS`], whose value is a location whatever it
+/// looks like.
 fn judge_value(
     what: &str,
     value: &str,
@@ -338,7 +370,7 @@ mod tests {
                 "{value:?} must be a path candidate"
             );
         }
-        for item in ["--data-dir=v", "--out=a/b", "key=a/b"] {
+        for item in ["--audit-profile=v", "--out=a/b", "key=a/b"] {
             let value = assigned_value(item).expect("has a value");
             assert!(
                 matches!(shape(value), Shape::Path | Shape::Plain),
@@ -366,8 +398,10 @@ mod tests {
         );
     }
 
-    /// The six global flags come off wherever they sit, with their
-    /// values, and nothing after a bare `--` is read as a flag.
+    /// The five global flags come off wherever they sit, with their
+    /// values, and nothing after a bare `--` is read as a flag. A
+    /// `--data-dir` is no global flag: it stays with the subcommand
+    /// that carries it.
     #[test]
     fn global_flags_are_stripped_wherever_they_sit() {
         let s = strip_globals(&args(&[
@@ -377,14 +411,17 @@ mod tests {
             "beta",
             "call",
             "daemon.version",
-            "--data-dir=/x",
+            "--audit-profile=strict",
             "--quiet",
         ]))
         .expect("strips");
         assert_eq!(s.library.as_deref(), Some("beta"));
-        assert_eq!(s.data_dir.as_deref(), Some("/x"));
+        assert_eq!(s.audit_profile.as_deref(), Some("strict"));
         assert!(s.json && s.quiet && !s.no_color);
         assert_eq!(s.rest, ["rpc", "call", "daemon.version"]);
+
+        let s = strip_globals(&args(&["init", "--data-dir", "/x"])).expect("strips");
+        assert_eq!(s.rest, ["init", "--data-dir", "/x"]);
 
         let s = strip_globals(&args(&["status", "--", "--library", "beta"])).expect("strips");
         assert_eq!(s.library, None);
@@ -433,6 +470,37 @@ mod tests {
         );
     }
 
+    /// The `--data-dir` of `init` and of `libraries fork` names a
+    /// location whatever it looks like: a bare word is a directory under
+    /// the cwd, so it is resolved and judged like any other path, in
+    /// either spelling of the flag.
+    #[test]
+    fn a_subcommand_data_dir_is_judged_as_a_path_even_when_it_is_a_bare_word() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = tmp.path().join("host");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&host).expect("host");
+        std::fs::create_dir_all(&outside).expect("outside");
+        for argv in [
+            &["init", "--data-dir", "mydir"][..],
+            &["init", "--data-dir=mydir"][..],
+            &["libraries", "fork", "alpha", "copy", "--data-dir", "mydir"][..],
+        ] {
+            let findings = check(&args(argv), &outside, &host);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.rule == Rule::T8Arguments && f.detail.contains("--data-dir")),
+                "{argv:?}: a bare-word data root outside the sandbox passed: {:?}",
+                findings.iter().map(|f| &f.detail).collect::<Vec<_>>()
+            );
+            assert!(
+                check(&args(argv), &host, &host).is_empty(),
+                "{argv:?}: a bare-word data root inside the sandbox was refused"
+            );
+        }
+    }
+
     /// A value-taking global flag with nothing after it, or with a bare
     /// `--` after it, is a finding rather than a flag that ate the
     /// wrong item.
@@ -440,7 +508,7 @@ mod tests {
     fn a_global_flag_without_its_value_trips() {
         for argv in [
             &["status", "--library"][..],
-            &["--data-dir", "--", "status"][..],
+            &["--audit-profile", "--", "status"][..],
         ] {
             let err = strip_globals(&args(argv)).expect_err("a missing value is a finding");
             assert_eq!(err.rule, Rule::T8Arguments);

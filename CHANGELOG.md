@@ -106,6 +106,20 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **`bookrack init` offers to register a library already beside the
+  binary.** When the `bookrack-data/` directory next to the binary
+  carries an identity manifest, the interactive wizard offers to
+  register it under the name the manifest carries; accepting writes the
+  registry entry, asks a running daemon to mount it, and ends the
+  wizard, with no probe, smoke run, or new library. A name that already
+  registers another root, or an identity the registry records under
+  another name, is refused with exit `2` and the command that resolves
+  it, and the registry is left as it was. Declining goes on to the root
+  question, and the directory is no longer its default. A run with
+  `--non-interactive` or `--data-dir` is never offered the registration.
+  When `init` cannot locate the platform config directory, its warning
+  now says to set `BOOKRACK_REGISTRY` and run `bookrack libraries
+  register`.
 - **Each library takes its own reranker backend when it mounts.** The
   daemon brought up one reranker stage for the whole mounted set, from
   the registry default's profile: a library whose profile declared
@@ -128,8 +142,8 @@ release workflow extracts the matching section verbatim from this file.
   library's hold on its backend is given back. `bookrack doctor`,
   answered by a daemon, reports the server serving the library's model.
 - **`bookrack doctor` and `config effective` report on the process
-  when no library is named.** With no `--library`, no `--data-dir`, no
-  `BOOKRACK_DATA_DIR`, and no registry default, `doctor` used to fail on
+  when no library is named.** With no `--library` and no registry
+  default, `doctor` used to fail on
   a `data root (none configured)` row and judge the embed model of a
   library nobody chose. It now leaves out every library-level row — the
   data root and its stores, `config.toml`, open runs, free disk, the
@@ -497,6 +511,13 @@ release workflow extracts the matching section verbatim from this file.
   retired.** A set one is ignored and listed under `retired_variables`.
   Set the value per library with `bookrack libraries config <name>
   search.top_k=<n>` or `search.weak_threshold=<x>`.
+- **`BOOKRACK_DATA_DIR` is retired.** A library is selected by its
+  registry name: a set variable selects nothing, is listed under
+  `retired_variables`, and is reported by `bookrack doctor` and in the
+  daemon's log at start. A root it used to select is registered once
+  with `bookrack libraries register <path>`, then named with
+  `--library <name>` (`docs/UPGRADE.md`, *A library selected by its
+  path*).
 - **`BOOKRACK_PDFIUM_LIB`, `BOOKRACK_LLAMA_SERVER_BIN`,
   `BOOKRACK_RERANKER_MODEL`, and `BOOKRACK_REQUIRE_PDFIUM` are
   retired.** A set one is ignored and listed under `retired_variables`;
@@ -657,6 +678,18 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Removed
 
+- **Selecting a library by its path.** The global `--data-dir` flag is
+  gone: given before or after a subcommand it is an unknown argument
+  (exit `2`). `bookrack init --data-dir` and `bookrack libraries fork
+  --data-dir` keep their own flag, which names the root they create. A
+  `bookrack-data/` directory beside the binary is no longer served
+  without being registered. A daemon no longer registers the root it
+  was started on, so `daemon.status` loses `auto_registered` and the
+  `bookrack status` card its `registered_at_startup` row; `library.info`
+  no longer carries `shadowed_default` or `library_identification`,
+  which only a root selected by path produced. A root an earlier build
+  reached by path and that is not registered is registered once with
+  `bookrack libraries register <path>`.
 - **`BOOKRACK_VECTORS_BYPASS_ANN`, `BOOKRACK_VECTORS_NPROBES`, and
   `BOOKRACK_VECTORS_REFINE_FACTOR` are retired.** The ANN search
   overrides travel on a search request (`bypass_index`, `nprobes`,

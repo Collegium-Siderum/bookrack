@@ -177,9 +177,8 @@ impl Mounter {
     /// skip; the control plane closes it with the mount command when it
     /// maps the refusal. `name` must already be in the
     /// on-disk registry: resolution goes through
-    /// [`Config::resolve`]'s named-selection branch, which outranks
-    /// `BOOKRACK_DATA_DIR`, so the root is the one the registry
-    /// declares even on a machine that sets the variable.
+    /// [`Config::resolve`]'s named-selection branch, so the root is the
+    /// one the registry declares.
     pub async fn mount(&self, name: &str) -> Result<(), MountRefusal> {
         if self.is_mounted(name) {
             return Err(RegistryError::AlreadyMounted {
@@ -195,7 +194,6 @@ impl Mounter {
         let cfg = Arc::new(
             // root identity: mount-checked; verify_registered_identity below
             Config::resolve(&LibrarySelection {
-                data_dir: None,
                 library: Some(name.to_string()),
             })
             .map_err(unresolvable)?,

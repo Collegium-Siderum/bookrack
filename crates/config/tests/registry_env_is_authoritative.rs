@@ -12,7 +12,7 @@
 
 use std::sync::OnceLock;
 
-use bookrack_config::{Config, LibrarySelection, ResolutionSource};
+use bookrack_config::{Config, LibrarySelection};
 use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
 
 /// The name the platform-default registry uses for its default library.
@@ -86,34 +86,4 @@ fn a_pinned_registry_without_a_default_does_not_fall_through_to_the_platform_one
             assert!(sandbox.path().is_dir());
         }
     }
-}
-
-/// A root fixed by `--data-dir` is annotated from the pinned registry
-/// or not at all. The platform-default registry must contribute neither
-/// a shadowed default nor a library name.
-///
-/// Before the suppression, `detect_shadowed_default` reached past the
-/// pinned registry to the platform one and reported its `default` as
-/// eclipsed — the machine's own configuration showing up in the output
-/// of a fully pinned run.
-#[test]
-fn a_path_class_root_is_not_shadowed_by_the_platform_registry() {
-    let sandbox = world();
-    let root = sandbox.data_root("explicit");
-    let config = Config::resolve(&LibrarySelection {
-        data_dir: Some(root.clone()),
-        library: None,
-    })
-    .expect("a root named by the flag resolves");
-
-    assert_eq!(config.source(), ResolutionSource::DataDirFlag);
-    assert_eq!(config.data_dir(), root.as_path());
-    assert_eq!(
-        config.shadowed_default(),
-        None,
-        "the platform registry's default was reported as eclipsed: {:?}",
-        config.shadowed_default(),
-    );
-    assert_eq!(config.library_identification(), None);
-    assert_eq!(config.library(), None);
 }

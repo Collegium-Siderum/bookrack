@@ -12,7 +12,6 @@
 //! lifecycle. The CLI layer keeps argument parsing, TTY rendering, and
 //! REPL dispatch; everything from the daemon edge down lives here.
 
-pub mod auto_register;
 pub mod backend_probe;
 pub mod cmd;
 pub mod config_snapshot;

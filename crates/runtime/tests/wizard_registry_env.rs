@@ -11,8 +11,8 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bookrack_runtime::wizard::{
-    DataRootHint, FinalizeSummary, OllamaStep, PdfiumChoice, PdfiumInstallOutcome, PdfiumReport,
-    SmokeOutcome, Wizard, WizardDriver, WizardOpts,
+    DataRootChoice, DataRootHint, FinalizeSummary, OllamaStep, PdfiumChoice, PdfiumInstallOutcome,
+    PdfiumReport, RegisterSummary, SmokeOutcome, Wizard, WizardDriver, WizardOpts,
 };
 use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
 use eyre::Result;
@@ -56,8 +56,11 @@ struct MockDriver {
 
 #[async_trait]
 impl WizardDriver for MockDriver {
-    async fn step_data_root(&self, _hint: DataRootHint) -> Result<PathBuf> {
-        Ok(self.data_root.clone())
+    async fn step_data_root(&self, _hint: DataRootHint) -> Result<DataRootChoice> {
+        Ok(DataRootChoice::Create(self.data_root.clone()))
+    }
+    async fn step_registered(&self, _s: &RegisterSummary) -> Result<()> {
+        unreachable!("this driver never answers step 1 with a registration")
     }
     async fn step_pdfium(&self, _r: &PdfiumReport) -> Result<PdfiumChoice> {
         Ok(PdfiumChoice::Continue)

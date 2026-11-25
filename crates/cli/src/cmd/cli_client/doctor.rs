@@ -155,7 +155,7 @@ pub async fn run(
                 // the selection is settled into a name now that a
                 // daemon can answer which root it serves, and the gate
                 // puts that name on the call.
-                helpers::settle_library_selection(&client).await?;
+                helpers::settle_library_selection();
                 let params = library_param::apply("doctor.gather", Value::Null)?;
                 let value = helpers::call_rpc(&client, "doctor.gather", params)
                     .await

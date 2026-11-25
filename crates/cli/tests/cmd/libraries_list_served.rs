@@ -87,39 +87,6 @@ async fn every_entry_is_served_when_the_daemon_came_up_through_the_registry() {
 }
 
 #[tokio::test]
-async fn no_entry_is_served_when_the_daemon_holds_a_root_the_registry_does_not_name() {
-    let sandbox = two_library_world();
-    let stranger = sandbox.data_root("stranger-root");
-    let mut daemon_cmd = Command::from(
-        bookrack_cmd!(&sandbox)
-            .ollama_url(EmbedStub::shared().url())
-            .build(),
-    );
-    daemon_cmd.args(["--data-dir", &stranger.display().to_string(), "run"]);
-    let daemon = DaemonProcess::spawn(daemon_cmd)
-        .expect("spawn bookrack run")
-        .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))
-        .await
-        .expect("bookrack run did not become ready");
-
-    let stdout = listing(&sandbox).await;
-    // The registry is the same file as in the test above; only the
-    // daemon differs. A column derived from the entries rather than
-    // from the daemon would be `true` here.
-    assert_eq!(
-        stdout.matches("\"served\":false").count(),
-        2,
-        "a daemon on an unregistered root serves no registered library: {stdout}",
-    );
-    assert!(
-        !stdout.contains("\"served\":true"),
-        "no entry may be marked served: {stdout}",
-    );
-
-    stop(daemon).await;
-}
-
-#[tokio::test]
 async fn the_served_column_is_absent_when_no_daemon_answers() {
     let sandbox = two_library_world();
     let stdout = listing(&sandbox).await;

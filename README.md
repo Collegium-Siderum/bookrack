@@ -77,8 +77,8 @@ are still being hardened for production use.
    PDFium library, probes Ollama, runs an end-to-end smoke test
    against a tempdir, then writes the library's identity manifest
    and a pointer in your platform's config directory, so any later
-   `bookrack` command finds the same data root without a `--data-dir`
-   flag. The pointer records where the data lives; it does not put
+   `bookrack` command finds the same library by its name. The pointer
+   records where the data lives; it does not put
    `bookrack` on your `PATH`. Keep invoking it by path, or add its
    directory to `PATH` yourself.
 
@@ -180,9 +180,11 @@ Pointers for specific clients are welcome via issues.
 ## Other ways to install
 
 **Portable** — drop a `bookrack-data/` directory next to the extracted
-binary. The wizard detects it and offers it as a default; the data
-root is then movable to any disk along with the tarball, no
-environment variable needed.
+binary. The wizard detects it: an empty one is offered as the data root
+to create, and one that already holds a library is offered for
+registration, so a library carried along with the tarball is set up on
+a new machine without being built again. Either way the library is then
+reached by its registry name, like any other.
 
 On macOS the binary lives inside `Bookrack.app`, so "next to the
 binary" is inside the bundle. Upgrading replaces the whole bundle, and
@@ -238,7 +240,7 @@ so the order matters.
    finds it with `bookrack libraries scan` and registers it again. Two
    things a root can leave outside itself: catalog snapshots, when
    `BOOKRACK_BACKUP_DIR` points elsewhere, and a `bookrack-data/`
-   directory beside the binary in a portable layout.
+   directory beside the binary when the library was created there.
 3. **Delete the per-user state.** With no `BOOKRACK_*` directory
    variable set:
 

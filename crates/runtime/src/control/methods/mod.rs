@@ -147,11 +147,6 @@ pub struct MethodContext {
     /// that write touched instead — [`run_write`] takes it from the
     /// handler's own handle.
     pub library_name: String,
-    /// Registry names bring-up registered for the selected root, in
-    /// the order written; empty when it registered nothing. A fact
-    /// about this session, reported by `daemon.status` and not
-    /// persisted anywhere.
-    pub auto_registered: Vec<String>,
     /// Cached MCP tool list, populated by the daemon at startup from
     /// `bookrack_mcp::list_tools()`. Empty in entry points that do
     /// not bring up the MCP listener.
@@ -741,13 +736,6 @@ pub(crate) fn ok_reply<T: serde::Serialize>(report: &T) -> Result<Value, RpcErro
     Ok(value)
 }
 
-/// Workspace path forwarded into the dispatcher's selection. Exposed
-/// for tests that want to fabricate a [`MethodContext`].
-#[allow(dead_code)]
-pub fn selection_data_dir(selection: &LibrarySelection) -> Option<&PathBuf> {
-    selection.data_dir.as_ref()
-}
-
 /// Reject a destructive RPC with [`CONFIRMATION_REQUIRED`] unless the
 /// caller explicitly opted in with `yes = true` or the request takes
 /// a non-destructive path (`dry_run`, `resume`, ...).
@@ -796,8 +784,6 @@ pub(crate) fn test_method_context(
             data_dir: dir.display().to_string(),
             library_name: library_name.map(str::to_string),
             resolution_source: "explicit".to_string(),
-            shadowed_default: None,
-            library_identification: None,
             ollama_url: "http://127.0.0.1:11434".to_string(),
             embed_model_configured: "test-model".to_string(),
             mcp_addr: String::new(),
@@ -824,7 +810,6 @@ pub(crate) fn test_method_context(
         config_snapshot: Arc::default(),
         selection: LibrarySelection::default(),
         library_name: library_name.unwrap_or("default").to_string(),
-        auto_registered: Vec::new(),
         mcp_tools: Arc::new(Vec::new()),
         queue_worker_enabled: false,
         rerank_slots: None,

@@ -1090,7 +1090,6 @@ summary = "deciding that two paths name the same directory"
 sites = [
   "crates/config/src/lib.rs::same_root",
   "crates/config/src/profile_ref.rs::same_dir",
-  "crates/cli/src/cmd/cli_client/helpers.rs::same_root",
   "crates/runtime/src/doctor.rs::same_path",
 ]
 reason = "transitional"

@@ -14,19 +14,23 @@ use std::process::{Output, Stdio};
 use bookrack_test_support::{Sandbox, bookrack_cmd};
 use eyre::Result;
 
-/// Write a `.env` in the sandbox's working directory naming a data root
-/// nothing else names, and return that root.
+/// Write a `.env` in the sandbox's working directory naming the
+/// sandbox registry, whose default is a data root nothing else names,
+/// and return that root. The child is started without the registry
+/// variable, so the `.env` is the only thing that can name the file.
 fn seed_dotenv(sandbox: &Sandbox) -> std::path::PathBuf {
     let root = sandbox.data_root("from-dotenv");
+    let registry =
+        sandbox.write_registry_entries(Some("from-dotenv"), &[("from-dotenv", root.as_path())]);
     std::fs::write(
         sandbox.cwd().join(".env"),
-        format!("BOOKRACK_DATA_DIR={}\n", root.display()),
+        format!("BOOKRACK_REGISTRY={}\n", registry.display()),
     )
     .expect("write .env");
     root
 }
 
-/// Run `bookrack doctor --json` with no data root of its own, so the
+/// Run `bookrack doctor --json` with no registry of its own, so the
 /// only thing that can supply one is the seeded `.env`, and return the
 /// value of its `data root` row, `None` when the report has none.
 ///
@@ -36,7 +40,7 @@ fn seed_dotenv(sandbox: &Sandbox) -> std::path::PathBuf {
 /// reasons — and leaves the row out exactly when nothing selected a
 /// root.
 async fn resolved_root(sandbox: &Sandbox, extra: &[(&str, &str)]) -> Result<Option<String>> {
-    let mut spawn = bookrack_cmd!(sandbox);
+    let mut spawn = bookrack_cmd!(sandbox).without_registry();
     for (key, value) in extra {
         spawn = spawn.extra_env(key, value);
     }
@@ -93,9 +97,10 @@ async fn the_binary_loads_dotenv_from_its_working_directory() -> Result<()> {
 /// This is what `scripts/test-clean.sh` stands on: `env -i` cannot
 /// reach a file, and cargo runs every test binary from its package
 /// root, so without this switch the repository's own `.env` refills a
-/// scrubbed environment. With the file suppressed and the sandbox
-/// registry empty, nothing is left to resolve from — so the run has to
-/// report exactly that, rather than resolving anything at all.
+/// scrubbed environment. With the file suppressed and the sandbox's
+/// platform registry absent, nothing is left to resolve from — so the
+/// run has to report exactly that, rather than resolving anything at
+/// all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_dotenv_makes_the_binary_ignore_a_present_dotenv() -> Result<()> {
     let sandbox = Sandbox::new();
@@ -109,7 +114,7 @@ async fn no_dotenv_makes_the_binary_ignore_a_present_dotenv() -> Result<()> {
     );
     assert_eq!(
         resolved, None,
-        "with .env suppressed and an empty registry there is nothing left \
+        "with .env suppressed and no registry there is nothing left \
          to resolve from, so the run must report on no library rather \
          than resolve something else",
     );

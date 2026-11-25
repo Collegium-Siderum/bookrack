@@ -33,8 +33,7 @@ the library it was started under cannot be resolved (for example, its
 data root is missing). When no library
 comes up at all, the daemon refuses: with that library's own error when
 there was one to try, naming each library with its reason when there
-were several. A root selected directly by path that the registry does
-not know is served alone, as before. The set is not fixed at bring-up:
+were several. The set is not fixed at bring-up:
 `bookrack libraries mount <name>` adds a registered library to it and
 `bookrack libraries unmount <name>` takes one back out, both without a
 restart. `libraries unmount` refuses the library
@@ -494,10 +493,8 @@ pointing at `bookrack doctor` for the health probes the card
 deliberately skips (embedder and reranker reachability involve network
 round-trips; status stays fast). The identity rows come from the
 daemon over RPC, so they name what is actually served, not what a lock
-file once recorded. `library.name` is empty when the served data root
-was selected directly by path — a normal state, not a fault. When
-bring-up skipped a registered library, the card carries a
-`library.unmounted` section — one line per skipped library, its root
+file once recorded. When bring-up skipped a registered library, the
+card carries a `library.unmounted` section — one line per skipped library, its root
 and the reason — and the hint names the `libraries mount` command that
 brings it in once repaired; when the skipped library is the one the
 daemon was started under, the card keeps its identity rows and shows no
@@ -547,8 +544,7 @@ output, where an unreachable control plane surfaces as
 Other exits follow the standard buckets in
 [control-plane.md](control-plane.md): 2 when an explicit selection
 cannot be routed — `--library` naming a library the registry does not
-hold, or `--data-dir` / `BOOKRACK_DATA_DIR` naming a root no registry
-entry claims — or when the daemon exits in the race between the probe
+hold — or when the daemon exits in the race between the probe
 and the connect; RPC failures map to 1 / 2 / 4 as everywhere else. A
 selection the registry can name is routed to the daemon, which serves
 every registered library, so it no longer disagrees with anything.

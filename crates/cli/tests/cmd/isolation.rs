@@ -20,9 +20,9 @@ use eyre::Result;
 ///
 /// The report is the whole booklet compressed. It carries a `data root`
 /// row only when something selected a root, so the row's absence
-/// proves three leaks are absent at once: no host registry default, no
-/// host data-root variable, and no `.env` reaching the child. Any one
-/// of them would have handed the child a *resolved* root and that row.
+/// proves two leaks are absent at once: no host registry default, and
+/// no `.env` reaching the child. Either would have handed the child a
+/// *resolved* root and that row.
 ///
 /// The path in the `registry` row is the one the child computed for
 /// itself from `default_registry_path()`, the file it would create.

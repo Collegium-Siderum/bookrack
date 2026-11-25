@@ -16,22 +16,21 @@ use bookrack_catalog::{Catalog, NewMcpToolCall, NewRetrievalCall};
 use bookrack_test_support::{Sandbox, bookrack_cmd};
 use eyre::Result;
 
-/// Run `retrieval show <call_id>` against `data_dir`, returning stdout.
+/// The library every test here reads, registered at the sandbox's data
+/// root.
+const LIBRARY: &str = "main";
+
+/// Run `retrieval show <call_id>` against [`LIBRARY`], returning stdout.
 ///
 /// The threshold variable needs no explicit removal: the builder sweeps
 /// every `BOOKRACK_*` name it did not set, so a knob invented after
 /// this test was written is cut off without anyone remembering to
 /// name it.
-fn show(sandbox: &Sandbox, data_dir: &std::path::Path, call_id: i64) -> Result<String> {
+fn show(sandbox: &Sandbox, call_id: i64) -> Result<String> {
     let out = bookrack_cmd!(sandbox)
+        .library(LIBRARY)
         .build()
-        .args([
-            "--data-dir",
-            &data_dir.display().to_string(),
-            "retrieval",
-            "show",
-            &call_id.to_string(),
-        ])
+        .args(["retrieval", "show", &call_id.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -48,16 +47,13 @@ fn show(sandbox: &Sandbox, data_dir: &std::path::Path, call_id: i64) -> Result<S
 #[test]
 fn retrieval_show_reads_the_weak_threshold_from_the_target_library() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = tempfile::tempdir()?;
-    // An empty registry the resolver can read: `--data-dir` names the
-    // root, but resolution still consults the registry, and the host's
-    // must stay out of it. The sandbox already carries one.
-    let config = root.path().join("config.toml");
+    let root = sandbox.name_data_dir(LIBRARY);
+    let config = root.join("config.toml");
 
     // One recorded call, one hit at 0.62 -- between the two thresholds
     // the test drives, so the verdict can only come from the file.
     let call_id = {
-        let catalog = Catalog::open_for_write_unbacked(&root.path().join("catalog.db"))?;
+        let catalog = Catalog::open_for_write_unbacked(&root.join("catalog.db"))?;
         catalog.record_tool_call_with_retrieval(
             &NewMcpToolCall::new("mcp", "library.search", "ok"),
             Some(&NewRetrievalCall {
@@ -71,7 +67,7 @@ fn retrieval_show_reads_the_weak_threshold_from_the_target_library() -> Result<(
 
     // A threshold above the hit: the recall set is not weak.
     std::fs::write(&config, "[search]\nweak_threshold = 0.9\n")?;
-    let lenient = show(&sandbox, root.path(), call_id)?;
+    let lenient = show(&sandbox, call_id)?;
     assert!(
         lenient.contains("0.6200"),
         "the hit should render: {lenient}"
@@ -84,7 +80,7 @@ fn retrieval_show_reads_the_weak_threshold_from_the_target_library() -> Result<(
     // The same call, the same hit, a stricter threshold in the same
     // file: now the whole set is weak, and the line names 0.5000.
     std::fs::write(&config, "[search]\nweak_threshold = 0.5\n")?;
-    let strict = show(&sandbox, root.path(), call_id)?;
+    let strict = show(&sandbox, call_id)?;
     assert!(
         strict.contains("weak recall:") && strict.contains("0.5000"),
         "0.62 is at or above a 0.5 threshold: {strict}"
@@ -98,9 +94,9 @@ fn retrieval_show_reads_the_weak_threshold_from_the_target_library() -> Result<(
 #[test]
 fn the_environment_cannot_move_a_library_threshold() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = tempfile::tempdir()?;
+    let root = sandbox.name_data_dir(LIBRARY);
     let call_id = {
-        let catalog = Catalog::open_for_write_unbacked(&root.path().join("catalog.db"))?;
+        let catalog = Catalog::open_for_write_unbacked(&root.join("catalog.db"))?;
         catalog.record_tool_call_with_retrieval(
             &NewMcpToolCall::new("mcp", "library.search", "ok"),
             Some(&NewRetrievalCall {
@@ -111,22 +107,13 @@ fn the_environment_cannot_move_a_library_threshold() -> Result<()> {
             }),
         )?
     };
-    std::fs::write(
-        root.path().join("config.toml"),
-        "[search]\nweak_threshold = 0.5\n",
-    )?;
-    let data_dir = root.path().display().to_string();
+    std::fs::write(root.join("config.toml"), "[search]\nweak_threshold = 0.5\n")?;
 
     let shown = bookrack_cmd!(&sandbox)
+        .library(LIBRARY)
         .extra_env("BOOKRACK_SEARCH_WEAK_THRESHOLD", "0.9")
         .build()
-        .args([
-            "--data-dir",
-            &data_dir,
-            "retrieval",
-            "show",
-            &call_id.to_string(),
-        ])
+        .args(["retrieval", "show", &call_id.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -138,9 +125,10 @@ fn the_environment_cannot_move_a_library_threshold() -> Result<()> {
     );
 
     let effective = bookrack_cmd!(&sandbox)
+        .library(LIBRARY)
         .extra_env("BOOKRACK_SEARCH_WEAK_THRESHOLD", "0.9")
         .build()
-        .args(["--data-dir", &data_dir, "--json", "config", "effective"])
+        .args(["--json", "config", "effective"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

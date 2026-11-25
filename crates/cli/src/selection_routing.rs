@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Classifies every command by how an explicit library selection
-//! (`--data-dir` / `--library` / `BOOKRACK_DATA_DIR`) reaches it.
+//! (`--library`) reaches it.
 //!
 //! Two sides:
 //!

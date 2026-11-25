@@ -77,7 +77,6 @@ const STORE_LABELS: [&str; 10] = [
 fn selection(data_dir: &Path) -> LibrarySelection {
     crate::common::register_library(data_dir);
     LibrarySelection {
-        data_dir: None,
         library: Some(crate::common::LIBRARY.to_string()),
     }
 }

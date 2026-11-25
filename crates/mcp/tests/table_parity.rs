@@ -87,7 +87,6 @@ impl Fixture {
             sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
             Arc::new(
                 Config::resolve(&LibrarySelection {
-                    data_dir: None,
                     library: Some(LIBRARY.to_string()),
                 })
                 .expect("resolve the fixture library"),

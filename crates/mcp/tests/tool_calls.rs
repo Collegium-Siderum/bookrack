@@ -319,7 +319,6 @@ impl ChangeSink for RecordingSink {
 fn resolve(name: &str) -> Arc<Config> {
     Arc::new(
         Config::resolve(&LibrarySelection {
-            data_dir: None,
             library: Some(name.to_string()),
         })
         .expect("resolve a registered library"),

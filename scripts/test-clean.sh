@@ -92,9 +92,9 @@ fi
 #     Diagnostics. Forwarded rather than pinned so a contributor can
 #     ask for a backtrace without editing this file.
 #
-# Nothing else is added. In particular BOOKRACK_DATA_DIR,
-# BOOKRACK_REGISTRY, BOOKRACK_RUNTIME_DIR, BOOKRACK_DAEMON_STATE_DIR
-# and BOOKRACK_OLLAMA_URL stay out: a test that needs one builds it
+# Nothing else is added. In particular BOOKRACK_REGISTRY,
+# BOOKRACK_RUNTIME_DIR, BOOKRACK_DAEMON_STATE_DIR and
+# BOOKRACK_OLLAMA_URL stay out: a test that needs one builds it
 # through `bookrack-test-support`. `env -i` already achieves that; this
 # paragraph exists so the next person adding "just one" variable has to
 # argue with it first.

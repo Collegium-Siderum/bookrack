@@ -31,11 +31,10 @@ use chrono::{DateTime, Utc};
 use bookrack_catalog::Catalog;
 use bookrack_config::{
     Config, ConfigNotice, ConsoleDefault, DaemonConfig, DaemonFlags, EmbedConfig, EnvSnapshot,
-    LibraryConfig, LibraryEntry, LibraryIdentification, LibrarySelection, ResolutionSource,
-    RootIdentity,
+    LibraryConfig, LibraryEntry, LibrarySelection, ResolutionSource,
 };
+use bookrack_core::DaemonIdentity;
 use bookrack_core::queue::QueueState;
-use bookrack_core::{DaemonIdentity, Problem};
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::WorkerGuard;
 use bookrack_obs::stream::LogStreamHandle;
@@ -109,9 +108,8 @@ impl RuntimeOpts {
     /// Preset with no REPL, no queue worker and no MCP listener, the
     /// console layer mirroring the file directive, resolved from the
     /// process environment. For in-process hosts and tests.
-    pub fn headless(data_dir: Option<PathBuf>, library: Option<String>) -> Self {
+    pub fn headless(library: Option<String>) -> Self {
         Self::headless_with_flags(
-            data_dir,
             library,
             DaemonFlags {
                 no_mcp: true,
@@ -122,17 +120,13 @@ impl RuntimeOpts {
 
     /// [`headless`](Self::headless) with the MCP flags the caller
     /// gives; the console layer still mirrors the file directive.
-    pub fn headless_with_flags(
-        data_dir: Option<PathBuf>,
-        library: Option<String>,
-        flags: DaemonFlags,
-    ) -> Self {
+    pub fn headless_with_flags(library: Option<String>, flags: DaemonFlags) -> Self {
         let flags = DaemonFlags {
             console: ConsoleDefault::MirrorFile,
             ..flags
         };
         Self {
-            selection: LibrarySelection { data_dir, library },
+            selection: LibrarySelection { library },
             runtime_dir: None,
             daemon_config: DaemonConfig::resolve(&EnvSnapshot::capture(), &flags),
             claimed_variables: None,
@@ -384,41 +378,12 @@ impl DaemonRuntime {
         // lock, so the configuration the daemon serves is the one that
         // was in place when it took ownership.
         // root identity: mount-checked; bring-up judges every library before it opens one
-        let mut cfg = Config::resolve(&opts.selection).context("resolve configuration")?;
-        // 4a. A path-class root whose manifest identity the registry
-        //     records at another path is refused before anything is
-        //     locked or opened: serving it under the registered name
-        //     would redirect the daemon to the recorded root, and
-        //     serving it anonymously would run one identity in two
-        //     places.
-        refuse_relocated_identity(&cfg)?;
-        // 4a'. A path-class root with a manifest the registry does not
-        //      know is registered under the manifest's name, then the
-        //      selection is resolved again so the name is claimed the
-        //      way any registered root's is and every consumer below
-        //      reads it off `cfg`.
-        let auto_registered: Vec<String> = match crate::auto_register::auto_register(&cfg) {
-            crate::auto_register::AutoRegistration::Registered { name } => {
-                tracing::info!(
-                    library = %name,
-                    root = %cfg.data_dir().display(),
-                    "registered the selected root under its manifest name",
-                );
-                // root identity: mount-checked; bring-up judges every library before it opens one
-                cfg = Config::resolve(&opts.selection)
-                    .context("resolve configuration after registering the selected root")?;
-                vec![name]
-            }
-            crate::auto_register::AutoRegistration::Skipped(skip) => {
-                skip.log(cfg.data_dir());
-                Vec::new()
-            }
-        };
+        let cfg = Config::resolve(&opts.selection).context("resolve configuration")?;
         let cfg = Arc::new(cfg);
-        // 4b. Decide the mount set. With the primary root selected
-        //     through the registry the daemon serves every registered
-        //     library; a path-class root the registry does not know (or
-        //     a machine with no registry) keeps the single-library form.
+        // 4b. Decide the mount set. The primary library is selected
+        //     through the registry, so the daemon serves every registered
+        //     library; an entry gone from the registry between the
+        //     resolution and this read keeps the single-library form.
         //     From here to step 8 each candidate stands or falls on its
         //     own: a library that fails a step is skipped with its
         //     reason, its lock is released with it, and the rest go on.
@@ -446,11 +411,8 @@ impl DaemonRuntime {
                 let data_dir = entry
                     .map(|entry| entry.data_dir.clone())
                     .unwrap_or_default();
-                // A named selection resolves through the registry and
-                // is immune to a set BOOKRACK_DATA_DIR.
                 // root identity: mount-checked; verify_registered_identity below
                 let lib_cfg = match Config::resolve(&LibrarySelection {
-                    data_dir: None,
                     library: Some(name.clone()),
                 }) {
                     Ok(lib_cfg) => lib_cfg,
@@ -787,7 +749,6 @@ impl DaemonRuntime {
             libraries = served,
             unmounted = skips.iter().count(),
             default = ?plan.default_name,
-            auto_registered = ?auto_registered,
             "library registry warmed up",
         );
 
@@ -853,7 +814,6 @@ impl DaemonRuntime {
         let queue_paused = Arc::new(AtomicBool::new(initial_queue_state.paused));
         let queue_state = Arc::new(Mutex::new(initial_queue_state));
         let selection_for_doctor = LibrarySelection {
-            data_dir: opts.selection.data_dir.clone(),
             library: opts.selection.library.clone(),
         };
 
@@ -1079,7 +1039,6 @@ impl DaemonRuntime {
             )),
             selection: selection_for_doctor,
             library_name: library_name.clone(),
-            auto_registered,
             mcp_tools,
             queue_worker_enabled: opts.spawn_queue_worker,
             rerank_slots: Some(Arc::clone(&rerank_slots)),
@@ -1262,61 +1221,11 @@ struct MountPlan {
     eager: bool,
 }
 
-/// Refuse bring-up on a path-class root whose manifest uuid the
-/// registry records under a name pointing at another path. A
-/// registry-class selection already names its library and is not
-/// consulted; a root the registry does not know, or knows at this
-/// path, passes.
-fn refuse_relocated_identity(cfg: &Config) -> Result<(), crate::backend_probe::PreflightRefusal> {
-    if !matches!(
-        cfg.source(),
-        ResolutionSource::DataDirFlag
-            | ResolutionSource::EnvVar
-            | ResolutionSource::PortableExeNeighbor
-    ) {
-        return Ok(());
-    }
-    match bookrack_config::identify_root(cfg.data_dir()) {
-        RootIdentity::UuidElsewhere { name, entry_root } => {
-            Err(crate::backend_probe::PreflightRefusal {
-                problem: relocated_identity_problem(cfg.data_dir(), &name, &entry_root),
-                library: name,
-            })
-        }
-        RootIdentity::Named { .. } | RootIdentity::Unregistered => Ok(()),
-    }
-}
-
-/// The three-part refusal for a root carrying a registered library's
-/// identity at a path the registry does not record: the summary names
-/// the root and the library, the detail both paths, the hint the two
-/// `libraries add` forms that resolve a move and a copy.
-fn relocated_identity_problem(root: &Path, name: &str, entry_root: &Path) -> Problem {
-    Problem::new(format!(
-        "cannot serve '{}': its manifest identifies library '{name}', which the registry \
-         places at another path",
-        root.display()
-    ))
-    .detail(format!(
-        "The manifest at '{}' carries the uuid the registry records for '{name}' at '{}'. \
-         Serving this root under that name would redirect the daemon to the registered \
-         root; serving it anonymously would run one identity in two places.",
-        root.display(),
-        entry_root.display()
-    ))
-    .hint(format!(
-        "If the library moved, re-register it with `bookrack libraries add {name} {root}`; \
-         if this is a copy, give it its own identity with `bookrack libraries add <name> \
-         {root} --new-uuid`.",
-        root = root.display()
-    ))
-}
-
 /// Decide which libraries the daemon serves. `primary_name` is the
 /// bring-up selection's resolved name; when it matches a registry
 /// entry the daemon mounts every entry, otherwise it serves the
-/// primary root alone (a path-class root the registry does not know,
-/// or a machine with no registry). The default pointer is
+/// primary root alone (an entry the registry no longer lists by the
+/// time it is read). The default pointer is
 /// `registry_default` as the registry declares it — a pointer naming
 /// no entry is carried as such, not inferred from the entries or the
 /// bring-up selection — and `None` for the single-root form.
@@ -1641,18 +1550,6 @@ pub fn library_info_context(
         data_dir: cfg.data_dir().display().to_string(),
         library_name: cfg.library().map(str::to_string),
         resolution_source: resolution_source_label(cfg.source()).to_string(),
-        shadowed_default: cfg.shadowed_default().map(|shadowed| {
-            format!(
-                "registry default '{}' ({}) was not consulted; {} selected the root",
-                shadowed.name,
-                shadowed.data_dir.display(),
-                resolution_source_label(cfg.source())
-            )
-        }),
-        library_identification: cfg
-            .library_identification()
-            .and_then(library_identification_label)
-            .map(str::to_string),
         ollama_url: ollama_url.to_string(),
         embed_model_configured: embed_model.to_string(),
         mcp_addr: mcp_addr.to_string(),
@@ -1682,26 +1579,10 @@ pub fn library_info_context_for(
 /// `session.info` and the daemon's startup banner.
 pub fn resolution_source_label(source: ResolutionSource) -> &'static str {
     match source {
-        ResolutionSource::DataDirFlag => "--data-dir flag",
         ResolutionSource::LibraryFlag => "--library flag",
-        ResolutionSource::EnvVar => "BOOKRACK_DATA_DIR env",
-        ResolutionSource::PortableExeNeighbor => "portable layout",
         ResolutionSource::RegistryDefault => "registry default",
         ResolutionSource::DefaultRegistryDefault => "default registry default",
         ResolutionSource::Explicit => "explicit",
-    }
-}
-
-/// Render a [`LibraryIdentification`] as the note woven beside the
-/// resolution source in `library.info`, or `None` when there is nothing
-/// worth surfacing. `Selected` yields `None`: a registry selection is
-/// already conveyed by the library name and resolution source, so only a
-/// path-class root claimed after the fact carries a note.
-pub fn library_identification_label(id: LibraryIdentification) -> Option<&'static str> {
-    match id {
-        LibraryIdentification::Selected => None,
-        LibraryIdentification::ManifestUuid => Some("manifest uuid"),
-        LibraryIdentification::Path => Some("path"),
     }
 }
 
@@ -1743,19 +1624,13 @@ async fn signal_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bookrack_config::LibrarySelection;
 
     /// Build a [`Config`] rooted at a fresh temp directory so the
     /// per-job-override unit tests can call into the audit profile
     /// resolver without depending on the user's data root.
     fn synthetic_cfg() -> (Config, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let selection = LibrarySelection {
-            data_dir: Some(dir.path().to_path_buf()),
-            library: None,
-        };
-        let cfg = Config::resolve(&selection).expect("resolve synthetic cfg");
-        (cfg, dir)
+        (Config::new(dir.path().to_path_buf()), dir)
     }
 
     fn entry(name: &str, root: &Path, is_default: bool) -> LibraryEntry {

@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use bookrack_catalog::Catalog;
 use bookrack_config::{
-    Config, DaemonConfig, DaemonFlags, EmbedConfig, EnvSnapshot, LibraryConfig, LibraryEntryFields,
-    LibraryKind, LibraryManifest, MANIFEST_FILENAME, RootConfig, default_data_root, load_manifest,
-    locate_pdfium, new_manifest, pdfium_library_filename, portable_data_dir, registry_target_path,
+    AddOptions, AddOutcome, Config, DaemonConfig, DaemonFlags, EmbedConfig, EnvSnapshot,
+    LibraryConfig, LibraryEntryFields, LibraryKind, LibraryManifest, MANIFEST_FILENAME, RootConfig,
+    add_library, default_data_root, load_manifest, locate_pdfium, new_manifest,
+    pdfium_library_filename, portable_data_dir, registry_target_path,
     upsert_library_entry_claiming_default, write_manifest,
 };
 
@@ -25,8 +26,9 @@ use bookrack_query::Library;
 use eyre::{Context, Result};
 
 use super::{
-    DataRootHint, FinalizeSummary, OllamaStep, PdfiumChoice, PdfiumInstallOutcome, PdfiumReport,
-    SmokeOutcome, SmokeReport, WizardDriver, WizardError,
+    DataRootChoice, DataRootHint, FinalizeSummary, MountOutcome, OllamaStep, PdfiumChoice,
+    PdfiumInstallOutcome, PdfiumReport, PortableLayout, RegisterSummary, SmokeOutcome, SmokeReport,
+    WizardDriver, WizardError,
 };
 use crate::backend_probe::check_embed_backend;
 
@@ -38,6 +40,11 @@ const SMOKE_FIXTURE: &[u8] = include_bytes!("fixtures/smoke.txt");
 /// expects at least one hit; zero hits indicates the embed -> search
 /// pipeline is broken end-to-end.
 const SMOKE_QUERY: &str = "grommet-zarpkin-3147";
+
+/// How long the wizard waits for a running daemon to mount the library
+/// it registered.
+// setting: internal -- the wait on one mount call the wizard makes on the operator's behalf; exceeding it reports the mount as failed
+const MOUNT_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Subdirectories every data root carries, created by both the smoke
 /// tempdir and the real root.
@@ -67,15 +74,26 @@ pub struct Wizard;
 impl Wizard {
     /// Run the five steps in fixed order. The driver's `Err` is the
     /// only abort path; the runner does not retry or jump back.
+    ///
+    /// A step-1 answer to register the library beside the binary ends
+    /// the run after that registration: nothing is probed, smoke-tested,
+    /// or created for a library that already exists.
     pub async fn run<D: WizardDriver>(driver: &D, opts: WizardOpts) -> Result<()> {
         let hint = DataRootHint {
-            portable: portable_data_dir(),
+            portable: portable_layout(),
             default_root: default_data_root(),
             data_dir: opts.data_dir.clone(),
             non_interactive: opts.non_interactive,
             force: opts.force,
         };
-        let data_root = driver.step_data_root(hint).await?;
+        let data_root = match driver.step_data_root(hint).await? {
+            DataRootChoice::Create(root) => root,
+            DataRootChoice::RegisterPortable(root) => {
+                let summary = register_existing_library(&root).await?;
+                driver.step_registered(&summary).await?;
+                return Ok(());
+            }
+        };
         validate_unused_or_force(&data_root, opts.force)?;
 
         let pdfium = probe_pdfium();
@@ -108,6 +126,106 @@ impl Wizard {
         let summary = finalize(&data_root)?;
         driver.step_finalize(&summary).await?;
         Ok(())
+    }
+}
+
+/// The `bookrack-data` directory beside the running binary, with the
+/// manifest it carries. A manifest that does not read is taken as none:
+/// the directory is then offered as the root to create, and the data
+/// root guard judges it like any other.
+fn portable_layout() -> Option<PortableLayout> {
+    let path = portable_data_dir()?;
+    let manifest = load_manifest(&path).ok().flatten();
+    Some(PortableLayout { path, manifest })
+}
+
+/// Register the library at `root` under the name its manifest carries,
+/// then ask a running daemon to mount it.
+///
+/// The name is derived, not passed: a derived name that already
+/// registers another root is refused rather than repointed, and so is
+/// an identity the registry records under another name. Either refusal
+/// leaves the registry as it was.
+pub(super) async fn register_existing_library(root: &Path) -> Result<RegisterSummary> {
+    let Some(registry) = registry_target_path() else {
+        return Err(WizardError::NoRegistryLocation {
+            root: root.to_path_buf(),
+        }
+        .into());
+    };
+    let outcome = add_library(
+        &registry,
+        None,
+        root,
+        None,
+        None,
+        AddOptions {
+            new_uuid: false,
+            default_when_absent: true,
+        },
+        // The root carries a manifest, so none is written and this is
+        // never asked.
+        |_| Ok(false),
+    )
+    .with_context(|| format!("register {}", root.display()))?;
+    let report = match outcome {
+        AddOutcome::Registered(report) => report,
+        AddOutcome::KeyTaken { key, existing_path } => {
+            return Err(WizardError::PortableNameTaken {
+                root: root.to_path_buf(),
+                name: key,
+                existing_root: existing_path,
+            }
+            .into());
+        }
+        AddOutcome::UuidClash {
+            uuid,
+            existing_key,
+            existing_path,
+        } => {
+            return Err(WizardError::PortableIdentityTaken {
+                root: root.to_path_buf(),
+                uuid,
+                name: existing_key,
+                existing_root: existing_path,
+            }
+            .into());
+        }
+        AddOutcome::Aborted => {
+            eyre::bail!("{} no longer carries an identity manifest", root.display())
+        }
+    };
+    let mount = mount_if_running(&report.key).await;
+    Ok(RegisterSummary {
+        name: report.key,
+        data_root: report.data_dir,
+        registry,
+        mount,
+    })
+}
+
+/// Ask the daemon this environment finds, if any, to mount `name`.
+async fn mount_if_running(name: &str) -> MountOutcome {
+    use bookrack_control_client::ControlError;
+    let socket = match bookrack_control_client::discover(None) {
+        Ok(socket) => socket,
+        Err(ControlError::NotRunning) => return MountOutcome::NotRunning,
+        Err(err) => return MountOutcome::Failed(err.to_string()),
+    };
+    let client =
+        match bookrack_control_client::connect_with_default_timeout(&socket, MOUNT_CALL_TIMEOUT)
+            .await
+        {
+            Ok(client) => client,
+            Err(ControlError::NotRunning) => return MountOutcome::NotRunning,
+            Err(err) => return MountOutcome::Failed(err.to_string()),
+        };
+    match client
+        .call_raw("library.mount", serde_json::json!({ "name": name }))
+        .await
+    {
+        Ok(_) => MountOutcome::Mounted,
+        Err(err) => MountOutcome::Failed(err.to_string()),
     }
 }
 
@@ -339,7 +457,7 @@ fn ensure_library_manifest(data_root: &Path, name: &str) -> Result<(LibraryManif
 /// commands target (`BOOKRACK_REGISTRY` when set, else the
 /// platform-default file), caching the manifest's identity fields in
 /// the entry. Returns `None` when no registry path could be resolved;
-/// the driver renders the `BOOKRACK_DATA_DIR` fallback hint.
+/// the driver then says how to register the library later.
 fn write_default_registry(data_root: &Path, manifest: &LibraryManifest) -> Result<Option<PathBuf>> {
     let Some(path) = registry_target_path() else {
         return Ok(None);

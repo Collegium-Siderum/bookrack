@@ -10,7 +10,6 @@ mod common;
 
 bookrack_test_support::test_group!("daemon", spec = Some("ProcessEnv::daemon()"));
 
-mod auto_registration;
 mod control_error_codes;
 mod control_minimal;
 mod control_writes;
@@ -36,7 +35,6 @@ mod queue_document_gate;
 mod queue_failure_problem;
 mod queue_lifecycle;
 mod queue_retry;
-mod relocated_identity_refusal;
 mod rerank_slots;
 mod retired_hold;
 mod routed_diagnostics;

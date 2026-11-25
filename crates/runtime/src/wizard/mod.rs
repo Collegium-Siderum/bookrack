@@ -10,11 +10,17 @@
 //! creates the real data root, writes its identity manifest, and
 //! merges a pointer into the platform-default registry.
 //!
+//! One answer to step one ends the run there: a `bookrack-data`
+//! directory beside the binary that already holds a library is
+//! registered as it stands, and mounted when a daemon is running,
+//! instead of being created again.
+//!
 //! `CliWizardDriver` is the terminal implementation; a GUI front end
 //! implements the same trait to drive the identical probes and writes.
 
 use std::path::PathBuf;
 
+use bookrack_config::LibraryManifest;
 use bookrack_core::{Explain, Problem};
 use eyre::Result;
 
@@ -40,16 +46,28 @@ pub enum WizardStep {
     Finalize,
 }
 
+/// A `bookrack-data` directory beside the running binary, as step 1
+/// found it.
+#[derive(Debug, Clone)]
+pub struct PortableLayout {
+    /// The directory, from `bookrack_config::portable_data_dir()`.
+    pub path: PathBuf,
+    /// The identity manifest the directory carries, when it carries one
+    /// that reads: a library is already built there, so the wizard
+    /// offers to register it rather than to create one.
+    pub manifest: Option<LibraryManifest>,
+}
+
 /// Inputs the runner hands to the driver for step 1. `portable` is the
-/// candidate from `bookrack_config::portable_data_dir()`; `data_dir` is
-/// the operator's `--data-dir` value, if any. `force` mirrors
-/// [`WizardOpts::force`] so the driver can refuse a populated root
-/// before rendering its choice; the runner re-validates the returned
-/// path with the same predicate either way.
+/// `bookrack-data` directory beside the binary, if one exists;
+/// `data_dir` is the operator's `--data-dir` value, if any. `force`
+/// mirrors [`WizardOpts::force`] so the driver can refuse a populated
+/// root before rendering its choice; the runner re-validates the
+/// returned path with the same predicate either way.
 pub struct DataRootHint {
     /// An existing portable layout beside the running binary. A
     /// discovery, so it outranks `default_root` as the offer.
-    pub portable: Option<PathBuf>,
+    pub portable: Option<PortableLayout>,
     /// Where a root would go on this host if nobody says otherwise,
     /// from `bookrack_config::default_data_root()`. A suggestion, not a
     /// discovery: nothing exists there yet.
@@ -57,6 +75,44 @@ pub struct DataRootHint {
     pub data_dir: Option<PathBuf>,
     pub non_interactive: bool,
     pub force: bool,
+}
+
+/// The driver's answer to step 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataRootChoice {
+    /// Create a library at this absolute root: the wizard goes on
+    /// through its remaining four steps.
+    Create(PathBuf),
+    /// Register the library already built in the `bookrack-data`
+    /// directory beside the binary, and end there: none of the probes,
+    /// the smoke run, or the writes a new library needs.
+    RegisterPortable(PathBuf),
+}
+
+/// What registering the library beside the binary did, for the driver
+/// to report.
+pub struct RegisterSummary {
+    /// The registry name the library was recorded under: the name its
+    /// manifest carries.
+    pub name: String,
+    /// The library's data root.
+    pub data_root: PathBuf,
+    /// The registry file the entry was written to.
+    pub registry: PathBuf,
+    /// Whether a running daemon now serves it.
+    pub mount: MountOutcome,
+}
+
+/// Whether the library just registered is being served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountOutcome {
+    /// A running daemon mounted it.
+    Mounted,
+    /// No daemon is running; the library mounts when one starts.
+    NotRunning,
+    /// A running daemon was asked to mount it and did not; the reason
+    /// as the daemon gave it.
+    Failed(String),
 }
 
 /// Result of step 2: the PDFium library search. Warn-only; EPUB and
@@ -134,6 +190,27 @@ pub enum WizardError {
     /// answer as Ollama; the state carries its own wording.
     #[error("{}", .0.explain().summary)]
     EmbedBackend(EmbedBackendState),
+    /// The name the library beside the binary carries already registers
+    /// another root.
+    #[error("cannot register {}: the name \"{name}\" already registers another library", .root.display())]
+    PortableNameTaken {
+        root: PathBuf,
+        name: String,
+        existing_root: PathBuf,
+    },
+    /// The identity the library beside the binary carries is already
+    /// registered, under another name.
+    #[error("cannot register {}: its identity is already registered as \"{name}\"", .root.display())]
+    PortableIdentityTaken {
+        root: PathBuf,
+        uuid: String,
+        name: String,
+        existing_root: PathBuf,
+    },
+    /// Neither the registry variable nor the platform config directory
+    /// names a registry file to register the library in.
+    #[error("cannot register {}: there is no registry location", .root.display())]
+    NoRegistryLocation { root: PathBuf },
 }
 
 impl Explain for WizardError {
@@ -164,6 +241,46 @@ impl Explain for WizardError {
                 .detail("catalog.db is present.")
                 .hint("Pass --force to adopt the library there, or pick another root."),
             Self::EmbedBackend(state) => state.explain(),
+            Self::PortableNameTaken {
+                root,
+                name,
+                existing_root,
+            } => Problem::new(self.to_string())
+                .detail(format!(
+                    "The registry records \"{name}\" at {}.",
+                    existing_root.display()
+                ))
+                .hint(format!(
+                    "Register it under another name with `bookrack libraries register {} \
+                     --name <alias>`.",
+                    root.display()
+                )),
+            Self::PortableIdentityTaken {
+                root,
+                uuid,
+                name,
+                existing_root,
+            } => Problem::new(self.to_string())
+                .detail(format!(
+                    "The manifest at {} carries uuid {uuid}, which the registry records for \
+                     \"{name}\" at {}.",
+                    root.display(),
+                    existing_root.display()
+                ))
+                .hint(format!(
+                    "If the library moved, point the entry at it with `bookrack libraries add \
+                     {name} {root}`; if this is a copy, register it with an identity of its \
+                     own with `bookrack libraries register {root} --new-uuid --name <alias>`.",
+                    root = root.display()
+                )),
+            Self::NoRegistryLocation { .. } => Problem::new(self.to_string())
+                .detail(
+                    "BOOKRACK_REGISTRY is unset and the platform config directory cannot be \
+                     located.",
+                )
+                .hint(
+                    "Set BOOKRACK_REGISTRY to the registry file, then run `bookrack init` again.",
+                ),
         }
     }
 }
@@ -182,8 +299,8 @@ pub struct SmokeReport {
 }
 
 /// Result of step 5. `registry` is `None` when
-/// `registry_target_path()` returned `None` and the wizard left a
-/// `BOOKRACK_DATA_DIR` hint to the driver instead.
+/// `registry_target_path()` returned `None`: the library was created
+/// but not registered, and the driver says how to register it.
 pub struct FinalizeSummary {
     pub data_root: PathBuf,
     pub manifest_path: PathBuf,
@@ -194,8 +311,14 @@ pub struct FinalizeSummary {
 #[async_trait::async_trait]
 pub trait WizardDriver: Send + Sync {
     /// Step 1: return the absolute data root the rest of the wizard
-    /// will operate on. Driver owns prompts, defaults, and refusal.
-    async fn step_data_root(&self, hint: DataRootHint) -> Result<PathBuf>;
+    /// will operate on, or the library beside the binary to register
+    /// instead. Driver owns prompts, defaults, and refusal.
+    async fn step_data_root(&self, hint: DataRootHint) -> Result<DataRootChoice>;
+
+    /// The closing step of a run that registered the library beside the
+    /// binary. Runner has already written the registry entry and asked
+    /// a running daemon to mount it.
+    async fn step_registered(&self, summary: &RegisterSummary) -> Result<()>;
 
     /// Step 2: present the library search finding and decide whether
     /// to install the pinned binary. Warn-only — driver must not abort

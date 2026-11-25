@@ -33,7 +33,6 @@ const LIBRARY: &str = "main";
 fn opts_serving_mcp(sandbox: &Sandbox, data_dir: &Path, runtime_dir: PathBuf) -> RuntimeOpts {
     sandbox.write_registry_entries(None, &[(LIBRARY, data_dir)]);
     let mut opts = RuntimeOpts::headless_with_flags(
-        None,
         Some(LIBRARY.to_string()),
         bookrack_config::DaemonFlags {
             mcp_addr: Some("127.0.0.1:0".to_string()),

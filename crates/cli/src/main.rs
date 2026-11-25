@@ -17,7 +17,7 @@ mod run;
 mod selection_routing;
 mod util;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bookrack_cli_grammar::{
     CorpusAction, DistillAction, DryrunArgs, FindArgs, IngestArgs, ListArgs, LogsArgs,
@@ -45,7 +45,6 @@ fn top_after_help() -> String {
     let mut out = String::from(
         "\
 Environment:
-  BOOKRACK_DATA_DIR     library data root (overridden by --data-dir)
   BOOKRACK_REGISTRY     TOML file mapping --library names to roots
   BOOKRACK_OLLAMA_URL   Ollama endpoint (default http://localhost:11434)
   BOOKRACK_LOG          tracing filter directive (default info; debug for verbose)
@@ -80,31 +79,14 @@ Prerequisites:
     after_help = top_after_help(),
 )]
 struct Cli {
-    /// Select the library at this data root, overriding the
-    /// environment.
-    ///
-    /// On local commands (`run`, `init`, `audit-profile`,
-    /// `index-profile`, `distill`, `runs`, `retrieval`, and `ingest
-    /// --rule --dry-run`) this switches the data root for the
-    /// invocation. On commands that route
-    /// through a running daemon, the registry names the library that
-    /// owns this root and the call goes there; a root no entry claims
-    /// is refused unless the daemon is the one serving it. Mutually
-    /// exclusive with `--library`.
-    #[arg(
-        long,
-        global = true,
-        conflicts_with = "library",
-        help_heading = "Common Options"
-    )]
-    data_dir: Option<PathBuf>,
     /// Select the named library from the registry.
     ///
     /// The registry is the BOOKRACK_REGISTRY file when set, else the
     /// platform-default registry. A switch on local commands; on
     /// commands that route through a running daemon the name travels
-    /// with the call, so any library the daemon serves is reachable.
-    /// Mutually exclusive with `--data-dir`.
+    /// with the call, so any library the daemon serves is reachable. A
+    /// root that is not registered yet is registered first, with
+    /// `bookrack libraries register <path>`.
     #[arg(long, global = true, help_heading = "Common Options")]
     library: Option<String>,
     /// Select an audit profile by name: the built-ins are `default`,
@@ -148,7 +130,6 @@ impl Cli {
     /// The library selection these top-level flags express.
     fn selection(&self) -> LibrarySelection {
         LibrarySelection {
-            data_dir: self.data_dir.clone(),
             library: self.library.clone(),
         }
     }
@@ -1165,13 +1146,10 @@ async fn run() -> Result<()> {
     for notice in deprecation_notice(&cli.command) {
         eprintln!("{notice}");
     }
-    // A locally resolving command keeps its selection to itself: a path
-    // is a switch into that root, a name is resolved through the
-    // config crate, and nothing goes on a wire. A daemon-routed one
-    // hands its selection to the control-plane client, which puts it
-    // on every call — translating a path into a registry name once it
-    // has a connection, since the last question that translation asks
-    // is the daemon's to answer.
+    // A locally resolving command keeps its selection to itself: the
+    // name is resolved through the config crate, and nothing goes on a
+    // wire. A daemon-routed one hands its selection to the
+    // control-plane client, which puts the name on every call.
     if !selection_routing::resolves_root_locally(&cli.command) {
         bookrack_cli::library_param::init_pending(cli.selection());
     }
@@ -1457,24 +1435,6 @@ async fn run() -> Result<()> {
                             registry_path.display()
                         );
                     }
-                    // The write persists across restarts, but a set
-                    // BOOKRACK_DATA_DIR outranks the registry default on
-                    // the next resolve. Warn at the moment the mistaken
-                    // expectation forms — CLI-local, no daemon involved.
-                    // root identity: registry
-                    let default_root = bookrack_config::find_library(&registry_path, &name)?
-                        .map(|entry| entry.data_dir);
-                    if !bookrack_cli::render::ctx().is_quiet()
-                        && env_data_dir_shadows_default(
-                            std::env::var(bookrack_config::DATA_DIR_ENV).ok(),
-                            default_root.as_deref(),
-                        )
-                    {
-                        eprintln!(
-                            "note: {} is set and will shadow this default until it is unset",
-                            bookrack_config::DATA_DIR_ENV
-                        );
-                    }
                     Ok(())
                 }
                 // `detect` / `scan` are read-only and resolve locally,
@@ -1648,22 +1608,6 @@ fn deprecation_notice(command: &Command) -> Vec<&'static str> {
     notices
 }
 
-/// Whether a set `BOOKRACK_DATA_DIR` will shadow a freshly written
-/// registry default on the next resolve. True when the variable is set
-/// to a non-blank path other than `default_root` — the case where the
-/// env root outranks the registry default and points somewhere else.
-/// Pure over its inputs so the decision is tested without mutating the
-/// process environment.
-fn env_data_dir_shadows_default(env: Option<String>, default_root: Option<&Path>) -> bool {
-    let Some(dir) = env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    match default_root {
-        Some(root) => Path::new(&dir) != root,
-        None => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1674,25 +1618,11 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn data_dir_and_library_are_mutually_exclusive() {
-        let parsed = Cli::try_parse_from([
-            "bookrack",
-            "--data-dir",
-            "/x",
-            "--library",
-            "test",
-            "verify",
-        ]);
-        assert!(parsed.is_err(), "the two selectors must not be combined");
-    }
-
-    #[test]
     fn selection_carries_the_flags_through() {
         let cli = Cli::try_parse_from(["bookrack", "--library", "test", "verify"])
             .expect("a lone --library parses");
         let selection = cli.selection();
         assert_eq!(selection.library.as_deref(), Some("test"));
-        assert!(selection.data_dir.is_none());
     }
 
     #[test]
@@ -1711,35 +1641,6 @@ mod tests {
     fn libraries_default_requires_a_name() {
         let parsed = Cli::try_parse_from(["bookrack", "libraries", "default"]);
         assert!(parsed.is_err(), "the name argument is required");
-    }
-
-    #[test]
-    fn env_data_dir_shadows_a_default_pointing_elsewhere() {
-        assert!(env_data_dir_shadows_default(
-            Some("/env/root".to_string()),
-            Some(Path::new("/roots/prod")),
-        ));
-    }
-
-    #[test]
-    fn env_data_dir_does_not_shadow_when_unset() {
-        assert!(!env_data_dir_shadows_default(
-            None,
-            Some(Path::new("/roots/prod"))
-        ));
-        // Whitespace-only counts as unset.
-        assert!(!env_data_dir_shadows_default(
-            Some("   ".to_string()),
-            Some(Path::new("/roots/prod")),
-        ));
-    }
-
-    #[test]
-    fn env_data_dir_does_not_shadow_when_it_points_at_the_default_root() {
-        assert!(!env_data_dir_shadows_default(
-            Some("/roots/prod".to_string()),
-            Some(Path::new("/roots/prod")),
-        ));
     }
 
     #[test]
@@ -1934,12 +1835,11 @@ mod tests {
         }
     }
 
-    /// The library selectors on the two library-selecting verbs are the
-    /// global flags, accepted after the subcommand as well as before it,
-    /// and they reach the verb as a [`LibrarySelection`] rather than as a
-    /// subcommand-local field. The bare form is legal too: resolution
-    /// then falls through to the data-root variable and the registry
-    /// default.
+    /// The library selector on the library-selecting verbs is the
+    /// global flag, accepted after the subcommand as well as before it,
+    /// and it reaches the verb as a [`LibrarySelection`] rather than as
+    /// a subcommand-local field. The bare form is legal too: resolution
+    /// then falls through to the registry default.
     #[test]
     fn index_profile_selection_comes_from_the_global_flags() {
         for argv in [
@@ -1948,15 +1848,15 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(argv.iter().copied())
                 .unwrap_or_else(|_| panic!("argv must parse: {argv:?}"));
-            assert!(cli.data_dir.is_none() && cli.library.is_none());
+            assert!(cli.library.is_none());
             let Command::IndexProfile { action } = cli.command else {
                 panic!("must parse as index-profile");
             };
             assert!(matches!(action, IndexProfileAction::Current { .. }));
         }
 
-        // Either selector, on either verb, on either side of the
-        // subcommand, lands in the same selection.
+        // The selector, on either side of the subcommand, lands in the
+        // same selection.
         for argv in [
             vec!["bookrack", "index-profile", "current", "--library", "x"],
             vec!["bookrack", "--library", "x", "index-profile", "current"],
@@ -1964,48 +1864,18 @@ mod tests {
             let cli = Cli::try_parse_from(argv.iter().copied())
                 .unwrap_or_else(|_| panic!("argv must parse: {argv:?}"));
             assert_eq!(cli.selection().library.as_deref(), Some("x"));
-            assert!(cli.selection().data_dir.is_none());
         }
+        // A data root is no selector: the flag is unknown on either side
+        // of the subcommand.
         for argv in [
-            vec![
-                "bookrack",
-                "index-profile",
-                "apply",
-                "p",
-                "--data-dir",
-                "/roots/x",
-            ],
-            vec![
-                "bookrack",
-                "--data-dir",
-                "/roots/x",
-                "index-profile",
-                "apply",
-                "p",
-            ],
+            vec!["bookrack", "index-profile", "current", "--data-dir", "/x"],
+            vec!["bookrack", "--data-dir", "/x", "index-profile", "current"],
         ] {
-            let cli = Cli::try_parse_from(argv.iter().copied())
-                .unwrap_or_else(|_| panic!("argv must parse: {argv:?}"));
-            assert_eq!(
-                cli.selection().data_dir.as_deref(),
-                Some(std::path::Path::new("/roots/x"))
-            );
-            assert!(cli.selection().library.is_none());
+            let Err(err) = Cli::try_parse_from(argv.iter().copied()) else {
+                panic!("--data-dir must be refused: {argv:?}");
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
         }
-
-        // The two selectors stay mutually exclusive here as everywhere.
-        let Err(err) = Cli::try_parse_from([
-            "bookrack",
-            "index-profile",
-            "current",
-            "--library",
-            "x",
-            "--data-dir",
-            "/roots/x",
-        ]) else {
-            panic!("--library and --data-dir must conflict");
-        };
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -2436,14 +2306,14 @@ mod tests {
         };
 
         let args = glean(&["/x/paper.pdf", "--force", "--priority", "high"]);
-        assert_eq!(args.path, Path::new("/x/paper.pdf"));
+        assert_eq!(args.path, std::path::Path::new("/x/paper.pdf"));
         assert!(args.force);
         assert_eq!(args.priority.as_deref(), Some("high"));
         assert!(!args.recursive);
         assert!(!args.no_wait);
 
         let args = glean(&["/x/papers/", "--recursive", "--no-wait"]);
-        assert_eq!(args.path, Path::new("/x/papers/"));
+        assert_eq!(args.path, std::path::Path::new("/x/papers/"));
         assert!(args.recursive && args.no_wait);
         assert!(!args.force);
         assert_eq!(args.priority, None);

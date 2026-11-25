@@ -43,7 +43,7 @@ async fn registry_selection_mounts_every_registered_library() -> Result<()> {
     world();
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
 
     let runtime = DaemonRuntime::start(opts).await?;
@@ -92,7 +92,7 @@ async fn status_identity_reports_the_primary_not_the_registry_default() -> Resul
     let runtime_root = tempfile::tempdir()?;
 
     // `alpha` is the registry default; come up under `beta`.
-    let mut opts = RuntimeOpts::headless(None, Some("beta".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
 
     let runtime = DaemonRuntime::start(opts).await?;
@@ -144,7 +144,7 @@ async fn status_reports_every_served_library_marking_default_and_primary() -> Re
     world();
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(None, Some("beta".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
 
     let runtime = DaemonRuntime::start(opts).await?;
@@ -223,7 +223,7 @@ async fn every_served_root_is_locked_while_the_daemon_runs() -> Result<()> {
 
     world();
     let runtime_root = tempfile::tempdir()?;
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
 

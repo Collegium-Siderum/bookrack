@@ -344,7 +344,7 @@ async fn a_live_daemon_refuses_the_offline_repair_as_operator_input() {
     let runtime_root = tempfile::tempdir().expect("runtime root");
 
     sandbox.write_registry_entries(None, &[(LIBRARY, data_root.path())]);
-    let mut opts = RuntimeOpts::headless(None, Some(LIBRARY.to_string()));
+    let mut opts = RuntimeOpts::headless(Some(LIBRARY.to_string()));
     opts.runtime_dir = Some(runtime_root.path().into());
     let runtime = DaemonRuntime::start(opts).await.expect("daemon starts");
     let shutdown_tx = runtime.shutdown_tx.clone();

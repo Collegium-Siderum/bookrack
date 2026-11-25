@@ -8,24 +8,24 @@
 //! whose vector store was never built is the case where the two meet:
 //! the plan needs a count, and there is nothing on disk to count.
 //!
-//! The entry point is `plan_apply` itself, driven with an explicit
-//! `--data-dir` selection so configuration resolution runs for real
-//! against a sandbox data root.
+//! The entry point is `plan_apply` itself, driven with a `--library`
+//! selection of a root registered in the sandbox, so configuration
+//! resolution runs for real against a sandbox data root.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bookrack_config::LibrarySelection;
 use bookrack_index_profile::{IndexProfile, PROFILE_QWEN3_06B_DEFAULT};
 use bookrack_runtime::cmd::index_profile::{PipelineFilter, plan_apply};
 use bookrack_runtime::profile::{Pipeline, PipelinePlan, PlannedAction};
-use bookrack_test_support::{ProcessEnv, process_env};
+use bookrack_test_support::{ProcessEnv, Sandbox, process_env, register_root};
 
 /// A data root holding a book corpus stamped one chunk revision behind
 /// the profile's target, and nothing else. The drift is on the chunk
 /// axis alone so the plan is a re-embed rather than a reset: the model
 /// and dimension match, which is what keeps the plan on the leg that
 /// asks for a row count.
-fn stamped_root(sandbox: &bookrack_test_support::Sandbox, name: &str) -> PathBuf {
+fn stamped_root(sandbox: &Sandbox, name: &str) -> PathBuf {
     let root = sandbox.data_root(name);
     std::fs::create_dir_all(&root).expect("create the data root");
 
@@ -56,10 +56,12 @@ fn stamped_root(sandbox: &bookrack_test_support::Sandbox, name: &str) -> PathBuf
     root
 }
 
-fn selection(root: &Path) -> LibrarySelection {
+/// Register `root` in the sandbox registry under `name` and select it
+/// by that name.
+fn selection(sandbox: &Sandbox, name: &str, root: &std::path::Path) -> LibrarySelection {
+    register_root(&sandbox.registry_path(), name, root);
     LibrarySelection {
-        data_dir: Some(root.to_path_buf()),
-        library: None,
+        library: Some(name.to_string()),
     }
 }
 
@@ -72,7 +74,7 @@ async fn planning_a_reembed_leaves_an_unbuilt_vector_store_unbuilt() {
 
     let plan = plan_apply(
         PROFILE_QWEN3_06B_DEFAULT,
-        &selection(&root),
+        &selection(sandbox, "plan-unbuilt", &root),
         PipelineFilter::Books,
     )
     .await

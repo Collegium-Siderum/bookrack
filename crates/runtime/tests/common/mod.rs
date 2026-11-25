@@ -46,20 +46,7 @@ pub fn build_opts(
     spawn_queue_worker: bool,
 ) -> RuntimeOpts {
     register_library(&data_dir);
-    let mut opts = RuntimeOpts::headless(None, Some(LIBRARY.to_string()));
-    opts.spawn_queue_worker = spawn_queue_worker;
-    opts.runtime_dir = Some(runtime_dir);
-    opts
-}
-
-/// Headless bring-up options that select `data_dir` by path, for the
-/// tests whose subject is how a path-selected root is brought up.
-pub fn build_path_opts(
-    data_dir: PathBuf,
-    runtime_dir: PathBuf,
-    spawn_queue_worker: bool,
-) -> RuntimeOpts {
-    let mut opts = RuntimeOpts::headless(Some(data_dir), None);
+    let mut opts = RuntimeOpts::headless(Some(LIBRARY.to_string()));
     opts.spawn_queue_worker = spawn_queue_worker;
     opts.runtime_dir = Some(runtime_dir);
     opts

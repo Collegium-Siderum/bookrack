@@ -39,14 +39,7 @@ pub const EXAMPLE_PREFIX: &str = "  $ bookrack ";
 /// to fail — on the two crates that own most of the shadowing
 /// arguments. `declared_global_ids` keeps this honest from the one
 /// point that can see the real thing.
-pub const GLOBAL_ARG_IDS: &[&str] = &[
-    "audit_profile",
-    "data_dir",
-    "json",
-    "library",
-    "no_color",
-    "quiet",
-];
+pub const GLOBAL_ARG_IDS: &[&str] = &["audit_profile", "json", "library", "no_color", "quiet"];
 
 /// Leaves that carry no examples yet and are in reach: nothing has to
 /// land before they can be written. The list only shrinks. A leaf that

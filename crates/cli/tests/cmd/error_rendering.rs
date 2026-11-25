@@ -202,18 +202,29 @@ async fn a_json_run_reports_the_failure_as_one_parseable_object() {
     assert_eq!(code, Some(2));
 }
 
+/// A sandbox whose registry names `broken` at a path that is a file,
+/// not a directory, so resolving `--library broken` fails.
+fn registered_at_a_file() -> Sandbox {
+    let sandbox = Sandbox::new();
+    let not_a_dir = sandbox.path().join("not-a-directory");
+    std::fs::write(&not_a_dir, b"").expect("write file");
+    sandbox.write_registry(&format!(
+        "[libraries.broken]\ndata_dir = {:?}\n",
+        not_a_dir.display().to_string()
+    ));
+    sandbox
+}
+
 /// `doctor` draws its own table, so the reporter must stay out of the
 /// way. Adding a summary line — or, under `--json`, a whole second
 /// error object — would report the same failure twice.
 #[tokio::test]
 async fn a_self_reported_error_is_not_rendered_twice() {
-    let sandbox = Sandbox::new();
-    let not_a_dir = sandbox.path().join("not-a-directory");
-    std::fs::write(&not_a_dir, b"").expect("write file");
+    let sandbox = registered_at_a_file();
 
     for extra in [&[][..], &["--json"][..]] {
         let mut args: Vec<&str> = extra.to_vec();
-        args.extend_from_slice(&["--data-dir", not_a_dir.to_str().unwrap(), "doctor"]);
+        args.extend_from_slice(&["--library", "broken", "doctor"]);
         let output = Command::from(bookrack_cmd!(&sandbox).build())
             .args(&args)
             .output()
@@ -238,12 +249,10 @@ async fn a_self_reported_error_is_not_rendered_twice() {
 /// chain that makes it reportable.
 #[tokio::test]
 async fn an_unclassified_error_still_prints_the_full_cause_chain() {
-    let sandbox = Sandbox::new();
-    let not_a_dir = sandbox.path().join("not-a-directory");
-    std::fs::write(&not_a_dir, b"").expect("write file");
+    let sandbox = registered_at_a_file();
 
     let output = Command::from(bookrack_cmd!(&sandbox).build())
-        .args(["--data-dir", not_a_dir.to_str().unwrap(), "run"])
+        .args(["--library", "broken", "run"])
         .output()
         .await
         .expect("run bookrack run");

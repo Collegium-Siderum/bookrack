@@ -167,7 +167,6 @@ impl Fixture {
             )),
             selection: LibrarySelection::default(),
             library_name: "with".to_string(),
-            auto_registered: Vec::new(),
             mcp_tools: Arc::new(Vec::new()),
             queue_worker_enabled: false,
             rerank_slots: None,
@@ -214,8 +213,6 @@ fn info_context(root: &Path, addr: SocketAddr) -> LibraryInfoContext {
         data_dir: root.display().to_string(),
         library_name: Some("with".to_string()),
         resolution_source: "test fixture".to_string(),
-        shadowed_default: None,
-        library_identification: None,
         ollama_url: "http://127.0.0.1:1".to_string(),
         embed_model_configured: "unused".to_string(),
         mcp_addr: addr.to_string(),
@@ -225,7 +222,6 @@ fn info_context(root: &Path, addr: SocketAddr) -> LibraryInfoContext {
 fn resolve(name: &str) -> Arc<Config> {
     Arc::new(
         Config::resolve(&LibrarySelection {
-            data_dir: None,
             library: Some(name.to_string()),
         })
         .expect("resolve a registered library"),

@@ -133,7 +133,7 @@ async fn start(
     library: &str,
     rerank_url: Option<String>,
 ) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(None, Some(library.to_string()));
+    let mut opts = RuntimeOpts::headless(Some(library.to_string()));
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     opts.daemon_config.reranker.url = rerank_url;
     DaemonRuntime::start(opts).await

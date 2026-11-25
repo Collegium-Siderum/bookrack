@@ -376,36 +376,6 @@ fn distill_dry_run_refuses_another_librarys_root() {
 }
 
 #[test]
-fn distill_build_refuses_a_path_selected_empty_mount_point() {
-    let world = World::new();
-    world.empty_alpha();
-    let before = world.snapshot();
-    let out = world.distill(&["--data-dir", path(&world.alpha)], &[]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
-}
-
-/// The manifest at alpha's root names beta, which the registry records
-/// at beta's own root, so resolving the path names no library: the
-/// gate finds alpha's entry by the path instead.
-#[test]
-fn distill_build_refuses_a_path_selected_root_holding_another_librarys_manifest() {
-    let world = World::new();
-    world.foreign_alpha();
-    let before = world.snapshot();
-    let out = world.distill(&["--data-dir", path(&world.alpha)], &[]);
-    world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
-}
-
-#[test]
-fn distill_build_still_writes_an_unregistered_path_root() {
-    let world = World::new();
-    let anon = world.sandbox.data_root("anon");
-    let out = world.distill(&["--data-dir", path(&anon)], &[]);
-    assert_success(&out, "distill build into an unregistered root");
-    assert!(anon.join("reference.db").exists(), "the build writes there");
-}
-
-#[test]
 fn distill_build_still_writes_a_root_that_carries_its_identity() {
     let world = World::new();
     let out = world.distill(&["--library", "alpha"], &[]);
@@ -428,20 +398,6 @@ fn close_abandoned_runs_refuses_another_librarys_root() {
     world.foreign_alpha();
     let before = world.snapshot();
     let out = world.repair("--close-abandoned-runs");
-    world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
-}
-
-#[test]
-fn close_abandoned_runs_refuses_a_path_selected_root_holding_another_librarys_manifest() {
-    let world = World::new();
-    world.foreign_alpha();
-    let before = world.snapshot();
-    let out = world.run(&[
-        "--data-dir",
-        path(&world.alpha),
-        "doctor",
-        "--close-abandoned-runs",
-    ]);
     world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
 }
 
@@ -514,18 +470,6 @@ fn apply_dry_run_refuses_another_librarys_root() {
     world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
 }
 
-/// Resolved by path, the root names no library, so the declaration
-/// would carry no registered uuid either: only the gate stands between
-/// the command and beta's manifest.
-#[test]
-fn apply_refuses_a_path_selected_root_holding_another_librarys_manifest() {
-    let world = World::new();
-    world.foreign_alpha();
-    let before = world.snapshot();
-    let out = world.apply(&["--data-dir", path(&world.alpha)], &["--yes"]);
-    world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
-}
-
 /// The stamped corpus makes the plan non-empty, which would otherwise
 /// go on to look for a daemon to execute it.
 #[test]
@@ -535,18 +479,6 @@ fn apply_refuses_a_root_whose_manifest_is_gone() {
     let before = world.snapshot();
     let out = world.apply(&["--library", "alpha"], &["--yes"]);
     world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
-}
-
-#[test]
-fn apply_still_declares_on_an_unregistered_root() {
-    let world = World::new();
-    let anon = world.sandbox.data_root("anon");
-    let out = world.apply(&["--data-dir", path(&anon)], &["--yes"]);
-    assert_success(&out, "apply on an unregistered root");
-    assert!(
-        anon.join(MANIFEST_FILENAME).exists(),
-        "the declaration mints a manifest for a root no entry claims"
-    );
 }
 
 #[test]

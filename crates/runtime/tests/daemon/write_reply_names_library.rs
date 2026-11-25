@@ -24,7 +24,7 @@ use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
 use eyre::{ContextCompat, Result};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_path_opts, connect, join_with_deadline, recv, send};
+use crate::common::{Reader, Writer, connect, join_with_deadline, recv, send};
 
 /// The data roots of the two registered libraries.
 struct Roots {
@@ -51,7 +51,7 @@ fn world() -> &'static Roots {
 /// Bring the daemon up under `beta` while the registry default is
 /// `alpha`.
 async fn start_under_beta(runtime_root: &Path) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(None, Some("beta".to_string()));
+    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
@@ -227,43 +227,6 @@ async fn a_metadata_write_carries_the_library_and_its_audit_row() -> Result<()> 
                 .any(|row| row.audit_id == audit_id),
             "the reply's audit_id must name a row of the library it acted on: {reply}"
         );
-
-        let _ = call(&mut reader, &mut w, 2, "daemon.shutdown", Value::Null).await?;
-        Ok::<(), eyre::Report>(())
-    });
-
-    join_with_deadline(runtime, repl_handle, driver).await
-}
-
-/// A daemon brought up on a root selected by path, not by registry
-/// name, serves it under the handle name `default` and reports that
-/// name in a write reply.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_path_selected_root_is_reported_as_default() -> Result<()> {
-    world();
-    let data_root = tempfile::tempdir()?;
-    let runtime_root = tempfile::tempdir()?;
-    let runtime = DaemonRuntime::start(build_path_opts(
-        data_root.path().into(),
-        runtime_root.path().into(),
-        true,
-    ))
-    .await?;
-    let sock = runtime.control_sock.path.clone();
-    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
-
-    let driver = tokio::spawn(async move {
-        let (mut reader, mut w) = connect(&sock).await?;
-
-        let reply = ok_result(
-            &mut reader,
-            &mut w,
-            1,
-            "corpus.rebuild",
-            json!({ "dry_run": true }),
-        )
-        .await?;
-        assert_eq!(reply["library"], "default", "{reply}");
 
         let _ = call(&mut reader, &mut w, 2, "daemon.shutdown", Value::Null).await?;
         Ok::<(), eyre::Report>(())

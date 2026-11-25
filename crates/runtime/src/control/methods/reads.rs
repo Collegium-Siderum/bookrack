@@ -160,14 +160,10 @@ pub fn status(ctx: &MethodContext) -> Value {
         // clients that would enqueue work (e.g. `index-profile apply`)
         // check this up front instead of failing on their first call.
         "queue_worker_enabled": ctx.queue_worker_enabled,
-        // Identity of the primary (bring-up-selected) library.
-        // `library` is its registry name and `null` when the data root
-        // was selected directly by path — a normal state, not the
-        // fabricated fallback in `ctx.library_name`. Both fields stay a
-        // single-library snapshot of the primary; the set this daemon
-        // serves is `served` below. `data_dir` is also what a client
-        // with a path-shaped selection compares against when no
-        // registry entry claims that root.
+        // Identity of the primary (bring-up-selected) library: its
+        // registry name and root. Both fields stay a single-library
+        // snapshot of the primary; the set this daemon serves is
+        // `served` below.
         "library": ctx.info_context.library_name,
         "data_dir": ctx.info_context.data_dir,
         "served": served,
@@ -176,10 +172,6 @@ pub fn status(ctx: &MethodContext) -> Value {
         // up. Read in the same instant as `served`, so a mount landing
         // between two reads cannot show one name in both lists.
         "unmounted": unmounted,
-        // What bring-up registered for the selected root this session;
-        // empty when nothing was. Not persisted: a restart on the same
-        // root finds it registered and reports nothing here.
-        "auto_registered": ctx.auto_registered,
         // This process's open descriptors against its soft limit, read
         // now: they accumulate while the daemon runs, so a value cached
         // at bring-up would say nothing.

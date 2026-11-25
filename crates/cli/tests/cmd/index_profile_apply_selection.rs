@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `bookrack index-profile apply` executes a plan on a library named by
-//! any of the three selectors: `--library`, `--data-dir`, and the
-//! data-root variable.
+//! `bookrack index-profile apply` executes a plan on a library named
+//! with `--library`.
 //!
 //! Executing a plan connects to the daemon and reads `status` for the
 //! worker flag and the queue depth before anything is rendered. `status`
@@ -154,24 +153,11 @@ async fn apply_executes_under_each_library_selector() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    let root_arg = root.to_str().expect("utf-8 path");
-    let cases: [(&str, Spawn, Vec<&str>); 3] = [
-        (
-            "--library",
-            bookrack_cmd!(&sandbox),
-            vec!["--library", LIBRARY],
-        ),
-        (
-            "--data-dir",
-            bookrack_cmd!(&sandbox),
-            vec!["--data-dir", root_arg],
-        ),
-        (
-            "the data-root variable",
-            bookrack_cmd!(&sandbox).data_dir_env(&root),
-            vec![],
-        ),
-    ];
+    let cases: [(&str, Spawn, Vec<&str>); 1] = [(
+        "--library",
+        bookrack_cmd!(&sandbox),
+        vec!["--library", LIBRARY],
+    )];
     for (selector, spawn, mut args) in cases {
         restore_default_model(&sandbox).await;
         assert_plan_is_reset_then_drop(&sandbox, selector).await;
