@@ -10,6 +10,15 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Added
 
+- **`bookrack init --name <name>` names the library it creates.**
+  Without it the library takes the data root's directory name, which an
+  interactive run offers on Enter. A library name is a letter or a
+  digit followed by letters, digits, `-`, `_`, and `.` (any Unicode
+  letter or digit counts), so a command naming it runs as typed; `init`
+  refuses any other name, and one the registry already gives to another
+  root, with exit `2` and `--name` in the hint. The closing screen
+  reads `Registered "<name>" in <registry>`, and the first steps it
+  prints name that library.
 - **A registry entry carries `mount_at_start`.** `bookrack libraries
   add` and `libraries register` take `--no-mount-at-start`, which writes
   `mount_at_start = false` on the entry, and `--mount-at-start`, which
@@ -177,9 +186,21 @@ release workflow extracts the matching section verbatim from this file.
   it, and the registry is left as it was. Declining goes on to the root
   question, and the directory is no longer its default. A run with
   `--non-interactive` or `--data-dir` is never offered the registration.
-  When `init` cannot locate the platform config directory, its warning
-  now says to set `BOOKRACK_REGISTRY` and run `bookrack libraries
-  register`.
+- **`bookrack init` refuses a root it cannot create a library at
+  before it probes anything.** A root carrying an identity manifest,
+  readable or not, or the catalog of either side (`catalog.db`,
+  `papers_catalog.db`) is refused with `bookrack libraries register
+  <root>` in the hint, and a root a registry entry already names, under
+  any name, with `libraries remove` in the hint. These refusals and the
+  name refusals exit `2` once the data root and the name are settled,
+  before the PDFium step, and leave the root and the registry as they
+  were; the same judgement runs again just before the writes. A root
+  that already carried a manifest used to keep it and be registered as
+  `default`, a root holding only a papers catalog was taken as new, and
+  the name `default` was overwritten whatever root it named. A host
+  where neither `BOOKRACK_REGISTRY` nor the platform config directory
+  names a registry is refused before the first question, where `init`
+  used to create the library and then warn that it was not registered.
 - **Each library takes its own reranker backend when it mounts.** The
   daemon brought up one reranker stage for the whole mounted set, from
   the registry default's profile: a library whose profile declared
@@ -576,6 +597,10 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Deprecated
 
+- **`bookrack init --force`** has no effect: a root that already holds
+  a library is refused with or without it, and `bookrack libraries
+  register` brings such a library in. The flag is hidden from `--help`,
+  prints a warning saying so, and is removed in the next minor release.
 - **`bookrack libraries default`** is refused: exit `2`, `there is no
   default library any more`, with `--library` and `--mount-at-start` in
   the hint, and the registry is left as it was. The subcommand is hidden

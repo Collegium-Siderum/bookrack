@@ -16,13 +16,15 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use bookrack_cli_grammar::first_step_lines_for;
+use bookrack_config::{LibraryEntry, validate_library_name};
 use bookrack_core::Explain;
 use eyre::{Context, Result};
 
-use super::runner::validate_unused_or_force;
+use super::runner::{judge_library_name, judge_new_root};
 use super::{
-    DataRootChoice, DataRootHint, FinalizeSummary, MountOutcome, OllamaStep, PdfiumChoice,
-    PdfiumInstallOutcome, PdfiumReport, RegisterSummary, SmokeOutcome, WizardDriver, WizardError,
+    DataRootChoice, DataRootHint, FinalizeSummary, LibraryNameHint, MountOutcome, OllamaStep,
+    PdfiumChoice, PdfiumInstallOutcome, PdfiumReport, RegisterSummary, SmokeOutcome, WizardDriver,
+    WizardError,
 };
 use crate::backend_probe::EmbedBackendState;
 
@@ -67,11 +69,12 @@ pub struct CliWizardDriver {
     console: Box<dyn Console>,
 }
 
-/// How many times step 1 asks before it gives up. A refused path is
-/// usually a typo, and retyping it beats rerunning the whole wizard;
-/// an unbounded loop would spin against a stdin already at end of file.
+/// How many times each question of step 1 asks before it gives up. A
+/// refused path or name is usually a typo, and retyping it beats
+/// rerunning the whole wizard; an unbounded loop would spin against a
+/// stdin already at end of file.
 // setting: internal -- how many tries one prompt allows, not a value to tune
-const MAX_DATA_ROOT_ATTEMPTS: usize = 3;
+const MAX_STEP_ONE_ATTEMPTS: usize = 3;
 
 impl CliWizardDriver {
     /// Drive the wizard against the process's own terminal.
@@ -90,7 +93,7 @@ impl CliWizardDriver {
         &self,
         question: &str,
         offered: Option<&PathBuf>,
-        force: bool,
+        registered: &[LibraryEntry],
     ) -> Result<PathBuf> {
         let typed = self.console.prompt(question)?;
         let chosen = if typed.is_empty() {
@@ -99,8 +102,26 @@ impl CliWizardDriver {
             PathBuf::from(typed)
         };
         let abs = absolutise(&chosen)?;
-        validate_unused_or_force(&abs, force)?;
+        judge_new_root(&abs, registered)?;
         Ok(abs)
+    }
+
+    /// Ask the name question once. An empty answer takes `offered`, the
+    /// data root's directory name; the bool says the name came from it.
+    fn answer_library_name(
+        &self,
+        question: &str,
+        offered: Option<&str>,
+        data_root: &Path,
+    ) -> Result<(String, bool)> {
+        let typed = self.console.prompt(question)?;
+        if !typed.is_empty() {
+            return Ok((typed, false));
+        }
+        let offered = offered.ok_or_else(|| WizardError::LibraryNameRequired {
+            root: data_root.to_path_buf(),
+        })?;
+        Ok((offered.to_string(), true))
     }
 }
 
@@ -128,7 +149,7 @@ impl WizardDriver for CliWizardDriver {
         console.line("[1/5] Data root");
         if let Some(path) = &hint.data_dir {
             let abs = absolutise(path)?;
-            validate_unused_or_force(&abs, hint.force)?;
+            judge_new_root(&abs, &hint.registered)?;
             console.line(&format!("      Using {}", abs.display()));
             return Ok(DataRootChoice::Create(abs));
         }
@@ -176,7 +197,7 @@ impl WizardDriver for CliWizardDriver {
         };
         let mut attempt = 1;
         loop {
-            match self.answer_data_root(&question, offered, hint.force) {
+            match self.answer_data_root(&question, offered, &hint.registered) {
                 Ok(abs) => {
                     console.line(&format!("      Using {}", abs.display()));
                     return Ok(DataRootChoice::Create(abs));
@@ -184,7 +205,57 @@ impl WizardDriver for CliWizardDriver {
                 // The last reason stands as the failure: re-asking is a
                 // convenience, and running out of tries must not reword
                 // what was wrong with the final answer.
-                Err(e) if attempt >= MAX_DATA_ROOT_ATTEMPTS => return Err(e),
+                Err(e) if attempt >= MAX_STEP_ONE_ATTEMPTS => return Err(e),
+                Err(e) => {
+                    warn_refusal(console, &e);
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// Step 1, second half: name the library.
+    ///
+    /// `--name` is taken as given, and a run without prompts takes the
+    /// data root's directory name; either is judged once and a refusal
+    /// ends the run. An interactive run asks, offering the directory
+    /// name on Enter when it keeps to the name rule, and re-asks a
+    /// refused answer like the root question does.
+    async fn step_library_name(&self, hint: &LibraryNameHint<'_>) -> Result<String> {
+        let console = &*self.console;
+        let settled = |name: &str, derived: bool| -> Result<String> {
+            judge_library_name(name, derived, hint.registered)?;
+            console.line(&format!("      Naming it \"{name}\""));
+            Ok(name.to_string())
+        };
+        if let Some(name) = hint.name {
+            return settled(name, false);
+        }
+        if hint.non_interactive {
+            let name = hint
+                .suggested
+                .ok_or_else(|| WizardError::LibraryNameRequired {
+                    root: hint.data_root.to_path_buf(),
+                })?;
+            return settled(name, true);
+        }
+        let offered = hint
+            .suggested
+            .filter(|name| validate_library_name(name).is_ok());
+        let question = match offered {
+            Some(name) => {
+                format!("      Press Enter to name it \"{name}\", or type another name: ")
+            }
+            None => "      Name the library: ".to_string(),
+        };
+        let mut attempt = 1;
+        loop {
+            let answer = self
+                .answer_library_name(&question, offered, hint.data_root)
+                .and_then(|(name, derived)| settled(&name, derived));
+            match answer {
+                Ok(name) => return Ok(name),
+                Err(e) if attempt >= MAX_STEP_ONE_ATTEMPTS => return Err(e),
                 Err(e) => {
                     warn_refusal(console, &e);
                     attempt += 1;
@@ -340,31 +411,12 @@ impl WizardDriver for CliWizardDriver {
             "      Created {} (sources, books, logs, audit-rules)",
             summary.data_root.display()
         ));
-        if summary.manifest_kept {
-            console.line(&format!(
-                "      Kept existing {}",
-                summary.manifest_path.display()
-            ));
-        } else {
-            console.line(&format!("      Wrote {}", summary.manifest_path.display()));
-        }
-        match &summary.registry {
-            Some(path) => {
-                console.line(&format!(
-                    "      Wrote {} (library \"{}\")",
-                    path.display(),
-                    summary.name
-                ));
-            }
-            None => {
-                console.warn(&format!(
-                    "      WARN: could not locate the platform config directory, so the \
-                     library is not registered. Set BOOKRACK_REGISTRY to a registry file, \
-                     then run `bookrack libraries register {}`.",
-                    summary.data_root.display(),
-                ));
-            }
-        }
+        console.line(&format!("      Wrote {}", summary.manifest_path.display()));
+        console.line(&format!(
+            "      Registered \"{}\" in {}",
+            summary.name,
+            summary.registry.display()
+        ));
         print_success(console, &summary.data_root, &summary.name);
         Ok(())
     }
@@ -501,7 +553,7 @@ mod tests {
             default_root: default_root.map(PathBuf::from),
             data_dir: None,
             non_interactive: false,
-            force: false,
+            registered: Vec::new(),
         }
     }
 
@@ -526,8 +578,7 @@ mod tests {
         );
         // The guard is the oracle for the offer: whatever the driver
         // hands back on Enter has to be a root the wizard would accept.
-        validate_unused_or_force(&expected, false)
-            .expect("the offered default must pass the data-root guard");
+        judge_new_root(&expected, &[]).expect("the offered default must pass the data-root guard");
     }
 
     /// A portable layout already holds data; the suggested root holds
@@ -647,7 +698,7 @@ mod tests {
             default_root: None,
             data_dir: Some(layout.path().to_path_buf()),
             non_interactive: true,
-            force: false,
+            registered: Vec::new(),
         };
 
         let chosen = driver.step_data_root(hint).await.expect("--data-dir");
@@ -766,9 +817,8 @@ mod tests {
         assert_eq!(chosen, DataRootChoice::Create(empty.path().to_path_buf()));
         let captured = script.captured();
         assert!(
-            captured
-                .iter()
-                .any(|l| l.trim_start().starts_with("hint:") && l.contains("--force")),
+            captured.iter().any(|l| l.trim_start().starts_with("hint:")
+                && l.contains("bookrack libraries register")),
             "the refusal must carry its hint: {captured:?}"
         );
     }
@@ -861,15 +911,181 @@ mod tests {
         );
     }
 
+    /// A registry entry naming `name` at `root`.
+    fn registered(name: &str, root: &str) -> LibraryEntry {
+        LibraryEntry {
+            name: name.to_string(),
+            data_dir: PathBuf::from(root),
+            kind: bookrack_config::LibraryKind::Prod,
+            description: None,
+            index_profile: None,
+            created_at: None,
+            uuid: None,
+            mount_at_start: true,
+        }
+    }
+
+    /// The name question for a library at `root`, with neither `--name`
+    /// nor `--non-interactive`.
+    fn name_hint<'a>(root: &'a Path, registered: &'a [LibraryEntry]) -> LibraryNameHint<'a> {
+        LibraryNameHint {
+            data_root: root,
+            name: None,
+            suggested: root.file_name().and_then(|n| n.to_str()),
+            non_interactive: false,
+            registered,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_name_question_offers_the_directory_name_on_enter() {
+        let script = Script::with_answers([""]);
+        let driver = scripted_driver(&script);
+
+        let name = driver
+            .step_library_name(&name_hint(Path::new("/srv/shelf"), &[]))
+            .await
+            .expect("Enter takes the directory name");
+
+        assert_eq!(name, "shelf");
+        assert_eq!(
+            script.times_rendered("\"shelf\""),
+            2,
+            "the prompt offers the name and the choice is echoed: {:?}",
+            script.captured()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_typed_name_wins_over_the_directory_name() {
+        let script = Script::with_answers(["novels"]);
+        let driver = scripted_driver(&script);
+
+        let name = driver
+            .step_library_name(&name_hint(Path::new("/srv/shelf"), &[]))
+            .await
+            .expect("a typed name");
+
+        assert_eq!(name, "novels");
+    }
+
+    /// A taken name is refused with the entry it collides with, and the
+    /// question is asked again rather than the run ended.
+    #[tokio::test]
+    async fn a_taken_name_is_re_asked_with_its_hint() {
+        let script = Script::with_answers(["", "novels"]);
+        let driver = scripted_driver(&script);
+        let entries = [registered("shelf", "/srv/other")];
+
+        let name = driver
+            .step_library_name(&name_hint(Path::new("/srv/shelf"), &entries))
+            .await
+            .expect("the second answer is free");
+
+        assert_eq!(name, "novels");
+        let captured = script.captured();
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.contains("the name \"shelf\" already registers another library")),
+            "{captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.trim_start().starts_with("hint:") && l.contains("--name")),
+            "{captured:?}"
+        );
+        assert_eq!(script.times_rendered("Press Enter to name it"), 2);
+    }
+
+    /// A directory name that cannot name a library is not offered: the
+    /// question asks for one with no default, and an empty answer is
+    /// refused.
+    #[tokio::test]
+    async fn a_directory_name_that_cannot_name_a_library_is_not_offered() {
+        let script = Script::with_answers(["", "shelf"]);
+        let driver = scripted_driver(&script);
+
+        let name = driver
+            .step_library_name(&name_hint(Path::new("/srv/.shelf"), &[]))
+            .await
+            .expect("the typed name");
+
+        assert_eq!(name, "shelf");
+        assert_eq!(
+            script.times_rendered("Press Enter"),
+            0,
+            "{:?}",
+            script.captured()
+        );
+        assert_eq!(
+            script.times_rendered("a library name is required"),
+            1,
+            "{:?}",
+            script.captured()
+        );
+    }
+
+    /// `--name` and a run without prompts are judged once: a refusal
+    /// ends the run, and nothing is asked.
+    #[tokio::test]
+    async fn a_given_or_unprompted_name_is_judged_once_and_never_asked() {
+        let script = Script::with_answers([]);
+        let driver = CliWizardDriver {
+            non_interactive: true,
+            console: Box::new(ScriptedConsole(Arc::clone(&script))),
+        };
+        let root = Path::new("/srv/shelf");
+        let entries = [registered("novels", "/srv/other")];
+
+        let given = LibraryNameHint {
+            name: Some("novels"),
+            ..name_hint(root, &entries)
+        };
+        let err = driver.step_library_name(&given).await.expect_err("taken");
+        assert!(
+            matches!(
+                err.downcast_ref::<WizardError>(),
+                Some(WizardError::LibraryNameTaken { .. })
+            ),
+            "{err:#}"
+        );
+
+        let unprompted = LibraryNameHint {
+            non_interactive: true,
+            ..name_hint(root, &entries)
+        };
+        let name = driver
+            .step_library_name(&unprompted)
+            .await
+            .expect("the directory name");
+        assert_eq!(name, "shelf");
+
+        let slash = LibraryNameHint {
+            non_interactive: true,
+            ..name_hint(Path::new("/"), &entries)
+        };
+        let err = driver.step_library_name(&slash).await.expect_err("no name");
+        assert!(
+            matches!(
+                err.downcast_ref::<WizardError>(),
+                Some(WizardError::LibraryNameRequired { .. })
+            ),
+            "{err:#}"
+        );
+        assert_eq!(script.answers_left(), 0);
+        assert_eq!(script.times_rendered("Press Enter"), 0);
+    }
+
     /// A finalize summary with nothing kept and a registry written: the
     /// shape of a clean first run.
     fn finalize_summary() -> FinalizeSummary {
         let root = PathBuf::from("/data/library");
         FinalizeSummary {
-            name: String::from("default"),
-            manifest_path: root.join("bookrack.toml"),
-            manifest_kept: false,
-            registry: Some(PathBuf::from("/data/registry.toml")),
+            name: String::from("shelf"),
+            manifest_path: root.join(bookrack_config::MANIFEST_FILENAME),
+            registry: PathBuf::from("/data/registry.toml"),
             data_root: root,
         }
     }
@@ -912,12 +1128,18 @@ mod tests {
             .expect("finalize only reports");
 
         let captured = script.captured();
+        assert!(
+            captured
+                .iter()
+                .any(|line| line == "      Registered \"shelf\" in /data/registry.toml"),
+            "the screen says where the entry went, under its name: {captured:?}"
+        );
         assert_eq!(
             offered_commands(&captured),
             [
                 "bookrack run",
-                "bookrack ingest --library default /path/to/book.epub",
-                "bookrack search --library default \"your question\"",
+                "bookrack ingest --library shelf /path/to/book.epub",
+                "bookrack search --library shelf \"your question\"",
             ],
             "closing screen: {captured:?}"
         );
@@ -931,7 +1153,7 @@ mod tests {
             .collect();
         assert_eq!(
             rendered,
-            first_step_lines_for("default").iter().collect::<Vec<_>>(),
+            first_step_lines_for("shelf").iter().collect::<Vec<_>>(),
             "the screen renders the shared list, not a copy"
         );
     }

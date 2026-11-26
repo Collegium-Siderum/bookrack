@@ -9,28 +9,77 @@
 //! offline. The tests that register an existing library reach no
 //! backend at all; the daemon they would ask to mount it is not
 //! running in the sandbox.
+//!
+//! The mock answers step 1 with whatever root and name a test gives it
+//! and judges neither, so a test can hand the runner an answer a
+//! well-behaved driver would have refused.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use bookrack_config::{LibraryKind, ROOT_CONFIG_NAME, new_manifest, write_manifest};
-use bookrack_runtime::wizard::{
-    DataRootChoice, DataRootHint, FinalizeSummary, MountOutcome, OllamaStep, PdfiumChoice,
-    PdfiumInstallOutcome, PdfiumReport, RegisterSummary, SmokeOutcome, Wizard, WizardDriver,
-    WizardError, WizardOpts,
+use bookrack_config::{
+    LibraryKind, MANIFEST_FILENAME, ROOT_CONFIG_NAME, new_manifest, write_manifest,
 };
-use bookrack_test_support::{ProcessEnv, process_env};
+use bookrack_runtime::wizard::{
+    DataRootChoice, DataRootHint, FinalizeSummary, LibraryNameHint, MountOutcome, OllamaStep,
+    PdfiumChoice, PdfiumInstallOutcome, PdfiumReport, RegisterSummary, SmokeOutcome, Wizard,
+    WizardDriver, WizardError, WizardOpts,
+};
+use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
 use eyre::Result;
+
+/// Runs during the smoke step, between the judgement of step 1 and the
+/// writes of step 5.
+type SmokeHook = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct MockDriver {
     visited: Mutex<Vec<&'static str>>,
     data_root: PathBuf,
+    /// The name the mock answers the name question with.
+    name: String,
     /// Answer step 1 with a registration of `data_root` rather than a
     /// root to create.
     register: bool,
     registered: Mutex<Option<(String, PathBuf, MountOutcome)>>,
+    /// The directory name the runner offered for the name question.
+    suggested: Mutex<Option<String>>,
+    during_smoke: Option<SmokeHook>,
+}
+
+impl MockDriver {
+    /// A driver that creates a library named `name` at `data_root`.
+    fn creating(data_root: &Path, name: &str) -> MockDriver {
+        MockDriver {
+            data_root: data_root.to_path_buf(),
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn visited(&self) -> Vec<&'static str> {
+        self.visited.lock().unwrap().clone()
+    }
+}
+
+/// Wizard options that skip the smoke run.
+fn no_smoke() -> WizardOpts {
+    WizardOpts {
+        no_smoke: true,
+        ..Default::default()
+    }
+}
+
+/// Nothing a run writes is under `root`: no skeleton, no manifest.
+fn assert_root_untouched(root: &Path) {
+    for sub in ["sources", "books", "logs", "audit-rules", MANIFEST_FILENAME] {
+        assert!(!root.join(sub).exists(), "the run created {sub}");
+    }
+}
+
+fn registry_text(sandbox: &Sandbox) -> String {
+    std::fs::read_to_string(sandbox.registry_path()).unwrap_or_default()
 }
 
 #[async_trait]
@@ -42,6 +91,11 @@ impl WizardDriver for MockDriver {
         } else {
             DataRootChoice::Create(self.data_root.clone())
         })
+    }
+    async fn step_library_name(&self, hint: &LibraryNameHint<'_>) -> Result<String> {
+        self.visited.lock().unwrap().push("library_name");
+        *self.suggested.lock().unwrap() = hint.suggested.map(str::to_string);
+        Ok(self.name.clone())
     }
     async fn step_registered(&self, s: &RegisterSummary) -> Result<()> {
         self.visited.lock().unwrap().push("registered");
@@ -63,6 +117,9 @@ impl WizardDriver for MockDriver {
     }
     async fn step_smoke(&self, _o: &SmokeOutcome) -> Result<()> {
         self.visited.lock().unwrap().push("smoke");
+        if let Some(hook) = &self.during_smoke {
+            hook();
+        }
         Ok(())
     }
     async fn step_finalize(&self, _s: &FinalizeSummary) -> Result<()> {
@@ -75,21 +132,20 @@ impl WizardDriver for MockDriver {
 async fn five_steps_in_fixed_order_no_smoke() {
     process_env(ProcessEnv::isolated());
     let dir = tempfile::tempdir().unwrap();
-    let driver = MockDriver {
-        data_root: dir.path().to_path_buf(),
-        ..Default::default()
-    };
+    let driver = MockDriver::creating(dir.path(), "fresh");
     // no_smoke=true so the test never ingests; step_smoke still fires
     // with SmokeOutcome::Skipped.
-    let opts = WizardOpts {
-        no_smoke: true,
-        ..Default::default()
-    };
-    Wizard::run(&driver, opts).await.unwrap();
-    let visited = driver.visited.lock().unwrap().clone();
+    Wizard::run(&driver, no_smoke()).await.unwrap();
     assert_eq!(
-        visited,
-        vec!["data_root", "pdfium", "ollama", "smoke", "finalize"]
+        driver.visited(),
+        vec![
+            "data_root",
+            "library_name",
+            "pdfium",
+            "ollama",
+            "smoke",
+            "finalize"
+        ]
     );
 }
 
@@ -97,15 +153,8 @@ async fn five_steps_in_fixed_order_no_smoke() {
 async fn finalize_writes_config_and_skeleton() {
     process_env(ProcessEnv::isolated());
     let dir = tempfile::tempdir().unwrap();
-    let driver = MockDriver {
-        data_root: dir.path().to_path_buf(),
-        ..Default::default()
-    };
-    let opts = WizardOpts {
-        no_smoke: true,
-        ..Default::default()
-    };
-    Wizard::run(&driver, opts).await.unwrap();
+    let driver = MockDriver::creating(dir.path(), "fresh");
+    Wizard::run(&driver, no_smoke()).await.unwrap();
 
     // The library's preferences start at the defaults: the wizard
     // writes no `config.toml`, and the root loads without one.
@@ -246,4 +295,162 @@ async fn an_identity_registered_under_another_name_refuses_the_registration() {
         std::fs::read_to_string(sandbox.registry_path()).expect("read the registry"),
         before
     );
+}
+
+/// The library is registered, and its manifest named, under the name
+/// the name question settles; the question is offered the data root's
+/// directory name.
+#[tokio::test]
+async fn the_library_is_registered_under_the_name_step_one_settles() {
+    let sandbox = process_env(ProcessEnv::isolated());
+    let root = sandbox.data_root("shelf");
+    let driver = MockDriver::creating(&root, "novels");
+
+    Wizard::run(&driver, no_smoke())
+        .await
+        .expect("the run succeeds");
+
+    assert_eq!(driver.suggested.lock().unwrap().as_deref(), Some("shelf"));
+    let manifest = bookrack_config::load_manifest(&root)
+        .expect("read the manifest")
+        .expect("the run writes a manifest");
+    assert_eq!(manifest.name, "novels");
+    let entry = bookrack_config::find_library(&sandbox.registry_path(), "novels")
+        .expect("read the registry")
+        .unwrap_or_else(|| panic!("no entry named novels: {}", registry_text(sandbox)));
+    assert_eq!(entry.data_dir, root);
+    assert_eq!(entry.uuid.as_deref(), Some(manifest.uuid.as_str()));
+    assert!(
+        entry.mount_at_start,
+        "a new library mounts at the next start"
+    );
+}
+
+/// A host with no registry location is refused before the first
+/// question: the run would have nowhere to record the library.
+#[tokio::test]
+async fn a_host_with_no_registry_location_is_refused_before_the_first_question() {
+    let sandbox = process_env(ProcessEnv::isolated());
+    let root = sandbox.data_root("shelf");
+    let driver = MockDriver::creating(&root, "shelf");
+
+    let err = Wizard::run_with_registry(&driver, no_smoke(), None)
+        .await
+        .expect_err("nowhere to register");
+
+    assert!(
+        matches!(
+            err.downcast_ref::<WizardError>(),
+            Some(WizardError::NoRegistryLocation)
+        ),
+        "{err:#}"
+    );
+    assert!(driver.visited().is_empty(), "{:?}", driver.visited());
+    assert_root_untouched(&root);
+}
+
+/// The runner judges the name a driver returns, so a driver that skips
+/// the judgement cannot carry a taken or ill-formed name past step 1.
+#[tokio::test]
+async fn a_name_the_driver_did_not_judge_is_refused_before_the_probes() {
+    let sandbox = process_env(ProcessEnv::isolated());
+    let other = sandbox.data_root("other");
+    sandbox.write_registry_entries(&[("novels", other.as_path())]);
+    let before = registry_text(sandbox);
+    for (name, taken) in [("novels", true), ("my lib", false)] {
+        let root = sandbox.data_root("shelf");
+        let driver = MockDriver::creating(&root, name);
+
+        let err = Wizard::run(&driver, no_smoke())
+            .await
+            .expect_err("the runner judges the name");
+
+        let refusal = err
+            .downcast_ref::<WizardError>()
+            .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
+        if taken {
+            assert!(
+                matches!(refusal, WizardError::LibraryNameTaken { .. }),
+                "{refusal:?}"
+            );
+        } else {
+            assert!(
+                matches!(refusal, WizardError::InvalidLibraryName { .. }),
+                "{refusal:?}"
+            );
+        }
+        assert_eq!(driver.visited(), vec!["data_root", "library_name"]);
+        assert_root_untouched(&root);
+        assert_eq!(registry_text(sandbox), before);
+    }
+}
+
+/// The runner judges the root a driver returns, so a driver that skips
+/// the judgement cannot carry a root holding a library past step 1.
+#[tokio::test]
+async fn a_root_the_driver_did_not_judge_is_refused_before_the_name_question() {
+    let sandbox = process_env(ProcessEnv::isolated());
+    let root = sandbox.data_root("shelf");
+    let manifest = new_manifest("shelf", LibraryKind::Prod, None);
+    write_manifest(&root, &manifest).expect("write manifest");
+    let driver = MockDriver::creating(&root, "shelf");
+
+    let err = Wizard::run(&driver, no_smoke())
+        .await
+        .expect_err("the runner judges the root");
+
+    assert!(
+        matches!(
+            err.downcast_ref::<WizardError>(),
+            Some(WizardError::DataRootInUse { .. })
+        ),
+        "{err:#}"
+    );
+    assert_eq!(driver.visited(), vec!["data_root"]);
+    assert_eq!(
+        bookrack_config::load_manifest(&root)
+            .expect("read")
+            .expect("kept")
+            .uuid,
+        manifest.uuid
+    );
+    assert!(
+        bookrack_config::find_library(&sandbox.registry_path(), "shelf")
+            .expect("read the registry")
+            .is_none()
+    );
+}
+
+/// The name is judged again before the writes: one another command
+/// registers while the probes run is refused, and the root is left
+/// without a skeleton or a manifest.
+#[tokio::test]
+async fn a_name_registered_during_the_probes_is_refused_before_the_writes() {
+    let sandbox = process_env(ProcessEnv::isolated());
+    let root = sandbox.data_root("shelf");
+    let other = sandbox.data_root("other");
+    let registry = sandbox.registry_path();
+    let driver = MockDriver {
+        during_smoke: Some(Box::new(move || {
+            bookrack_test_support::register_root(&registry, "shelf", &other);
+        })),
+        ..MockDriver::creating(&root, "shelf")
+    };
+
+    let err = Wizard::run(&driver, no_smoke())
+        .await
+        .expect_err("the name went to another root");
+
+    assert!(
+        matches!(
+            err.downcast_ref::<WizardError>(),
+            Some(WizardError::LibraryNameTaken { .. })
+        ),
+        "{err:#}"
+    );
+    assert_eq!(
+        driver.visited(),
+        vec!["data_root", "library_name", "pdfium", "ollama", "smoke"]
+    );
+    assert_root_untouched(&root);
 }

@@ -73,11 +73,13 @@ are still being hardened for production use.
    .\bookrack.exe init
    ```
 
-   `init` is a five-step wizard: it picks a data root, checks the
-   PDFium library, probes Ollama, runs an end-to-end smoke test
-   against a tempdir, then writes the library's identity manifest
-   and a pointer in your platform's config directory, so any later
-   `bookrack` command finds the same library by its name. The pointer
+   `init` is a five-step wizard: it picks a data root and the
+   library's name (the root's directory name unless you type another,
+   or pass `--name`), checks the PDFium library, probes Ollama, runs
+   an end-to-end smoke test against a tempdir, then writes the
+   library's identity manifest and a pointer in your platform's config
+   directory, so any later `bookrack` command finds the same library
+   by its name. The pointer
    records where the data lives; it does not put
    `bookrack` on your `PATH`. Keep invoking it by path, or add its
    directory to `PATH` yourself.

@@ -219,8 +219,8 @@ async fn offer_init() -> Result<()> {
     }
     crate::init::run(crate::init::Args {
         data_dir: None,
+        name: None,
         non_interactive: false,
-        force: false,
         no_smoke: false,
     })
     .await

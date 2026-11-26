@@ -457,13 +457,16 @@ enum Command {
     /// Run the interactive install wizard.
     ///
     /// Walks the operator through a five-step install: pick a data
-    /// root, check the PDFium library, probe Ollama, smoke-test the
-    /// ingest → embed → query pipeline end-to-end in a tempdir, and
-    /// finally write `<data_root>/config.toml` plus a pointer in the
-    /// platform-default registry. Run after a fresh tarball install.
+    /// root and the library's name, check the PDFium library, probe
+    /// Ollama, smoke-test the ingest → embed → query pipeline
+    /// end-to-end in a tempdir, and finally write the library's
+    /// identity manifest and register it under its name. Run after a
+    /// fresh tarball install. A root that already holds a library, or
+    /// a name the registry already holds, is refused before anything
+    /// is probed; `libraries register` brings in an existing library.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "init",
-        "init --data-dir /path/to/library --non-interactive",
+        "init --data-dir /path/to/library --name mylib --non-interactive",
     ])]
     Init {
         /// Where the library's data root should live.
@@ -472,14 +475,20 @@ enum Command {
         /// prompts.
         #[arg(long, value_name = "PATH")]
         data_dir: Option<PathBuf>,
+        /// The name to register the library under: a letter or a
+        /// digit, followed by letters, digits, `-`, `_`, and `.`.
+        ///
+        /// Defaults to the data root's directory name; without
+        /// `--non-interactive` the wizard asks, offering that.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         /// Skip every prompt. Requires `--data-dir`.
         #[arg(long)]
         non_interactive: bool,
-        /// Accept an existing data root that already holds a
-        /// `catalog.db`. Without this flag the wizard refuses, so a
-        /// misconfigured run cannot silently graft itself onto a
-        /// populated library.
-        #[arg(long)]
+        /// Deprecated: has no effect. A root that already holds a
+        /// library is refused either way; `libraries register` brings
+        /// it in.
+        #[arg(long, hide = true)]
         force: bool,
         /// Skip the end-to-end smoke step. Useful when developing the
         /// wizard itself or when Ollama is intentionally offline.
@@ -1202,15 +1211,16 @@ async fn run() -> Result<()> {
     }
     if let Command::Init {
         data_dir,
+        name,
         non_interactive,
-        force,
+        force: _,
         no_smoke,
     } = &cli.command
     {
         return init::run(init::Args {
             data_dir: data_dir.clone(),
+            name: name.clone(),
             non_interactive: *non_interactive,
-            force: *force,
             no_smoke: *no_smoke,
         })
         .await;
@@ -1503,6 +1513,12 @@ fn deprecation_notice(command: &Command) -> Vec<&'static str> {
                  setup reranker`",
             );
         }
+    }
+    if let Command::Init { force: true, .. } = command {
+        notices.push(
+            "warning: `bookrack init --force` is deprecated and has no effect; a root that \
+             already holds a library is registered with `bookrack libraries register <path>`",
+        );
     }
     notices
 }
@@ -2566,6 +2582,11 @@ mod tests {
         (&["doctor", "--install-reranker"], "setup reranker"),
     ];
 
+    /// Flags kept through their deprecation period that no longer do
+    /// anything: an invocation that carries the flag, and the command
+    /// that does what the flag was for.
+    const INERT_FLAGS: &[(&[&str], &str)] = &[(&["init", "--force"], "libraries register")];
+
     /// Collects `(invocation path, summary)` for every command in the
     /// tree, clap's generated `help` pseudo-subcommand excepted.
     fn summaries(cmd: &clap::Command, path: &str, out: &mut BTreeMap<String, String>) {
@@ -2681,6 +2702,34 @@ mod tests {
                 deprecation_notice(&new.command).is_empty(),
                 "`{replacement}` is not deprecated"
             );
+        }
+    }
+
+    /// An inert flag warns that it does nothing and names the command
+    /// that does what it was for; the same invocation without it does
+    /// not warn.
+    #[test]
+    fn an_inert_flag_says_it_has_no_effect_and_where_to_go_instead() {
+        for (argv, instead) in INERT_FLAGS {
+            let old = Cli::try_parse_from(std::iter::once("bookrack").chain(argv.iter().copied()))
+                .expect("the deprecated form parses");
+            let notices = deprecation_notice(&old.command);
+            let [notice] = notices.as_slice() else {
+                panic!("{argv:?} prints {} deprecation warnings", notices.len());
+            };
+            let flat = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.starts_with(&format!(
+                    "warning: `bookrack {}` is deprecated and has no effect",
+                    argv.join(" ")
+                )) && flat.contains(&format!("`bookrack {instead} ")),
+                "the warning names the flag and the command to use: {notice:?}"
+            );
+            let (_, without) = argv.split_last().expect("a command and its flag");
+            let plain =
+                Cli::try_parse_from(std::iter::once("bookrack").chain(without.iter().copied()))
+                    .expect("the command parses without the flag");
+            assert!(deprecation_notice(&plain.command).is_empty(), "{without:?}");
         }
     }
 

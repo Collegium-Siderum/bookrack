@@ -4,11 +4,19 @@
 //!
 //! [`Wizard::run`] walks a fixed five-step state machine; every
 //! interactive surface goes through [`WizardDriver`]. The first three
-//! steps make no on-disk changes. Step four exercises the full
-//! ingest -> embed -> query pipeline against a tempdir, leaving the
-//! chosen data root untouched until validation passes. Step five
-//! creates the real data root, writes its identity manifest, and
-//! merges a pointer into the platform-default registry.
+//! steps make no on-disk changes. Step one settles the data root and
+//! the name the library is registered under, and the run refuses there
+//! a root that already holds a library or is already registered, and a
+//! name that cannot name one or already names another: nothing is
+//! probed for a library the run would not create. Step four exercises
+//! the full ingest -> embed -> query pipeline against a tempdir,
+//! leaving the chosen data root untouched until validation passes.
+//! Step five judges the root and the name again against the registry
+//! as it is then, creates the real data root, writes its identity
+//! manifest, and registers it under its name.
+//!
+//! A host whose registry location cannot be found is refused before
+//! the first question: there would be nowhere to record the library.
 //!
 //! One answer to step one ends the run there: a `bookrack-data`
 //! directory beside the binary that already holds a library is
@@ -18,9 +26,9 @@
 //! `CliWizardDriver` is the terminal implementation; a GUI front end
 //! implements the same trait to drive the identical probes and writes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use bookrack_config::LibraryManifest;
+use bookrack_config::{LIBRARY_NAME_RULE, LibraryEntry, LibraryManifest, LibraryNameError};
 use bookrack_core::{Explain, Problem};
 use eyre::Result;
 
@@ -60,10 +68,10 @@ pub struct PortableLayout {
 
 /// Inputs the runner hands to the driver for step 1. `portable` is the
 /// `bookrack-data` directory beside the binary, if one exists;
-/// `data_dir` is the operator's `--data-dir` value, if any. `force`
-/// mirrors [`WizardOpts::force`] so the driver can refuse a populated
-/// root before rendering its choice; the runner re-validates the
-/// returned path with the same predicate either way.
+/// `data_dir` is the operator's `--data-dir` value, if any.
+/// `registered` is the registry as the run read it, so the driver can
+/// refuse a root before rendering its choice; the runner judges the
+/// returned path again with the same predicate either way.
 pub struct DataRootHint {
     /// An existing portable layout beside the running binary. A
     /// discovery, so it outranks `default_root` as the offer.
@@ -74,7 +82,24 @@ pub struct DataRootHint {
     pub default_root: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub non_interactive: bool,
-    pub force: bool,
+    /// The registry's entries, sorted by name.
+    pub registered: Vec<LibraryEntry>,
+}
+
+/// Inputs the runner hands to the driver for the name question, the
+/// second half of step 1, once the data root is settled.
+pub struct LibraryNameHint<'a> {
+    /// The data root the library is created at.
+    pub data_root: &'a Path,
+    /// The operator's `--name` value, if any.
+    pub name: Option<&'a str>,
+    /// The data root's directory name: the name the library takes when
+    /// none is given. `None` for a root with no final component, or
+    /// one that is not UTF-8.
+    pub suggested: Option<&'a str>,
+    pub non_interactive: bool,
+    /// The registry's entries, sorted by name.
+    pub registered: &'a [LibraryEntry],
 }
 
 /// The driver's answer to step 1.
@@ -182,10 +207,35 @@ pub enum WizardError {
     /// The path exists and is not a directory.
     #[error("cannot use {} as a data root: not a directory", .path.display())]
     DataRootNotADirectory { path: PathBuf },
-    /// The root already holds a `catalog.db` and `--force` was not
-    /// given.
+    /// The root already holds a library: its identity manifest, or the
+    /// catalog of either side. `marker` is the file found.
     #[error("{} is already a bookrack data root", .path.display())]
-    DataRootInUse { path: PathBuf },
+    DataRootInUse { path: PathBuf, marker: &'static str },
+    /// The root carries an identity manifest this build cannot read.
+    #[error("cannot use {} as a data root: its identity manifest cannot be read", .path.display())]
+    DataRootManifestUnreadable { path: PathBuf, reason: String },
+    /// The registry already records an entry at the root, which holds no
+    /// library data.
+    #[error("{} is already registered as \"{name}\"", .path.display())]
+    DataRootRegistered { path: PathBuf, name: String },
+    /// No name was given and none can be taken from the data root's
+    /// directory name.
+    #[error("a library name is required")]
+    LibraryNameRequired { root: PathBuf },
+    /// The name breaks [`LIBRARY_NAME_RULE`]. `derived` says it was
+    /// taken from the data root's directory name rather than given.
+    #[error("cannot name a library \"{name}\": {reason}")]
+    InvalidLibraryName {
+        name: String,
+        reason: LibraryNameError,
+        derived: bool,
+    },
+    /// The registry already gives the name to another root.
+    #[error("the name \"{name}\" already registers another library")]
+    LibraryNameTaken {
+        name: String,
+        existing_root: PathBuf,
+    },
     /// The embed backend is unreachable, lacks the model, or did not
     /// answer as Ollama; the state carries its own wording.
     #[error("{}", .0.explain().summary)]
@@ -209,8 +259,8 @@ pub enum WizardError {
     },
     /// Neither the registry variable nor the platform config directory
     /// names a registry file to register the library in.
-    #[error("cannot register {}: there is no registry location", .root.display())]
-    NoRegistryLocation { root: PathBuf },
+    #[error("cannot register a library: there is no registry location")]
+    NoRegistryLocation,
 }
 
 impl Explain for WizardError {
@@ -237,9 +287,50 @@ impl Explain for WizardError {
                 .hint("Pick a data root outside the bundle."),
             Self::DataRootNotADirectory { .. } => Problem::new(self.to_string())
                 .hint("Pick a directory, or a path that does not exist yet."),
-            Self::DataRootInUse { .. } => Problem::new(self.to_string())
-                .detail("catalog.db is present.")
-                .hint("Pass --force to adopt the library there, or pick another root."),
+            Self::DataRootInUse { path, marker } => Problem::new(self.to_string())
+                .detail(format!("{marker} is present."))
+                .hint(format!(
+                    "Register the library there with `bookrack libraries register {}`, or \
+                     pick another root.",
+                    path.display()
+                )),
+            Self::DataRootManifestUnreadable { reason, .. } => Problem::new(self.to_string())
+                .detail(format!("Reading it failed: {reason}."))
+                .hint("Pick another root."),
+            Self::DataRootRegistered { name, .. } => Problem::new(self.to_string())
+                .detail(format!(
+                    "The registry records \"{name}\" at this root, which holds no library data."
+                ))
+                .hint(format!(
+                    "Pick another root, or remove the entry with `bookrack libraries remove \
+                     {name}` and run `bookrack init` again."
+                )),
+            Self::LibraryNameRequired { root } => Problem::new(self.to_string())
+                .detail(format!(
+                    "{} has no directory name that can name a library.",
+                    root.display()
+                ))
+                .hint("Type a name, or pass --name <name>."),
+            Self::InvalidLibraryName { derived, .. } => {
+                let rule = format!("A library name is {LIBRARY_NAME_RULE}.");
+                let detail = if *derived {
+                    format!("{rule} The name was taken from the data root's directory name.")
+                } else {
+                    rule
+                };
+                Problem::new(self.to_string())
+                    .detail(detail)
+                    .hint("Type another name, or pass --name <name>.")
+            }
+            Self::LibraryNameTaken {
+                name,
+                existing_root,
+            } => Problem::new(self.to_string())
+                .detail(format!(
+                    "The registry records \"{name}\" at {}.",
+                    existing_root.display()
+                ))
+                .hint("Type another name, or pass --name <name>."),
             Self::EmbedBackend(state) => state.explain(),
             Self::PortableNameTaken {
                 root,
@@ -273,7 +364,7 @@ impl Explain for WizardError {
                      own with `bookrack libraries register {root} --new-uuid --name <alias>`.",
                     root = root.display()
                 )),
-            Self::NoRegistryLocation { .. } => Problem::new(self.to_string())
+            Self::NoRegistryLocation => Problem::new(self.to_string())
                 .detail(
                     "BOOKRACK_REGISTRY is unset and the platform config directory cannot be \
                      located.",
@@ -298,16 +389,14 @@ pub struct SmokeReport {
     pub marker_query: &'static str,
 }
 
-/// Result of step 5. `registry` is `None` when
-/// `registry_target_path()` returned `None`: the library was created
-/// but not registered, and the driver says how to register it.
+/// Result of step 5: what the run created and where it registered it.
 pub struct FinalizeSummary {
     pub data_root: PathBuf,
     /// The registry name the library is registered under.
     pub name: String,
     pub manifest_path: PathBuf,
-    pub manifest_kept: bool,
-    pub registry: Option<PathBuf>,
+    /// The registry file the entry was written to.
+    pub registry: PathBuf,
 }
 
 #[async_trait::async_trait]
@@ -316,6 +405,11 @@ pub trait WizardDriver: Send + Sync {
     /// will operate on, or the library beside the binary to register
     /// instead. Driver owns prompts, defaults, and refusal.
     async fn step_data_root(&self, hint: DataRootHint) -> Result<DataRootChoice>;
+
+    /// Step 1, second half: return the name to register the library at
+    /// `hint.data_root` under. Driver owns the prompt, the default, and
+    /// refusal; the runner judges the returned name again.
+    async fn step_library_name(&self, hint: &LibraryNameHint<'_>) -> Result<String>;
 
     /// The closing step of a run that registered the library beside the
     /// binary. Runner has already written the registry entry and asked

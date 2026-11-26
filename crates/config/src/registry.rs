@@ -218,9 +218,90 @@ pub fn parse_registry(text: &str) -> Result<Registry, toml::de::Error> {
     toml::from_str(text)
 }
 
+/// What a library name is made of, for a detail line to state.
+pub const LIBRARY_NAME_RULE: &str =
+    "a letter or a digit, followed by letters, digits, `-`, `_`, and `.`";
+
+/// Why a string cannot name a library. `Display` reads after the name:
+/// `cannot name a library "x": <reason>`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LibraryNameError {
+    /// The name is the empty string.
+    #[error("the name is empty")]
+    Empty,
+    /// The first character is neither a letter nor a digit.
+    #[error("it starts with {0:?}")]
+    BadStart(char),
+    /// A later character is none of a letter, a digit, `-`, `_`, `.`.
+    #[error("it contains {0:?}")]
+    BadChar(char),
+}
+
+/// Judge whether `name` can name a library: [`LIBRARY_NAME_RULE`],
+/// where a letter or a digit is any Unicode alphanumeric character.
+///
+/// Such a name needs no quoting on a command line, cannot be read as a
+/// flag, and holds no whitespace or control character, so a command
+/// printed with it runs as printed.
+pub fn validate_library_name(name: &str) -> Result<(), LibraryNameError> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(LibraryNameError::Empty);
+    };
+    if !first.is_alphanumeric() {
+        return Err(LibraryNameError::BadStart(first));
+    }
+    match chars.find(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))) {
+        Some(bad) => Err(LibraryNameError::BadChar(bad)),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_name_is_a_letter_or_digit_then_letters_digits_and_three_marks() {
+        for name in [
+            "alpha",
+            "7days",
+            "my-lib_2.0",
+            "A",
+            // Letters outside ASCII are letters.
+            "\u{3b1}\u{3b2}\u{3b3}",
+            "caf\u{e9}-1",
+        ] {
+            assert_eq!(validate_library_name(name), Ok(()), "{name:?}");
+        }
+        for (name, refusal) in [
+            ("", LibraryNameError::Empty),
+            (".shelf", LibraryNameError::BadStart('.')),
+            ("-x", LibraryNameError::BadStart('-')),
+            ("_x", LibraryNameError::BadStart('_')),
+            (" x", LibraryNameError::BadStart(' ')),
+            ("my lib", LibraryNameError::BadChar(' ')),
+            ("a/b", LibraryNameError::BadChar('/')),
+            ("tab\there", LibraryNameError::BadChar('\t')),
+            ("x'", LibraryNameError::BadChar('\'')),
+            ("trailing ", LibraryNameError::BadChar(' ')),
+        ] {
+            assert_eq!(validate_library_name(name), Err(refusal), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_refusal_reads_after_the_name_and_shows_the_character() {
+        assert_eq!(LibraryNameError::Empty.to_string(), "the name is empty");
+        assert_eq!(
+            LibraryNameError::BadStart('.').to_string(),
+            "it starts with '.'"
+        );
+        assert_eq!(
+            LibraryNameError::BadChar('\n').to_string(),
+            "it contains '\\n'"
+        );
+    }
 
     #[test]
     fn parses_the_table_entry_form() {

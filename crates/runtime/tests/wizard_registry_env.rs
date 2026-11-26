@@ -11,8 +11,9 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bookrack_runtime::wizard::{
-    DataRootChoice, DataRootHint, FinalizeSummary, OllamaStep, PdfiumChoice, PdfiumInstallOutcome,
-    PdfiumReport, RegisterSummary, SmokeOutcome, Wizard, WizardDriver, WizardOpts,
+    DataRootChoice, DataRootHint, FinalizeSummary, LibraryNameHint, OllamaStep, PdfiumChoice,
+    PdfiumInstallOutcome, PdfiumReport, RegisterSummary, SmokeOutcome, Wizard, WizardDriver,
+    WizardOpts,
 };
 use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
 use eyre::Result;
@@ -59,6 +60,9 @@ impl WizardDriver for MockDriver {
     async fn step_data_root(&self, _hint: DataRootHint) -> Result<DataRootChoice> {
         Ok(DataRootChoice::Create(self.data_root.clone()))
     }
+    async fn step_library_name(&self, _hint: &LibraryNameHint<'_>) -> Result<String> {
+        Ok(String::from("pinned"))
+    }
     async fn step_registered(&self, _s: &RegisterSummary) -> Result<()> {
         unreachable!("this driver never answers step 1 with a registration")
     }
@@ -75,7 +79,7 @@ impl WizardDriver for MockDriver {
         Ok(())
     }
     async fn step_finalize(&self, s: &FinalizeSummary) -> Result<()> {
-        *self.registry.lock().unwrap() = s.registry.clone();
+        *self.registry.lock().unwrap() = Some(s.registry.clone());
         Ok(())
     }
 }
@@ -101,7 +105,7 @@ async fn finalize_registers_into_the_env_named_registry() {
         "finalize must report the env-named registry"
     );
     let text = std::fs::read_to_string(&pinned).expect("pinned registry should be written");
-    assert!(text.contains("[libraries.default]"), "{text}");
+    assert!(text.contains("[libraries.pinned]"), "{text}");
     assert!(text.contains(dir.path().to_str().unwrap()), "{text}");
     assert_eq!(
         count_default_registries(&sandbox.home()),
