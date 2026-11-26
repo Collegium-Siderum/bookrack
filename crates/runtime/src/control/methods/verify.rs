@@ -16,7 +16,7 @@ use super::MethodContext;
 /// mutates, so it runs alongside one rather than queueing behind it.
 /// The report walks every intake row and stats its file, so it is built
 /// on a blocking executor and the dispatcher's reactor stays free.
-pub async fn run(library: Option<&str>, ctx: &MethodContext) -> Result<Value, RpcError> {
+pub async fn run(library: &str, ctx: &MethodContext) -> Result<Value, RpcError> {
     let handle = super::select_library(ctx, library)?;
     let cfg = handle.cfg_arc();
     let report = tokio::task::spawn_blocking(move || crate::cmd::verify::build_verify_report(&cfg))
@@ -38,10 +38,8 @@ pub async fn run(library: Option<&str>, ctx: &MethodContext) -> Result<Value, Rp
 /// Which library to verify.
 #[derive(Debug, Default, Deserialize)]
 pub struct VerifyParams {
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
 
 /// Adapter to the uniform dispatch signature.
@@ -55,7 +53,7 @@ pub async fn run_rpc(params: &Option<Value>, ctx: &MethodContext) -> Result<Valu
         })?,
         _ => VerifyParams::default(),
     };
-    run(parsed.library.as_deref(), ctx).await
+    run(parsed.library.as_str(), ctx).await
 }
 
 routed_params!(VerifyParams);
@@ -78,7 +76,7 @@ mod tests {
             .begin_host_write(bookrack_ops::Caller::control_plane(), "default", None)
             .expect("hold the write mutex");
 
-        let value = run(None, &ctx)
+        let value = run("default", &ctx)
             .await
             .expect("verify answers during a write");
         assert_eq!(

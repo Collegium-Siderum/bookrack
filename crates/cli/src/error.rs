@@ -203,6 +203,14 @@ pub enum BookrackCliError {
     #[error("{}", .problem.summary)]
     LibraryNotRoutable { problem: Problem },
 
+    /// The invocation names no library, and the command sends a call
+    /// that acts on one. Refused in this process before anything is
+    /// asked of a daemon: before the connection, a confirmation, or a
+    /// subscription. Operator input, not a bug: exit 2, and the
+    /// reporter draws the three parts.
+    #[error("{}", .problem.summary)]
+    LibraryRequired { problem: Problem },
+
     /// The daemon refused to start: an external backend it needs is
     /// unusable, an endpoint it must serve on is taken, or its queue
     /// document was written by a newer version. Each is decided before
@@ -324,6 +332,7 @@ impl BookrackCliError {
             Self::LocalUserError { .. } => 2,
             Self::ConfirmationUnanswerable { .. } => 2,
             Self::LibraryNotRoutable { .. }
+            | Self::LibraryRequired { .. }
             | Self::PreflightRefused { .. }
             | Self::ItemIdUnusable { .. }
             | Self::ItemNotFound { .. }
@@ -409,6 +418,7 @@ impl BookrackCliError {
             | Self::RpcBackendUnavailable { data, .. }
             | Self::RpcStateUnusable { data, .. } => data.as_ref()?,
             Self::LibraryNotRoutable { problem }
+            | Self::LibraryRequired { problem }
             | Self::PreflightRefused { problem }
             | Self::ItemIdUnusable { problem }
             | Self::ItemNotFound { problem }

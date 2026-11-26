@@ -13,7 +13,7 @@ use bookrack_test_support::{ProcessEnv, process_env};
 use eyre::Result;
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 async fn call(
     reader: &mut Reader,
@@ -93,7 +93,7 @@ async fn a_file_submission_asking_for_the_retired_hold_is_refused() -> Result<()
             &mut w,
             2,
             "ingest.submit",
-            json!({ "paths": [path], "hold_for_metadata": true }),
+            json!({ "library": LIBRARY, "paths": [path], "hold_for_metadata": true }),
         )
         .await?;
         assert_eq!(refused["error"]["code"], -32602, "{refused}");
@@ -125,7 +125,7 @@ async fn a_submission_sending_the_retired_hold_as_false_is_accepted() -> Result<
             &mut w,
             2,
             "ingest.submit",
-            json!({ "paths": [path], "hold_for_metadata": false }),
+            json!({ "library": LIBRARY, "paths": [path], "hold_for_metadata": false }),
         )
         .await?;
         assert!(accepted["error"].is_null(), "{accepted}");

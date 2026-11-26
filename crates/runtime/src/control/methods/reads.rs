@@ -86,7 +86,7 @@ pub fn daemon_config(ctx: &MethodContext) -> Value {
         .list()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|summary| ctx.registry.get(Some(&summary.name)).ok())
+        .filter_map(|summary| ctx.registry.get(&summary.name).ok())
         .map(|handle| {
             json!({
                 "name": handle.name(),
@@ -217,25 +217,37 @@ fn unmounted_rows(unmounted: &[UnmountedLibrary]) -> Value {
     Value::Array(rows)
 }
 
-/// Which library `doctor.gather` reports on.
+/// Which library `doctor.gather` reports on, if any: the one method
+/// whose library is optional.
 #[derive(Debug, Default, Deserialize)]
 pub struct DoctorGatherParams {
     /// The library whose root, stores, open runs, and free disk the
-    /// report covers. Absent means the library a call naming none is routed to.
+    /// report covers. Absent, `null`, or empty, the report covers the
+    /// process alone.
     #[serde(default)]
     library: Option<String>,
 }
 
-routed_params!(DoctorGatherParams);
+impl super::RoutedParams for DoctorGatherParams {
+    const LIBRARY_KEY: &'static str = "library";
+
+    fn library(&self) -> Option<&str> {
+        self.library.as_deref().filter(|name| !name.is_empty())
+    }
+}
 
 pub async fn doctor_gather(ctx: &MethodContext, library: Option<&str>) -> Result<Value, RpcError> {
-    // The library-level rows come from the selected handle's own
+    // The library-level rows come from the named handle's own
     // configuration; the daemon-level rows — the address this daemon
     // bound, the reranker it supervises, the state directory — are the
-    // session's whatever library was named.
-    let handle = super::select_library(ctx, library)?;
+    // session's whatever library was named, and are the whole report
+    // when none was.
+    let target = match library {
+        Some(name) => doctor::LibraryTarget::Resolved(super::select_library(ctx, name)?.cfg_arc()),
+        None => doctor::LibraryTarget::Unnamed,
+    };
     let report = doctor::gather_with(
-        doctor::LibraryTarget::Resolved(handle.cfg_arc()),
+        target,
         &ctx.daemon_config,
         doctor::Reporter::Daemon {
             rerank_slots: ctx.rerank_slots.as_deref(),
@@ -261,7 +273,7 @@ pub async fn doctor_gather_rpc(
         })?,
         _ => DoctorGatherParams::default(),
     };
-    doctor_gather(ctx, parsed.library.as_deref()).await
+    doctor_gather(ctx, super::RoutedParams::library(&parsed)).await
 }
 
 #[derive(Debug, Default, Deserialize)]

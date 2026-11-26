@@ -37,13 +37,10 @@ pub struct LibraryForkParams {
     /// forwards `yes: true` once the operator confirms.
     #[serde(default)]
     pub yes: bool,
-    /// The library being forked — the source of the clone. Absent
-    /// means the registry's current default. `library.fork` is the one
-    /// method that legitimately holds two libraries at once, so the
-    /// source is named explicitly rather than inherited from the
-    /// daemon.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library being forked — the source of the clone.
+    /// `library.fork` is the one method that holds two libraries at
+    /// once: the source is named here, the copy by `new_name`.
+    library: String,
 }
 
 fn default_copy_mode() -> String {
@@ -81,7 +78,7 @@ pub async fn fork(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, 
     })?;
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     let target = parsed.data_dir.clone();
@@ -159,7 +156,7 @@ pub async fn set_default(params: &Option<Value>, ctx: &MethodContext) -> Result<
     // move between the libraries that happened to be mounted. Mount it
     // instead, so the daemon is serving whatever it is about to route
     // unnamed calls to.
-    if ctx.registry.get(Some(&parsed.name)).is_err() {
+    if ctx.registry.get(&parsed.name).is_err() {
         let mounter = require_mounter("library.set_default", ctx)?;
         mounter
             .mount(&parsed.name)
@@ -394,7 +391,7 @@ mod tests {
             .jobs
             .iter()
             .filter(|job| matches!(job.state, JobState::Pending | JobState::Running))
-            .filter(|job| ctx.registry.get(Some(&job.library)).is_err())
+            .filter(|job| ctx.registry.get(&job.library).is_err())
             .map(|job| format!("{} against {:?}", job.id, job.library))
             .collect()
     }
@@ -483,7 +480,7 @@ mod tests {
         let err = reply.expect_err("an unmount behind a written row is refused");
         assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
         assert!(
-            ctx.registry.get(Some("beta")).is_ok(),
+            ctx.registry.get("beta").is_ok(),
             "a refused unmount leaves beta mounted"
         );
         assert_eq!(ctx.queue_state.lock().unwrap().jobs.len(), 1);

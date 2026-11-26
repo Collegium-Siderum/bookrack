@@ -50,7 +50,7 @@ async fn set_default_flips_the_registry_and_the_in_memory_pointer() -> Result<()
 
     // The pointer starts at the registry's default entry.
     let registry_handle = std::sync::Arc::clone(&runtime.registry);
-    assert_eq!(registry_handle.get(None)?.name(), "alpha");
+    assert_eq!(registry_handle.default_name()?.as_deref(), Some("alpha"));
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });

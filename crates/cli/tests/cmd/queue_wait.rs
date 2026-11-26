@@ -235,8 +235,17 @@ async fn wait_reports_ended_and_awaited_jobs_through_the_command_entry() {
     // for a stall.
     let source = sandbox.path().join("nowhere.epub");
     let started = Instant::now();
-    let (code, stdout, stderr) =
-        client(&sandbox, &["--json", "ingest", source.to_str().unwrap()]).await;
+    let (code, stdout, stderr) = client(
+        &sandbox,
+        &[
+            "--json",
+            "--library",
+            LIBRARY,
+            "ingest",
+            source.to_str().unwrap(),
+        ],
+    )
+    .await;
     assert_eq!(code, Some(2), "{stderr}");
     assert!(
         started.elapsed() < Duration::from_secs(10),

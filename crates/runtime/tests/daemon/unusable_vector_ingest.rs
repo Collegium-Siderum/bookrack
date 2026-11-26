@@ -27,7 +27,7 @@ use bookrack_vectors::ChunkReader;
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 /// One pipeline's submit method and stores.
 #[derive(Clone, Copy)]
@@ -88,10 +88,11 @@ async fn call(
     recv(reader).await
 }
 
-/// Submit `path` through `side` and return the queue row its job ends
-/// in.
+/// Submit `path` through `side` to the served library and return the
+/// queue row its job ends in.
 async fn run_to_end(reader: &mut Reader, w: &mut Writer, side: Side, path: &Path) -> Result<Value> {
-    let resp = call(reader, w, 1, side.submit, json!({ "paths": [path] })).await?;
+    let params = json!({ "library": LIBRARY, "paths": [path] });
+    let resp = call(reader, w, 1, side.submit, params).await?;
     let job = resp["result"]["job_ids"][0]
         .as_str()
         .with_context(|| format!("no job id: {resp}"))?

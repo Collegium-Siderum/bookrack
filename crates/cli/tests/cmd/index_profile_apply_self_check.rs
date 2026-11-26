@@ -109,7 +109,11 @@ async fn a_dimension_left_divergent_is_reported_with_both_values() {
     let book_arg = book.to_str().expect("utf-8 path");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let (code, _, stderr) = run(bookrack_cmd!(&sandbox), &["ingest", book_arg]).await;
+        let (code, _, stderr) = run(
+            bookrack_cmd!(&sandbox).library(LIBRARY),
+            &["ingest", book_arg],
+        )
+        .await;
         if code == Some(0) {
             break;
         }

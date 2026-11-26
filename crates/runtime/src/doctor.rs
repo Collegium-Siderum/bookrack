@@ -681,7 +681,7 @@ fn push_reporter_row(rows: &mut Vec<Row>, reporter: &Reporter<'_>) {
         Reporter::Daemon { control_socket, .. } => {
             rows.push(Row {
                 label,
-                value: "the daemon serving this library".to_string(),
+                value: "the running daemon".to_string(),
                 status: Status::Ok {
                     note: control_socket.map(|s| format!("control socket {}", s.display())),
                 },

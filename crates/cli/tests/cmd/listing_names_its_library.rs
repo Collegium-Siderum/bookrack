@@ -2,12 +2,11 @@
 
 //! A listing names the library its rows came from, end to end.
 //!
-//! The name and the rows are produced by two different calls: the rows
-//! come from `library.list_books` / `library.list_papers`, and the name
-//! from the served set `status` reports. An unnamed invocation reaches
-//! the registry's default pointer; an implementation that took the name
-//! from any other served library would print one library's name above
-//! another library's rows.
+//! The rows come from `library.list_books` / `library.list_papers` and
+//! the name from the library the invocation named. `alpha` is the
+//! registry default and `beta` is not, so an implementation that took
+//! the name from the default, or from any served library but the one
+//! named, would print one library's name above another library's rows.
 //!
 //! What makes this discriminate is that the two roots hold different
 //! items: `alpha` carries `alpha-book.epub` and `alpha-paper.pdf`,
@@ -85,19 +84,17 @@ async fn a_listing_names_the_library_its_rows_came_from() {
         .await
         .expect("bookrack run did not become ready");
 
-    // An unnamed invocation reaches the registry default, and says so.
-    let unnamed = run_list(&sandbox, &[]).await;
+    // Each named listing reaches the library it named, and says that,
+    // whether or not it is the registry default.
+    let default = run_list(&sandbox, &["--library", "alpha"]).await;
     assert!(
-        unnamed.contains("alpha-book.epub") && unnamed.contains("alpha-paper.pdf"),
-        "an unnamed listing reads the registry default:\n{unnamed}",
+        default.contains("alpha-book.epub") && default.contains("alpha-paper.pdf"),
+        "a listing naming the default reads it:\n{default}",
     );
     assert!(
-        unnamed.ends_with("library: alpha"),
-        "the name under the rows must be the library they came from, not \
-         another served library:\n{unnamed}",
+        default.ends_with("library: alpha"),
+        "the name under the rows must be the library they came from:\n{default}",
     );
-
-    // A named one reaches the library it named, and says that.
     let named = run_list(&sandbox, &["--library", "beta"]).await;
     assert!(
         named.contains("beta-book.epub") && named.contains("beta-paper.pdf"),
@@ -109,7 +106,7 @@ async fn a_listing_names_the_library_its_rows_came_from() {
     );
 
     // The machine-readable form answers the same question the same way.
-    let payload = run_list(&sandbox, &["--json"]).await;
+    let payload = run_list(&sandbox, &["--json", "--library", "alpha"]).await;
     let payload: Value = serde_json::from_str(&payload)
         .unwrap_or_else(|e| panic!("the payload is not JSON ({e}): {payload}"));
     assert_eq!(

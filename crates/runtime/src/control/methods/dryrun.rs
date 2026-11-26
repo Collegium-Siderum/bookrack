@@ -30,10 +30,8 @@ pub struct DryrunParams {
     /// that built-in; any other name is refused as invalid params.
     #[serde(default)]
     audit_profile: Option<String>,
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
 
 pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
@@ -53,7 +51,7 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
     .map_err(ops_err)?;
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     run_dry_run(ctx, &handle, async move |_session| {

@@ -31,6 +31,7 @@ mod knob_inventory_gate;
 mod libraries_default_reaches_the_daemon;
 mod libraries_list_served;
 mod libraries_mount_at_start;
+mod library_required;
 mod library_routing_e2e;
 mod listing_names_its_library;
 mod offline_write_identity;

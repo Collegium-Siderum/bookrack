@@ -753,10 +753,9 @@ fn from_corpus(e: &CorpusError) -> ClassifiedError {
 /// does not compile until it is judged here.
 pub fn from_registry(e: &RegistryError) -> ClassifiedError {
     let kind = match e {
-        RegistryError::LibraryUnknown { .. }
-        | RegistryError::UnnamedAmbiguous { .. }
-        | RegistryError::LibraryUnmounted { .. } => ErrorKind::InvalidLibrary,
-        RegistryError::Empty => ErrorKind::InvalidParams,
+        RegistryError::LibraryUnknown { .. } | RegistryError::LibraryUnmounted { .. } => {
+            ErrorKind::InvalidLibrary
+        }
         RegistryError::AlreadyMounted { .. }
         | RegistryError::DefaultLockPoisoned
         | RegistryError::LibsLockPoisoned => ErrorKind::Internal,
@@ -863,29 +862,6 @@ mod tests {
         assert!(!data(&c).retryable);
     }
 
-    /// `RegistryError` is `#[non_exhaustive]`, so a variant the mapping
-    /// does not name falls through to the fault kind without a hint.
-    /// The unnamed-route refusal is caller input with a next step and
-    /// takes the library kind.
-    #[test]
-    fn unnamed_ambiguous_is_invalid_library_with_a_hint() {
-        let c = classified(RegistryError::UnnamedAmbiguous {
-            mounted: vec!["alpha".into(), "beta".into()],
-            default: None,
-        });
-        assert_eq!(c.kind, ErrorKind::InvalidLibrary, "{}", c.problem.summary);
-        assert_eq!(
-            c.problem.summary,
-            "cannot tell which library a call naming none is for"
-        );
-        let hint = data(&c)
-            .hint
-            .as_deref()
-            .expect("naming a library is the next step");
-        assert!(hint.contains("--library"), "{hint}");
-        assert!(!data(&c).retryable);
-    }
-
     /// A library bring-up skipped is caller input to fix: the library
     /// kind, with the skip's reason in the detail and its hint, which
     /// already closes with the mount command, as it is.
@@ -908,18 +884,6 @@ mod tests {
             data(&c).hint.as_deref(),
             Some("Upgrade bookrack. Then run `bookrack libraries mount beta`.")
         );
-    }
-
-    /// An empty registry has one next step, and it is not a name.
-    #[test]
-    fn registry_empty_hints_at_registering() {
-        let c = classified(RegistryError::Empty);
-        assert_eq!(c.kind, ErrorKind::InvalidParams);
-        let hint = data(&c)
-            .hint
-            .as_deref()
-            .expect("an empty registry has a next step");
-        assert!(hint.contains("libraries register"), "{hint}");
     }
 
     #[test]

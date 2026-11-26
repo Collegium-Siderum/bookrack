@@ -22,8 +22,8 @@ use bookrack_core::ItemKind;
 use eyre::{Result, eyre};
 use serde_json::{Value, json};
 
+use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send};
 use crate::common::{Reader, Writer};
-use crate::common::{build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 const INVALID_PARAMS: i64 = -32602;
@@ -127,6 +127,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             2,
             "metadata.set",
             serde_json::json!({
+                "library": LIBRARY,
                 "book": 9_999_999_i64,
                 "field": "title",
                 "value": "anything",
@@ -143,6 +144,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             3,
             "metadata.set",
             serde_json::json!({
+                "library": LIBRARY,
                 "book": 1,
                 "field": "definitely_not_a_real_field",
                 "value": "x",
@@ -162,6 +164,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             4,
             "corpus.rebuild",
             serde_json::json!({
+                "library": LIBRARY,
                 "book": 9_999_999_i64,
                 "dry_run": true,
                 "yes": true,
@@ -178,6 +181,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             5,
             "vectors.reembed",
             serde_json::json!({
+                "library": LIBRARY,
                 "book": 9_999_999_i64,
                 "yes": true,
             }),
@@ -193,7 +197,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             &mut reader,
             6,
             "ingest.submit",
-            serde_json::json!({ "paths": ["/tmp/book.mobi"] }),
+            serde_json::json!({ "library": LIBRARY, "paths": ["/tmp/book.mobi"] }),
         )
         .await?;
         assert_eq!(code, INVALID_PARAMS, "ingest.submit mobi path: {msg}");
@@ -209,7 +213,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             &mut reader,
             7,
             "glean.submit",
-            serde_json::json!({ "paths": ["/tmp/paper.mobi"] }),
+            serde_json::json!({ "library": LIBRARY, "paths": ["/tmp/paper.mobi"] }),
         )
         .await?;
         assert_eq!(code, INVALID_PARAMS, "glean.submit mobi path: {msg}");
@@ -221,7 +225,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             &mut reader,
             8,
             "corpus.rebuild",
-            serde_json::json!({ "yes": true }),
+            serde_json::json!({ "library": LIBRARY, "yes": true }),
         )
         .await?;
         assert_eq!(
@@ -240,7 +244,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             &mut reader,
             9,
             "corpus.rebuild",
-            serde_json::json!({ "plan_id": "bogus-plan" }),
+            serde_json::json!({ "library": LIBRARY, "plan_id": "bogus-plan" }),
         )
         .await?;
         assert_eq!(
@@ -255,7 +259,11 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             &mut reader,
             10,
             "library.fork",
-            serde_json::json!({ "new_name": "forked", "data_dir": "/tmp/fork-target" }),
+            serde_json::json!({
+                "library": LIBRARY,
+                "new_name": "forked",
+                "data_dir": "/tmp/fork-target",
+            }),
         )
         .await?;
         assert_eq!(code, INVALID_PARAMS, "library.fork without yes: {msg}");
@@ -271,6 +279,7 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
             11,
             "library.fork",
             serde_json::json!({
+                "library": LIBRARY,
                 "new_name": "forked",
                 "data_dir": "/tmp/fork-target",
                 "yes": true,
@@ -325,7 +334,7 @@ async fn remove_on_a_library_with_no_catalog_is_caller_input() -> Result<()> {
                 &mut reader,
                 id,
                 method,
-                json!({"intake_id": 1, "dry_run": true, "yes": true}),
+                json!({"library": LIBRARY, "intake_id": 1, "dry_run": true, "yes": true}),
             )
             .await?;
             assert_eq!(
@@ -398,7 +407,7 @@ async fn remove_refuses_a_selector_the_catalog_cannot_resolve() -> Result<()> {
                 &mut reader,
                 id,
                 method,
-                json!({"intake_id": PHANTOM, "dry_run": true, "yes": true}),
+                json!({"library": LIBRARY, "intake_id": PHANTOM, "dry_run": true, "yes": true}),
             )
             .await?;
             assert_eq!(
@@ -419,7 +428,7 @@ async fn remove_refuses_a_selector_the_catalog_cannot_resolve() -> Result<()> {
                 &mut reader,
                 id,
                 method,
-                json!({"sha": "no-such-sha", "dry_run": true, "yes": true}),
+                json!({"library": LIBRARY, "sha": "no-such-sha", "dry_run": true, "yes": true}),
             )
             .await?;
             assert_eq!(
@@ -443,7 +452,7 @@ async fn remove_refuses_a_selector_the_catalog_cannot_resolve() -> Result<()> {
                 &mut reader,
                 id,
                 method,
-                json!({"intake_id": intake_id, "dry_run": true, "yes": true}),
+                json!({"library": LIBRARY, "intake_id": intake_id, "dry_run": true, "yes": true}),
             )
             .await?;
             assert!(
@@ -516,7 +525,7 @@ async fn a_target_that_moved_since_the_dry_run_is_reported_as_drift() -> Result<
                 &mut reader,
                 id,
                 method,
-                json!({"intake_id": vanishing, "dry_run": true, "yes": true}),
+                json!({"library": LIBRARY, "intake_id": vanishing, "dry_run": true, "yes": true}),
             )
             .await?;
             let pinned = plan_id(&resp)?;
@@ -530,7 +539,7 @@ async fn a_target_that_moved_since_the_dry_run_is_reported_as_drift() -> Result<
                 &mut reader,
                 id,
                 method,
-                json!({"plan_id": pinned, "yes": true}),
+                json!({"library": LIBRARY, "plan_id": pinned, "yes": true}),
             )
             .await?;
             assert_eq!(
@@ -547,7 +556,7 @@ async fn a_target_that_moved_since_the_dry_run_is_reported_as_drift() -> Result<
                 &mut reader,
                 id,
                 method,
-                json!({"intake_id": moving, "dry_run": true, "yes": true}),
+                json!({"library": LIBRARY, "intake_id": moving, "dry_run": true, "yes": true}),
             )
             .await?;
             let pinned = plan_id(&resp)?;
@@ -564,7 +573,7 @@ async fn a_target_that_moved_since_the_dry_run_is_reported_as_drift() -> Result<
                 &mut reader,
                 id,
                 method,
-                json!({"plan_id": pinned, "yes": true}),
+                json!({"library": LIBRARY, "plan_id": pinned, "yes": true}),
             )
             .await?;
             assert_eq!(
@@ -616,10 +625,14 @@ async fn index_writes_on_a_library_with_no_chunks_are_caller_input() -> Result<(
         // an unconfirmed drop would be refused at the gate instead,
         // which is a different code and a different leg.
         let cases = [
-            (1, "vectors.rebuild", json!({})),
-            (2, "vectors.drop", json!({"yes": true})),
-            (3, "papers.vectors_rebuild", json!({})),
-            (4, "papers.vectors_drop", json!({"yes": true})),
+            (1, "vectors.rebuild", json!({"library": LIBRARY})),
+            (2, "vectors.drop", json!({"library": LIBRARY, "yes": true})),
+            (3, "papers.vectors_rebuild", json!({"library": LIBRARY})),
+            (
+                4,
+                "papers.vectors_drop",
+                json!({"library": LIBRARY, "yes": true}),
+            ),
         ];
         for (id, method, params) in cases {
             let resp = call(&mut w, &mut reader, id, method, params).await?;
@@ -687,7 +700,7 @@ async fn an_unsupported_ann_kind_is_refused_with_the_accepted_set() -> Result<()
                 &mut reader,
                 id,
                 method,
-                json!({"kind": "not-an-index-kind"}),
+                json!({"library": LIBRARY, "kind": "not-an-index-kind"}),
             )
             .await?;
             assert_eq!(
@@ -760,7 +773,7 @@ async fn a_dry_run_over_a_directory_with_nothing_to_scan_is_caller_input() -> Re
                 &mut reader,
                 id,
                 method,
-                json!({"path": empty_path.clone()}),
+                json!({"library": LIBRARY, "path": empty_path.clone()}),
             )
             .await?;
             assert_eq!(
@@ -834,7 +847,7 @@ async fn an_unknown_id_reads_as_null_and_writes_as_caller_input() -> Result<()> 
                 &mut reader,
                 id,
                 method,
-                json!({"intake_id": PHANTOM}),
+                json!({"library": LIBRARY, "intake_id": PHANTOM}),
             )
             .await?;
             assert!(
@@ -855,7 +868,7 @@ async fn an_unknown_id_reads_as_null_and_writes_as_caller_input() -> Result<()> 
             &mut reader,
             3,
             "library.show_book",
-            json!({"intake_id": book_id}),
+            json!({"library": LIBRARY, "intake_id": book_id}),
         )
         .await?;
         assert!(
@@ -869,7 +882,7 @@ async fn an_unknown_id_reads_as_null_and_writes_as_caller_input() -> Result<()> 
             &mut reader,
             4,
             "remove",
-            json!({"intake_id": PHANTOM, "dry_run": true, "yes": true}),
+            json!({"library": LIBRARY, "intake_id": PHANTOM, "dry_run": true, "yes": true}),
         )
         .await?;
         assert_eq!(
@@ -930,7 +943,7 @@ async fn a_passage_read_of_the_reference_kind_is_caller_input() -> Result<()> {
                 &mut reader,
                 id,
                 method,
-                json!({"node_id": 1, "kind": "reference"}),
+                json!({"library": LIBRARY, "node_id": 1, "kind": "reference"}),
             )
             .await
             .map_err(|e| eyre!("{method} sent no response for kind reference: {e}"))?;
@@ -955,7 +968,7 @@ async fn a_passage_read_of_the_reference_kind_is_caller_input() -> Result<()> {
             &mut reader,
             3,
             "library.read_context",
-            json!({"node_id": 1, "kind": "book"}),
+            json!({"library": LIBRARY, "node_id": 1, "kind": "book"}),
         )
         .await?;
         assert!(
@@ -1008,7 +1021,7 @@ async fn find_books_applies_the_status_filter_and_refuses_an_unknown_one() -> Re
             &mut reader,
             1,
             "library.find_books",
-            json!({ "statuses": ["embedded"] }),
+            json!({ "library": LIBRARY, "statuses": ["embedded"] }),
         )
         .await?;
         let ids: Vec<i64> = resp["result"]["books"]
@@ -1032,7 +1045,7 @@ async fn find_books_applies_the_status_filter_and_refuses_an_unknown_one() -> Re
             &mut reader,
             2,
             "library.find_books",
-            json!({ "statuses": ["embeded"] }),
+            json!({ "library": LIBRARY, "statuses": ["embeded"] }),
         )
         .await?;
         assert_eq!(code, INVALID_PARAMS, "misspelled status: {msg}");
@@ -1090,7 +1103,7 @@ async fn find_books_lists_the_scans_awaiting_text() -> Result<()> {
             &mut reader,
             1,
             "library.find_books",
-            json!({ "awaiting_text": true }),
+            json!({ "library": LIBRARY, "awaiting_text": true }),
         )
         .await?;
         let books = resp["result"]["books"]
@@ -1112,7 +1125,7 @@ async fn find_books_lists_the_scans_awaiting_text() -> Result<()> {
             &mut reader,
             2,
             "library.find_books",
-            json!({ "statuses": ["needs_ocr"] }),
+            json!({ "library": LIBRARY, "statuses": ["needs_ocr"] }),
         )
         .await?;
         let books = resp["result"]["books"]
@@ -1165,19 +1178,34 @@ async fn fork_validation_failures_are_caller_input() -> Result<()> {
             (
                 1,
                 "a relative data_dir",
-                json!({"new_name": "forked", "data_dir": "relative/target", "yes": true}),
+                json!({
+                    "library": LIBRARY,
+                    "new_name": "forked",
+                    "data_dir": "relative/target",
+                    "yes": true,
+                }),
                 "absolute",
             ),
             (
                 2,
                 "a target whose parent does not exist",
-                json!({"new_name": "forked", "data_dir": free_path.join("not/there"), "yes": true}),
+                json!({
+                    "library": LIBRARY,
+                    "new_name": "forked",
+                    "data_dir": free_path.join("not/there"),
+                    "yes": true,
+                }),
                 "does not exist",
             ),
             (
                 3,
                 "a target that is not empty",
-                json!({"new_name": "forked", "data_dir": occupied_path, "yes": true}),
+                json!({
+                    "library": LIBRARY,
+                    "new_name": "forked",
+                    "data_dir": occupied_path,
+                    "yes": true,
+                }),
                 "not empty",
             ),
         ];
@@ -1254,7 +1282,14 @@ async fn read_proxies_route_failures_through_the_shared_classifier() -> Result<(
                 registered_uuid: None,
             },
         )?;
-        let resp = call(&mut w, &mut reader, 1, "library.info", json!({})).await?;
+        let resp = call(
+            &mut w,
+            &mut reader,
+            1,
+            "library.info",
+            json!({ "name": LIBRARY }),
+        )
+        .await?;
         assert_eq!(
             resp["error"]["code"].as_i64(),
             Some(INVALID_PARAMS),

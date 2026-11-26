@@ -15,7 +15,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use bookrack_cli_grammar::first_step_lines;
+use bookrack_cli_grammar::first_step_lines_for;
 use bookrack_core::Explain;
 use eyre::{Context, Result};
 
@@ -221,7 +221,7 @@ impl WizardDriver for CliWizardDriver {
                 ));
             }
         }
-        print_success(console, &summary.data_root);
+        print_success(console, &summary.data_root, &summary.name);
         Ok(())
     }
 
@@ -364,7 +364,7 @@ impl WizardDriver for CliWizardDriver {
                 ));
             }
         }
-        print_success(console, &summary.data_root);
+        print_success(console, &summary.data_root, &summary.name);
         Ok(())
     }
 }
@@ -374,14 +374,14 @@ fn print_intro(console: &dyn Console) {
     console.line("");
 }
 
-fn print_success(console: &dyn Console, data_root: &Path) {
+fn print_success(console: &dyn Console, data_root: &Path, library: &str) {
     console.line("");
     console.line("bookrack is ready.");
     console.line("");
     console.line(&format!("Data root: {}", data_root.display()));
     console.line("");
     console.line("Next:");
-    for line in first_step_lines() {
+    for line in first_step_lines_for(library) {
         console.line(&line);
     }
 }
@@ -695,8 +695,8 @@ mod tests {
                 offered_commands(&captured),
                 [
                     "bookrack run",
-                    "bookrack ingest /path/to/book.epub",
-                    "bookrack search \"your question\"",
+                    "bookrack ingest --library stick /path/to/book.epub",
+                    "bookrack search --library stick \"your question\"",
                 ],
                 "{captured:?}"
             );
@@ -865,6 +865,7 @@ mod tests {
     fn finalize_summary() -> FinalizeSummary {
         let root = PathBuf::from("/data/library");
         FinalizeSummary {
+            name: String::from("default"),
             manifest_path: root.join("bookrack.toml"),
             manifest_kept: false,
             registry: Some(PathBuf::from("/data/registry.toml")),
@@ -894,9 +895,10 @@ mod tests {
             .collect()
     }
 
-    /// The closing screen is the first-run sequence and nothing else.
-    /// A suggestion outside it is one the operator cannot follow from
-    /// here: a verb the binary lacks, or a server that conflicts with
+    /// The closing screen is the first-run sequence and nothing else,
+    /// naming the library the run registered. A suggestion outside it is
+    /// one the operator cannot follow from here: a verb the binary lacks,
+    /// a library it did not register, or a server that conflicts with
     /// the daemon the sequence starts.
     #[tokio::test]
     async fn the_closing_screen_offers_exactly_the_first_steps() {
@@ -913,8 +915,8 @@ mod tests {
             offered_commands(&captured),
             [
                 "bookrack run",
-                "bookrack ingest /path/to/book.epub",
-                "bookrack search \"your question\"",
+                "bookrack ingest --library default /path/to/book.epub",
+                "bookrack search --library default \"your question\"",
             ],
             "closing screen: {captured:?}"
         );
@@ -928,7 +930,7 @@ mod tests {
             .collect();
         assert_eq!(
             rendered,
-            first_step_lines().iter().collect::<Vec<_>>(),
+            first_step_lines_for("default").iter().collect::<Vec<_>>(),
             "the screen renders the shared list, not a copy"
         );
     }

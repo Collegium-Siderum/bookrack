@@ -165,7 +165,7 @@ async fn a_library_whose_reranker_cannot_start_is_skipped_and_the_rest_serve() -
         .map_err(|err| eyre!("a reranker that cannot start refused bring-up: {err:#}"))?;
 
     assert!(
-        runtime.registry.get(Some("alpha")).is_ok(),
+        runtime.registry.get("alpha").is_ok(),
         "the library without a reranker is served"
     );
     let skipped = runtime.registry.unmounted()?;
@@ -217,8 +217,8 @@ async fn libraries_with_and_without_a_reranker_mount_together() -> Result<()> {
         unmounted.is_empty(),
         "both libraries are served, yet some were skipped: {unmounted:?}"
     );
-    let alpha = runtime.registry.get(Some("alpha"))?;
-    let beta = runtime.registry.get(Some("beta"))?;
+    let alpha = runtime.registry.get("alpha")?;
+    let beta = runtime.registry.get("beta")?;
     assert!(
         alpha.ops().rerank_stage().is_none(),
         "alpha declares no reranker and is served with none"
@@ -256,7 +256,7 @@ async fn each_library_reranks_with_its_own_window() -> Result<()> {
         "one model serves both windows, yet some were skipped: {unmounted:?}"
     );
     for (name, top_k_out) in [("alpha", 10), ("beta", 3)] {
-        let handle = runtime.registry.get(Some(name))?;
+        let handle = runtime.registry.get(name)?;
         let stage = handle
             .ops()
             .rerank_stage()

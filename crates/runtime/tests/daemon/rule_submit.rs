@@ -16,7 +16,7 @@ use std::time::Duration;
 use eyre::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::common::{build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 const RULE: &str = "\
@@ -96,7 +96,7 @@ async fn a_rule_submission_is_checked_then_queued_as_one_rule_job() -> Result<()
             &mut reader,
             &mut w,
             "ingest.submit",
-            json!({ "rule": rule, "priority": "high" }),
+            json!({ "library": LIBRARY, "rule": rule, "priority": "high" }),
         )
         .await?;
         let ids = accepted["result"]["job_ids"]
@@ -109,65 +109,65 @@ async fn a_rule_submission_is_checked_then_queued_as_one_rule_job() -> Result<()
         let refusals: Vec<(&str, Value, &str, bool)> = vec![
             (
                 "an unknown key",
-                json!({ "rule": broken }),
+                json!({ "library": LIBRARY, "rule": broken }),
                 "cannot read rule file",
                 true,
             ),
             (
                 "no member",
-                json!({ "rule": memberless }),
+                json!({ "library": LIBRARY, "rule": memberless }),
                 "matches no member",
                 true,
             ),
             (
                 "a rule beside paths",
-                json!({ "rule": rule, "paths": ["/tmp/book.epub"] }),
+                json!({ "library": LIBRARY, "rule": rule, "paths": ["/tmp/book.epub"] }),
                 "rule",
                 true,
             ),
             (
                 "a rule held for metadata",
-                json!({ "rule": rule, "hold_for_metadata": true }),
+                json!({ "library": LIBRARY, "rule": rule, "hold_for_metadata": true }),
                 "is no longer accepted",
                 true,
             ),
             (
                 "a rule walked recursively",
-                json!({ "rule": rule, "recursive": true }),
+                json!({ "library": LIBRARY, "rule": rule, "recursive": true }),
                 "recursive",
                 true,
             ),
             (
                 "a partial product of no source",
-                json!({ "rule": rule, "allow_partial": true }),
+                json!({ "library": LIBRARY, "rule": rule, "allow_partial": true }),
                 "allow_partial",
                 true,
             ),
             (
                 "a source beside paths",
-                json!({ "paths": ["/tmp/book.epub"], "source": scan }),
+                json!({ "library": LIBRARY, "paths": ["/tmp/book.epub"], "source": scan }),
                 "source",
                 true,
             ),
             (
                 "a relative rule path",
-                json!({ "rule": "rule.toml" }),
+                json!({ "library": LIBRARY, "rule": "rule.toml" }),
                 "rule",
                 true,
             ),
             (
                 "a source nothing was registered from",
-                json!({ "rule": rule, "source": scan }),
+                json!({ "library": LIBRARY, "rule": rule, "source": scan }),
                 "is not waiting for OCR",
                 true,
             ),
             (
                 "a source that is not a file",
-                json!({ "rule": rule, "source": absent }),
+                json!({ "library": LIBRARY, "rule": rule, "source": absent }),
                 "is not a file",
                 true,
             ),
-            ("neither form", json!({}), "paths", false),
+            ("neither form", json!({"library": LIBRARY}), "paths", false),
         ];
         for (label, params, fragment, hinted) in refusals {
             let refused = call(&mut reader, &mut w, "ingest.submit", params).await?;
@@ -185,7 +185,7 @@ async fn a_rule_submission_is_checked_then_queued_as_one_rule_job() -> Result<()
             &mut reader,
             &mut w,
             "ingest.submit",
-            json!({ "rule": broken }),
+            json!({ "library": LIBRARY, "rule": broken }),
         )
         .await?;
         assert!(

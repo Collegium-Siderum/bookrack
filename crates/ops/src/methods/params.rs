@@ -10,10 +10,14 @@
 //! that carries a library selection implements [`RoutedParams`], and
 //! the table reads the selection key from that impl.
 //!
+//! Every library-level type requires its library, under the key its
+//! [`RoutedParams`] impl declares; the dispatcher refuses a call that
+//! names none before these types read it.
+//!
 //! The book-side metadata writes are the one place the two transports
 //! still take different shapes: the control plane addresses the book as
-//! `book` and leaves `reason` and `library` optional, MCP addresses it
-//! as `intake_id` and requires both. Each write therefore has two types
+//! `book` and leaves `reason` optional, MCP addresses it as `intake_id`
+//! and requires it. Each write therefore has two types
 //! here, the control plane's named after `metadata.*` and MCP's after
 //! `library.metadata.*`.
 
@@ -53,32 +57,83 @@ pub enum ParamsError {
     /// A search named exclusions of the side it does not search.
     #[error(transparent)]
     Exclusion(#[from] ExclusionKindMismatch),
+    /// A method that acts on one library was called with no library
+    /// under its key: the key absent, `null`, or an empty string.
+    #[error("this call names no library")]
+    LibraryRequired {
+        /// The method or tool name the call was addressed to.
+        method: &'static str,
+        /// The params key the method reads its library from on the
+        /// surface the call arrived on.
+        key: &'static str,
+        /// The libraries the host serves, sorted: the names the call
+        /// could carry.
+        mounted: Vec<String>,
+    },
 }
 
 impl bookrack_core::Explain for ParamsError {
     fn explain(&self) -> Problem {
-        Problem::from_error_chain(self)
+        match self {
+            // The detail names the key the call arrived without, which
+            // is the surface's own spelling; the hint is worded so that
+            // it holds on either transport.
+            Self::LibraryRequired {
+                method,
+                key,
+                mounted,
+            } => {
+                let problem = Problem::new(format!("{self}")).detail(format!(
+                    "`{method}` acts on one library, and the request carries no `{key}`."
+                ));
+                if mounted.is_empty() {
+                    problem.hint(
+                        "No library is mounted; mount one with \
+                         `bookrack libraries mount <name>`.",
+                    )
+                } else {
+                    problem.hint(format!(
+                        "Name the library this call acts on; mounted: {}.",
+                        mounted.join(", ")
+                    ))
+                }
+            }
+            Self::Malformed { .. } | Self::UnknownSearchKind { .. } | Self::Exclusion(_) => {
+                Problem::from_error_chain(self)
+            }
+        }
     }
 }
 
-/// Implement [`RoutedParams`] for params types whose selection is an
-/// optional `library`.
-macro_rules! routed_by_optional_library {
-    ($( $t:ty ),+ $(,)?) => {
-        $(
-            impl RoutedParams for $t {
-                const LIBRARY_KEY: &'static str = "library";
-
-                fn library(&self) -> Option<&str> {
-                    self.library.as_deref()
-                }
-            }
-        )+
+/// Refuse `params` when they do not name the library `method` reads
+/// under `key`: the key absent, `null`, or an empty string, or `params`
+/// absent altogether. A value of any other shape is left to the params
+/// type, which refuses what is not a string as malformed. `mounted`
+/// is asked only for a refusal.
+pub fn require_library(
+    method: &'static str,
+    key: &'static str,
+    params: Option<&serde_json::Value>,
+    mounted: impl FnOnce() -> Vec<String>,
+) -> Result<(), ParamsError> {
+    let named = match params.and_then(|params| params.get(key)) {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(name)) => !name.is_empty(),
+        Some(_) => true,
     };
+    if named {
+        return Ok(());
+    }
+    Err(ParamsError::LibraryRequired {
+        method,
+        key,
+        mounted: mounted(),
+    })
 }
 
-/// Implement [`RoutedParams`] for params types that require `library`.
-macro_rules! routed_by_required_library {
+/// Implement [`RoutedParams`] for params types that name their library
+/// under `library`.
+macro_rules! routed_by_library {
     ($( $t:ty ),+ $(,)?) => {
         $(
             impl RoutedParams for $t {
@@ -96,29 +151,23 @@ macro_rules! routed_by_required_library {
 /// the library selector; the tools themselves accept no other inputs.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 pub struct LibraryOnlyParams {
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `library.info`, which selects its
 /// library under `name` rather than `library`.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 pub struct LibraryInfoParams {
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub name: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub name: String,
 }
 
 impl RoutedParams for LibraryInfoParams {
     const LIBRARY_KEY: &'static str = "name";
 
     fn library(&self) -> Option<&str> {
-        self.name.as_deref()
+        Some(self.name.as_str())
     }
 }
 
@@ -143,11 +192,8 @@ pub struct SearchParams {
     /// The persisted meta default applies when omitted.
     #[serde(default)]
     pub refine_factor: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
     /// Which side of the library to search: `"book"` (the default —
     /// existing behaviour), `"paper"` (only the paper-side store),
     /// or `"all"` (both stores, merged by ascending distance).
@@ -214,11 +260,8 @@ pub struct SearchInBookParams {
     /// Override the IVF-PQ refinement multiplier for this query only.
     #[serde(default)]
     pub refine_factor: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the `library.search_in_paper` tool.
@@ -239,11 +282,8 @@ pub struct SearchInPaperParams {
     /// Override the IVF-PQ refinement multiplier for this query only.
     #[serde(default)]
     pub refine_factor: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// The override fields of a search confined to one item. Such a search
@@ -285,11 +325,8 @@ pub struct ListBooksParams {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the `library.list_papers` tool.
@@ -301,11 +338,8 @@ pub struct ListPapersParams {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for `library.list_pending_reviews` and
@@ -318,11 +352,8 @@ pub struct PageParams {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the `library.find_books` tool.
@@ -378,11 +409,8 @@ pub struct FindBooksParams {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the `library.find_papers` tool.
@@ -431,11 +459,8 @@ pub struct FindPapersParams {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the tools that address one book by intake id.
@@ -443,11 +468,8 @@ pub struct FindPapersParams {
 pub struct BookIdParams {
     /// Catalog intake id of the book.
     pub intake_id: i64,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the tools that address one paper by intake id.
@@ -455,11 +477,8 @@ pub struct BookIdParams {
 pub struct PaperIdParams {
     /// Catalog intake id of the paper.
     pub intake_id: i64,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for `library.show_paper_metadata_report`: the paper, and
@@ -473,11 +492,8 @@ pub struct PaperAuditReadParams {
     /// own profile overlay. Another name is refused.
     #[serde(default)]
     pub audit_profile: Option<String>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the `library.show_toc` and `library.show_paper_toc`
@@ -509,11 +525,8 @@ pub struct ShowTocParams {
     /// section by name.
     #[serde(default)]
     pub title_substring: Option<String>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 impl ShowTocParams {
@@ -552,11 +565,9 @@ pub struct ReadContextParams {
     /// clamped server-side.
     #[serde(default)]
     pub after: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused. Unrelated to `kind`.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    /// Unrelated to `kind`.
+    pub library: String,
 }
 
 /// Arguments for the `library.read_span` tool.
@@ -576,11 +587,9 @@ pub struct ReadSpanParams {
     /// read from the span's start.
     #[serde(default)]
     pub start_after: Option<i64>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused. Unrelated to `kind`.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    /// Unrelated to `kind`.
+    pub library: String,
 }
 
 /// Arguments for `library.list_metadata` and
@@ -610,19 +619,15 @@ pub struct ListMetadataParams {
     /// Number of leading rows to skip.
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
-/// Arguments for the `reference.lookup` tool. `library` is
-/// `Option<String>` to honour the same default-or-explicit semantics
-/// used by every other read tool.
+/// Arguments for the `reference.lookup` tool.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ReferenceLookupParams {
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
     /// Book slug to scope the lookup to. Pass `"*"` to query every
     /// registered book and rank cross-book hits by `authority_rank`.
     pub book: String,
@@ -659,11 +664,10 @@ impl ReferenceLookupParams {
     }
 }
 
-/// Arguments for the `reference.overlay_set` tool. `library` is
-/// required for write tools, so this carries a bare `String` rather
-/// than `Option<String>`.
+/// Arguments for the `reference.overlay_set` tool.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ReferenceOverlaySetParams {
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
     pub book_slug: String,
     pub entry_key: String,
@@ -706,11 +710,8 @@ pub struct MetadataSetParams {
     /// check fails.
     #[serde(default)]
     pub confirmed: bool,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `metadata.clear`.
@@ -725,11 +726,8 @@ pub struct MetadataClearParams {
     /// Why the override is being removed, recorded on the audit row.
     #[serde(default)]
     pub reason: Option<String>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `metadata.void`.
@@ -743,11 +741,8 @@ pub struct MetadataVoidParams {
     /// Why the extracted value is wrong, recorded on the audit row.
     #[serde(default)]
     pub reason: Option<String>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `metadata.reaudit`.
@@ -760,11 +755,8 @@ pub struct MetadataReauditParams {
     /// own profile overlay. Another name is refused.
     #[serde(default)]
     pub audit_profile: Option<String>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `metadata.contributor_add`.
@@ -782,11 +774,8 @@ pub struct MetadataContributorAddParams {
     /// Why this attribution is correct, recorded on the audit row.
     #[serde(default)]
     pub reason: Option<String>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `metadata.contributor_remove`.
@@ -800,11 +789,8 @@ pub struct MetadataContributorRemoveParams {
     /// Why the attribution is wrong, recorded on the audit row.
     #[serde(default)]
     pub reason: Option<String>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `metadata.ack`.
@@ -814,11 +800,8 @@ pub struct MetadataAckParams {
     pub book: i64,
     /// Why the gap is being acknowledged; recorded on the audit row.
     pub reason: String,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `metadata.approve`.
@@ -829,11 +812,8 @@ pub struct MetadataApproveParams {
     /// Optional reason recorded on the audit row.
     #[serde(default)]
     pub reason: Option<String>,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for the control plane's `metadata.reject`.
@@ -843,11 +823,8 @@ pub struct MetadataRejectParams {
     pub book: i64,
     /// Why the book is being rejected; recorded on the audit row.
     pub reason: String,
-    /// Library short name from the registry. Omit to let the daemon
-    /// route the call: the registry default when it is mounted, else
-    /// the only mounted library; otherwise the call is refused.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
 }
 
 /// Arguments for `library.metadata.set`. Requires `library`.
@@ -871,9 +848,7 @@ pub struct LibraryMetadataSetParams {
     /// override strong unless a validation check fails. Defaults to
     /// false.
     pub confirmed: Option<bool>,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
@@ -889,9 +864,7 @@ pub struct LibraryMetadataClearParams {
     /// Why the override is being removed. Recorded on the audit row;
     /// required so an LLM edit always carries its justification.
     pub reason: String,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
@@ -906,9 +879,7 @@ pub struct LibraryMetadataVoidParams {
     /// Why the extracted value is wrong. Recorded on the audit row;
     /// required so an LLM edit always carries its justification.
     pub reason: String,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
@@ -928,9 +899,7 @@ pub struct LibraryMetadataContributorAddParams {
     /// Recorded on the audit row; required so an LLM edit always
     /// carries its justification.
     pub reason: String,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
@@ -946,9 +915,7 @@ pub struct LibraryMetadataContributorRemoveParams {
     /// Why the attribution is wrong. Recorded on the audit row;
     /// required so an LLM edit always carries its justification.
     pub reason: String,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
@@ -957,9 +924,7 @@ pub struct LibraryMetadataContributorRemoveParams {
 pub struct LibraryMetadataReauditParams {
     /// Catalog intake id of the book.
     pub intake_id: i64,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
@@ -970,9 +935,7 @@ pub struct LibraryMetadataAckParams {
     pub intake_id: i64,
     /// Why the gap is being acknowledged; recorded on the audit row.
     pub reason: String,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
@@ -984,9 +947,7 @@ pub struct LibraryMetadataApproveParams {
     /// Optional reason recorded on the audit row.
     #[serde(default)]
     pub reason: Option<String>,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
@@ -997,13 +958,11 @@ pub struct LibraryMetadataRejectParams {
     pub intake_id: i64,
     /// Why the book is being rejected; recorded on the audit row.
     pub reason: String,
-    /// Library short name from the registry. Write tools require an
-    /// explicit selector so a misrouted call never silently lands on
-    /// the wrong library's catalog.
+    /// Library short name from the registry: the library this call acts on.
     pub library: String,
 }
 
-routed_by_optional_library!(
+routed_by_library!(
     LibraryOnlyParams,
     SearchParams,
     SearchInBookParams,
@@ -1032,7 +991,7 @@ routed_by_optional_library!(
     MetadataRejectParams,
 );
 
-routed_by_required_library!(
+routed_by_library!(
     ReferenceOverlaySetParams,
     LibraryMetadataSetParams,
     LibraryMetadataClearParams,
@@ -1050,7 +1009,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+    /// Deserialize `value` as a call that names its library does: a
+    /// `library` key is added when the body carries none.
+    fn parse<T: serde::de::DeserializeOwned>(mut value: serde_json::Value) -> T {
+        if let Some(body) = value.as_object_mut() {
+            body.entry("library").or_insert_with(|| json!("alpha"));
+        }
         serde_json::from_value(value).expect("the params deserialize")
     }
 
@@ -1150,8 +1114,8 @@ mod tests {
         assert_eq!(p.checked_kind().expect("admissible"), "book");
     }
 
-    /// A write that requires its selector reports it as given; the
-    /// read selectors report an absent one as `None`.
+    /// Each type reports the library under the key it declares, and a
+    /// read requires it as a write does.
     #[test]
     fn the_selector_is_read_from_the_key_each_type_declares() {
         let write: LibraryMetadataAckParams = parse(json!({
@@ -1161,7 +1125,57 @@ mod tests {
         let info: LibraryInfoParams = parse(json!({ "name": "beta" }));
         assert_eq!(info.library(), Some("beta"));
         assert_eq!(LibraryInfoParams::LIBRARY_KEY, "name");
-        let read: LibraryOnlyParams = parse(json!({}));
-        assert_eq!(read.library(), None);
+        assert!(serde_json::from_value::<LibraryOnlyParams>(json!({})).is_err());
+        assert!(serde_json::from_value::<LibraryInfoParams>(json!({})).is_err());
+    }
+
+    /// Absent, `null`, and empty are no name; any other value is left
+    /// to the params type. The refusal names the method and the key and
+    /// offers the mounted names, or the mount when there are none.
+    #[test]
+    fn a_library_absent_null_or_empty_is_required() {
+        use bookrack_core::Explain;
+
+        let mounted = || vec![String::from("alpha"), String::from("beta")];
+        for params in [
+            None,
+            Some(json!({})),
+            Some(json!({ "library": null })),
+            Some(json!({ "library": "" })),
+        ] {
+            let err = require_library("library.stats", "library", params.as_ref(), mounted)
+                .expect_err("no name");
+            let problem = err.explain();
+            assert_eq!(problem.summary, "this call names no library", "{params:?}");
+            assert_eq!(
+                problem.data.detail.as_deref(),
+                Some("`library.stats` acts on one library, and the request carries no `library`.")
+            );
+            assert_eq!(
+                problem.data.hint.as_deref(),
+                Some("Name the library this call acts on; mounted: alpha, beta.")
+            );
+        }
+        for named in [json!({ "library": "alpha" }), json!({ "library": 7 })] {
+            require_library("library.stats", "library", Some(&named), || {
+                panic!("a named call asks for no names")
+            })
+            .expect("left to the params type");
+        }
+        let err = require_library("library.info", "name", Some(&json!({})), Vec::new)
+            .expect_err("no name");
+        let problem = err.explain();
+        assert!(
+            problem
+                .data
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("`name`")),
+            "{problem:?}"
+        );
+        assert_eq!(
+            problem.data.hint.as_deref(),
+            Some("No library is mounted; mount one with `bookrack libraries mount <name>`.")
+        );
     }
 }

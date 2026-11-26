@@ -22,7 +22,7 @@ use bookrack_core::ItemKind;
 use eyre::{Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 /// An id no intake in an empty library can carry.
@@ -87,7 +87,7 @@ async fn paper_metadata_writes_refuse_an_intake_the_catalog_does_not_hold() -> R
             &mut w,
             1,
             "papers.metadata.set",
-            json!({"intake_id": PHANTOM, "field": "title", "value": "x"}),
+            json!({"library": LIBRARY, "intake_id": PHANTOM, "field": "title", "value": "x"}),
         )
         .await?;
         assert_unknown_intake(&resp, "papers.metadata.set");
@@ -99,7 +99,7 @@ async fn paper_metadata_writes_refuse_an_intake_the_catalog_does_not_hold() -> R
             &mut w,
             2,
             "papers.metadata.clear",
-            json!({"intake_id": PHANTOM, "field": "title"}),
+            json!({"library": LIBRARY, "intake_id": PHANTOM, "field": "title"}),
         )
         .await?;
         assert_unknown_intake(&resp, "papers.metadata.clear");
@@ -109,7 +109,7 @@ async fn paper_metadata_writes_refuse_an_intake_the_catalog_does_not_hold() -> R
             &mut w,
             3,
             "papers.metadata.void",
-            json!({"intake_id": PHANTOM, "field": "title"}),
+            json!({"library": LIBRARY, "intake_id": PHANTOM, "field": "title"}),
         )
         .await?;
         assert_unknown_intake(&resp, "papers.metadata.void");
@@ -124,15 +124,23 @@ async fn paper_metadata_writes_refuse_an_intake_the_catalog_does_not_hold() -> R
             (
                 4,
                 "papers.metadata.ack",
-                json!({"intake_id": PHANTOM, "reason": "acknowledged"}),
+                json!({"library": LIBRARY, "intake_id": PHANTOM, "reason": "acknowledged"}),
             ),
-            (5, "papers.metadata.approve", json!({"intake_id": PHANTOM})),
+            (
+                5,
+                "papers.metadata.approve",
+                json!({"library": LIBRARY, "intake_id": PHANTOM}),
+            ),
             (
                 6,
                 "papers.metadata.reject",
-                json!({"intake_id": PHANTOM, "reason": "rejected"}),
+                json!({"library": LIBRARY, "intake_id": PHANTOM, "reason": "rejected"}),
             ),
-            (7, "papers.metadata.reopen", json!({"intake_id": PHANTOM})),
+            (
+                7,
+                "papers.metadata.reopen",
+                json!({"library": LIBRARY, "intake_id": PHANTOM}),
+            ),
         ] {
             let resp = call(&mut reader, &mut w, id, method, params).await?;
             assert_unknown_intake(&resp, method);
@@ -145,7 +153,7 @@ async fn paper_metadata_writes_refuse_an_intake_the_catalog_does_not_hold() -> R
             &mut w,
             8,
             "papers.metadata.contributor_add",
-            json!({"intake_id": PHANTOM, "role": "author", "name": "x"}),
+            json!({"library": LIBRARY, "intake_id": PHANTOM, "role": "author", "name": "x"}),
         )
         .await?;
         assert_unknown_intake(&resp, "papers.metadata.contributor_add");
@@ -158,7 +166,7 @@ async fn paper_metadata_writes_refuse_an_intake_the_catalog_does_not_hold() -> R
             &mut w,
             9,
             "papers.metadata.reaudit",
-            json!({"intake_id": PHANTOM}),
+            json!({"library": LIBRARY, "intake_id": PHANTOM}),
         )
         .await?;
         assert_unknown_intake(&resp, "papers.metadata.reaudit");
@@ -171,7 +179,7 @@ async fn paper_metadata_writes_refuse_an_intake_the_catalog_does_not_hold() -> R
             &mut w,
             10,
             "metadata.set",
-            json!({"book": PHANTOM, "field": "title", "value": "x"}),
+            json!({"library": LIBRARY, "book": PHANTOM, "field": "title", "value": "x"}),
         )
         .await?;
         assert_unknown_intake(&resp, "metadata.set");
@@ -393,7 +401,7 @@ async fn a_reaudit_changes_what_show_paper_reports() -> Result<()> {
             &mut w,
             1,
             "library.show_paper",
-            json!({ "intake_id": intake_id }),
+            json!({ "library": LIBRARY, "intake_id": intake_id }),
         )
         .await?;
         assert_eq!(
@@ -409,7 +417,7 @@ async fn a_reaudit_changes_what_show_paper_reports() -> Result<()> {
             &mut w,
             2,
             "papers.metadata.void",
-            json!({"intake_id": intake_id, "field": "doi"}),
+            json!({"library": LIBRARY, "intake_id": intake_id, "field": "doi"}),
         )
         .await?;
         assert!(resp["error"].is_null(), "void failed: {resp}");
@@ -419,7 +427,7 @@ async fn a_reaudit_changes_what_show_paper_reports() -> Result<()> {
             &mut w,
             3,
             "papers.metadata.reaudit",
-            json!({ "intake_id": intake_id }),
+            json!({ "library": LIBRARY, "intake_id": intake_id }),
         )
         .await?;
         assert!(resp["error"].is_null(), "reaudit failed: {resp}");
@@ -434,7 +442,7 @@ async fn a_reaudit_changes_what_show_paper_reports() -> Result<()> {
             &mut w,
             4,
             "library.show_paper",
-            json!({ "intake_id": intake_id }),
+            json!({ "library": LIBRARY, "intake_id": intake_id }),
         )
         .await?;
         assert_eq!(
@@ -520,7 +528,7 @@ async fn a_paper_metadata_write_announces_the_library_it_changed() -> Result<()>
             &mut wr_w,
             2,
             "papers.metadata.set",
-            json!({"intake_id": intake_id, "field": "title", "value": "Announced"}),
+            json!({"library": LIBRARY, "intake_id": intake_id, "field": "title", "value": "Announced"}),
         )
         .await?;
         assert!(
@@ -598,7 +606,7 @@ async fn a_paper_curation_write_records_an_audit_row() -> Result<()> {
             &mut w,
             1,
             "papers.metadata.set",
-            json!({"intake_id": intake_id, "field": "title", "value": "A Curated Title"}),
+            json!({"library": LIBRARY, "intake_id": intake_id, "field": "title", "value": "A Curated Title"}),
         )
         .await?;
         assert!(resp["error"].is_null(), "the set must succeed: {resp}");
@@ -662,7 +670,7 @@ async fn a_second_edit_records_the_value_the_first_one_left() -> Result<()> {
                 &mut w,
                 id,
                 "papers.metadata.set",
-                json!({"intake_id": intake_id, "field": "title", "value": value}),
+                json!({"library": LIBRARY, "intake_id": intake_id, "field": "title", "value": value}),
             )
             .await?;
             assert!(resp["error"].is_null(), "set {value} must succeed: {resp}");
@@ -738,7 +746,7 @@ async fn contributor_remove_refuses_a_row_on_another_paper() -> Result<()> {
             &mut w,
             1,
             "papers.metadata.contributor_add",
-            json!({"intake_id": paper_a, "role": "author", "name": "Alex Sample"}),
+            json!({"library": LIBRARY, "intake_id": paper_a, "role": "author", "name": "Alex Sample"}),
         )
         .await?;
         assert!(
@@ -754,7 +762,7 @@ async fn contributor_remove_refuses_a_row_on_another_paper() -> Result<()> {
             &mut w,
             2,
             "papers.metadata.contributor_remove",
-            json!({"intake_id": paper_b, "contributor_id": contributor_id}),
+            json!({"library": LIBRARY, "intake_id": paper_b, "contributor_id": contributor_id}),
         )
         .await?;
         assert_eq!(
@@ -817,7 +825,7 @@ async fn a_paper_curation_write_is_logged_as_a_tool_call() -> Result<()> {
             &mut w,
             1,
             "papers.metadata.set",
-            json!({"intake_id": intake_id, "field": "title", "value": "Logged"}),
+            json!({"library": LIBRARY, "intake_id": intake_id, "field": "title", "value": "Logged"}),
         )
         .await?;
         assert!(resp["error"].is_null(), "the set must succeed: {resp}");
@@ -881,7 +889,7 @@ async fn a_review_verb_does_not_overwrite_the_ingest_report() -> Result<()> {
             &mut w,
             1,
             "papers.metadata.approve",
-            json!({"intake_id": intake_id, "reason": "checked against the published version"}),
+            json!({"library": LIBRARY, "intake_id": intake_id, "reason": "checked against the published version"}),
         )
         .await?;
         assert!(resp["error"].is_null(), "approve must succeed: {resp}");
@@ -945,7 +953,7 @@ async fn ack_and_reject_require_a_reason_while_approve_and_reopen_do_not() -> Re
                 &mut w,
                 id,
                 method,
-                json!({"intake_id": intake_id}),
+                json!({"library": LIBRARY, "intake_id": intake_id}),
             )
             .await?;
             assert_eq!(
@@ -963,7 +971,7 @@ async fn ack_and_reject_require_a_reason_while_approve_and_reopen_do_not() -> Re
                 &mut w,
                 id,
                 method,
-                json!({"intake_id": intake_id}),
+                json!({"library": LIBRARY, "intake_id": intake_id}),
             )
             .await?;
             assert!(
@@ -1009,8 +1017,14 @@ async fn a_retired_paper_curation_parameter_is_refused() -> Result<()> {
     let driver = tokio::spawn(async move {
         let (mut reader, mut w) = connect(&sock).await?;
         for (id, params) in [
-            (1, json!({"intake_id": intake_id, "reviewer": "someone"})),
-            (2, json!({"intake_id": intake_id, "notes": "free text"})),
+            (
+                1,
+                json!({"library": LIBRARY, "intake_id": intake_id, "reviewer": "someone"}),
+            ),
+            (
+                2,
+                json!({"library": LIBRARY, "intake_id": intake_id, "notes": "free text"}),
+            ),
         ] {
             let resp = call(
                 &mut reader,
@@ -1072,7 +1086,7 @@ async fn a_paper_reaudit_is_logged_as_a_tool_call() -> Result<()> {
             &mut w,
             1,
             "papers.metadata.reaudit",
-            json!({"intake_id": intake_id}),
+            json!({"library": LIBRARY, "intake_id": intake_id}),
         )
         .await?;
         assert!(resp["error"].is_null(), "the re-audit must succeed: {resp}");
@@ -1143,7 +1157,7 @@ async fn the_paper_report_recomputes_while_the_stored_judgement_stays_put() -> R
             &mut w,
             1,
             "library.show_paper_metadata_report",
-            json!({"intake_id": intake_id}),
+            json!({"library": LIBRARY, "intake_id": intake_id}),
         )
         .await?;
         let before = &before["result"];
@@ -1177,7 +1191,7 @@ async fn the_paper_report_recomputes_while_the_stored_judgement_stays_put() -> R
             &mut w,
             2,
             "papers.metadata.void",
-            json!({"intake_id": intake_id, "field": "doi"}),
+            json!({"library": LIBRARY, "intake_id": intake_id, "field": "doi"}),
         )
         .await?;
         assert!(resp["error"].is_null(), "the void must succeed: {resp}");
@@ -1186,7 +1200,7 @@ async fn the_paper_report_recomputes_while_the_stored_judgement_stays_put() -> R
             &mut w,
             3,
             "papers.metadata.set",
-            json!({"intake_id": intake_id, "field": "title", "value": "A Curated Title"}),
+            json!({"library": LIBRARY, "intake_id": intake_id, "field": "title", "value": "A Curated Title"}),
         )
         .await?;
         assert!(resp["error"].is_null(), "the set must succeed: {resp}");
@@ -1196,7 +1210,7 @@ async fn the_paper_report_recomputes_while_the_stored_judgement_stays_put() -> R
             &mut w,
             4,
             "library.show_paper_metadata_report",
-            json!({"intake_id": intake_id}),
+            json!({"library": LIBRARY, "intake_id": intake_id}),
         )
         .await?;
         let after = &after["result"];
@@ -1220,7 +1234,7 @@ async fn the_paper_report_recomputes_while_the_stored_judgement_stays_put() -> R
             &mut w,
             5,
             "papers.metadata.reaudit",
-            json!({"intake_id": intake_id}),
+            json!({"library": LIBRARY, "intake_id": intake_id}),
         )
         .await?;
         assert!(resp["error"].is_null(), "the re-audit must succeed: {resp}");
@@ -1229,7 +1243,7 @@ async fn the_paper_report_recomputes_while_the_stored_judgement_stays_put() -> R
             &mut w,
             6,
             "library.show_paper_metadata_report",
-            json!({"intake_id": intake_id}),
+            json!({"library": LIBRARY, "intake_id": intake_id}),
         )
         .await?;
         let settled = &settled["result"];
@@ -1280,6 +1294,7 @@ async fn the_paper_audit_trail_reports_what_the_curation_writes_recorded() -> Re
             1,
             "papers.metadata.set",
             json!({
+                "library": LIBRARY,
                 "intake_id": intake_id,
                 "field": "title",
                 "value": "A Curated Title",
@@ -1298,7 +1313,7 @@ async fn the_paper_audit_trail_reports_what_the_curation_writes_recorded() -> Re
             &mut w,
             2,
             "library.show_paper_audit_trail",
-            json!({"intake_id": intake_id}),
+            json!({"library": LIBRARY, "intake_id": intake_id}),
         )
         .await?;
         let rows = trail["result"]
@@ -1320,7 +1335,7 @@ async fn the_paper_audit_trail_reports_what_the_curation_writes_recorded() -> Re
             &mut w,
             3,
             "library.show_audit_trail",
-            json!({"intake_id": intake_id}),
+            json!({"library": LIBRARY, "intake_id": intake_id}),
         )
         .await?;
         assert!(
@@ -1446,7 +1461,7 @@ async fn the_paper_review_queue_holds_what_needs_review_and_empties_on_a_decisio
             &mut w,
             1,
             "library.list_paper_metadata",
-            json!({}),
+            json!({"library": LIBRARY}),
         )
         .await?;
         assert_eq!(
@@ -1471,7 +1486,7 @@ async fn the_paper_review_queue_holds_what_needs_review_and_empties_on_a_decisio
             &mut w,
             2,
             "library.list_paper_pending_reviews",
-            json!({}),
+            json!({"library": LIBRARY}),
         )
         .await?;
         assert_eq!(
@@ -1487,7 +1502,7 @@ async fn the_paper_review_queue_holds_what_needs_review_and_empties_on_a_decisio
             &mut w,
             3,
             "papers.metadata.approve",
-            json!({"intake_id": flagged, "reason": "checked against the venue"}),
+            json!({"library": LIBRARY, "intake_id": flagged, "reason": "checked against the venue"}),
         )
         .await?;
         assert!(resp["error"].is_null(), "approve must succeed: {resp}");
@@ -1497,7 +1512,7 @@ async fn the_paper_review_queue_holds_what_needs_review_and_empties_on_a_decisio
             &mut w,
             4,
             "library.list_paper_pending_reviews",
-            json!({}),
+            json!({"library": LIBRARY}),
         )
         .await?;
         assert_eq!(
@@ -1510,7 +1525,7 @@ async fn the_paper_review_queue_holds_what_needs_review_and_empties_on_a_decisio
             &mut w,
             5,
             "library.list_paper_metadata",
-            json!({}),
+            json!({"library": LIBRARY}),
         )
         .await?;
         assert_eq!(
@@ -1525,7 +1540,7 @@ async fn the_paper_review_queue_holds_what_needs_review_and_empties_on_a_decisio
             &mut w,
             6,
             "library.list_paper_metadata",
-            json!({"limit": 1}),
+            json!({"library": LIBRARY, "limit": 1}),
         )
         .await?;
         assert_eq!(ids(&page).len(), 1, "limit must bound the page: {page}");
@@ -1539,7 +1554,7 @@ async fn the_paper_review_queue_holds_what_needs_review_and_empties_on_a_decisio
             &mut w,
             7,
             "library.list_paper_metadata",
-            json!({"title_substring": "Flagged"}),
+            json!({"library": LIBRARY, "title_substring": "Flagged"}),
         )
         .await?;
         assert_eq!(

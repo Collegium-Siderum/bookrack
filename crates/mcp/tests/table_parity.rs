@@ -37,7 +37,7 @@ use bookrack_extract::{Biblio, Block, BlockKind, Extraction, Provenance, TextLay
 use bookrack_extract::{envelope_filename, write_envelope};
 use bookrack_mcp::ProcessEndpoints;
 use bookrack_obs::LogStreamHandle;
-use bookrack_ops::methods::{LIBRARY_METHODS, Output};
+use bookrack_ops::methods::{LIBRARY_METHODS, Output, Selection};
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::{Ops, PapersPaths};
 use bookrack_refs::{NewBook, NewEntry, Refs};
@@ -326,6 +326,48 @@ async fn the_published_tools_are_the_two_tables_row_for_row() {
     fx.stop().await;
 }
 
+/// Every library tool an MCP client is shown lists its library key as
+/// required: an agent reads the schema before it calls, and a tool that
+/// refuses a call naming no library must not advertise the key as
+/// optional.
+#[tokio::test]
+async fn every_library_tool_requires_its_library_key() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    let published: BTreeMap<String, Value> = client
+        .list_all_tools()
+        .await
+        .expect("tools/list")
+        .into_iter()
+        .map(|tool| {
+            (
+                tool.name.to_string(),
+                Value::Object((*tool.input_schema).clone()),
+            )
+        })
+        .collect();
+    let mut optional = Vec::new();
+    for spec in LIBRARY_METHODS {
+        let Some(name) = spec.mcp_name else { continue };
+        let Selection::Routed { mcp_key, .. } = spec.selection else {
+            continue;
+        };
+        let schema = &published[name];
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        if !required.iter().any(|key| key == mcp_key) {
+            optional.push(format!("{name}.{mcp_key}"));
+        }
+    }
+    assert!(
+        optional.is_empty(),
+        "library tools whose schema leaves the library optional: {optional:?}"
+    );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
 /// The structured content of a successful call, which a tool that
 /// publishes an output schema must carry.
 async fn structured_answer(
@@ -352,10 +394,10 @@ async fn every_answer_of_a_tool_with_an_output_schema_is_an_instance_of_it() {
 
     let mut answers: Vec<(&str, Value)> = Vec::new();
     for (name, arguments) in [
-        ("library.info", json!({})),
-        ("library.stats", json!({})),
-        ("library.categories", json!({})),
-        ("library.vectors_status", json!({})),
+        ("library.info", json!({ "library": LIBRARY })),
+        ("library.stats", json!({ "library": LIBRARY })),
+        ("library.categories", json!({ "library": LIBRARY })),
+        ("library.vectors_status", json!({ "library": LIBRARY })),
         (
             "library.metadata.reaudit",
             json!({ "intake_id": book, "library": LIBRARY }),
@@ -374,17 +416,26 @@ async fn every_answer_of_a_tool_with_an_output_schema_is_an_instance_of_it() {
                 "reason": "parity", "library": LIBRARY,
             }),
         ),
-        ("library.list_books", json!({})),
+        ("library.list_books", json!({ "library": LIBRARY })),
         (
             "library.find_books",
-            json!({ "title_substring": "Almanac" }),
+            json!({ "title_substring": "Almanac", "library": LIBRARY }),
         ),
-        ("library.list_metadata", json!({})),
-        ("library.list_pending_reviews", json!({})),
-        ("library.list_papers", json!({})),
-        ("library.find_papers", json!({ "title_substring": "Tides" })),
-        ("library.list_paper_metadata", json!({})),
-        ("library.list_paper_pending_reviews", json!({})),
+        ("library.list_metadata", json!({ "library": LIBRARY })),
+        (
+            "library.list_pending_reviews",
+            json!({ "library": LIBRARY }),
+        ),
+        ("library.list_papers", json!({ "library": LIBRARY })),
+        (
+            "library.find_papers",
+            json!({ "title_substring": "Tides", "library": LIBRARY }),
+        ),
+        ("library.list_paper_metadata", json!({ "library": LIBRARY })),
+        (
+            "library.list_paper_pending_reviews",
+            json!({ "library": LIBRARY }),
+        ),
     ] {
         answers.push((name, structured_answer(&client, name, arguments).await));
     }
@@ -430,7 +481,7 @@ async fn every_answer_of_a_tool_with_an_output_schema_is_an_instance_of_it() {
         ),
         (
             "reference.lookup",
-            json!({ "book": "book_a", "entry_key": "smith" }),
+            json!({ "book": "book_a", "entry_key": "smith", "library": LIBRARY }),
         ),
         (
             "reference.overlay_set",
@@ -477,7 +528,7 @@ async fn the_schema_reader_refuses_what_a_schema_does_not_admit() {
     let client = fx.connect().await;
     let schemas = output_schemas(&client).await;
 
-    let stats = structured_answer(&client, "library.stats", json!({})).await;
+    let stats = structured_answer(&client, "library.stats", json!({ "library": LIBRARY })).await;
     let stats_schema = &schemas["library.stats"];
     assert_eq!(
         schema_violations(stats_schema, &stats),
@@ -493,7 +544,8 @@ async fn the_schema_reader_refuses_what_a_schema_does_not_admit() {
         "an answer without the required `{required}` passed"
     );
 
-    let books = structured_answer(&client, "library.list_books", json!({})).await;
+    let books =
+        structured_answer(&client, "library.list_books", json!({ "library": LIBRARY })).await;
     let books_schema = &schemas["library.list_books"];
     assert_eq!(
         schema_violations(books_schema, &books),

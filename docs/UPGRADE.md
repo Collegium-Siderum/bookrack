@@ -96,6 +96,28 @@ served drops the flag. A start no longer fails because a library
 cannot come up: the daemon serves the rest, or none, and `bookrack
 status` names each library it does not serve with the reason.
 
+### Every library-level call names its library
+
+From 0.15.0 nothing is routed to a library the call did not name. A
+command that acts on one library — `search`, `list`, `show`, `ingest`,
+the `metadata`, `vectors`, and `papers` verbs, `verify`, `diagnose`,
+`remove` — takes `--library <name>` and is refused with exit code 2
+without it, before it connects to the daemon, where an earlier build
+sent it to the registry default or to the only served library.
+`libraries info` takes the name as `--name` as well, and `doctor`
+without a library reports the process alone. A script or shell alias
+that ran such a command bare adds the flag.
+
+Over the control socket and MCP, every library-level method and tool
+requires its library — `library`, or `name` for the control plane's
+`library.info` — and answers a call naming none with `-32602`, the
+mounted libraries in the hint, where an earlier build routed it. Each
+library tool's published input schema lists `library` as required, so
+an agent reading the schema learns the change from it; an agent prompt
+or client configuration that relied on the default names the library
+on every call. `daemon.methods` files `doctor.gather` under a new
+selection, `optional`.
+
 ### A queue file under a library's root
 
 Builds before 0.10.0 kept the ingest queue as `.bookrack-queue.json`
@@ -314,9 +336,9 @@ file as `source_path`.
 A stale book's job ends `done` whether the run only advanced the stamp
 or went through the full pipeline; when the comparison ran, the book's
 pipeline trail carries an `extract` / `compare` row naming which.
-`rpc` does not read the global `--library`, so the library goes in the
-params; an omitted one is routed like any call that names no library
-(see *Unnamed calls* in [control-plane.md](control-plane.md)):
+The library goes in the params or in `--library`; a call naming none
+is refused (see *Library-level calls name their library* in
+[control-plane.md](control-plane.md)):
 `bookrack rpc call library.show_pipeline_trail '{"intake_id":<id>,"library":"<name>"}'`.
 
 The intake is keyed on the file's SHA-256, so the refresh needs the

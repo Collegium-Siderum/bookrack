@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use eyre::Result;
 use serde_json::json;
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 
 pub async fn run(
@@ -13,11 +15,14 @@ pub async fn run(
     no_scrub: bool,
     runtime_dir: Option<PathBuf>,
 ) -> Result<()> {
+    let call = prepare(
+        "diagnose.run",
+        json!({
+            "out": out,
+            "days": days,
+            "no_scrub": no_scrub,
+        }),
+    )?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let params = json!({
-        "out": out,
-        "days": days,
-        "no_scrub": no_scrub,
-    });
-    helpers::call_and_print(&client, "diagnose.run", params).await
+    helpers::call_and_print(&client, call).await
 }

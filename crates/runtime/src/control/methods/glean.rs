@@ -25,8 +25,7 @@ use crate::queue;
 #[derive(Debug, Deserialize)]
 pub struct GleanSubmitParams {
     paths: Vec<PathBuf>,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
     #[serde(default)]
     priority: Option<PriorityRepr>,
     #[serde(default)]
@@ -45,7 +44,7 @@ pub async fn submit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
     if parsed.paths.is_empty() {
         return Err(RpcError::new(INVALID_PARAMS, "paths: must be non-empty"));
     }
-    let library = super::resolve_submit_target(ctx, parsed.library.as_deref())?;
+    let library = super::resolve_submit_target(ctx, parsed.library.as_str())?;
     let priority = parsed
         .priority
         .map(PriorityRepr::into_priority)

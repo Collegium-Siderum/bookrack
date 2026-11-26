@@ -236,11 +236,8 @@ async fn a_library_whose_catalog_this_build_cannot_read_is_skipped() -> Result<(
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert!(
-        runtime.registry.get(Some("alpha")).is_ok(),
-        "alpha is served"
-    );
-    match runtime.registry.get(Some("beta")) {
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
+    match runtime.registry.get("beta") {
         Err(RegistryError::LibraryUnmounted { name, reason }) => {
             assert_eq!(name, "beta");
             assert!(
@@ -294,10 +291,7 @@ async fn a_reference_store_behind_this_build_is_migrated_at_bring_up() -> Result
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert!(
-        runtime.registry.get(Some("alpha")).is_ok(),
-        "alpha is served"
-    );
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
     assert_eq!(fixtures::user_version(&store), TARGET_VERSION);
     let snapshots = reference_snapshots(&alpha);
     assert_eq!(snapshots.len(), 1, "one snapshot: {snapshots:?}");
@@ -333,10 +327,7 @@ async fn a_library_whose_reference_store_is_newer_than_this_build_is_skipped() -
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert!(
-        runtime.registry.get(Some("alpha")).is_ok(),
-        "alpha is served"
-    );
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
     let record = skip_record(&runtime, "beta")?;
     let summary = record.reason().summary.clone();
     assert!(
@@ -400,7 +391,7 @@ async fn a_library_whose_root_another_process_holds_is_skipped() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert!(runtime.registry.get(Some("alpha")).is_ok());
+    assert!(runtime.registry.get("alpha").is_ok());
     let record = skip_record(&runtime, "beta")?;
     assert!(
         record.reason().summary.contains("lock"),
@@ -426,7 +417,7 @@ async fn a_library_skipped_for_its_profile_leaves_the_daemon_up() -> Result<()> 
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert_eq!(runtime.registry.get(None)?.name(), "alpha");
+    assert!(runtime.registry.get("alpha").is_ok());
     let record = skip_record(&runtime, "beta")?;
     assert!(
         record.reason().summary.contains("ghost") || record.reason().summary.contains("profile"),
@@ -449,7 +440,7 @@ async fn a_missing_root_on_another_library_is_skipped() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert!(runtime.registry.get(Some("alpha")).is_ok());
+    assert!(runtime.registry.get("alpha").is_ok());
     let record = skip_record(&runtime, "beta")?;
     assert_eq!(record.data_dir(), beta.as_path());
     assert!(
@@ -479,7 +470,7 @@ async fn a_duplicate_root_keeps_the_default() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert_eq!(runtime.registry.get(None)?.name(), "zeta");
+    assert!(runtime.registry.get("zeta").is_ok());
     let record = skip_record(&runtime, "alpha")?;
     let detail = record.reason().data.detail.as_deref().unwrap_or("");
     assert!(detail.contains("\"zeta\""), "{detail}");
@@ -512,7 +503,7 @@ async fn libraries_sharing_a_bad_embed_backend_are_all_named() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert!(runtime.registry.get(Some("alpha")).is_ok());
+    assert!(runtime.registry.get("alpha").is_ok());
     for name in ["beta", "gamma"] {
         let record = skip_record(&runtime, name)?;
         assert!(
@@ -562,11 +553,11 @@ async fn an_unnamed_submit_is_refused_when_the_default_was_skipped() -> Result<(
         .await?;
         assert_eq!(
             resp["error"]["code"].as_i64(),
-            Some(INVALID_LIBRARY),
+            Some(-32602),
             "an unnamed submit must not land on the one healthy library: {resp}"
         );
         let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
-        assert!(hint.contains("--library"), "{resp}");
+        assert!(hint.contains("mounted: beta"), "{resp}");
         let jobs = queue_state
             .lock()
             .map_err(|_| eyre!("queue lock poisoned"))?
@@ -934,7 +925,7 @@ async fn a_failing_default_leaves_each_library_its_own_reranker() -> Result<()> 
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert!(runtime.registry.get(Some("beta")).is_ok());
+    assert!(runtime.registry.get("beta").is_ok());
     skip_record(&runtime, "alpha")?;
     let record = skip_record(&runtime, "gamma")?;
     let reason = record.reason();

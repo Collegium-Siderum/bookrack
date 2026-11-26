@@ -60,7 +60,7 @@ fn parse<T: for<'de> Deserialize<'de>>(
 /// database handle is held across the mutex acquisition.
 async fn run_paper_metadata_write<F>(
     ctx: &MethodContext,
-    library: Option<&str>,
+    library: &str,
     method: &'static str,
     op: F,
 ) -> Result<Value, RpcError>
@@ -103,15 +103,14 @@ pub struct PapersMetadataReauditParams {
     /// checked separately from the book one.
     #[serde(default)]
     audit_profile: Option<String>,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
 }
 
 pub async fn reaudit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: PapersMetadataReauditParams = parse(params, "papers.metadata.reaudit")?;
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     require_known_profile(
         parsed.audit_profile.as_deref(),
@@ -157,38 +156,32 @@ pub struct PapersMetadataSetParams {
     reason: Option<String>,
     #[serde(default)]
     confirmed: bool,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
 }
 
 pub async fn set(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: PapersMetadataSetParams = parse(params, "papers.metadata.set")?;
     let library = parsed.library.clone();
-    run_paper_metadata_write(
-        ctx,
-        library.as_deref(),
-        "papers.metadata.set",
-        move |session| {
-            let field = parsed.field.clone();
-            let value = parsed.value.clone();
-            let outcome = ops_papers::set_paper_metadata_field(
-                session,
-                PaperSetMetadataFieldRequest {
-                    intake_id: parsed.intake_id,
-                    field: parsed.field,
-                    value: parsed.value,
-                    reason: parsed.reason,
-                    confirmed: parsed.confirmed,
-                },
-            )?;
-            let mut body = outcome_json(&outcome);
-            body["intake_id"] = json!(parsed.intake_id);
-            body["field"] = json!(field);
-            body["value"] = json!(value);
-            body["confirmed"] = json!(parsed.confirmed);
-            Ok(body)
-        },
-    )
+    run_paper_metadata_write(ctx, &library, "papers.metadata.set", move |session| {
+        let field = parsed.field.clone();
+        let value = parsed.value.clone();
+        let outcome = ops_papers::set_paper_metadata_field(
+            session,
+            PaperSetMetadataFieldRequest {
+                intake_id: parsed.intake_id,
+                field: parsed.field,
+                value: parsed.value,
+                reason: parsed.reason,
+                confirmed: parsed.confirmed,
+            },
+        )?;
+        let mut body = outcome_json(&outcome);
+        body["intake_id"] = json!(parsed.intake_id);
+        body["field"] = json!(field);
+        body["value"] = json!(value);
+        body["confirmed"] = json!(parsed.confirmed);
+        Ok(body)
+    })
     .await
 }
 
@@ -199,34 +192,28 @@ pub struct PapersMetadataClearParams {
     field: String,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
 }
 
 pub async fn clear(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: PapersMetadataClearParams = parse(params, "papers.metadata.clear")?;
     let library = parsed.library.clone();
-    run_paper_metadata_write(
-        ctx,
-        library.as_deref(),
-        "papers.metadata.clear",
-        move |session| {
-            let field = parsed.field.clone();
-            let outcome = ops_papers::clear_paper_metadata_field(
-                session,
-                PaperClearMetadataFieldRequest {
-                    intake_id: parsed.intake_id,
-                    field: parsed.field,
-                    reason: parsed.reason,
-                },
-            )?;
-            let mut body = outcome_json(&outcome);
-            body["intake_id"] = json!(parsed.intake_id);
-            body["field"] = json!(field);
-            body["removed"] = json!(outcome.changed);
-            Ok(body)
-        },
-    )
+    run_paper_metadata_write(ctx, &library, "papers.metadata.clear", move |session| {
+        let field = parsed.field.clone();
+        let outcome = ops_papers::clear_paper_metadata_field(
+            session,
+            PaperClearMetadataFieldRequest {
+                intake_id: parsed.intake_id,
+                field: parsed.field,
+                reason: parsed.reason,
+            },
+        )?;
+        let mut body = outcome_json(&outcome);
+        body["intake_id"] = json!(parsed.intake_id);
+        body["field"] = json!(field);
+        body["removed"] = json!(outcome.changed);
+        Ok(body)
+    })
     .await
 }
 
@@ -237,34 +224,28 @@ pub struct PapersMetadataVoidParams {
     field: String,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
 }
 
 pub async fn void(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: PapersMetadataVoidParams = parse(params, "papers.metadata.void")?;
     let library = parsed.library.clone();
-    run_paper_metadata_write(
-        ctx,
-        library.as_deref(),
-        "papers.metadata.void",
-        move |session| {
-            let field = parsed.field.clone();
-            let outcome = ops_papers::void_paper_metadata_field(
-                session,
-                PaperVoidMetadataFieldRequest {
-                    intake_id: parsed.intake_id,
-                    field: parsed.field,
-                    reason: parsed.reason,
-                },
-            )?;
-            let mut body = outcome_json(&outcome);
-            body["intake_id"] = json!(parsed.intake_id);
-            body["field"] = json!(field);
-            body["voided"] = json!(true);
-            Ok(body)
-        },
-    )
+    run_paper_metadata_write(ctx, &library, "papers.metadata.void", move |session| {
+        let field = parsed.field.clone();
+        let outcome = ops_papers::void_paper_metadata_field(
+            session,
+            PaperVoidMetadataFieldRequest {
+                intake_id: parsed.intake_id,
+                field: parsed.field,
+                reason: parsed.reason,
+            },
+        )?;
+        let mut body = outcome_json(&outcome);
+        body["intake_id"] = json!(parsed.intake_id);
+        body["field"] = json!(field);
+        body["voided"] = json!(true);
+        Ok(body)
+    })
     .await
 }
 
@@ -279,8 +260,7 @@ pub struct PapersReviewParams {
     intake_id: i64,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
 }
 
 /// A review verb that must be justified: `ack` waves a flagged record
@@ -295,8 +275,7 @@ pub struct PapersReviewParams {
 pub struct PapersJustifiedReviewParams {
     intake_id: i64,
     reason: String,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
 }
 
 impl From<PapersJustifiedReviewParams> for PapersReviewParams {
@@ -324,7 +303,7 @@ async fn write_review_status(
     op: ReviewOp,
 ) -> Result<Value, RpcError> {
     let library = parsed.library.clone();
-    run_paper_metadata_write(ctx, library.as_deref(), method, move |session| {
+    run_paper_metadata_write(ctx, &library, method, move |session| {
         let outcome = op(
             session,
             PaperReviewRequest {
@@ -403,8 +382,7 @@ pub struct PapersContributorAddParams {
     orcid: Option<String>,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
 }
 
 pub async fn contributor_add(
@@ -415,7 +393,7 @@ pub async fn contributor_add(
     let library = parsed.library.clone();
     run_paper_metadata_write(
         ctx,
-        library.as_deref(),
+        &library,
         "papers.metadata.contributor_add",
         move |session| {
             let role = parsed.role.clone();
@@ -450,8 +428,7 @@ pub struct PapersContributorRemoveParams {
     contributor_id: i64,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
 }
 
 pub async fn contributor_remove(
@@ -463,7 +440,7 @@ pub async fn contributor_remove(
     let library = parsed.library.clone();
     run_paper_metadata_write(
         ctx,
-        library.as_deref(),
+        &library,
         "papers.metadata.contributor_remove",
         move |session| {
             let outcome = ops_papers::remove_paper_contributor(

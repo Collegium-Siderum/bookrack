@@ -42,7 +42,7 @@ use eyre::Result;
 /// enumerated here: `natural_name_hint` already holds that table, and
 /// a second copy is one that goes stale on its own schedule.
 fn top_after_help() -> String {
-    let mut out = String::from(
+    let mut out = format!(
         "\
 Environment:
   BOOKRACK_REGISTRY     TOML file mapping --library names to roots
@@ -50,8 +50,10 @@ Environment:
   BOOKRACK_LOG          tracing filter directive (default info; debug for verbose)
 
 First run: `bookrack init` picks a data root, checks Ollama, and writes
-the pointer other shells use. Then:
+the pointer other shells use. Then, with `{example}` standing for the name it
+registered the library under:
 ",
+        example = bookrack_cli_grammar::EXAMPLE_LIBRARY,
     );
     for line in bookrack_cli_grammar::first_step_lines() {
         out.push_str(&line);
@@ -171,8 +173,8 @@ enum Command {
     /// schema version, and tally the cross-store counts: catalog intakes,
     /// vectors-meta chunk count, and intake-file existence on disk.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "verify",
         "verify --library demo",
+        "verify --library demo --json",
     ])]
     Verify,
     /// Inspect the library registry.
@@ -190,8 +192,8 @@ enum Command {
     /// catalog snapshot. The bundle is suitable for attaching to a bug
     /// report.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "diagnose",
-        "diagnose --days 20",
+        "diagnose --library demo",
+        "diagnose --days 20 --library demo",
     ])]
     Diagnose {
         /// Output path for the bundle. Defaults to
@@ -317,9 +319,9 @@ enum Command {
     /// previews a rule in this process and needs neither a daemon nor a
     /// library.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "ingest /path/to/book.epub",
+        "ingest /path/to/book.epub --library demo",
         "ingest --rule /path/to/rule.toml --dry-run",
-        "ingest --rule /path/to/rule.toml --source /path/to/scan.pdf",
+        "ingest --rule /path/to/rule.toml --source /path/to/scan.pdf --library demo",
     ])]
     Ingest(IngestArgs),
     /// Submit one or more papers for ingest.
@@ -328,8 +330,8 @@ enum Command {
     /// `ingest`. Requires a running bookrack daemon; the command exits
     /// with code 2 if no daemon is found.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "glean /path/to/paper.pdf",
-        "glean /path/to/papers-dir/ --recursive",
+        "glean /path/to/paper.pdf --library demo",
+        "glean /path/to/papers-dir/ --recursive --library demo",
     ])]
     Glean(bookrack_cli_grammar::PapersIngestArgs),
     /// Inspect or mutate the persistent ingest queue.
@@ -368,8 +370,8 @@ enum Command {
     },
     /// Drop a book from every store.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "remove 12",
-        "remove --sha a1b2c3d4 --yes",
+        "remove 12 --library demo",
+        "remove --sha a1b2c3d4 --yes --library demo",
     ])]
     Remove(RemoveArgs),
     /// Browse, curate, and export papers on the paper-side surface.
@@ -389,9 +391,9 @@ enum Command {
     /// side and `--year` / `--venue` / `--doi` the paper side, so each
     /// of those requires `--scope` naming the side that has it.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "find --title \"Sample Title\"",
-        "find --year 2020 --scope paper",
-        "find --scope book --awaiting-text",
+        "find --title \"Sample Title\" --library demo",
+        "find --year 2020 --scope paper --library demo",
+        "find --scope book --awaiting-text --library demo",
     ])]
     Find(FindArgs),
     /// Browse both catalogs from one verb.
@@ -406,8 +408,8 @@ enum Command {
     /// carrying each side's own total. It is not the response of any
     /// one control-plane method.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "list",
-        "list --scope paper --limit 20",
+        "list --library demo",
+        "list --scope paper --limit 20 --library demo",
     ])]
     List(ListArgs),
     /// Search both pipelines from one verb.
@@ -420,8 +422,8 @@ enum Command {
     /// results span two corpora and no single corpus fingerprint
     /// describes them. A single-sided one is recorded as usual.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "search \"a sample phrase\"",
-        "search \"a sample phrase\" --scope book --top-k 5",
+        "search \"a sample phrase\" --library demo",
+        "search \"a sample phrase\" --scope book --top-k 5 --library demo",
     ])]
     Search(SearchArgs),
     /// Show one item by its typed id.
@@ -431,8 +433,8 @@ enum Command {
     /// namespaced forms — `bookrack papers show 101` — stay, and mean
     /// the same thing.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "show book:12",
-        "show paper:101",
+        "show book:12 --library demo",
+        "show paper:101 --library demo",
     ])]
     Show {
         /// Item to show, as `<kind>:<id>`.
@@ -440,8 +442,8 @@ enum Command {
     },
     /// Simulate an ingest without writing the live stores.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "dryrun /path/to/book.epub",
-        "dryrun /path/to/book.epub --stdout",
+        "dryrun /path/to/book.epub --library demo",
+        "dryrun /path/to/book.epub --stdout --library demo",
     ])]
     Dryrun(DryrunArgs),
     /// Ask the running bookrack daemon to shut down.
@@ -449,7 +451,7 @@ enum Command {
     /// Exits with code 0 whether or not a daemon was found.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "quit",
-        "quit --library demo",
+        "quit --quiet",
     ])]
     Quit,
     /// Run the interactive install wizard.
@@ -614,7 +616,7 @@ pub(crate) enum LibrariesAction {
     /// configured paths, embed model, vector-store shape, and catalog
     /// counts.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "libraries info",
+        "libraries info --name demo --json",
         "libraries info --name demo",
     ])]
     Info {
@@ -673,8 +675,8 @@ pub(crate) enum LibrariesAction {
     /// The new library has no vector store; run `vectors reset` against
     /// it to rebuild under whatever model the env points at.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "libraries fork demo-fork --data-dir /path/to/library",
-        "libraries fork demo-fork --data-dir /path/to/library --yes",
+        "libraries fork demo-fork --data-dir /path/to/library --library demo",
+        "libraries fork demo-fork --data-dir /path/to/library --yes --library demo",
     ])]
     Fork {
         /// Short name to register in the library registry.
@@ -1129,9 +1131,15 @@ async fn run() -> Result<()> {
     // A locally resolving command keeps its selection to itself: the
     // name is resolved through the config crate, and nothing goes on a
     // wire. A daemon-routed one hands its selection to the
-    // control-plane client, which puts the name on every call.
+    // control-plane client, which puts the name on every call it
+    // prepares, and refuses a library-level call that names none
+    // before it connects.
     if !selection_routing::resolves_root_locally(&cli.command) {
-        bookrack_cli::library_param::init_pending(cli.selection());
+        bookrack_cli::library_param::init(
+            cli.selection()
+                .library
+                .map(bookrack_cli::library_param::Selected::named),
+        );
     }
     let json_global = cli.json;
 
@@ -1320,12 +1328,12 @@ async fn run() -> Result<()> {
                     match cmd::cli_client::helpers::connect(None).await {
                         Ok(client) => {
                             let params = serde_json::json!({ "name": name });
-                            let response = cmd::cli_client::helpers::dispatch(
-                                &client,
+                            let call = bookrack_cli::library_param::prepare(
                                 "library.set_default",
                                 params,
-                            )
-                            .await?;
+                            )?;
+                            let response =
+                                cmd::cli_client::helpers::dispatch(&client, call).await?;
                             if bookrack_cli::render::ctx().is_json() {
                                 cmd::cli_client::helpers::print_value(&response);
                             } else if !bookrack_cli::render::ctx().is_quiet() {
@@ -2982,6 +2990,160 @@ mod tests {
         );
     }
 
+    /// The control-plane methods each daemon-routed command with
+    /// examples sends, keyed by the command path
+    /// `help_gate::examples_in_tree` yields. Every such path has a row,
+    /// so a new command fails the gate below until it is filed here;
+    /// whether a method acts on one library is read from the method
+    /// table, and whether an invocation reaches the daemon at all from
+    /// `selection_routing`, not written here. `index-profile apply`
+    /// sends its actions under the library its plan resolved, and `rpc
+    /// call` the method its example names.
+    const SENT_BY_COMMAND: &[(&str, &[&str])] = &[
+        ("corpus rebuild", &["corpus.rebuild"]),
+        ("diagnose", &["diagnose.run"]),
+        ("doctor", &["doctor.gather"]),
+        ("dryrun", &["dryrun"]),
+        ("find", &["library.find_books", "library.find_papers"]),
+        ("glean", &["glean.submit"]),
+        ("index-profile apply", &[]),
+        ("ingest", &["ingest.submit"]),
+        ("libraries fork", &["library.fork"]),
+        ("libraries info", &["library.info"]),
+        ("libraries list", &[]),
+        ("libraries mount", &["library.mount"]),
+        ("libraries unmount", &["library.unmount"]),
+        ("list", &["library.list_books", "library.list_papers"]),
+        ("logs", &["logs.tail"]),
+        ("metadata ack", &["metadata.ack"]),
+        ("metadata approve", &["metadata.approve"]),
+        ("metadata clear", &["metadata.clear"]),
+        ("metadata contributor-add", &["metadata.contributor_add"]),
+        (
+            "metadata contributor-remove",
+            &["metadata.contributor_remove"],
+        ),
+        ("metadata reaudit", &["metadata.reaudit"]),
+        ("metadata reject", &["metadata.reject"]),
+        ("metadata set", &["metadata.set"]),
+        ("metadata void", &["metadata.void"]),
+        ("papers corpus rebuild", &["papers.corpus_rebuild"]),
+        ("papers dryrun", &["papers.dryrun"]),
+        ("papers export-csl", &["papers.export_csl"]),
+        ("papers find", &["library.find_papers"]),
+        ("papers list", &["library.list_papers"]),
+        ("papers metadata ack", &["papers.metadata.ack"]),
+        ("papers metadata approve", &["papers.metadata.approve"]),
+        ("papers metadata clear", &["papers.metadata.clear"]),
+        (
+            "papers metadata contributor-add",
+            &["papers.metadata.contributor_add"],
+        ),
+        (
+            "papers metadata contributor-remove",
+            &["papers.metadata.contributor_remove"],
+        ),
+        ("papers metadata reaudit", &["papers.metadata.reaudit"]),
+        ("papers metadata reject", &["papers.metadata.reject"]),
+        ("papers metadata reopen", &["papers.metadata.reopen"]),
+        ("papers metadata set", &["papers.metadata.set"]),
+        ("papers metadata void", &["papers.metadata.void"]),
+        ("papers remove", &["papers.remove"]),
+        ("papers show", &["library.show_paper"]),
+        ("papers source", &["papers.fetch_source"]),
+        ("papers stamps reconcile", &["papers.stamps_reconcile"]),
+        ("papers toc", &["library.show_paper_toc"]),
+        ("papers vectors drop", &["papers.vectors_drop"]),
+        ("papers vectors rebuild", &["papers.vectors_rebuild"]),
+        ("papers vectors reembed", &["papers.vectors_reembed"]),
+        ("papers vectors reset", &["papers.vectors_reset"]),
+        ("queue cancel", &["ingest.cancel"]),
+        ("queue clear", &["queue.clear"]),
+        ("queue list", &["queue.list"]),
+        ("queue pause", &["queue.pause"]),
+        ("queue resume", &["queue.resume"]),
+        ("queue retry", &["queue.retry"]),
+        ("queue wait", &["queue.list"]),
+        ("quit", &["daemon.shutdown"]),
+        ("remove", &["remove"]),
+        ("rpc call", &[]),
+        ("rpc list", &["daemon.methods", "daemon.mcp_tools"]),
+        ("search", &["library.search"]),
+        ("show", &["library.show_book", "library.show_paper"]),
+        ("stamps reconcile", &["stamps.reconcile"]),
+        ("status", &["status", "daemon.version"]),
+        ("vectors drop", &["vectors.drop"]),
+        ("vectors rebuild", &["vectors.rebuild"]),
+        ("vectors reembed", &["vectors.reembed"]),
+        ("vectors reset", &["vectors.reset"]),
+        ("verify", &["verify.run"]),
+    ];
+
+    /// The library key `method` must carry, read off the method table:
+    /// `Some` for a method that acts on one library.
+    fn required_library_key(method: &str) -> Option<&'static str> {
+        let sig = bookrack_runtime::control::methods::method_signatures()
+            .iter()
+            .find(|sig| sig.name == method)
+            .unwrap_or_else(|| panic!("`{method}` is not a method the daemon serves"));
+        (sig.selection == "routed")
+            .then_some(sig.library_key)
+            .flatten()
+    }
+
+    /// An example of a command that acts on one library names it: the
+    /// daemon refuses a library-level call that names none, so an
+    /// example without the flag documents a command that cannot run.
+    /// `rpc call` is held to the method it shows: a library method's
+    /// example carries `--library` or the key in its JSON.
+    #[test]
+    fn every_example_of_a_library_level_command_names_its_library() {
+        use clap::CommandFactory;
+
+        let table: BTreeMap<&str, &[&str]> = SENT_BY_COMMAND.iter().copied().collect();
+        let mut unfiled: BTreeSet<String> = BTreeSet::new();
+        let mut unnamed: Vec<String> = Vec::new();
+        for (path, invocation) in help_gate::examples_in_tree(&Cli::command()) {
+            let tokens = help_gate::split_example(&invocation).expect("balanced quotes");
+            let argv = std::iter::once("bookrack".to_string()).chain(tokens.iter().cloned());
+            let parsed = Cli::try_parse_from(argv).expect("every example parses");
+            if selection_routing::resolves_root_locally(&parsed.command) {
+                continue;
+            }
+            let Some(sent) = table.get(path.as_str()) else {
+                unfiled.insert(path);
+                continue;
+            };
+            let flags: Vec<&str> = sent
+                .iter()
+                .filter_map(|method| required_library_key(method))
+                .map(|key| if key == "name" { "--name" } else { "--library" })
+                .collect();
+            let named = |flag: &str| tokens.iter().any(|t| t == "--library" || t == flag);
+            if flags.iter().any(|flag| !named(flag)) {
+                unnamed.push(invocation.clone());
+            }
+            if path == "rpc call"
+                && let [_, _, method, rest @ ..] = tokens.as_slice()
+                && let Some(key) = required_library_key(method)
+                && !named("--library")
+                && !rest
+                    .iter()
+                    .any(|params| params.contains(&format!("\"{key}\"")))
+            {
+                unnamed.push(invocation.clone());
+            }
+        }
+        assert!(
+            unfiled.is_empty(),
+            "commands with examples that SENT_BY_COMMAND does not file: {unfiled:?}"
+        );
+        assert!(
+            unnamed.is_empty(),
+            "examples of a library-level command that name no library: {unnamed:#?}"
+        );
+    }
+
     /// The first-run sequence is offered on the wizard's closing screen
     /// and in the root help trailer, so a step naming a verb the binary
     /// lacks is the first thing a new operator fails at. The same parse
@@ -2990,13 +3152,14 @@ mod tests {
     fn every_first_step_is_a_command_the_binary_accepts() {
         let mut rejected: Vec<String> = Vec::new();
         for step in bookrack_cli_grammar::FIRST_STEPS {
-            let Ok(tokens) = help_gate::split_example(step.invocation) else {
-                rejected.push(format!("{} (unbalanced quotes)", step.invocation));
+            let invocation = step.invocation();
+            let Ok(tokens) = help_gate::split_example(&invocation) else {
+                rejected.push(format!("{invocation} (unbalanced quotes)"));
                 continue;
             };
             let argv = std::iter::once("bookrack".to_string()).chain(tokens);
             if let Err(err) = Cli::try_parse_from(argv) {
-                rejected.push(format!("{} ({})", step.invocation, err.kind()));
+                rejected.push(format!("{invocation} ({})", err.kind()));
             }
         }
         assert!(
@@ -3015,7 +3178,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let mut rest = readme.as_str();
         for step in bookrack_cli_grammar::FIRST_STEPS {
-            let line = format!("./bookrack {}", step.invocation);
+            let line = format!("./bookrack {}", step.invocation());
             let at = rest.find(&line).unwrap_or_else(|| {
                 panic!(
                     "README.md has no `{line}` after the steps before it; \

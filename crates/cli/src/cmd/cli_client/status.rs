@@ -40,6 +40,8 @@ use bookrack_session::LockInfo;
 use eyre::{Context, Result};
 use serde_json::{Value, json};
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 
 pub async fn run(runtime_dir: Option<PathBuf>) -> Result<()> {
@@ -84,13 +86,13 @@ pub async fn run(runtime_dir: Option<PathBuf>) -> Result<()> {
 
 async fn full_card(runtime_dir: Option<&Path>, lock_path: &Path, info: &LockInfo) -> Result<()> {
     let client = helpers::connect(runtime_dir).await?;
-    let status = helpers::dispatch(&client, "status", Value::Null).await?;
+    let status = helpers::dispatch(&client, prepare("status", Value::Null)?).await?;
     // `status` carries the daemon's identity; a daemon that predates
     // that answers `daemon.version` with the two fields it has.
     let identity = if status.get("version").is_some() {
         status.clone()
     } else {
-        helpers::dispatch(&client, "daemon.version", Value::Null).await?
+        helpers::dispatch(&client, prepare("daemon.version", Value::Null)?).await?
     };
     let card = compose_card(lock_path, info, &identity, &status);
     let hint = card_hint(&card);
@@ -102,7 +104,8 @@ async fn full_card(runtime_dir: Option<&Path>, lock_path: &Path, info: &LockInfo
 /// the lock; everything else comes from the daemon.
 ///
 /// The `library` section holds the served set, the unserved one when
-/// there is one, and where an unnamed call lands. A daemon whose
+/// there is one, and the served library the registry's default pointer
+/// names. A daemon whose
 /// `status` carries no `served` predates the set, and its card has no
 /// such section: the libraries it serves are not something the card can
 /// say.
@@ -133,8 +136,8 @@ fn compose_card(lock_path: &Path, info: &LockInfo, identity: &Value, status: &Va
         return card;
     };
     card["library"] = json!({ "served": served });
-    if let Some(reached) = unnamed_calls_reach(served) {
-        card["library"]["default_library"] = Value::String(reached.to_string());
+    if let Some(default) = default_served(served) {
+        card["library"]["default_library"] = Value::String(default.to_string());
     }
     // The libraries the daemon does not serve: a section only when
     // there is one, each with its root and reason.
@@ -165,18 +168,13 @@ fn unmounted_libraries(status: &Value) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-/// The library a call naming none reaches: the served row the registry
-/// marks default, `None` when no served row carries the mark.
-fn unnamed_calls_reach(served: &Value) -> Option<&str> {
-    default_served(served)
-}
-
-/// The name of the served row the registry marks default — the library
-/// a call naming none resolves to.
+/// The name of the served row the daemon marks default — the library
+/// the registry's default pointer names — or `None` when no served row
+/// carries the mark.
 ///
 /// Read off the daemon's own served set rather than inferred from
 /// anything the client knows.
-pub(super) fn default_served(served: &Value) -> Option<&str> {
+fn default_served(served: &Value) -> Option<&str> {
     served
         .as_array()?
         .iter()
@@ -260,7 +258,8 @@ fn worker_label(enabled: Option<&Value>) -> Value {
 /// holds. Exit 0 — the question was answered.
 ///
 /// Carries one row the full card has no use for: the registry's default
-/// library, the one an unqualified command reaches.
+/// library, the one a command resolving a data root in this process
+/// falls back to.
 fn not_running_card(lock_path: &Path) -> Result<()> {
     let card = json!({
         "daemon": {
@@ -413,7 +412,7 @@ fn unmounted_rows(unmounted: &serde_json::Map<String, Value>) -> serde_json::Map
 }
 
 /// One `<name>: <root>` entry per served library, the root marked
-/// `(default)` on the library an unnamed call reaches.
+/// `(default)` on the library the registry's default pointer names.
 fn served_rows(served: &[Value]) -> serde_json::Map<String, Value> {
     let mut rows = serde_json::Map::new();
     for row in served {
@@ -604,10 +603,10 @@ mod tests {
         assert_eq!(human["registry"]["default"], "(unreadable: boom)");
     }
 
-    /// More than one library: every one is listed, and the row saying
-    /// where an unnamed call lands names the default.
+    /// More than one library: every one is listed, and the default row
+    /// names the library the registry's pointer names.
     #[test]
-    fn a_multi_library_daemon_lists_them_and_names_where_unnamed_calls_land() {
+    fn a_multi_library_daemon_lists_them_and_marks_the_registry_default() {
         let status = json!({
             "served": [
                 { "name": "alpha", "data_dir": "/data/alpha", "default": true },
@@ -631,8 +630,7 @@ mod tests {
         assert_eq!(human["library"]["served"]["beta"], "/data/beta", "{human}");
     }
 
-    /// A served set with no default row carries no row saying where an
-    /// unnamed call lands.
+    /// A served set with no default row carries no default row.
     #[test]
     fn no_default_among_the_served_is_no_default_row() {
         let status = json!({

@@ -115,6 +115,23 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **Every library-level call names its library — breaking.** A control
+  plane method or MCP tool that acts on one library requires it —
+  `library`, or `name` for the control plane's `library.info` — and a
+  call whose params lack it, carry `null`, or carry an empty string is
+  answered `-32602`, `this call names no library`, the mounted libraries
+  in the hint, before the method runs. One mounted library is no
+  exception, and a registry `default` does not stand in. Each library
+  tool's input schema lists `library` as required. A CLI command that
+  acts on one library is refused without `--library` in the same terms,
+  exit `2`, before it connects, asks for a confirmation, or subscribes
+  to events, so the refusal comes whether or not a daemon is running;
+  `libraries info` takes `--name` too. `doctor.gather` is the one
+  method whose library is optional: named, it reports that library;
+  unnamed, the process alone. `daemon.methods` lists its selection as
+  `optional`. The first-run steps, the wizard's closing screen, and the
+  examples in `--help` name the library (`docs/UPGRADE.md`, *Every
+  library-level call names its library*).
 - **`bookrack init` offers to register a library already beside the
   binary.** When the `bookrack-data/` directory next to the binary
   carries an identity manifest, the interactive wizard offers to
@@ -729,6 +746,11 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Removed
 
+- **Routing a call that names no library.** No call goes to the
+  registry default or to the only mounted library on its own: the
+  refusal that named the mounted libraries with `-32010` when a call
+  naming none could not be routed is gone with the route, and a call
+  naming none is `-32602` (see *Changed*).
 - **The library a daemon came up under.** `daemon.status` loses
   `library` and `data_dir`, and its `served` rows lose `primary`: a
   daemon is not identified by a library it serves, and which daemon

@@ -30,6 +30,8 @@ use bookrack_cli_grammar::RpcAction;
 use eyre::Result;
 use serde_json::{Value, json};
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 
 pub async fn run(action: &RpcAction, runtime_dir: Option<&Path>) -> Result<()> {
@@ -59,16 +61,17 @@ async fn call(method: &str, params: Option<&str>, runtime_dir: Option<&Path>) ->
         }
         None => Value::Null,
     };
+    let call = prepare(method, payload)?;
     let client = helpers::connect(runtime_dir).await?;
-    let value = helpers::dispatch(&client, method, payload).await?;
+    let value = helpers::dispatch(&client, call).await?;
     helpers::print_value(&value);
     Ok(())
 }
 
 async fn list(runtime_dir: Option<&Path>) -> Result<()> {
     let client = helpers::connect(runtime_dir).await?;
-    let methods = helpers::dispatch(&client, "daemon.methods", Value::Null).await?;
-    let mcp = helpers::dispatch(&client, "daemon.mcp_tools", Value::Null).await?;
+    let methods = helpers::dispatch(&client, prepare("daemon.methods", Value::Null)?).await?;
+    let mcp = helpers::dispatch(&client, prepare("daemon.mcp_tools", Value::Null)?).await?;
     let ctx = ctx();
     if ctx.is_quiet() {
         return Ok(());

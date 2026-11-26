@@ -499,7 +499,10 @@ async fn a_tool_call_round_trips_and_is_attributed_to_the_mcp_surface() {
     let client = fx.connect().await;
 
     let result = client
-        .call_tool(call("library.stats", serde_json::json!({})))
+        .call_tool(call(
+            "library.stats",
+            serde_json::json!({ "library": "fixture" }),
+        ))
         .await
         .expect("library.stats");
     let body = body_json(&result);
@@ -532,7 +535,7 @@ async fn show_book_reads_an_unknown_intake_as_a_null_body() {
     let result = client
         .call_tool(call(
             "library.show_book",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
         ))
         .await
         .expect("library.show_book");
@@ -559,7 +562,7 @@ async fn a_passage_read_of_the_reference_kind_is_invalid_params() {
             std::time::Duration::from_secs(10),
             client.call_tool(call(
                 tool,
-                serde_json::json!({ "node_id": 1, "kind": "reference" }),
+                serde_json::json!({ "library": "fixture", "node_id": 1, "kind": "reference" }),
             )),
         )
         .await
@@ -575,6 +578,48 @@ async fn a_passage_read_of_the_reference_kind_is_invalid_params() {
             data.message, "cannot read passages of kind \"reference\"",
             "{tool}"
         );
+    }
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// A tool call naming no library is refused as bad params, with the
+/// mounted libraries in the hint, though the registry declares a
+/// default: a library-level tool always names its library.
+#[tokio::test]
+async fn a_tool_call_naming_no_library_is_invalid_params_with_the_mounted_names() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    for (tool, arguments) in [
+        ("library.search", serde_json::json!({ "query": "almanac" })),
+        ("library.stats", serde_json::json!({})),
+        ("library.info", serde_json::json!({ "library": "" })),
+    ] {
+        let err = client
+            .call_tool(call(tool, arguments))
+            .await
+            .expect_err("a call naming no library must be refused");
+        let data = rpc_error(err);
+        assert_eq!(
+            data.code,
+            ErrorCode::INVALID_PARAMS,
+            "{tool}: {}",
+            data.message
+        );
+        assert_eq!(data.message, "this call names no library", "{tool}");
+        let problem: bookrack_core::ProblemData =
+            serde_json::from_value(data.data.expect("data slot filled")).expect("ProblemData");
+        let detail = problem.detail.unwrap_or_default();
+        assert!(detail.contains("`library`"), "{tool}: {detail}");
+        let hint = problem.hint.unwrap_or_default();
+        for name in ["fixture", "second"] {
+            assert!(
+                hint.contains(name),
+                "{tool}: the hint must offer {name}: {hint}"
+            );
+        }
     }
 
     let _ = client.cancel().await;
@@ -866,9 +911,12 @@ async fn library_info_reports_the_selected_librarys_identity() {
         "the card reports another library's root: {body}"
     );
 
-    // Without a selector the card describes the default library.
+    // Named back to the registry default, the card follows the name.
     let result = client
-        .call_tool(call("library.info", serde_json::json!({})))
+        .call_tool(call(
+            "library.info",
+            serde_json::json!({ "library": "fixture" }),
+        ))
         .await
         .expect("library.info for the default library");
     let body = body_json(&result);
@@ -1207,7 +1255,7 @@ async fn search_distinguishes_caller_input_from_environmental_faults() {
     let err = client
         .call_tool(call(
             "library.search",
-            serde_json::json!({ "query": "q", "kind": "papers" }),
+            serde_json::json!({ "library": "fixture", "query": "q", "kind": "papers" }),
         ))
         .await
         .expect_err("an unknown kind must be rejected");
@@ -1216,7 +1264,10 @@ async fn search_distinguishes_caller_input_from_environmental_faults() {
     // A catalog-only handle has no warm search backend: the same tool
     // with valid arguments fails as an internal (environmental) error.
     let err = client
-        .call_tool(call("library.search", serde_json::json!({ "query": "q" })))
+        .call_tool(call(
+            "library.search",
+            serde_json::json!({ "library": "fixture", "query": "q" }),
+        ))
         .await
         .expect_err("search without a backend must fail");
     assert_eq!(rpc_error(err).code, ErrorCode::INTERNAL_ERROR);
@@ -1238,7 +1289,7 @@ async fn find_books_filters_on_the_requested_lifecycle_statuses() {
     let result = client
         .call_tool(call(
             "library.find_books",
-            serde_json::json!({ "statuses": ["embedded"] }),
+            serde_json::json!({ "library": "fixture", "statuses": ["embedded"] }),
         ))
         .await
         .expect("find_books with a status filter");
@@ -1279,7 +1330,7 @@ async fn find_books_lists_the_scans_awaiting_text() {
     let result = client
         .call_tool(call(
             "library.find_books",
-            serde_json::json!({ "awaiting_text": true }),
+            serde_json::json!({ "library": "fixture", "awaiting_text": true }),
         ))
         .await
         .expect("find_books with awaiting_text");
@@ -1307,7 +1358,7 @@ async fn find_books_refuses_a_status_no_book_can_be_in() {
     let err = client
         .call_tool(call(
             "library.find_books",
-            serde_json::json!({ "statuses": ["embeded"] }),
+            serde_json::json!({ "library": "fixture", "statuses": ["embeded"] }),
         ))
         .await
         .expect_err("a misspelled status must be rejected");
@@ -1346,7 +1397,7 @@ async fn list_metadata_refuses_a_confidence_grade_no_audit_writes() {
     let err = client
         .call_tool(call(
             "library.list_metadata",
-            serde_json::json!({ "confidence_in": ["quite-sure"] }),
+            serde_json::json!({ "library": "fixture", "confidence_in": ["quite-sure"] }),
         ))
         .await
         .expect_err("a confidence grade outside the audit's set must be rejected");
@@ -1371,7 +1422,7 @@ async fn list_metadata_refuses_a_confidence_grade_no_audit_writes() {
     let err = client
         .call_tool(call(
             "library.list_metadata",
-            serde_json::json!({ "review_status_in": ["maybe"] }),
+            serde_json::json!({ "library": "fixture", "review_status_in": ["maybe"] }),
         ))
         .await
         .expect_err("a review status outside the set must be rejected");
@@ -1772,7 +1823,10 @@ async fn an_object_answer_carries_structured_content_and_a_null_or_array_one_doe
     let client = fx.connect().await;
 
     let stats = client
-        .call_tool(call("library.stats", serde_json::json!({})))
+        .call_tool(call(
+            "library.stats",
+            serde_json::json!({ "library": "fixture" }),
+        ))
         .await
         .expect("library.stats");
     let text = stats.content[0]
@@ -1799,7 +1853,7 @@ async fn an_object_answer_carries_structured_content_and_a_null_or_array_one_doe
     let found = client
         .call_tool(call(
             "library.show_metadata_report",
-            serde_json::json!({ "intake_id": book }),
+            serde_json::json!({ "library": "fixture", "intake_id": book }),
         ))
         .await
         .expect("library.show_metadata_report");
@@ -1809,15 +1863,15 @@ async fn an_object_answer_carries_structured_content_and_a_null_or_array_one_doe
     for (tool, arguments) in [
         (
             "library.show_book",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
         ),
         (
             "library.show_audit_trail",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
         ),
         (
             "library.show_audit_trail",
-            serde_json::json!({ "intake_id": fx.intake_id }),
+            serde_json::json!({ "library": "fixture", "intake_id": fx.intake_id }),
         ),
     ] {
         let result = client
@@ -1871,20 +1925,24 @@ async fn a_per_request_client_sees_output_schemas_and_structured_content_on_obje
     );
 
     for (tool, arguments, carries) in [
-        ("library.stats", serde_json::json!({}), true),
+        (
+            "library.stats",
+            serde_json::json!({ "library": "fixture" }),
+            true,
+        ),
         (
             "library.show_book",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
             false,
         ),
         (
             "library.show_pipeline_trail",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
             false,
         ),
         (
             "library.show_audit_trail",
-            serde_json::json!({ "intake_id": fx.intake_id }),
+            serde_json::json!({ "library": "fixture", "intake_id": fx.intake_id }),
             false,
         ),
     ] {
@@ -1928,7 +1986,7 @@ async fn the_book_report_grades_under_the_librarys_audit_profile_overlay() {
     let report = || {
         call(
             "library.show_metadata_report",
-            serde_json::json!({ "intake_id": book }),
+            serde_json::json!({ "library": "fixture", "intake_id": book }),
         )
     };
     let title_flags = |body: &serde_json::Value| -> Vec<String> {
@@ -1975,7 +2033,7 @@ async fn params_that_do_not_fit_a_tool_are_invalid_params_under_its_name() {
     for (tool, arguments) in [
         (
             "library.show_book",
-            serde_json::json!({ "intake_id": "one" }),
+            serde_json::json!({ "library": "fixture", "intake_id": "one" }),
         ),
         ("session.logs_tail", serde_json::json!({ "n": "three" })),
     ] {

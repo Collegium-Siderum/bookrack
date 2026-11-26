@@ -34,7 +34,7 @@ use bookrack_vectors::{ChunkReader, META_FILENAME};
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 /// One pipeline's write surface and the stores it writes to.
 #[derive(Clone, Copy)]
@@ -141,7 +141,14 @@ async fn fill(
     paths: &[PathBuf],
 ) -> Result<()> {
     *id += 1;
-    let submitted = ok_result(reader, w, *id, side.submit, json!({ "paths": paths })).await?;
+    let submitted = ok_result(
+        reader,
+        w,
+        *id,
+        side.submit,
+        json!({ "library": LIBRARY, "paths": paths }),
+    )
+    .await?;
     let jobs: Vec<String> = submitted["job_ids"]
         .as_array()
         .with_context(|| format!("no job ids: {submitted}"))?
@@ -258,7 +265,14 @@ async fn drop_reports_the_demoted_kind(side: Side, sock: PathBuf, root: PathBuf)
     let sources = tempfile::tempdir()?;
 
     id += 1;
-    let empty = call(&mut r, &mut w, id, side.drop, json!({ "yes": true })).await?;
+    let empty = call(
+        &mut r,
+        &mut w,
+        id,
+        side.drop,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
     assert_eq!(
         empty["error"]["code"].as_i64(),
         Some(-32602),
@@ -276,10 +290,17 @@ async fn drop_reports_the_demoted_kind(side: Side, sock: PathBuf, root: PathBuf)
     .await?;
 
     id += 1;
-    let reply = ok_result(&mut r, &mut w, id, side.drop, json!({ "yes": true })).await?;
+    let reply = ok_result(
+        &mut r,
+        &mut w,
+        id,
+        side.drop,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
     assert_eq!(
         reply,
-        json!({ "ok": true, "kind": "brute-force", "library": crate::common::LIBRARY }),
+        json!({ "ok": true, "kind": "brute-force", "library": LIBRARY }),
         "{}",
         side.drop
     );
@@ -298,9 +319,16 @@ async fn reconcile_returns_the_stamps_it_wrote(
     root: PathBuf,
 ) -> Result<()> {
     let (mut r, mut w) = connect(&sock).await?;
-    let reply = ok_result(&mut r, &mut w, 1, side.reconcile, json!({})).await?;
+    let reply = ok_result(
+        &mut r,
+        &mut w,
+        1,
+        side.reconcile,
+        json!({"library": LIBRARY}),
+    )
+    .await?;
     assert_eq!(reply["ok"], Value::Bool(true), "{reply}");
-    assert_eq!(reply["library"], crate::common::LIBRARY, "{reply}");
+    assert_eq!(reply["library"], LIBRARY, "{reply}");
     assert_eq!(
         reply["vector_dim"].as_u64(),
         Some(EmbedStub::DIMENSION as u64),
@@ -335,12 +363,19 @@ async fn reset_resume_with_nothing_to_resume_reports_zero(
     _root: PathBuf,
 ) -> Result<()> {
     let (mut r, mut w) = connect(&sock).await?;
-    let reply = ok_result(&mut r, &mut w, 1, side.reset, json!({ "resume": true })).await?;
+    let reply = ok_result(
+        &mut r,
+        &mut w,
+        1,
+        side.reset,
+        json!({ "library": LIBRARY, "resume": true }),
+    )
+    .await?;
     assert_eq!(
         reply,
         json!({
             "ok": true,
-            "library": crate::common::LIBRARY,
+            "library": LIBRARY,
             "resumed": true,
             "intakes_reembedded": 0,
             "chunks_written": 0,
@@ -380,9 +415,16 @@ async fn reset_reports_what_it_reembedded(side: Side, sock: PathBuf, root: PathB
     );
 
     id += 1;
-    let reply = ok_result(&mut r, &mut w, id, side.reset, json!({ "yes": true })).await?;
+    let reply = ok_result(
+        &mut r,
+        &mut w,
+        id,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
     assert_eq!(reply["ok"], Value::Bool(true), "{reply}");
-    assert_eq!(reply["library"], crate::common::LIBRARY, "{reply}");
+    assert_eq!(reply["library"], LIBRARY, "{reply}");
     assert_eq!(reply["resumed"], Value::Bool(false), "{reply}");
     let reembedded = reply["intakes_reembedded"]
         .as_u64()
@@ -432,7 +474,14 @@ async fn reset_resume_reports_this_runs_share_only(
     )?;
 
     id += 1;
-    let reply = ok_result(&mut r, &mut w, id, side.reset, json!({ "resume": true })).await?;
+    let reply = ok_result(
+        &mut r,
+        &mut w,
+        id,
+        side.reset,
+        json!({ "library": LIBRARY, "resume": true }),
+    )
+    .await?;
     assert_eq!(reply["resumed"], Value::Bool(true), "{reply}");
     assert_eq!(
         reply["intakes_reembedded"].as_u64(),
@@ -496,7 +545,7 @@ async fn rebuild_too_large_for_the_store_keeps_the_index(
         &mut w,
         id,
         side.rebuild,
-        json!({ "kind": "ivf-flat", "num_partitions": 1 }),
+        json!({ "library": LIBRARY, "kind": "ivf-flat", "num_partitions": 1 }),
     )
     .await?;
     let before = index_state(&root, side).await?;
@@ -513,7 +562,7 @@ async fn rebuild_too_large_for_the_store_keeps_the_index(
         &mut w,
         id,
         side.rebuild,
-        json!({ "kind": "ivf-flat", "num_partitions": 256 }),
+        json!({ "library": LIBRARY, "kind": "ivf-flat", "num_partitions": 256 }),
     )
     .await?;
     assert_eq!(

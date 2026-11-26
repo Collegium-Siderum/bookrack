@@ -25,7 +25,7 @@ use bookrack_ops::error_class::ErrorKind;
 use bookrack_ops::methods::dispatch::{
     DispatchContext, DispatchError, HostContext, Reply, dispatch,
 };
-use bookrack_ops::methods::{LIBRARY_METHODS, Surface, library_method};
+use bookrack_ops::methods::{LIBRARY_METHODS, Selection, Surface, library_method};
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSink, Region, WriteIntent};
@@ -87,6 +87,27 @@ struct Fixture {
     announced: Arc<Announced>,
 }
 
+/// `params` with the fixture's library under the key `name` reads it
+/// from on `surface`, unless that key is already there.
+fn named(name: &str, surface: Surface, mut params: Value) -> Value {
+    let spec = library_method(name).unwrap_or_else(|| panic!("{name} is in the table"));
+    let Selection::Routed {
+        control_key,
+        mcp_key,
+    } = spec.selection
+    else {
+        return params;
+    };
+    let key = match surface {
+        Surface::ControlPlane => control_key,
+        Surface::Mcp => mcp_key,
+    };
+    if let Some(body) = params.as_object_mut() {
+        body.entry(key).or_insert_with(|| json!("alpha"));
+    }
+    params
+}
+
 impl Fixture {
     async fn build() -> Fixture {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -141,8 +162,28 @@ impl Fixture {
         }
     }
 
-    /// Run the method the control plane calls `name` on `surface`.
+    /// Run the method the control plane calls `name` on `surface`,
+    /// naming the fixture's library under the surface's own key unless
+    /// `params` already carry that key.
     async fn call(
+        &self,
+        name: &str,
+        surface: Surface,
+        caller: &Caller,
+        params: Value,
+    ) -> Result<Reply, DispatchError> {
+        self.call_with_host(
+            name,
+            surface,
+            caller,
+            named(name, surface, params),
+            &Host { fail: false },
+        )
+        .await
+    }
+
+    /// [`Self::call`] with `params` sent as they are.
+    async fn call_raw(
         &self,
         name: &str,
         surface: Surface,
@@ -647,15 +688,18 @@ async fn the_library_card_routes_by_each_surfaces_key_and_asks_the_host() {
     );
     assert_eq!(refused.kind, ErrorKind::InvalidLibrary);
     // MCP reads `library`, so a `name` is an unknown field and the call
-    // routes to the default.
-    fx.call(
-        "library.info",
-        Surface::Mcp,
-        &Caller::mcp(),
-        json!({ "name": "ghost" }),
-    )
-    .await
-    .expect("the default library's card");
+    // names no library.
+    let refused = judged(
+        fx.call_raw(
+            "library.info",
+            Surface::Mcp,
+            &Caller::mcp(),
+            json!({ "name": "ghost" }),
+        )
+        .await,
+    );
+    assert_eq!(refused.kind, ErrorKind::InvalidParams);
+    assert_eq!(refused.problem.summary, "this call names no library");
     let refused = judged(
         fx.call(
             "library.info",
@@ -672,7 +716,7 @@ async fn the_library_card_routes_by_each_surfaces_key_and_asks_the_host() {
             "library.info",
             Surface::Mcp,
             &Caller::mcp(),
-            json!({}),
+            json!({ "library": "alpha" }),
             &Host { fail: true },
         )
         .await
@@ -685,6 +729,39 @@ async fn the_library_card_routes_by_each_surfaces_key_and_asks_the_host() {
             panic!("the host's failure was judged here: {classified:?}")
         }
         Ok(reply) => panic!("the card must fail: {}", reply.text),
+    }
+}
+
+/// Every method of the table refuses a call that names no library on
+/// either surface, before it reads anything else off the params: a
+/// call whose other params are wrong too is refused for the library.
+#[tokio::test]
+async fn every_method_refuses_a_call_naming_no_library() {
+    let fx = Fixture::build().await;
+    for spec in LIBRARY_METHODS {
+        for surface in [Surface::ControlPlane, Surface::Mcp] {
+            if surface == Surface::Mcp && spec.mcp_name.is_none() {
+                continue;
+            }
+            for params in [json!({}), json!({ "library": "", "name": "" })] {
+                let refused = judged(
+                    fx.call_raw(spec.name, surface, &Caller::mcp(), params)
+                        .await,
+                );
+                assert_eq!(refused.kind, ErrorKind::InvalidParams, "{}", spec.name);
+                assert_eq!(
+                    refused.problem.summary, "this call names no library",
+                    "{} on {surface:?}",
+                    spec.name
+                );
+                assert_eq!(
+                    refused.problem.data.hint.as_deref(),
+                    Some("Name the library this call acts on; mounted: alpha."),
+                    "{}",
+                    spec.name
+                );
+            }
+        }
     }
 }
 

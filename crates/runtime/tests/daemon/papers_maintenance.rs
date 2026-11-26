@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use eyre::{Result, eyre};
 use serde_json::json;
 
-use crate::common::{build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -75,7 +75,7 @@ async fn papers_maintenance_methods_are_dispatched_and_callable_on_empty_library
             "jsonrpc": "2.0",
             "id": 2,
             "method": "papers.corpus_rebuild",
-            "params": {"dry_run": true, "yes": true},
+            "params": {"library": LIBRARY, "dry_run": true, "yes": true},
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;
@@ -98,7 +98,7 @@ async fn papers_maintenance_methods_are_dispatched_and_callable_on_empty_library
             "jsonrpc": "2.0",
             "id": 3,
             "method": "papers.corpus_rebuild",
-            "params": {"dry_run": true},
+            "params": {"library": LIBRARY, "dry_run": true},
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;
@@ -113,7 +113,7 @@ async fn papers_maintenance_methods_are_dispatched_and_callable_on_empty_library
             "jsonrpc": "2.0",
             "id": 4,
             "method": "papers.corpus_rebuild",
-            "params": {"yes": true},
+            "params": {"library": LIBRARY, "yes": true},
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;
@@ -132,7 +132,7 @@ async fn papers_maintenance_methods_are_dispatched_and_callable_on_empty_library
             "jsonrpc": "2.0",
             "id": 5,
             "method": "papers.corpus_rebuild",
-            "params": {"plan_id": "bogus-plan"},
+            "params": {"library": LIBRARY, "plan_id": "bogus-plan"},
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;
@@ -144,7 +144,7 @@ async fn papers_maintenance_methods_are_dispatched_and_callable_on_empty_library
             "jsonrpc": "2.0",
             "id": 6,
             "method": "papers.corpus_rebuild",
-            "params": {"yes": true, "plan_id": "bogus-plan"},
+            "params": {"library": LIBRARY, "yes": true, "plan_id": "bogus-plan"},
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;
@@ -155,7 +155,7 @@ async fn papers_maintenance_methods_are_dispatched_and_callable_on_empty_library
             "jsonrpc": "2.0",
             "id": 7,
             "method": "papers.corpus_rebuild",
-            "params": {"yes": true, "plan_id": exec_plan.as_str()},
+            "params": {"library": LIBRARY, "yes": true, "plan_id": exec_plan.as_str()},
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;
@@ -171,7 +171,7 @@ async fn papers_maintenance_methods_are_dispatched_and_callable_on_empty_library
             "jsonrpc": "2.0",
             "id": 8,
             "method": "papers.corpus_rebuild",
-            "params": {"yes": true, "plan_id": exec_plan.as_str()},
+            "params": {"library": LIBRARY, "yes": true, "plan_id": exec_plan.as_str()},
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;

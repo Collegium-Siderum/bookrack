@@ -5,13 +5,14 @@
 //!
 //! The pointer has two homes: the registry file on disk, and the cache
 //! a running daemon seeded from it at bring-up. A CLI that wrote only
-//! the file left the two disagreeing — `libraries list` and the status
-//! card would report the new default while unnamed calls kept reaching
-//! the old one, which is three surfaces and two answers.
+//! the file would leave the two disagreeing — `libraries list` would
+//! report the new default while the daemon's served set kept marking
+//! the old one.
 //!
-//! The discriminating question is the third one: whether an *unnamed*
-//! call lands on the new default. The first two read the registry, so
-//! an implementation that only writes the file satisfies both.
+//! The discriminating question is the second one: the daemon's own
+//! report of its served set answers from the cache, so an
+//! implementation that only writes the file leaves it on the old
+//! default. The listing reads the file and passes either way.
 //!
 //! The embedder probe on the daemon's startup path is answered by
 //! [`EmbedStub`], so no Ollama daemon is required.
@@ -100,9 +101,9 @@ async fn the_daemon_follows_a_default_moved_from_the_cli() {
         "the registry listing does not mark beta as the default: {listing}",
     );
 
-    // 2. The daemon's own report of the served set. It answers from
-    //    the cache, not from the file, so this is already more than a
-    //    second reading of the registry.
+    // 2. The one that discriminates: the daemon's own report of the
+    //    served set. It answers from the cache, not from the file, so a
+    //    CLI that wrote the registry and told nobody leaves it on alpha.
     let status = run(&sandbox, &["--json", "status"]).await;
     let status = String::from_utf8_lossy(&status.stdout).into_owned();
     let card: serde_json::Value =
@@ -117,27 +118,6 @@ async fn the_daemon_follows_a_default_moved_from_the_cli() {
         served_default,
         Some("beta"),
         "the daemon's served set still marks another library as the default: {status}",
-    );
-
-    // 3. The one that discriminates: an unnamed call, which the daemon
-    //    routes through its own default pointer. A CLI that wrote the
-    //    registry and told nobody leaves this one on alpha.
-    let info = run(&sandbox, &["--json", "libraries", "info"]).await;
-    assert!(
-        info.status.success(),
-        "the unnamed info call failed: status={:?} stderr={}",
-        info.status,
-        String::from_utf8_lossy(&info.stderr),
-    );
-    let info = String::from_utf8_lossy(&info.stdout).into_owned();
-    assert!(
-        info.contains("beta-root"),
-        "the daemon still routes an unnamed call to the old default \
-         (the registry says beta, the daemon answers from another root): {info}",
-    );
-    assert!(
-        !info.contains("alpha-root"),
-        "the unnamed call reached the old default: {info}",
     );
 
     stop(daemon).await;

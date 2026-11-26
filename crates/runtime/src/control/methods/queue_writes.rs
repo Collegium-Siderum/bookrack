@@ -148,7 +148,7 @@ pub async fn retry(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
             let mut not_mounted = None;
             let mut fault = None;
             let outcome = retry_terminal(guard, &selector, |library| {
-                match ctx.registry.get(Some(library)) {
+                match ctx.registry.get(library) {
                     Ok(_) => true,
                     Err(
                         e @ (RegistryError::LibraryUnknown { .. }
@@ -335,7 +335,7 @@ pub(super) fn enqueue_against<T>(
     enqueue: impl FnOnce(&mut QueueState) -> T,
 ) -> Result<(T, QueueTick), RpcError> {
     mutate_jobs_and_persist(&ctx.queue_state, &ctx.queue_state_path, |guard| {
-        ctx.registry.get(Some(library)).map_err(registry_err)?;
+        ctx.registry.get(library).map_err(registry_err)?;
         Ok(enqueue(guard))
     })
 }

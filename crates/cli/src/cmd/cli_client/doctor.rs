@@ -150,14 +150,14 @@ pub async fn run(
             Ok(client) => {
                 // Not opened through `helpers::connect`: this call sits
                 // between two fallbacks that run without a daemon, and
-                // that helper reads "no daemon" as an error. The two
-                // things it would have done on the way are done here:
-                // the selection is settled into a name now that a
-                // daemon can answer which root it serves, and the gate
-                // puts that name on the call.
-                helpers::settle_library_selection();
-                let params = library_param::apply("doctor.gather", Value::Null)?;
-                let value = helpers::call_rpc(&client, "doctor.gather", params)
+                // that helper reads "no daemon" as an error. The call
+                // still passes the gate, which puts the invocation's
+                // library on it when there is one; the library of
+                // `doctor.gather` is optional, so an unnamed call goes
+                // out as the process report.
+                let (method, params) =
+                    library_param::prepare("doctor.gather", Value::Null)?.into_parts();
+                let value = helpers::call_rpc(&client, &method, params)
                     .await
                     .map_err(eyre::Report::from)?;
                 bookrack_runtime::doctor::render_value(&value, json)

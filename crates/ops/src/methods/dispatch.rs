@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::params::*;
-use super::{MethodSpec, RoutedParams, Surface};
+use super::{MethodSpec, RoutedParams, Selection, Surface};
 use crate::dto::writes::{
     AcknowledgeMetadataGapRequest, AddContributorOutcome, AddContributorRequest,
     ApproveMetadataRequest, ClearMetadataFieldRequest, ReauditMetadataRequest, ReauditOutcome,
@@ -100,6 +100,17 @@ where
     E: Embedder + Send + Sync + 'static,
 {
     let method = spec.wire_name(surface);
+    if let Selection::Routed {
+        control_key,
+        mcp_key,
+    } = spec.selection
+    {
+        let key = match surface {
+            Surface::ControlPlane => control_key,
+            Surface::Mcp => mcp_key,
+        };
+        check_library_named(ctx.registry, method, key, params.as_ref())?;
+    }
     let params = match params {
         None | Some(Value::Null) => json!({}),
         Some(value) => value,
@@ -555,7 +566,7 @@ struct NoBody {
 /// A book-side metadata write as both surfaces ask for it: the library
 /// selector, the book, and what to do.
 struct BookWriteCall {
-    library: Option<String>,
+    library: String,
     book: i64,
     action: BookWrite,
 }
@@ -617,7 +628,7 @@ fn book_write(
                 reason: Some(p.reason),
                 confirmed: p.confirmed.unwrap_or(false),
             };
-            call(Some(p.library), p.intake_id, BookWrite::Set(request))
+            call(p.library, p.intake_id, BookWrite::Set(request))
         }
         (Surface::ControlPlane, "metadata.clear") => {
             let p: MetadataClearParams = parse(method, params)?;
@@ -635,7 +646,7 @@ fn book_write(
                 field: p.field,
                 reason: Some(p.reason),
             };
-            call(Some(p.library), p.intake_id, BookWrite::Clear(request))
+            call(p.library, p.intake_id, BookWrite::Clear(request))
         }
         (Surface::ControlPlane, "metadata.void") => {
             let p: MetadataVoidParams = parse(method, params)?;
@@ -653,7 +664,7 @@ fn book_write(
                 field: p.field,
                 reason: Some(p.reason),
             };
-            call(Some(p.library), p.intake_id, BookWrite::Void(request))
+            call(p.library, p.intake_id, BookWrite::Void(request))
         }
         (Surface::ControlPlane, "metadata.reaudit") => {
             let p: MetadataReauditParams = parse(method, params)?;
@@ -669,11 +680,7 @@ fn book_write(
             let request = ReauditMetadataRequest {
                 intake_id: p.intake_id,
             };
-            call(
-                Some(p.library),
-                p.intake_id,
-                BookWrite::Reaudit(request, None),
-            )
+            call(p.library, p.intake_id, BookWrite::Reaudit(request, None))
         }
         (Surface::ControlPlane, "metadata.contributor_add") => {
             let p: MetadataContributorAddParams = parse(method, params)?;
@@ -695,11 +702,7 @@ fn book_write(
                 nationality: p.nationality,
                 reason: Some(p.reason),
             };
-            call(
-                Some(p.library),
-                p.intake_id,
-                BookWrite::ContributorAdd(request),
-            )
+            call(p.library, p.intake_id, BookWrite::ContributorAdd(request))
         }
         (Surface::ControlPlane, "metadata.contributor_remove") => {
             let p: MetadataContributorRemoveParams = parse(method, params)?;
@@ -718,7 +721,7 @@ fn book_write(
                 reason: Some(p.reason),
             };
             call(
-                Some(p.library),
+                p.library,
                 p.intake_id,
                 BookWrite::ContributorRemove(request),
             )
@@ -737,7 +740,7 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(Some(p.library), p.intake_id, BookWrite::Ack(request))
+            call(p.library, p.intake_id, BookWrite::Ack(request))
         }
         (Surface::ControlPlane, "metadata.approve") => {
             let p: MetadataApproveParams = parse(method, params)?;
@@ -753,7 +756,7 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(Some(p.library), p.intake_id, BookWrite::Approve(request))
+            call(p.library, p.intake_id, BookWrite::Approve(request))
         }
         (Surface::ControlPlane, "metadata.reject") => {
             let p: MetadataRejectParams = parse(method, params)?;
@@ -769,7 +772,7 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(Some(p.library), p.intake_id, BookWrite::Reject(request))
+            call(p.library, p.intake_id, BookWrite::Reject(request))
         }
         _ => return Err(fault(&NoBody { method })),
     })
@@ -791,10 +794,7 @@ async fn book_metadata_write<E>(
 where
     E: Embedder + Send + Sync + 'static,
 {
-    let handle = ctx
-        .registry
-        .get(call.library.as_deref())
-        .map_err(|e| registry(&e))?;
+    let handle = ctx.registry.get(&call.library).map_err(|e| registry(&e))?;
     if let BookWrite::Reaudit(_, Some(profile)) = &call.action {
         audit_overlay::require_known_profile(
             Some(profile.as_str()),
@@ -951,12 +951,36 @@ fn parse<T: DeserializeOwned>(method: &'static str, params: Value) -> Result<T, 
     })
 }
 
-/// The handle the params' selection routes to.
+/// Refuse a call to `method` whose params do not name the library it
+/// reads under `key`, before anything else is read off them. The
+/// refusal lists the libraries `registry` mounts. The host's own
+/// library-level methods are held to the same check, so both
+/// transports and both tables refuse in one wording.
+pub fn check_library_named<E: Embedder>(
+    registry: &LibraryRegistry<E>,
+    method: &'static str,
+    key: &'static str,
+    params: Option<&Value>,
+) -> Result<(), DispatchError> {
+    require_library(method, key, params, || {
+        registry
+            .list()
+            .map(|rows| rows.into_iter().map(|row| row.name).collect())
+            .unwrap_or_default()
+    })
+    .map_err(refused)
+}
+
+/// The handle the params' selection names. Every type this dispatcher
+/// parses requires its library and [`check_library_named`] has already
+/// refused a call naming none, so the selection is always a name here.
 fn resolve<E: Embedder, P: RoutedParams>(
     ctx: &DispatchContext<'_, E>,
     params: &P,
 ) -> Result<Arc<LibraryHandle<E>>, DispatchError> {
-    ctx.registry.get(params.library()).map_err(|e| registry(&e))
+    ctx.registry
+        .get(params.library().unwrap_or_default())
+        .map_err(|e| registry(&e))
 }
 
 /// Serialize `value` into both forms of a [`Reply`].

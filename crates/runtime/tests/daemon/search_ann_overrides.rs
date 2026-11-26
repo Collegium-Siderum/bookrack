@@ -23,7 +23,7 @@ use bookrack_test_support::{ProcessEnv, process_env};
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 /// An id no paper in this fixture carries.
 const PHANTOM: i64 = 999_999;
@@ -56,7 +56,14 @@ async fn call(
 
 /// Submit one book and wait for its job to be `done`.
 async fn fill_one(reader: &mut Reader, w: &mut Writer, path: &Path) -> Result<()> {
-    let resp = call(reader, w, 1, "ingest.submit", json!({ "paths": [path] })).await?;
+    let resp = call(
+        reader,
+        w,
+        1,
+        "ingest.submit",
+        json!({ "library": LIBRARY, "paths": [path] }),
+    )
+    .await?;
     let job = resp["result"]["job_ids"][0]
         .as_str()
         .with_context(|| format!("no job id: {resp}"))?
@@ -94,19 +101,19 @@ async fn run_searches(sock: PathBuf) -> Result<()> {
     let finding = [
         (
             "library.search",
-            json!({ "query": "tides", "bypass_index": true, "nprobes": 4, "refine_factor": 2 }),
+            json!({ "library": LIBRARY, "query": "tides", "bypass_index": true, "nprobes": 4, "refine_factor": 2 }),
         ),
         (
             "library.search",
-            json!({ "query": "tides", "nprobe": 4, "bypassIndex": true, "refineFactor": 2 }),
+            json!({ "library": LIBRARY, "query": "tides", "nprobe": 4, "bypassIndex": true, "refineFactor": 2 }),
         ),
         (
             "library.search",
-            json!({ "query": "tides", "kind": "all", "nprobes": 6, "refine_factor": 3 }),
+            json!({ "library": LIBRARY, "query": "tides", "kind": "all", "nprobes": 6, "refine_factor": 3 }),
         ),
         (
             "library.search_in_book",
-            json!({ "query": "tides", "intake_id": 1, "bypass_index": true, "nprobes": 5 }),
+            json!({ "library": LIBRARY, "query": "tides", "intake_id": 1, "bypass_index": true, "nprobes": 5 }),
         ),
     ];
     for (id, (method, params)) in (10u64..).zip(finding) {
@@ -125,7 +132,7 @@ async fn run_searches(sock: PathBuf) -> Result<()> {
         &mut w,
         20,
         "library.search_in_paper",
-        json!({ "query": "tides", "intake_id": PHANTOM, "refine_factor": 7 }),
+        json!({ "library": LIBRARY, "query": "tides", "intake_id": PHANTOM, "refine_factor": 7 }),
     )
     .await?;
     Ok(())

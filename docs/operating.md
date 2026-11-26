@@ -42,9 +42,8 @@ line says how to add a library. The set is not fixed at bring-up:
 `bookrack libraries unmount <name>` takes one back out, both without a
 restart. `libraries unmount` refuses only a library with queue jobs
 still to run; the last mounted library unmounts too, leaving the daemon
-serving none. The registry default can be taken out; every unqualified
-command is then refused, naming the mounted libraries and `--library`,
-until it is mounted again. `bookrack libraries fork` mounts the clone it
+serving none. The registry default can be taken out like any other
+library. `bookrack libraries fork` mounts the clone it
 creates, so a forked library is served on the same command.
 
 A library whose index profile declares a reranker takes its backend
@@ -66,8 +65,8 @@ reason and next step listed under the table (`--json` carries the
 reason as `unmounted` on the entry). With no daemon the column is
 absent rather than empty: nobody was asked, which is not the same
 answer as nobody serving them. `bookrack status` reports the same sets
-from the other side, with each library's root, which one an unqualified
-command reaches, and the skipped libraries with their reasons. The
+from the other side, with each library's root, which one is the
+registry default, and the skipped libraries with their reasons. The
 `bookrack run` ready output names what was skipped on the lines after
 the ready line.
 
@@ -401,9 +400,8 @@ bookrack show 'reference:names/Ashgrove, Wren'
 ```
 
 `bookrack show paper:101` and `bookrack papers show 101` are the same
-read; both stay. Under the card is the library the record came from —
-the one `--library` named, or the one an unnamed call resolves to. If
-no daemon can be asked, the line is absent rather than guessed.
+read; both stay. Under the card is the library the record came from,
+the one `--library` named.
 
 A keyed `reference:` id reads one entry of a reference book: the key
 is everything after the first `/`, tried as written and then in its
@@ -485,8 +483,8 @@ One no-argument call answers "is a daemon running, which libraries
 does it serve, is it busy". With a live daemon it renders a single card
 in three sections — `daemon.*` (version, pid, uptime, state, MCP and
 control endpoints, open file descriptors against the limit), `library.*`
-(each served library with its root, the registry default marked, and
-the library an unqualified command reaches), `queue.*` (pending,
+(each served library with its root, the registry default marked),
+`queue.*` (pending,
 running, worker) — and a hint pointing at `bookrack doctor` for the
 health probes the card deliberately skips (embedder and reranker
 reachability involve network round-trips; status stays fast). The rows
@@ -508,8 +506,9 @@ the open descriptors reach 75% of the limit, the `daemon.fds` row says
 so and the hint asks for a restart (see *Long ingestions*).
 
 The short card answers one thing the full card has no use for: the
-`registry.default` row names the registry's default library, the one an
-unqualified command reaches. It reads `(none)` when no registry is set
+`registry.default` row names the registry's default library, the one a
+command that resolves a data root in this process falls back to. It
+reads `(none)` when no registry is set
 or none of its entries is the default, and `(unreadable: …)` when the
 registry file exists but could not be read — reported in the row rather
 than as a failure, since the card's own question was answered. `--json`

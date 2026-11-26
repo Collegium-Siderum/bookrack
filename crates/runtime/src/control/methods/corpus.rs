@@ -39,10 +39,8 @@ pub struct CorpusRebuildParams {
     /// execute; the call returns INVALID_PARAMS when this is absent.
     #[serde(default)]
     plan_id: Option<String>,
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
 
 /// Serialized form of a registered `corpus.rebuild` plan. The
@@ -72,7 +70,7 @@ pub async fn rebuild(params: &Option<Value>, ctx: &MethodContext) -> Result<Valu
         return rebuild_dry_run(parsed, ctx).await;
     }
     match parsed.plan_id.as_deref() {
-        Some(id) => run_execute_from_plan(id.to_string(), parsed.library.as_deref(), ctx).await,
+        Some(id) => run_execute_from_plan(id.to_string(), parsed.library.as_str(), ctx).await,
         None => Err(RpcError::new(
             INVALID_PARAMS,
             "corpus.rebuild: plan_id required on execute; call with dry_run=true first \
@@ -87,7 +85,7 @@ async fn rebuild_dry_run(
 ) -> Result<Value, RpcError> {
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     let library_name = handle.name().to_string();
@@ -122,7 +120,7 @@ async fn rebuild_dry_run(
 
 async fn run_execute_from_plan(
     plan_id: String,
-    library: Option<&str>,
+    library: &str,
     ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
     // Resolve the target before the plan: the plan registry scopes an
@@ -182,6 +180,7 @@ mod tests {
             "stale_only": true,
             "yes": true,
             "plan_id": "plan_abc",
+            "library": "alpha",
         }))
         .unwrap();
         assert!(parsed.include_vectors);
@@ -194,7 +193,8 @@ mod tests {
 
     #[test]
     fn params_default_to_dry_run_false_and_plan_id_none() {
-        let parsed: CorpusRebuildParams = serde_json::from_value(json!({})).unwrap();
+        let parsed: CorpusRebuildParams =
+            serde_json::from_value(json!({ "library": "alpha" })).unwrap();
         assert!(!parsed.dry_run);
         assert!(parsed.plan_id.is_none());
     }

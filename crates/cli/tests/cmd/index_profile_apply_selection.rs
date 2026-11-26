@@ -142,7 +142,11 @@ async fn apply_executes_under_each_library_selector() {
     let book_arg = book.to_str().expect("utf-8 path");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let (code, _, stderr) = run(bookrack_cmd!(&sandbox), &["ingest", book_arg]).await;
+        let (code, _, stderr) = run(
+            bookrack_cmd!(&sandbox).library(LIBRARY),
+            &["ingest", book_arg],
+        )
+        .await;
         if code == Some(0) {
             break;
         }

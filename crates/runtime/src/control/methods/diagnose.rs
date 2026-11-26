@@ -17,9 +17,8 @@ use super::MethodContext;
 pub struct DiagnoseRunParams {
     /// The library whose catalog, stores, and audit overlay the bundle
     /// snapshots, and under whose root it lands unless `out` says
-    /// otherwise. Absent means the library a call naming none is routed to.
-    #[serde(default)]
-    pub library: Option<String>,
+    /// otherwise.
+    pub library: String,
     #[serde(default)]
     pub out: Option<PathBuf>,
     #[serde(default = "default_days")]
@@ -39,7 +38,7 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
         Some(v) if !v.is_null() => serde_json::from_value(v.clone())
             .map_err(|e| RpcError::new(INVALID_PARAMS, format!("diagnose.run params: {e}")))?,
         _ => DiagnoseRunParams {
-            library: None,
+            library: String::new(),
             out: None,
             days: default_days(),
             no_scrub: false,
@@ -51,7 +50,7 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
     // crash reports — is read from the daemon state directory whatever
     // library was named, and may mention every library the daemon
     // serves, so their roots are handed to the scrubber.
-    let handle = super::select_library(ctx, parsed.library.as_deref())?;
+    let handle = super::select_library(ctx, parsed.library.as_str())?;
     let cfg = handle.cfg_arc();
     let library = handle.name().to_string();
     let other_roots = ctx

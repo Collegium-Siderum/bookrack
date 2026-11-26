@@ -804,7 +804,7 @@ impl DaemonRuntime {
                                         queue::UNNAMED_JOB_FAILURE,
                                     )));
                                 }
-                                let handle = registry.get(Some(&library)).map_err(|e| {
+                                let handle = registry.get(&library).map_err(|e| {
                                     queue::JobError::Book(queue::JobFailure::text(format!(
                                         "registry: {e}"
                                     )))

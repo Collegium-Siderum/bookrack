@@ -25,7 +25,7 @@ use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
 use crate::common::{
-    Reader, Writer, await_channel, build_opts, connect, join_with_deadline, recv, send,
+    LIBRARY, Reader, Writer, await_channel, build_opts, connect, join_with_deadline, recv, send,
 };
 
 async fn call(
@@ -40,9 +40,16 @@ async fn call(
     recv(reader).await
 }
 
-/// Submit one book and return its job id.
+/// Submit one book to the served library and return its job id.
 async fn submit_one(reader: &mut Reader, w: &mut Writer, path: &Path) -> Result<String> {
-    let resp = call(reader, w, 1, "ingest.submit", json!({ "paths": [path] })).await?;
+    let resp = call(
+        reader,
+        w,
+        1,
+        "ingest.submit",
+        json!({ "library": LIBRARY, "paths": [path] }),
+    )
+    .await?;
     Ok(resp["result"]["job_ids"][0]
         .as_str()
         .with_context(|| format!("no job id: {resp}"))?
@@ -213,7 +220,7 @@ async fn a_job_queued_with_the_retired_hold_fails_and_a_retry_runs_it() -> Resul
         "paused": false,
         "jobs": [{
             "id": id,
-            "library": crate::common::LIBRARY,
+            "library": LIBRARY,
             "kind": "book",
             "priority": "normal",
             "op": {

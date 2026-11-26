@@ -49,9 +49,9 @@ async fn a_start_named_with_no_library_mounts_every_registered_library() -> Resu
 
     // Both registered libraries answer a registry lookup; the default
     // pointer starts at the registry's default entry.
-    assert!(runtime.registry.get(Some("alpha")).is_ok());
-    assert!(runtime.registry.get(Some("beta")).is_ok());
-    assert_eq!(runtime.registry.get(None)?.name(), "alpha");
+    assert!(runtime.registry.get("alpha").is_ok());
+    assert!(runtime.registry.get("beta").is_ok());
+    assert_eq!(runtime.registry.default_name()?.as_deref(), Some("alpha"));
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });

@@ -422,6 +422,7 @@ fn finalize(data_root: &Path) -> Result<FinalizeSummary> {
     let registry = write_default_registry(data_root, &manifest)?;
     Ok(FinalizeSummary {
         data_root: data_root.to_path_buf(),
+        name: String::from("default"),
         manifest_path: data_root.join(MANIFEST_FILENAME),
         manifest_kept,
         registry,

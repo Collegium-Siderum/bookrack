@@ -12,10 +12,22 @@
 #![cfg(unix)]
 
 use eyre::{ContextCompat, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::common::{build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{ProcessEnv, process_env};
+
+/// A `glean.submit` request frame for one synthetic paper path, naming
+/// the library the daemon serves.
+fn glean_submit(id: u64) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "glean.submit",
+        "params": { "library": LIBRARY, "paths": ["/tmp/glean-fixture.pdf"] },
+    })
+    .to_string()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn glean_submit_enqueues_paper_jobs_and_ingest_cancel_covers_them() -> Result<()> {
@@ -41,11 +53,7 @@ async fn glean_submit_enqueues_paper_jobs_and_ingest_cancel_covers_them() -> Res
         assert_eq!(resp["result"]["paused"], Value::Bool(true), "{resp}");
 
         // Submit a paper job through `glean.submit`.
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"glean.submit","params":{"paths":["/tmp/glean-fixture.pdf"]}}"#,
-        )
-        .await?;
+        send(&mut w, &glean_submit(2)).await?;
         let submit_resp = recv(&mut reader).await?;
         let job_ids = submit_resp["result"]["job_ids"]
             .as_array()
@@ -132,11 +140,7 @@ async fn ingest_cancel_returns_the_full_job_id_for_a_prefix() -> Result<()> {
         let resp = recv(&mut reader).await?;
         assert_eq!(resp["result"]["paused"], Value::Bool(true), "{resp}");
 
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"glean.submit","params":{"paths":["/tmp/glean-fixture.pdf"]}}"#,
-        )
-        .await?;
+        send(&mut w, &glean_submit(2)).await?;
         let submit_resp = recv(&mut reader).await?;
         let job_id = submit_resp["result"]["job_ids"][0]
             .as_str()

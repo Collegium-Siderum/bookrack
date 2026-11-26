@@ -252,10 +252,7 @@ async fn a_bare_root_beside_a_served_library_is_skipped_with_the_mounts_wording(
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
-    assert!(
-        runtime.registry.get(Some("alpha")).is_ok(),
-        "alpha is served"
-    );
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
     let record = skip_record(&runtime, "beta")?;
     assert!(
         record.reason().summary.contains("no identity manifest"),
@@ -293,10 +290,7 @@ async fn a_swapped_root_beside_a_served_library_is_skipped_with_the_mounts_wordi
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
-    assert!(
-        runtime.registry.get(Some("alpha")).is_ok(),
-        "alpha is served"
-    );
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
     let record = skip_record(&runtime, "beta")?;
     assert!(
         record.reason().summary.contains("another uuid"),

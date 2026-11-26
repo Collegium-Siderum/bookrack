@@ -36,17 +36,15 @@ pub struct PapersVectorsRebuildParams {
     nprobes: Option<u32>,
     #[serde(default)]
     refine_factor: Option<u32>,
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
 
 pub async fn rebuild(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: PapersVectorsRebuildParams = parse(params, "papers.vectors_rebuild")?;
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     run_write(ctx, &handle, async move |_session| {
@@ -81,10 +79,8 @@ pub struct PapersVectorsReembedParams {
     /// execute; the call returns INVALID_PARAMS when this is absent.
     #[serde(default)]
     plan_id: Option<String>,
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
 
 /// Serialized form of a registered `papers.vectors_reembed` plan.
@@ -101,7 +97,7 @@ pub async fn reembed(params: &Option<Value>, ctx: &MethodContext) -> Result<Valu
         return reembed_dry_run(parsed, ctx).await;
     }
     match parsed.plan_id.as_deref() {
-        Some(id) => reembed_execute_from_plan(id.to_string(), parsed.library.as_deref(), ctx).await,
+        Some(id) => reembed_execute_from_plan(id.to_string(), parsed.library.as_str(), ctx).await,
         None => Err(RpcError::new(
             INVALID_PARAMS,
             "papers.vectors_reembed: plan_id required on execute; call with dry_run=true \
@@ -116,7 +112,7 @@ async fn reembed_dry_run(
 ) -> Result<Value, RpcError> {
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     let library_name = handle.name().to_string();
@@ -151,7 +147,7 @@ async fn reembed_dry_run(
 
 async fn reembed_execute_from_plan(
     plan_id: String,
-    library: Option<&str>,
+    library: &str,
     ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
     // Resolve the target before the plan: the plan registry scopes an
@@ -190,10 +186,8 @@ pub struct PapersVectorsResetParams {
     yes: bool,
     #[serde(default)]
     resume: bool,
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
 
 pub async fn reset(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
@@ -201,7 +195,7 @@ pub async fn reset(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
     require_yes("papers.vectors_reset", parsed.yes, parsed.resume)?;
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     let daemon = std::sync::Arc::clone(&ctx.daemon_config);
@@ -218,10 +212,8 @@ pub async fn reset(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
 pub struct PapersVectorsDropParams {
     #[serde(default)]
     yes: bool,
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
 
 pub async fn drop_index(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
@@ -229,7 +221,7 @@ pub async fn drop_index(params: &Option<Value>, ctx: &MethodContext) -> Result<V
     require_yes("papers.vectors_drop", parsed.yes, false)?;
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     run_write(ctx, &handle, async move |_session| {

@@ -32,10 +32,22 @@ use bookrack_core::queue::{
     IngestJob, JobOp, JobState, Priority, QUEUE_SCHEMA_VERSION, QueueJob, QueueState,
 };
 use eyre::{Context, Result, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::common::{build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{ProcessEnv, process_env};
+
+/// An `ingest.submit` request frame for one path, naming the library the
+/// daemon serves.
+fn ingest_submit(id: u64, path: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "ingest.submit",
+        "params": { "library": LIBRARY, "paths": [path] },
+    })
+    .to_string()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replay_after_restart_matches_disk_state() -> Result<()> {
@@ -62,11 +74,7 @@ async fn replay_after_restart_matches_disk_state() -> Result<()> {
             send(&mut w, r#"{"jsonrpc":"2.0","id":1,"method":"queue.pause"}"#).await?;
             let resp = recv(&mut reader).await?;
             assert_eq!(resp["result"]["paused"], Value::Bool(true), "{resp}");
-            send(
-                &mut w,
-                r#"{"jsonrpc":"2.0","id":2,"method":"ingest.submit","params":{"paths":["/tmp/phase2-replay-fixture.txt"]}}"#,
-            )
-            .await?;
+            send(&mut w, &ingest_submit(2, "/tmp/phase2-replay-fixture.txt")).await?;
             let resp = recv(&mut reader).await?;
             assert!(resp["result"]["job_ids"].is_array(), "{resp}");
             send(
@@ -151,11 +159,7 @@ async fn abrupt_termination_preserves_submitted_jobs_for_replay() -> Result<()> 
         send(&mut w, r#"{"jsonrpc":"2.0","id":1,"method":"queue.pause"}"#).await?;
         let resp = recv(&mut reader).await?;
         assert_eq!(resp["result"]["paused"], Value::Bool(true), "{resp}");
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"ingest.submit","params":{"paths":["/tmp/abrupt-replay-fixture.txt"]}}"#,
-        )
-        .await?;
+        send(&mut w, &ingest_submit(2, "/tmp/abrupt-replay-fixture.txt")).await?;
         let resp = recv(&mut reader).await?;
         assert!(resp["result"]["job_ids"].is_array(), "{resp}");
         drop(runtime);
@@ -228,7 +232,7 @@ async fn crash_recovery_resets_a_running_job_to_pending_on_restart() -> Result<(
         paused: true,
         jobs: vec![QueueJob {
             id: "01890000-0000-7000-8000-000000000001".into(),
-            library: crate::common::LIBRARY.into(),
+            library: LIBRARY.into(),
             priority: Priority::Normal,
             kind: ItemKind::Book,
             op: JobOp::Ingest(IngestJob::file("/tmp/crash-recovery-fixture.txt")),

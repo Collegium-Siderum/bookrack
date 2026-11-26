@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use bookrack_cli::library_param::{PreparedCall, prepare};
 use bookrack_cli::render::confirm::{ConfirmMode, Confirmation, confirm_destructive};
 use bookrack_cli::render::ctx;
 use bookrack_cli::render::table::{KvTable, flatten_into_kv};
@@ -18,15 +19,26 @@ use super::helpers;
 /// three outcomes are reachable without a terminal. `yes` short-circuits
 /// before the prompt is built. Returns whether the operator agreed; a
 /// stdin that carries no answer is a user error rather than a decline.
-fn confirm_fork<F>(new_name: &str, data_dir: &Path, yes: bool, confirm: F) -> Result<bool>
+///
+/// The question is put only about a prepared `fork` call, so a fork the
+/// client refuses is refused before anyone is asked; the prompt names
+/// the library being forked.
+fn confirm_fork<F>(
+    fork: &PreparedCall,
+    new_name: &str,
+    data_dir: &Path,
+    yes: bool,
+    confirm: F,
+) -> Result<bool>
 where
     F: FnOnce(&str, ConfirmMode<'_>) -> std::io::Result<Confirmation>,
 {
     if yes {
         return Ok(true);
     }
+    let source = fork.library().unwrap_or("the library");
     let prompt = format!(
-        "Fork library to '{new_name}' at {}? Type 'yes' to continue:",
+        "Fork '{source}' to '{new_name}' at {}? Type 'yes' to continue:",
         data_dir.display(),
     );
     let outcome = confirm(&prompt, ConfirmMode::Soft)
@@ -38,7 +50,7 @@ where
 }
 
 pub async fn run(action: LibrariesAction, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let runtime_dir = runtime_dir.as_deref();
     match action {
         LibrariesAction::List { .. } => {
             // `list` renders the on-disk registry offline; `main`
@@ -50,7 +62,9 @@ pub async fn run(action: LibrariesAction, runtime_dir: Option<PathBuf>) -> Resul
                 Some(name) => json!({ "name": name }),
                 None => Value::Null,
             };
-            let response = helpers::dispatch(&client, "library.info", params).await?;
+            let call = prepare("library.info", params)?;
+            let client = helpers::connect(runtime_dir).await?;
+            let response = helpers::dispatch(&client, call).await?;
             if ctx().is_json() {
                 helpers::print_value(&response);
                 return Ok(());
@@ -81,8 +95,9 @@ pub async fn run(action: LibrariesAction, runtime_dir: Option<PathBuf>) -> Resul
             unreachable!("libraries add/register/remove/config are handled offline in main")
         }
         LibrariesAction::Mount { name } => {
-            let response =
-                helpers::dispatch(&client, "library.mount", json!({ "name": name })).await?;
+            let call = prepare("library.mount", json!({ "name": name }))?;
+            let client = helpers::connect(runtime_dir).await?;
+            let response = helpers::dispatch(&client, call).await?;
             if ctx().is_json() {
                 helpers::print_value(&response);
                 return Ok(());
@@ -94,8 +109,9 @@ pub async fn run(action: LibrariesAction, runtime_dir: Option<PathBuf>) -> Resul
             Ok(())
         }
         LibrariesAction::Unmount { name } => {
-            let response =
-                helpers::dispatch(&client, "library.unmount", json!({ "name": name })).await?;
+            let call = prepare("library.unmount", json!({ "name": name }))?;
+            let client = helpers::connect(runtime_dir).await?;
+            let response = helpers::dispatch(&client, call).await?;
             if ctx().is_json() {
                 helpers::print_value(&response);
                 return Ok(());
@@ -120,24 +136,28 @@ pub async fn run(action: LibrariesAction, runtime_dir: Option<PathBuf>) -> Resul
             // it is confirmed or sent.
             let data_dir = std::path::absolute(&data_dir)
                 .with_context(|| format!("resolve --data-dir {}", data_dir.display()))?;
-            let confirmed = confirm_fork(&new_name, &data_dir, yes, |prompt, mode| {
+            let mode = match copy_mode {
+                CopyMode::Hardlink => "hardlink",
+                CopyMode::Copy => "copy",
+            };
+            let call = prepare(
+                "library.fork",
+                json!({
+                    "new_name": new_name.clone(),
+                    "data_dir": data_dir.clone(),
+                    "copy_mode": mode,
+                    "yes": true,
+                }),
+            )?;
+            let confirmed = confirm_fork(&call, &new_name, &data_dir, yes, |prompt, mode| {
                 confirm_destructive(prompt, mode, false)
             })?;
             if !confirmed {
                 eprintln!("aborted; no changes written");
                 return Ok(());
             }
-            let mode = match copy_mode {
-                CopyMode::Hardlink => "hardlink",
-                CopyMode::Copy => "copy",
-            };
-            let params = json!({
-                "new_name": new_name.clone(),
-                "data_dir": data_dir.clone(),
-                "copy_mode": mode,
-                "yes": true,
-            });
-            let response = helpers::dispatch(&client, "library.fork", params).await?;
+            let client = helpers::connect(runtime_dir).await?;
+            let response = helpers::dispatch(&client, call).await?;
             if ctx().is_json() {
                 helpers::print_value(&response);
                 return Ok(());
@@ -186,22 +206,32 @@ mod tests {
         PathBuf::from("/data/copy")
     }
 
+    /// A fork of `alpha`, prepared as the command prepares it.
+    fn fork() -> PreparedCall {
+        bookrack_cli::library_param::prepare_with(
+            Some(&bookrack_cli::library_param::Selected::named("alpha")),
+            "library.fork",
+            json!({ "new_name": "copy", "data_dir": "/data/copy" }),
+        )
+        .expect("a fork with a library is prepared")
+    }
+
     #[test]
     fn yes_forks_without_asking() {
-        let agreed = confirm_fork("copy", &target(), true, |_, _| {
+        let agreed = confirm_fork(&fork(), "copy", &target(), true, |_, _| {
             panic!("--yes must not prompt")
         })
         .expect("--yes confirms");
         assert!(agreed);
     }
 
-    /// The prompt has to name what it is about to create, because the
-    /// operator is agreeing to a second copy of a library, not to a
-    /// generic action.
+    /// The prompt has to name what it copies and what it is about to
+    /// create, because the operator is agreeing to a second copy of one
+    /// library, not to a generic action.
     #[test]
     fn the_prompt_names_the_fork_target() {
         let seen = std::cell::RefCell::new(None);
-        let agreed = confirm_fork("copy", &target(), false, |text, mode| {
+        let agreed = confirm_fork(&fork(), "copy", &target(), false, |text, mode| {
             *seen.borrow_mut() = Some(text.to_string());
             assert!(matches!(mode, ConfirmMode::Soft), "a fork takes a soft yes");
             Ok(Confirmation::Agreed)
@@ -209,20 +239,23 @@ mod tests {
         .expect("an answered fork is not an error");
         assert!(agreed);
         let text = seen.into_inner().expect("the prompt ran");
+        assert!(text.contains("'alpha'"), "names the library forked: {text}");
         assert!(text.contains("copy"), "names the new library: {text}");
         assert!(text.contains("/data/copy"), "names the target: {text}");
     }
 
     #[test]
     fn a_declined_fork_is_a_clean_abort() {
-        let agreed = confirm_fork("copy", &target(), false, |_, _| Ok(Confirmation::Declined))
-            .expect("a declined fork is not an error");
+        let agreed = confirm_fork(&fork(), "copy", &target(), false, |_, _| {
+            Ok(Confirmation::Declined)
+        })
+        .expect("a declined fork is not an error");
         assert!(!agreed);
     }
 
     #[test]
     fn an_unanswered_fork_is_a_user_error() {
-        let err = confirm_fork("copy", &target(), false, |_, _| {
+        let err = confirm_fork(&fork(), "copy", &target(), false, |_, _| {
             Ok(Confirmation::Unanswerable(NoAnswer::EndOfStream))
         })
         .expect_err("an unanswered fork is refused");

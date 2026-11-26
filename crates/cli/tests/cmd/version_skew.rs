@@ -164,7 +164,7 @@ impl StandIn {
     }
 
     /// Every method the stand-in was asked, in arrival order.
-    fn calls(&self) -> Vec<String> {
+    pub(crate) fn calls(&self) -> Vec<String> {
         self.calls.lock().expect("call log").clone()
     }
 

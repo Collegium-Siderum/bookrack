@@ -33,6 +33,7 @@ use bookrack_core::DaemonIdentity;
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::stream::LogStreamHandle;
+use bookrack_ops::methods::dispatch::check_library_named;
 use bookrack_ops::methods::{Access, LIBRARY_METHODS, MethodSpec, Selection, library_method};
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSet, Region, SessionRunError, WriteSession};
@@ -52,9 +53,9 @@ use crate::cmd::input_error::CmdInputError;
 pub use bookrack_ops::methods::RoutedParams;
 pub use library::ProcessHost;
 
-/// Implement [`RoutedParams`] for params types that spell the key
-/// `library`. Invoked in the module that owns the type, so the field
-/// need not be public.
+/// Implement [`RoutedParams`] for params types that require their
+/// library under the key `library`. Invoked in the module that owns the
+/// type, so the field need not be public.
 macro_rules! routed_params {
     ($( $t:ty ),+ $(,)?) => {
         $(
@@ -62,7 +63,7 @@ macro_rules! routed_params {
                 const LIBRARY_KEY: &'static str = "library";
 
                 fn library(&self) -> Option<&str> {
-                    self.library.as_deref()
+                    Some(self.library.as_str())
                 }
             }
         )+
@@ -231,9 +232,14 @@ use verify::VerifyParams;
 ///    hand-written arm in `dispatch`).
 /// 4. `selection` — how an explicit library selection reaches the
 ///    method:
-///    * `routed(<Params>)` — the method takes one, under the key the
-///      params type's [`RoutedParams`] impl declares. Naming the type
-///      is what makes the claim checkable rather than asserted.
+///    * `routed(<Params>)` — the method acts on one library and
+///      requires it, under the key the params type's [`RoutedParams`]
+///      impl declares; a call naming none is refused with `-32602`
+///      before the handler runs. Naming the type is what makes the
+///      claim checkable rather than asserted.
+///    * `optional(<Params>)` — the method takes a library under that
+///      key when the caller names one and answers about the process
+///      when it names none: `doctor.gather` alone.
 ///    * `process` — the method describes the process, not a library:
 ///      `daemon.*`, the queue verbs (whose job ids address one
 ///      daemon-wide queue), `logs.tail`. A selection is meaningless
@@ -293,10 +299,14 @@ macro_rules! methods {
     (@queue no_queue) => { false };
 
     (@selection routed)   => { "routed" };
+    (@selection optional) => { "optional" };
     (@selection process)  => { "process" };
     (@selection unrouted) => { "unrouted" };
 
     (@key routed ( $params:path )) => {
+        Some(<$params as RoutedParams>::LIBRARY_KEY)
+    };
+    (@key optional ( $params:path )) => {
         Some(<$params as RoutedParams>::LIBRARY_KEY)
     };
     (@key process)  => { None };
@@ -325,7 +335,7 @@ methods! {
     read  no_queue sync    unrouted                   "status" => reads::status_rpc,
     read  no_queue sync    unrouted                   "daemon.status" => reads::status_rpc,
     read  no_queue sync    unrouted                   "daemon.config" => reads::daemon_config_rpc,
-    read  no_queue async   routed(reads::DoctorGatherParams)
+    read  no_queue async   optional(reads::DoctorGatherParams)
         "doctor.gather" => reads::doctor_gather_rpc,
     read  no_queue sync    process                    "daemon.methods" => meta::methods_rpc,
     read  no_queue sync    process                    "daemon.mcp_tools" => meta::mcp_tools_rpc,
@@ -445,6 +455,15 @@ pub async fn dispatch(req: &Request, ctx: &MethodContext) -> Result<DispatchOutc
         _ => {}
     }
 
+    if let Some(sig) = HOST_METHODS
+        .iter()
+        .find(|sig| sig.name == req.method && sig.selection == "routed")
+        && let Some(key) = sig.library_key
+    {
+        check_library_named(&ctx.registry, sig.name, key, req.params.as_ref())
+            .map_err(super::error_map::dispatch_err)?;
+    }
+
     match dispatch_normal(req.method.as_str(), &req.params, ctx).await {
         Some(result) => result.map(DispatchOutcome::Result),
         None => Err(RpcError::new(
@@ -543,6 +562,19 @@ pub fn library_key_for(method: &str) -> Option<&'static str> {
         .and_then(|sig| sig.library_key)
 }
 
+/// Whether `method` acts on one library and refuses a call that names
+/// none, so a client holding no selection refuses the call itself
+/// rather than send it to be refused.
+///
+/// False for a method this build does not know, for the same reason
+/// [`library_key_for`] answers `None`, and for `doctor.gather`, whose
+/// library is optional.
+pub fn requires_library(method: &str) -> bool {
+    method_signatures()
+        .iter()
+        .any(|sig| sig.name == method && sig.selection == "routed")
+}
+
 /// Whether `method` cannot honour a library selection at all, so a
 /// client holding an explicit one must refuse the call rather than
 /// send it and let the selection evaporate.
@@ -555,17 +587,12 @@ pub fn refuses_library(method: &str) -> bool {
         .any(|sig| sig.name == method && sig.selection == "unrouted")
 }
 
-/// The handle a routed method acts on: the library `name` names, or,
-/// when the caller named none, the one the registry routes an unnamed
-/// call to — the registry default while it is mounted, the only
-/// mounted library when no default is declared, and otherwise a
-/// refusal. One lookup shared by every library-level method, so the
-/// unnamed route is decided in one place, at the registry; a name the
-/// registry does not hold and an unnamed call it cannot route are
-/// both `-32010`.
+/// The handle a routed method acts on: the library `name` names. One
+/// lookup shared by every library-level method; a name the registry
+/// does not hold, or holds but does not serve, is `-32010`.
 pub fn select_library(
     ctx: &MethodContext,
-    name: Option<&str>,
+    name: &str,
 ) -> Result<Arc<LibraryHandle<OllamaEmbedClient>>, RpcError> {
     ctx.registry
         .get(name)
@@ -573,13 +600,9 @@ pub fn select_library(
 }
 
 /// The registry name a queue-submitting method writes into its job:
-/// [`select_library`]'s answer for `name`, so an unnamed submit is
-/// pinned to the library the registry routes it to at enqueue time,
-/// and a name the registry does not hold or an unnamed submit it
-/// cannot route is `-32010` before any row exists. The job carries the
-/// resolved name from then on; moving the default pointer later does
-/// not move a queued job.
-pub fn resolve_submit_target(ctx: &MethodContext, name: Option<&str>) -> Result<String, RpcError> {
+/// [`select_library`]'s answer for `name`, so a name the registry does
+/// not serve is `-32010` before any row exists.
+pub fn resolve_submit_target(ctx: &MethodContext, name: &str) -> Result<String, RpcError> {
     Ok(select_library(ctx, name)?.name().to_string())
 }
 
@@ -876,17 +899,13 @@ mod tests {
         assert!(saw_idle, "expected DaemonState::Idle after paused:false");
     }
 
-    /// Drive `op` through [`run_write`] on the handle `name` selects in
-    /// a single-library context served under `served`, so the library
-    /// name reaches `run_write` the way a handler hands it over.
-    async fn write_reply(
-        served: Option<&str>,
-        name: Option<&str>,
-        reply: Result<Value, RpcError>,
-    ) -> Result<Value, RpcError> {
+    /// Drive `op` through [`run_write`] on the handle of a
+    /// single-library context serving `alpha`, selected by name, so the
+    /// library name reaches `run_write` the way a handler hands it over.
+    async fn write_reply(reply: Result<Value, RpcError>) -> Result<Value, RpcError> {
         let dir = tempfile::tempdir().unwrap();
-        let ctx = test_method_context(dir.path(), served);
-        let handle = select_library(&ctx, name).expect("the served library resolves");
+        let ctx = test_method_context(dir.path(), Some("alpha"));
+        let handle = select_library(&ctx, "alpha").expect("the served library resolves");
         run_write(&ctx, &handle, async move |_session| reply).await
     }
 
@@ -907,7 +926,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_method_context(dir.path(), Some("alpha"));
         let mut rx = ctx.event_stream.subscribe();
-        let handle = select_library(&ctx, Some("alpha")).expect("alpha resolves");
+        let handle = select_library(&ctx, "alpha").expect("alpha resolves");
 
         run_write(&ctx, &handle, async move |_session| Ok(json!({})))
             .await
@@ -930,7 +949,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_method_context(dir.path(), Some("alpha"));
         let mut rx = ctx.event_stream.subscribe();
-        let handle = select_library(&ctx, Some("alpha")).expect("alpha resolves");
+        let handle = select_library(&ctx, "alpha").expect("alpha resolves");
 
         let reply = run_dry_run(&ctx, &handle, async move |_session| Ok(json!({})))
             .await
@@ -950,7 +969,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_names_the_library_on_a_bare_ok_reply() {
-        let reply = write_reply(Some("alpha"), None, Ok(serde_json::json!({ "ok": true })))
+        let reply = write_reply(Ok(serde_json::json!({ "ok": true })))
             .await
             .expect("the write succeeds");
         assert_eq!(reply, serde_json::json!({ "ok": true, "library": "alpha" }));
@@ -958,43 +977,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_adds_library_beside_existing_fields() {
-        let reply = write_reply(
-            Some("alpha"),
-            Some("alpha"),
-            Ok(serde_json::json!({ "name": "x" })),
-        )
-        .await
-        .expect("the write succeeds");
+        let reply = write_reply(Ok(serde_json::json!({ "name": "x" })))
+            .await
+            .expect("the write succeeds");
         assert_eq!(reply["name"], "x", "{reply}");
         assert_eq!(reply["library"], "alpha", "{reply}");
     }
 
-    /// A path-selected root is served under the handle name `default`,
-    /// the same name `daemon.rs` gives an unnamed configuration; the
-    /// reply reports that name as it is.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_write_names_the_anonymous_root_default() {
-        let reply = write_reply(None, None, Ok(serde_json::json!({ "ok": true })))
-            .await
-            .expect("the write succeeds");
-        assert_eq!(reply["library"], "default", "{reply}");
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_keeps_an_existing_library_key() {
-        let reply = write_reply(
-            Some("alpha"),
-            None,
-            Ok(serde_json::json!({ "library": "keep" })),
-        )
-        .await
-        .expect("the write succeeds");
+        let reply = write_reply(Ok(serde_json::json!({ "library": "keep" })))
+            .await
+            .expect("the write succeeds");
         assert_eq!(reply, serde_json::json!({ "library": "keep" }));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_leaves_a_non_object_reply_alone() {
-        let reply = write_reply(Some("alpha"), None, Ok(serde_json::json!([1, 2])))
+        let reply = write_reply(Ok(serde_json::json!([1, 2])))
             .await
             .expect("the write succeeds");
         assert_eq!(reply, serde_json::json!([1, 2]));
@@ -1002,13 +1002,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_does_not_touch_an_error_reply() {
-        let err = write_reply(
-            Some("alpha"),
-            None,
-            Err(RpcError::new(INVALID_PARAMS, "refused as given")),
-        )
-        .await
-        .expect_err("the write fails");
+        let err = write_reply(Err(RpcError::new(INVALID_PARAMS, "refused as given")))
+            .await
+            .expect_err("the write fails");
         assert_eq!(err.code, INVALID_PARAMS);
         assert_eq!(err.message, "refused as given");
         assert!(err.data.is_none(), "{err:?}");

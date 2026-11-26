@@ -71,7 +71,7 @@ async fn mount_serves_a_library_registered_after_bring_up() -> Result<()> {
     // The daemon came up before the entry existed, so it is not serving
     // it — without this the mount below could be a no-op and still pass.
     assert!(
-        runtime.registry.get(Some("beta")).is_err(),
+        runtime.registry.get("beta").is_err(),
         "the fixture has to start with beta registered but unmounted",
     );
 
@@ -402,8 +402,8 @@ async fn unmount_takes_the_default_and_then_the_last_library() -> Result<()> {
             "the registry default unmounts like any other library: {resp}"
         );
 
-        // The declared default is no longer mounted, so an unnamed call
-        // is refused instead of landing on the one library left.
+        // An unnamed call is refused rather than landing on the one
+        // library left, and the refusal offers that library by name.
         send(
             &mut w,
             r#"{"jsonrpc":"2.0","id":2,"method":"library.info"}"#,
@@ -412,11 +412,11 @@ async fn unmount_takes_the_default_and_then_the_last_library() -> Result<()> {
         let resp = recv(&mut reader).await?;
         assert_eq!(
             resp["error"]["code"].as_i64(),
-            Some(-32010),
+            Some(-32602),
             "an unnamed call must not fall back to the remaining library: {resp}"
         );
         let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
-        assert!(hint.contains("--library"), "{resp}");
+        assert!(hint.contains("mounted: beta"), "{resp}");
 
         send(
             &mut w,
@@ -495,9 +495,8 @@ async fn announced_until_resumed(reader: &mut Reader) -> Result<Vec<String>> {
     }
 }
 
-/// Forking used to leave the operator with a library the daemon could
-/// not see until it was restarted; the clone is served on the same
-/// call now, and announced beside the library it was forked from.
+/// A fork's clone is served on the same call, without a restart, and
+/// announced beside the library it was forked from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forked_library_is_served_without_a_restart() -> Result<()> {
     let (_sandbox, _alpha, _beta) = world();
@@ -520,6 +519,7 @@ async fn a_forked_library_is_served_without_a_restart() -> Result<()> {
                 "new_name": "clone",
                 "data_dir": clone_root,
                 "yes": true,
+                "library": "alpha",
             },
         });
         send(&mut w, &request.to_string()).await?;
@@ -619,6 +619,7 @@ async fn fork_reports_when_the_new_library_could_not_be_mounted() -> Result<()> 
                 "new_name": "beta",
                 "data_dir": clone_root,
                 "yes": true,
+                "library": "alpha",
             },
         });
         send(&mut w, &request.to_string()).await?;
@@ -679,10 +680,8 @@ async fn fork_reports_when_the_new_library_could_not_be_mounted() -> Result<()> 
 }
 
 /// Moving the default pointer at a library the daemon is not serving
-/// used to be refused, which meant the pointer could only ever move
-/// between whatever happened to be mounted. It mounts the target
-/// instead, so the daemon serves what it is about to route unnamed
-/// calls to.
+/// mounts the target, so the daemon serves the library the pointer
+/// names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn set_default_mounts_a_registered_but_unmounted_library() -> Result<()> {
     let (sandbox, alpha, beta) = world();
@@ -690,7 +689,7 @@ async fn set_default_mounts_a_registered_but_unmounted_library() -> Result<()> {
     let runtime = start(runtime_root.path()).await?;
     register_beta(sandbox, &alpha, &beta);
     assert!(
-        runtime.registry.get(Some("beta")).is_err(),
+        runtime.registry.get("beta").is_err(),
         "the fixture has to start with beta registered but unmounted",
     );
 
@@ -724,21 +723,17 @@ async fn set_default_mounts_a_registered_but_unmounted_library() -> Result<()> {
             "the new default has to be served, not just pointed at: {resp}"
         );
 
-        // An unnamed read resolves to it, which is the whole meaning of
-        // the pointer having moved.
+        // A read naming it reaches the root the mount opened.
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":3,"method":"library.info"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"library.info","params":{"name":"beta"}}"#,
         )
         .await?;
         let resp = recv(&mut reader).await?;
         let root = resp["result"]["data_dir"]
             .as_str()
             .ok_or_else(|| eyre!("library.info carries no data_dir: {resp}"))?;
-        assert!(
-            root.ends_with("beta-root"),
-            "an unnamed call still resolves to the old default: {resp}"
-        );
+        assert!(root.ends_with("beta-root"), "{resp}");
 
         send(
             &mut w,

@@ -119,22 +119,25 @@ are still being hardened for production use.
    second shell, submit work with the one-shot subcommands — `bookrack
    ingest` streams the queue worker's progress until the job lands,
    and `bookrack search` then ranks passages against a question and
-   prints each one cited by the item it came from.
+   prints each one cited by the item it came from. A command that acts
+   on a library names it with `--library`: `mylib` below stands for the
+   name `bookrack init` registered the library under, which its closing
+   screen prints.
 
    macOS / Linux:
 
    ```sh
-   ./bookrack run                          # terminal 1: the daemon
-   ./bookrack ingest /path/to/book.epub    # terminal 2
-   ./bookrack search "your question"
+   ./bookrack run                                          # terminal 1: the daemon
+   ./bookrack ingest --library mylib /path/to/book.epub    # terminal 2
+   ./bookrack search --library mylib "your question"
    ```
 
    Windows (PowerShell):
 
    ```powershell
    .\bookrack.exe run
-   .\bookrack.exe ingest path\to\book.epub
-   .\bookrack.exe search "your question"
+   .\bookrack.exe ingest --library mylib path\to\book.epub
+   .\bookrack.exe search --library mylib "your question"
    ```
 
    Submit a paper with `glean`, the paper-side counterpart of `ingest`;

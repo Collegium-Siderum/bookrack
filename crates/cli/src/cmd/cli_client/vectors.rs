@@ -8,11 +8,13 @@ use bookrack_cli_grammar::WriteVectorsAction;
 use eyre::Result;
 use serde_json::{Value, json};
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 use super::helpers::DestructivePrompt;
 
 pub async fn run(action: WriteVectorsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let runtime_dir = runtime_dir.as_deref();
     match action {
         WriteVectorsAction::Rebuild {
             kind,
@@ -22,24 +24,28 @@ pub async fn run(action: WriteVectorsAction, runtime_dir: Option<PathBuf>) -> Re
             nprobes,
             refine_factor,
         } => {
-            let params = json!({
-                "kind": kind,
-                "num_partitions": num_partitions,
-                "num_sub_vectors": num_sub_vectors,
-                "num_bits": num_bits,
-                "nprobes": nprobes,
-                "refine_factor": refine_factor,
-            });
-            let reply =
-                helpers::call_with_progress_value(client, "vectors.rebuild", params).await?;
+            let call = prepare(
+                "vectors.rebuild",
+                json!({
+                    "kind": kind,
+                    "num_partitions": num_partitions,
+                    "num_sub_vectors": num_sub_vectors,
+                    "num_bits": num_bits,
+                    "nprobes": nprobes,
+                    "refine_factor": refine_factor,
+                }),
+            )?;
+            let client = helpers::connect(runtime_dir).await?;
+            let reply = helpers::call_with_progress_value(client, call).await?;
             helpers::emit_outcome(&reply, rebuild_sentence(&reply));
             Ok(())
         }
         WriteVectorsAction::Drop { yes } => {
+            let call = prepare("vectors.drop", json!({}))?;
+            let client = helpers::connect(runtime_dir).await?;
             helpers::run_destructive(
                 client,
-                "vectors.drop",
-                json!({}),
+                call,
                 yes,
                 false,
                 DestructivePrompt {
@@ -58,14 +64,17 @@ pub async fn run(action: WriteVectorsAction, runtime_dir: Option<PathBuf>) -> Re
             dry_run,
             yes,
         } => {
-            let selectors = json!({
-                "book": book,
-                "stale_only": stale_only,
-            });
+            let call = prepare(
+                "vectors.reembed",
+                json!({
+                    "book": book,
+                    "stale_only": stale_only,
+                }),
+            )?;
+            let client = helpers::connect(runtime_dir).await?;
             helpers::run_pinned_destructive(
                 client,
-                "vectors.reembed",
-                selectors,
+                call,
                 dry_run,
                 yes,
                 "About to delete-and-rewrite the chunk rows above.\n\
@@ -75,22 +84,26 @@ pub async fn run(action: WriteVectorsAction, runtime_dir: Option<PathBuf>) -> Re
             )
             .await
         }
-        WriteVectorsAction::Reset { yes, resume } => helpers::run_destructive(
-            client,
-            "vectors.reset",
-            json!({ "resume": resume }),
-            yes,
-            resume,
-            DestructivePrompt {
-                mode: ConfirmMode::Hard { token: "RESET" },
-                text: "This drops the chunks table and re-embeds every book from the corpus tree.\n\
-                           The old vectors are unrecoverable.\n\
+        WriteVectorsAction::Reset { yes, resume } => {
+            let call = prepare("vectors.reset", json!({ "resume": resume }))?;
+            let client = helpers::connect(runtime_dir).await?;
+            helpers::run_destructive(
+                client,
+                call,
+                yes,
+                resume,
+                DestructivePrompt {
+                    mode: ConfirmMode::Hard { token: "RESET" },
+                    text: "This drops the chunks table and re-embeds every book from the corpus \
+                           tree.\nThe old vectors are unrecoverable.\n\
                            Type RESET (exact, uppercase) to continue:",
-                unanswered_hint: "vectors reset drops the existing vectors; pass --yes to confirm",
-                outcome: |reply| reset_sentence(reply, "intake"),
-            },
-        )
-        .await,
+                    unanswered_hint: "vectors reset drops the existing vectors; pass --yes to \
+                                      confirm",
+                    outcome: |reply| reset_sentence(reply, "intake"),
+                },
+            )
+            .await
+        }
     }
 }
 

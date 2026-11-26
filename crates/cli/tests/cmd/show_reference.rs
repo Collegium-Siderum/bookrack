@@ -236,16 +236,20 @@ async fn a_book_or_paper_id_the_library_does_not_hold_is_refused() {
     let (sandbox, daemon) = serve_alpha_and_beta().await;
 
     let cases: [(&[&str], &str, &str); 3] = [
-        (&["show", "book:999"], "book:999", "`bookrack list`"),
+        (
+            &["show", "book:999"],
+            "book:999",
+            "`bookrack list --library alpha`",
+        ),
         (
             &["show", "paper:999"],
             "paper:999",
-            "`bookrack papers list`",
+            "`bookrack papers list --library alpha`",
         ),
         (
             &["papers", "show", "999"],
             "paper:999",
-            "`bookrack papers list`",
+            "`bookrack papers list --library alpha`",
         ),
     ];
     for (tail, id, hint_names) in cases {

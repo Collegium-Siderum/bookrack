@@ -26,7 +26,7 @@ use bookrack_test_support::{EmbedFailure, EmbedStub, ProcessEnv, process_env};
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 const INVALID_PARAMS: i64 = -32602;
 const BACKEND_UNAVAILABLE: i64 = -32017;
@@ -62,7 +62,14 @@ async fn call(
 
 /// Submit one book and wait for its job to be `done`.
 async fn fill_one(reader: &mut Reader, w: &mut Writer, path: &Path) -> Result<()> {
-    let resp = call(reader, w, 1, "ingest.submit", json!({ "paths": [path] })).await?;
+    let resp = call(
+        reader,
+        w,
+        1,
+        "ingest.submit",
+        json!({ "library": LIBRARY, "paths": [path] }),
+    )
+    .await?;
     let job = resp["result"]["job_ids"][0]
         .as_str()
         .with_context(|| format!("no job id: {resp}"))?
@@ -93,11 +100,17 @@ async fn fill_one(reader: &mut Reader, w: &mut Writer, path: &Path) -> Result<()
 /// ingested: the book side, both sides at once, and the one book.
 fn book_searches(query: &str) -> Vec<(&'static str, Value)> {
     vec![
-        ("library.search", json!({ "query": query, "kind": "book" })),
-        ("library.search", json!({ "query": query, "kind": "all" })),
+        (
+            "library.search",
+            json!({ "library": LIBRARY, "query": query, "kind": "book" }),
+        ),
+        (
+            "library.search",
+            json!({ "library": LIBRARY, "query": query, "kind": "all" }),
+        ),
         (
             "library.search_in_book",
-            json!({ "query": query, "intake_id": 1 }),
+            json!({ "library": LIBRARY, "query": query, "intake_id": 1 }),
         ),
     ]
 }
@@ -206,14 +219,17 @@ async fn a_search_reports_its_backend_and_its_query_with_their_own_codes(
     // the fixture ingested.
     let mut empty = book_searches("   ");
     empty.extend([
-        ("library.search", json!({ "query": "   ", "kind": "paper" })),
+        (
+            "library.search",
+            json!({ "library": LIBRARY, "query": "   ", "kind": "paper" }),
+        ),
         (
             "library.search_in_book",
-            json!({ "query": "", "intake_id": PHANTOM }),
+            json!({ "library": LIBRARY, "query": "", "intake_id": PHANTOM }),
         ),
         (
             "library.search_in_paper",
-            json!({ "query": "", "intake_id": PHANTOM }),
+            json!({ "library": LIBRARY, "query": "", "intake_id": PHANTOM }),
         ),
     ]);
     for (label, reply) in replies_under(&mut r, &mut w, EmbedFailure::None, empty).await {

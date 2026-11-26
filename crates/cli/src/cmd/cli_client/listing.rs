@@ -20,18 +20,17 @@
 use std::path::PathBuf;
 
 use bookrack_cli::error::BookrackCliError;
+use bookrack_cli::library_param::{PreparedCall, prepare};
 use bookrack_cli::render::ctx;
 use bookrack_cli::render::human::{basename_or_dash, truncate_to};
 use bookrack_cli::render::table::RowTable;
 use bookrack_cli_grammar::{FindArgs, ListArgs, Scope, SearchArgs};
-use bookrack_control_client::ControlClient;
 use bookrack_core::{ItemKind, Problem, TypedItemId};
 use eyre::Result;
 use serde_json::{Map, Value, json};
 
 use super::helpers;
 use super::papers::format_paper_list;
-use super::status::default_served;
 
 /// One side of a listing: the pipeline it reads, the method that pages
 /// it, the key its response carries rows under, and the renderer for
@@ -83,14 +82,12 @@ fn sides(scope: Scope) -> &'static [Side] {
 }
 
 pub async fn list(args: ListArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     let params = page_params(args.limit, args.offset);
-    let mut pages: Vec<(&Side, Value)> = Vec::new();
+    let mut calls: Vec<(&Side, PreparedCall)> = Vec::new();
     for side in sides(args.scope) {
-        let response = helpers::dispatch(&client, side.list_method, params.clone()).await?;
-        pages.push((side, response));
+        calls.push((side, prepare(side.list_method, params.clone())?));
     }
-    emit(&client, &pages).await
+    read_sides(calls, runtime_dir).await
 }
 
 pub async fn find(args: FindArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
@@ -98,18 +95,36 @@ pub async fn find(args: FindArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     // Before the connection, not merely before the call: an invocation
     // refused here must not be able to read as a daemon that is down.
     refuse_filters_off_their_side(scope, &args)?;
+    let mut calls: Vec<(&Side, PreparedCall)> = Vec::new();
+    for side in sides(scope) {
+        calls.push((
+            side,
+            prepare(side.find_method, find_params(side.kind, &args))?,
+        ));
+    }
+    read_sides(calls, runtime_dir).await
+}
+
+/// Send each side's prepared call on one connection and print the
+/// pages. Every side is prepared before the connection opens, so a
+/// listing that names no library is refused before any daemon is
+/// asked; the library the pages are printed under is the one the
+/// calls named.
+async fn read_sides(calls: Vec<(&Side, PreparedCall)>, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let library = calls
+        .first()
+        .and_then(|(_, call)| call.library())
+        .map(String::from);
     let client = helpers::connect(runtime_dir.as_deref()).await?;
     let mut pages: Vec<(&Side, Value)> = Vec::new();
-    for side in sides(scope) {
-        let response =
-            helpers::dispatch(&client, side.find_method, find_params(side.kind, &args)).await?;
-        pages.push((side, response));
+    for (side, call) in calls {
+        pages.push((side, helpers::dispatch(&client, call).await?));
     }
-    emit(&client, &pages).await
+    emit(&pages, library.as_deref());
+    Ok(())
 }
 
 pub async fn search(args: SearchArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     let mut params = json!({
         "query": args.query,
         // Sent rather than left out: the method reads an absent kind as
@@ -119,14 +134,16 @@ pub async fn search(args: SearchArgs, runtime_dir: Option<PathBuf>) -> Result<()
     if let Some(k) = args.top_k {
         params["top_k"] = Value::from(k);
     }
-    let response = helpers::dispatch(&client, "library.search", params).await?;
+    let call = prepare("library.search", params)?;
+    let library = call.library().map(String::from);
+    let library = library.as_deref();
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let response = helpers::dispatch(&client, call).await?;
     let hits = response.as_array().map(Vec::as_slice).unwrap_or_default();
 
     if ctx().is_quiet() {
         return Ok(());
     }
-    let library = helpers::answering_library(&client).await;
-    let library = library.as_deref();
     if ctx().is_json() {
         helpers::print_value(&compose_hits(hits, library));
     } else {
@@ -223,22 +240,17 @@ fn score(hit: &Value) -> String {
     }
 }
 
-/// Print one set of pages in whichever form the invocation asked for.
-///
-/// The library is looked up once, after the pages are in hand: a call
-/// that failed has nothing to name a library under.
-async fn emit(client: &ControlClient, pages: &[(&Side, Value)]) -> Result<()> {
+/// Print one set of pages in whichever form the invocation asked for,
+/// under the library the calls named.
+fn emit(pages: &[(&Side, Value)], library: Option<&str>) {
     if ctx().is_quiet() {
-        return Ok(());
+        return;
     }
-    let library = helpers::answering_library(client).await;
-    let library = library.as_deref();
     if ctx().is_json() {
         helpers::print_value(&compose(pages, library));
     } else {
         println!("{}", render(pages, library));
     }
-    Ok(())
 }
 
 /// Paging parameters, sent to each side unchanged. The server-side cap
@@ -351,28 +363,6 @@ fn find_params(kind: ItemKind, args: &FindArgs) -> Value {
         params.insert("offset".to_string(), Value::from(n));
     }
     Value::Object(params)
-}
-
-/// The library name a card or a listing should print, or `None` when
-/// nobody can say: the invocation named one, else the library an
-/// unnamed call resolves to — the registry default among the served
-/// set.
-///
-/// The answer to an unnamed call is not `status`'s `library` field.
-/// That one reports the primary, the library the daemon came up under,
-/// and a call naming none reaches the registry default instead. Taking
-/// the primary would put a name under records that did not come from
-/// it.
-///
-/// Nothing is guessed when the daemon cannot be asked: a row that is
-/// sometimes a placeholder is worse than a row that is sometimes
-/// absent, because only the second one is honest about not knowing.
-pub(super) fn card_library(selected: Option<&str>, status: Option<&Value>) -> Option<String> {
-    if let Some(name) = selected {
-        return Some(name.to_string());
-    }
-    let served = status?.get("served")?;
-    default_served(served).map(String::from)
 }
 
 /// The id a listing row prints for one catalog row, or `None` for a
@@ -987,78 +977,6 @@ mod tests {
             !unanswered.ends_with('\n'),
             "an absent library row left a trailing blank line:\n{unanswered:?}"
         );
-    }
-
-    /// A daemon serving two libraries, come up under the one the
-    /// registry does not point at. The shape `status` reports for it,
-    /// and the shape the library row has to read correctly.
-    fn two_served_primary_is_not_default() -> Value {
-        json!({
-            "library": "beta",
-            "data_dir": "/data/beta",
-            "served": [
-                { "name": "alpha", "data_dir": "/data/alpha", "default": true, "primary": false },
-                { "name": "beta", "data_dir": "/data/beta", "default": false, "primary": true },
-            ],
-        })
-    }
-
-    /// An unnamed invocation reaches the registry default, so that is
-    /// the library the row names.
-    ///
-    /// The tempting implementation reads `status`'s `library` field,
-    /// which reports the primary. On the daemon above that would put
-    /// `beta` under records fetched from `alpha` — an identity line and
-    /// contents from two libraries.
-    #[test]
-    fn an_unnamed_invocation_names_the_library_it_actually_reached() {
-        let status = two_served_primary_is_not_default();
-        assert_eq!(
-            card_library(None, Some(&status)).as_deref(),
-            Some("alpha"),
-            "an unnamed call reaches the registry default, not the primary",
-        );
-    }
-
-    /// One library is the ordinary case, and it is the one an
-    /// implementation reusing the status card's `served` row would get
-    /// wrong: that row is suppressed below two libraries, and a name
-    /// built on it would go missing exactly where operators see it
-    /// most.
-    #[test]
-    fn a_single_library_daemon_still_names_its_library() {
-        let status = json!({
-            "library": "solo",
-            "data_dir": "/data/solo",
-            "served": [
-                { "name": "solo", "data_dir": "/data/solo", "default": true, "primary": true },
-            ],
-        });
-        assert_eq!(card_library(None, Some(&status)).as_deref(), Some("solo"));
-    }
-
-    /// A named invocation already knows the answer and does not
-    /// second-guess it against the daemon: the selection is what routed
-    /// the calls that produced the records.
-    #[test]
-    fn a_named_invocation_reports_the_library_it_named() {
-        let status = two_served_primary_is_not_default();
-        assert_eq!(
-            card_library(Some("beta"), Some(&status)).as_deref(),
-            Some("beta"),
-        );
-    }
-
-    /// Nothing to say and nothing said: no placeholder, no empty cell,
-    /// no row. Covers both ways the answer can be missing — the daemon
-    /// was not asked, and the daemon answered without a served set.
-    #[test]
-    fn an_unanswerable_library_prints_no_row_at_all() {
-        assert_eq!(card_library(None, None), None);
-        let no_served = json!({ "library": "solo", "data_dir": "/data/solo" });
-        assert_eq!(card_library(None, Some(&no_served)), None);
-        let unreadable = json!({ "library": "solo", "served": Value::Null });
-        assert_eq!(card_library(None, Some(&unreadable)), None);
     }
 
     fn every_filter() -> FindArgs {

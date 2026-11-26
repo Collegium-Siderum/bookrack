@@ -3,13 +3,12 @@
 //! A write that goes through the daemon's write mutex names, in its
 //! success reply, the library it acted on.
 //!
-//! The name is the one the call resolved to: the explicit `library`
-//! parameter, or the registry's default pointer at the moment of the
-//! call. Two libraries, both served: `alpha` is the registry default
-//! and `beta` is not, which is what makes the source of an unnamed
-//! call's answer observable. The embedder probe daemon bring-up performs is answered
-//! by `bookrack_test_support::EmbedStub`, so no Ollama daemon is
-//! required.
+//! The name is the one the call's `library` parameter carries. Two
+//! libraries, both served: `alpha` is the registry default and `beta`
+//! is not, so a reply that named the default pointer instead of the
+//! library it was given is observable. The embedder probe daemon
+//! bring-up performs is answered by `bookrack_test_support::EmbedStub`,
+//! so no Ollama daemon is required.
 
 #![cfg(unix)]
 
@@ -55,11 +54,12 @@ async fn start_beside_beta(runtime_root: &Path) -> Result<DaemonRuntime> {
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     assert_eq!(
-        runtime.registry.get(None)?.name(),
-        "alpha",
+        runtime.registry.default_name()?.as_deref(),
+        Some("alpha"),
         "the fixture's default pointer has to name one of the two served \
          libraries for this test to discriminate"
     );
+    assert_eq!(runtime.registry.len(), 2);
     Ok(runtime)
 }
 
@@ -89,11 +89,10 @@ async fn ok_result(
 }
 
 /// A planning write answers with its plan and with the library it was
-/// planned against: the default pointer when the call names none, the
-/// named library when it names one, and the moved pointer after
-/// `library.set_default`.
+/// planned against: the one it named, whether or not that is the
+/// registry default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unnamed_write_lands_on_the_registry_default_and_says_so() -> Result<()> {
+async fn a_planning_write_names_the_library_it_was_given() -> Result<()> {
     world();
     let runtime_root = tempfile::tempdir()?;
     let runtime = start_beside_beta(runtime_root.path()).await?;
@@ -118,63 +117,25 @@ async fn an_unnamed_write_lands_on_the_registry_default_and_says_so() -> Result<
             .with_context(|| format!("no default row in served: {status}"))?;
         assert_eq!(default_row["name"], "alpha", "{status}");
 
-        let plan = json!({ "dry_run": true });
-
-        id += 1;
-        let unnamed = ok_result(&mut reader, &mut w, id, "corpus.rebuild", plan.clone()).await?;
-        assert_eq!(
-            unnamed["library"], "alpha",
-            "an unnamed write must name the registry default it landed on: {unnamed}"
-        );
-        assert!(
-            unnamed["plan_id"].is_string(),
-            "the reply keeps the fields it had: {unnamed}"
-        );
-
-        id += 1;
-        let named = ok_result(
-            &mut reader,
-            &mut w,
-            id,
-            "corpus.rebuild",
-            json!({ "dry_run": true, "library": "beta" }),
-        )
-        .await?;
-        assert_eq!(
-            named["library"], "beta",
-            "a named write must name the library it was given: {named}"
-        );
-
-        id += 1;
-        let flipped = ok_result(
-            &mut reader,
-            &mut w,
-            id,
-            "library.set_default",
-            json!({ "name": "beta" }),
-        )
-        .await?;
-        assert_eq!(flipped["ok"], Value::Bool(true), "{flipped}");
-
-        id += 1;
-        let moved = ok_result(&mut reader, &mut w, id, "corpus.rebuild", plan).await?;
-        assert_eq!(
-            moved["library"], "beta",
-            "an unnamed write must follow the default pointer: {moved}"
-        );
-
-        // Restore the registry default for any other test sharing the
-        // sandbox.
-        id += 1;
-        let restored = ok_result(
-            &mut reader,
-            &mut w,
-            id,
-            "library.set_default",
-            json!({ "name": "alpha" }),
-        )
-        .await?;
-        assert_eq!(restored["ok"], Value::Bool(true), "{restored}");
+        for library in ["alpha", "beta"] {
+            id += 1;
+            let named = ok_result(
+                &mut reader,
+                &mut w,
+                id,
+                "corpus.rebuild",
+                json!({ "dry_run": true, "library": library }),
+            )
+            .await?;
+            assert_eq!(
+                named["library"], library,
+                "a named write must name the library it was given: {named}"
+            );
+            assert!(
+                named["plan_id"].is_string(),
+                "the reply keeps the fields it had: {named}"
+            );
+        }
 
         id += 1;
         let _ = call(&mut reader, &mut w, id, "daemon.shutdown", Value::Null).await?;
@@ -210,7 +171,7 @@ async fn a_metadata_write_carries_the_library_and_its_audit_row() -> Result<()> 
             &mut w,
             1,
             "metadata.ack",
-            json!({ "book": book, "reason": "the gap is known" }),
+            json!({ "book": book, "reason": "the gap is known", "library": "alpha" }),
         )
         .await?;
         assert_eq!(reply["ok"], Value::Bool(true), "{reply}");

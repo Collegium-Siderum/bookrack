@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `doctor.gather` and `diagnose.run` act on the library their
-//! `library` parameter names, and on the registry's current default
-//! when it is absent.
+//! `library` parameter names, never on the registry default.
 //!
 //! Both methods gather data that belongs to one library — store rows,
 //! open runs, free disk; the catalog snapshot, the audit overlay, the
 //! bundle's own landing place — so a daemon serving several libraries
 //! must let the caller say which. The negative case is the registry's
-//! own: a name it does not hold is `-32010`. The default case is pinned
-//! by moving the pointer: after `library.set_default`, an unnamed call
-//! follows the pointer rather than the library the daemon was brought
-//! up under.
+//! own: a name it does not hold is `-32010`. Unnamed, the two part:
+//! `doctor.gather`, whose library is optional, reports the process with
+//! no library rows, and `diagnose.run` is refused as naming no library.
 //!
 //! The registry env is pinned to a per-binary tempdir, so the test
 //! never touches the user's real registry file. The embedder probe
@@ -135,34 +133,23 @@ async fn the_two_diagnostics_act_on_the_library_named_or_defaulted() -> Result<(
             "the result names the library the bundle describes: {resp}"
         );
 
-        // Unnamed: the current default, which starts at alpha...
+        // Unnamed: the process report, with no row about either
+        // library, though alpha is the registry default.
         let resp = call(&mut w, &mut reader, 5, "doctor.gather", Value::Null).await?;
-        assert_eq!(data_root_value(&resp["result"])?, alpha_str, "{resp}");
-
-        // ...and follows the pointer once it moves, rather than staying
-        // on the library it pointed at when the daemon started.
-        let resp = call(
-            &mut w,
-            &mut reader,
-            6,
-            "library.set_default",
-            json!({"name": "beta"}),
-        )
-        .await?;
-        assert_eq!(resp["result"]["ok"], Value::Bool(true), "{resp}");
-        let resp = call(&mut w, &mut reader, 7, "doctor.gather", Value::Null).await?;
-        assert_eq!(
-            data_root_value(&resp["result"])?,
-            beta_str,
-            "an unnamed doctor.gather follows the moved default: {resp}"
-        );
-        let resp = call(&mut w, &mut reader, 8, "diagnose.run", Value::Null).await?;
-        let out_path = resp["result"]["out_path"]
-            .as_str()
-            .ok_or_else(|| eyre!("no out_path: {resp}"))?;
         assert!(
-            out_path.starts_with(&beta_str),
-            "an unnamed diagnose.run follows the moved default, got {out_path}: {resp}"
+            data_root_value(&resp["result"]).is_err(),
+            "an unnamed doctor.gather reports no library's root: {resp}"
+        );
+        assert!(
+            !resp.to_string().contains(&alpha_str),
+            "an unnamed doctor.gather says nothing about the registry default: {resp}"
+        );
+        assert!(resp["result"]["rows"].is_array(), "{resp}");
+        let resp = call(&mut w, &mut reader, 6, "diagnose.run", Value::Null).await?;
+        assert_eq!(
+            resp["error"]["code"].as_i64(),
+            Some(-32602),
+            "an unnamed diagnose.run is refused: {resp}"
         );
 
         send(

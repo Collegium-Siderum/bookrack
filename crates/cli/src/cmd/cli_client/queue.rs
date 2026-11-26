@@ -40,6 +40,8 @@ use bookrack_core::queue::JobState;
 use eyre::Result;
 use serde_json::{Value, json};
 
+use bookrack_cli::library_param::prepare;
+
 use super::{helpers, queue_wait};
 
 pub async fn run(action: QueueAction, runtime_dir: Option<PathBuf>) -> Result<()> {
@@ -48,7 +50,8 @@ pub async fn run(action: QueueAction, runtime_dir: Option<PathBuf>) -> Result<()
         QueueAction::List { long, state, limit } => {
             let filter = state.map(QueueStateFilter::job_state);
             let response =
-                helpers::dispatch(&client, "queue.list", list_params(filter, limit)).await?;
+                helpers::dispatch(&client, prepare("queue.list", list_params(filter, limit))?)
+                    .await?;
             let listing = Listing::select(response, filter, limit);
             if ctx().is_json() {
                 helpers::print_value(&listing.response);
@@ -60,11 +63,21 @@ pub async fn run(action: QueueAction, runtime_dir: Option<PathBuf>) -> Result<()
             print!("{}", listing.render(long));
             Ok(())
         }
-        QueueAction::Pause => helpers::call_and_print(&client, "queue.pause", Value::Null).await,
-        QueueAction::Resume => helpers::call_and_print(&client, "queue.resume", Value::Null).await,
-        QueueAction::Clear => helpers::call_and_print(&client, "queue.clear", Value::Null).await,
+        QueueAction::Pause => {
+            helpers::call_and_print(&client, prepare("queue.pause", Value::Null)?).await
+        }
+        QueueAction::Resume => {
+            helpers::call_and_print(&client, prepare("queue.resume", Value::Null)?).await
+        }
+        QueueAction::Clear => {
+            helpers::call_and_print(&client, prepare("queue.clear", Value::Null)?).await
+        }
         QueueAction::Cancel { job_id } => {
-            helpers::call_and_print(&client, "ingest.cancel", json!({ "job_id": job_id })).await
+            helpers::call_and_print(
+                &client,
+                prepare("ingest.cancel", json!({ "job_id": job_id }))?,
+            )
+            .await
         }
         QueueAction::Retry { state, job } => {
             let state = state.unwrap_or(RetryStateFilter::Failed);
@@ -72,7 +85,7 @@ pub async fn run(action: QueueAction, runtime_dir: Option<PathBuf>) -> Result<()
                 Some(prefix) => json!({ "job_id": prefix }),
                 None => json!({ "state": state.job_state().as_wire_str() }),
             };
-            let response = helpers::dispatch(&client, "queue.retry", params).await?;
+            let response = helpers::dispatch(&client, prepare("queue.retry", params)?).await?;
             if ctx().is_json() {
                 helpers::print_value(&response);
                 return Ok(());

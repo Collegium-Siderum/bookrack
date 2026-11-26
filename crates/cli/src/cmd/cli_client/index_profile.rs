@@ -32,6 +32,8 @@ use bookrack_runtime::profile::{Pipeline, PlannedAction, acknowledge_advice};
 use eyre::{Context, Result};
 use serde_json::{Value, json};
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 
 pub async fn run(
@@ -475,8 +477,10 @@ async fn execute_action(
         PlannedAction::Reset => {
             helpers::call_with_progress(
                 Arc::clone(client),
-                method,
-                with_library(plan_library(plan), json!({ "resume": false, "yes": true })),
+                prepare(
+                    method,
+                    with_library(plan_library(plan), json!({ "resume": false, "yes": true })),
+                )?,
             )
             .await
         }
@@ -484,34 +488,37 @@ async fn execute_action(
             let ann = &plan.profile.ann;
             helpers::call_with_progress(
                 Arc::clone(client),
-                method,
-                with_library(
-                    plan_library(plan),
-                    json!({
-                        "kind": ann.kind.as_str(),
-                        "num_partitions": ann.num_partitions,
-                        "num_sub_vectors": ann.num_sub_vectors,
-                        "num_bits": ann.num_bits,
-                        "nprobes": ann.nprobes,
-                        "refine_factor": ann.refine_factor,
-                    }),
-                ),
+                prepare(
+                    method,
+                    with_library(
+                        plan_library(plan),
+                        json!({
+                            "kind": ann.kind.as_str(),
+                            "num_partitions": ann.num_partitions,
+                            "num_sub_vectors": ann.num_sub_vectors,
+                            "num_bits": ann.num_bits,
+                            "nprobes": ann.nprobes,
+                            "refine_factor": ann.refine_factor,
+                        }),
+                    ),
+                )?,
             )
             .await
         }
         PlannedAction::DropIndex => {
             helpers::call_with_progress(
                 Arc::clone(client),
-                method,
-                with_library(plan_library(plan), json!({ "yes": true })),
+                prepare(
+                    method,
+                    with_library(plan_library(plan), json!({ "yes": true })),
+                )?,
             )
             .await
         }
         PlannedAction::ReconcileStamps => {
             helpers::call_with_progress(
                 Arc::clone(client),
-                method,
-                with_library(plan_library(plan), Value::Null),
+                prepare(method, with_library(plan_library(plan), Value::Null))?,
             )
             .await
         }
@@ -523,11 +530,13 @@ async fn execute_action(
             // reusing a stale plan.
             let reembed_plan = helpers::call_with_progress_value(
                 Arc::clone(client),
-                method,
-                with_library(
-                    plan_library(plan),
-                    json!({ "stale_only": false, "dry_run": true }),
-                ),
+                prepare(
+                    method,
+                    with_library(
+                        plan_library(plan),
+                        json!({ "stale_only": false, "dry_run": true }),
+                    ),
+                )?,
             )
             .await?;
             helpers::print_value(&reembed_plan);
@@ -540,11 +549,13 @@ async fn execute_action(
                 })?;
             let outcome = helpers::call_with_progress_value(
                 Arc::clone(client),
-                method,
-                with_library(
-                    plan_library(plan),
-                    json!({ "plan_id": plan_id, "yes": true }),
-                ),
+                prepare(
+                    method,
+                    with_library(
+                        plan_library(plan),
+                        json!({ "plan_id": plan_id, "yes": true }),
+                    ),
+                )?,
             )
             .await?;
             helpers::print_value(&outcome);
@@ -563,22 +574,22 @@ mod tests {
     ///
     /// Both halves matter and neither alone is enough: without the
     /// first, the actions inherit whatever the invocation selected —
-    /// including nothing, which lands on the daemon's registry default
-    /// while the plan was computed against another library. Without the
-    /// second, the injection overwrites the plan's target on its way
-    /// out. The two production functions are composed here in the order
+    /// another library than the one the plan was computed against, or
+    /// none, which the client refuses. Without the second, the injection
+    /// overwrites the plan's target on its way out. The two production functions are composed here in the order
     /// the real call takes.
     #[test]
     fn the_plans_target_outranks_the_invocations_selection() {
         let params = with_library(Some("beta"), json!({ "yes": true }));
         assert_eq!(params["library"], "beta");
 
-        let sent = bookrack_cli::library_param::apply_selection(
+        let prepared = bookrack_cli::library_param::prepare_with(
             Some(&bookrack_cli::library_param::Selected::named("alpha")),
             "vectors.reset",
             params.clone(),
         )
         .expect("a routed method accepts a selection");
+        let sent = prepared.params();
         assert_eq!(
             sent["library"], "beta",
             "the plan's target must survive the client's injection: {sent}"

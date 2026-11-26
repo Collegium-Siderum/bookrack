@@ -8,6 +8,8 @@ use bookrack_cli_grammar::WriteMetadataAction;
 use eyre::Result;
 use serde_json::{Value, json};
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 use super::vectors::library_of;
 
@@ -16,9 +18,10 @@ pub async fn run(
     runtime_dir: Option<PathBuf>,
     default_audit_profile: Option<String>,
 ) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     let (method, params) = request(&action, default_audit_profile.as_deref());
-    let reply = helpers::call_with_progress_value(client, method, params).await?;
+    let call = prepare(method, params)?;
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let reply = helpers::call_with_progress_value(client, call).await?;
     helpers::emit_outcome(&reply, sentence(&action, &reply));
     Ok(())
 }

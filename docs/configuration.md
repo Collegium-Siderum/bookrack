@@ -29,10 +29,10 @@ first:
    | Linux | `$XDG_CONFIG_HOME`, or `~/.config` if unset |
    | Windows | `%APPDATA%` (the Roaming AppData directory) |
 
-`bookrack init` writes step 3's registry file by default. A `default`
-naming no registered library still counts as declared: an unnamed call
-is then refused with the mounted names and `--library` in the reply,
-rather than routed to another library.
+`bookrack init` writes step 3's registry file by default. The order
+applies to a command that resolves a data root in this process; a
+command that acts through a running daemon takes the library from
+`--library` alone (*Selecting a library on a running daemon* below).
 
 `BOOKRACK_DATA_DIR` is retired: a value set in the environment or in
 `.env` selects nothing, and is reported as retired by `bookrack config
@@ -52,14 +52,24 @@ itself. A command that routes through a running daemon does not: the
 daemon already serves its libraries, and what travels with the call is
 the library's name.
 
-`--library <name>` travels as itself. A daemon started with no library
-named mounts every registered library whose `mount_at_start` is on, so
-any served one is reachable; a name the registry does not hold is
-refused by the daemon as caller input, and one it does not serve — left
-out of the start, skipped at bring-up, unmounted, or refused by a mount
-— is refused with the recorded reason and the `libraries mount` command
-that brings it in. `bookrack --library <name> run` mounts that library
-alone.
+`--library <name>` travels as itself, and a command that acts on one
+library needs it: without it the command is refused before it connects,
+whether or not a daemon is running, with exit code 2. The registry's
+`default` does not stand in for it, and neither does a daemon that
+happens to serve one library. `libraries info` takes the name as
+`--name` as well, and `doctor` without a library reports the process
+alone. A daemon started with no library named mounts every registered
+library whose `mount_at_start` is on, so any served one is reachable; a
+name the registry does not hold is refused by the daemon as caller
+input, and one it does not serve — left out of the start, skipped at
+bring-up, unmounted, or refused by a mount — is refused with the
+recorded reason and the `libraries mount` command that brings it in.
+`bookrack --library <name> run` mounts that library alone.
+
+Over the control socket and MCP the rule is the same: a library-level
+method or tool whose params name no library is refused with `-32602`
+and the mounted libraries in the hint ([control-plane.md](control-plane.md),
+*Library-level calls name their library*).
 
 ## The library registry
 
@@ -130,10 +140,9 @@ which is gated on a detect verdict and a typed confirmation. `scan
 turning `scan --volumes --register` into a one-command rebuild after a
 reinstall. It records entries only: the `default` pointer is left for
 `libraries default`, as it is by every write that merely refreshes an
-entry (`index-profile apply`, `libraries config`). On a running daemon
-the pointer routes an unnamed call only while the library it names is
-mounted; with no pointer, the only mounted library takes the call, and
-with several the call is refused until one is named.
+entry (`index-profile apply`, `libraries config`). A running daemon
+routes no call by the pointer: every library-level call names its
+library.
 
 ## Per-library settings: `config.toml`
 

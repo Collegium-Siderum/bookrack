@@ -25,7 +25,7 @@ use bookrack_vectors::ChunkReader;
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 async fn call(
     reader: &mut Reader,
@@ -169,11 +169,17 @@ fn seed_parked(root: &Path) -> Result<i64> {
 /// id.
 async fn ingest_one(reader: &mut Reader, w: &mut Writer, root: &Path, dir: &Path) -> Result<i64> {
     let path = write_bare(dir)?;
-    ingest_and_wait(reader, w, root, json!({ "paths": [path] })).await
+    ingest_and_wait(
+        reader,
+        w,
+        root,
+        json!({ "library": LIBRARY, "paths": [path] }),
+    )
+    .await
 }
 
-/// Bring a daemon up on a fresh path-selected root, hand `body` the
-/// socket and the root, then shut it down.
+/// Bring a daemon up on a fresh root served as [`LIBRARY`], hand `body`
+/// the socket and the root, then shut it down.
 async fn with_daemon<F, Fut>(body: F) -> Result<()>
 where
     F: FnOnce(PathBuf, PathBuf) -> Fut + Send + 'static,
@@ -238,7 +244,7 @@ async fn an_approve_off_the_gate_reports_the_edit() -> Result<()> {
             &mut w,
             1,
             "metadata.approve",
-            json!({ "book": book }),
+            json!({ "library": LIBRARY, "book": book }),
         )
         .await?;
         assert_eq!(
@@ -274,7 +280,7 @@ async fn a_reaudit_reports_the_verdict_it_stored() -> Result<()> {
             &mut w,
             3,
             "metadata.reaudit",
-            json!({ "book": book }),
+            json!({ "library": LIBRARY, "book": book }),
         )
         .await?;
         assert_eq!(
@@ -309,7 +315,7 @@ async fn an_approve_at_the_gate_leaves_the_book_parked() -> Result<()> {
             &mut w,
             4,
             "metadata.approve",
-            json!({ "book": book }),
+            json!({ "library": LIBRARY, "book": book }),
         )
         .await?;
         assert_eq!(
@@ -373,12 +379,19 @@ async fn control_socket_calls_are_attributed_to_the_control_plane() -> Result<()
             &mut w,
             1,
             "metadata.approve",
-            json!({ "book": book }),
+            json!({ "library": LIBRARY, "book": book }),
         )
         .await?;
         assert_eq!(reply["actor_kind"], "human", "{reply}");
         assert_eq!(reply["actor_detail"], "control_plane", "{reply}");
-        ok_result(&mut r, &mut w, 2, "library.list_books", json!({})).await?;
+        ok_result(
+            &mut r,
+            &mut w,
+            2,
+            "library.list_books",
+            json!({"library": LIBRARY}),
+        )
+        .await?;
 
         let catalog = Catalog::open_for_write_unbacked(&catalog_db)?;
         let audit_id = reply["audit_id"].as_i64().context("no audit_id")?;
@@ -432,7 +445,7 @@ async fn a_reaudit_grades_under_the_librarys_audit_data_overlay() -> Result<()> 
             &mut w,
             3,
             "metadata.set",
-            json!({ "book": book, "field": "title", "value": "Zorblat" }),
+            json!({ "library": LIBRARY, "book": book, "field": "title", "value": "Zorblat" }),
         )
         .await?;
 
@@ -441,7 +454,7 @@ async fn a_reaudit_grades_under_the_librarys_audit_data_overlay() -> Result<()> 
             &mut w,
             4,
             "metadata.reaudit",
-            json!({ "book": book }),
+            json!({ "library": LIBRARY, "book": book }),
         )
         .await?;
         let before = last_reaudit_flagged(&root, book)?;
@@ -457,7 +470,7 @@ async fn a_reaudit_grades_under_the_librarys_audit_data_overlay() -> Result<()> 
             &mut w,
             5,
             "metadata.reaudit",
-            json!({ "book": book }),
+            json!({ "library": LIBRARY, "book": book }),
         )
         .await?;
         let after = last_reaudit_flagged(&root, book)?;

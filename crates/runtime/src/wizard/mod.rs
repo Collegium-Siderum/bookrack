@@ -303,6 +303,8 @@ pub struct SmokeReport {
 /// but not registered, and the driver says how to register it.
 pub struct FinalizeSummary {
     pub data_root: PathBuf,
+    /// The registry name the library is registered under.
+    pub name: String,
     pub manifest_path: PathBuf,
     pub manifest_kept: bool,
     pub registry: Option<PathBuf>,

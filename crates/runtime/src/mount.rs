@@ -169,7 +169,7 @@ impl Mounter {
 
     /// Whether `name` is in the mounted set right now.
     pub fn is_mounted(&self, name: &str) -> bool {
-        self.registry.get(Some(name)).is_ok()
+        self.registry.get(name).is_ok()
     }
 
     /// Open a registered library and add it to the served set.
@@ -316,9 +316,7 @@ impl Mounter {
         // Resolve first: a name the daemon does not serve gets the
         // "unknown library" refusal rather than the one below, which
         // would describe a library that is not there.
-        self.registry
-            .get(Some(name))
-            .map_err(MountRefusal::Registry)?;
+        self.registry.get(name).map_err(MountRefusal::Registry)?;
 
         // Pending and running both, not running alone: a pending job
         // left behind starts after the handle is gone and fails, which

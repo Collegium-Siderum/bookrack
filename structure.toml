@@ -929,7 +929,7 @@ sites = [
   "crates/ops/src/methods/params.rs::LibraryMetadataRejectParams",
 ]
 reason = "transitional"
-detail = "control-plane metadata.* uses book and optional reason while MCP library.metadata.* uses intake_id, required library and reason"
+detail = "control-plane metadata.* uses book and optional reason while MCP library.metadata.* uses intake_id and required reason; both require library"
 agreement = "divergent"
 exit = "step 7 unifies control-plane metadata.* and MCP library.metadata.* wire contracts"
 

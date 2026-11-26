@@ -36,8 +36,10 @@ pub trait RoutedParams {
     /// The params key that names the library.
     const LIBRARY_KEY: &'static str;
 
-    /// The selection this call carries, `None` when the caller left it
-    /// out and the registry routes the call.
+    /// The library this call names. Always `Some` for a method that
+    /// acts on one library, whose params require it; `None` only for a
+    /// host method whose library is optional and that the caller left
+    /// unnamed.
     fn library(&self) -> Option<&str>;
 }
 
@@ -82,7 +84,8 @@ pub enum Access {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
     /// The method acts on one library, named under `control_key` on
-    /// the control plane and under `mcp_key` over MCP.
+    /// the control plane and under `mcp_key` over MCP. A call naming
+    /// none is refused before the method runs.
     Routed {
         /// The control plane's params key for the library.
         control_key: &'static str,

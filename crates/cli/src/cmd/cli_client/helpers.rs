@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bookrack_cli::daemon_call::DEFAULT_CALL_TIMEOUT;
 use bookrack_cli::error::BookrackCliError;
-use bookrack_cli::library_param::{self, Selected};
+use bookrack_cli::library_param::PreparedCall;
 use bookrack_cli::render::confirm::{ConfirmMode, Confirmation};
 use bookrack_cli::render::human::short_id;
 use bookrack_cli::render::job_report::JobOutcomeReport;
@@ -20,7 +20,6 @@ use eyre::{Context, Result};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use super::listing::card_library;
 use super::progress_view::ProgressView;
 
 /// Discover the daemon and open a control-plane connection. Returns
@@ -33,6 +32,9 @@ use super::progress_view::ProgressView;
 /// Sets a default per-RPC timeout of [`DEFAULT_CALL_TIMEOUT`] on the
 /// returned client so a hung daemon surfaces as
 /// [`ControlError::Timeout`] instead of an unkillable foreground.
+///
+/// A command prepares its library-level calls before it connects, so a
+/// call naming no library is refused whether or not a daemon is there.
 pub async fn connect(runtime_dir: Option<&Path>) -> Result<Arc<ControlClient>> {
     let socket = match bookrack_control_client::discover(runtime_dir) {
         Ok(socket) => socket,
@@ -47,7 +49,6 @@ pub async fn connect(runtime_dir: Option<&Path>) -> Result<Arc<ControlClient>> {
             Err(ControlError::NotRunning) => return Err(BookrackCliError::DaemonNotRunning.into()),
             Err(source) => return Err(BookrackCliError::DaemonUnreachable { source }.into()),
         };
-    settle_library_selection();
     Ok(client)
 }
 
@@ -63,15 +64,11 @@ const SERVED_PROBE_WINDOW: Duration = Duration::from_secs(2);
 /// served names and the skipped ones with their reasons — or `None`
 /// when no daemon answered.
 ///
-/// Deliberately below both gates the ordinary call path goes through:
-///
-/// * **no selection settling** — the answer is the whole served set, on
-///   which the operator's selection has no bearing. Going through
-///   [`connect`] would send a path-shaped selection to the daemon for
-///   translation, so a command that only wanted to annotate a listing
-///   could fail on a selection it never used;
-/// * **no selection injection** — `daemon.status` takes none, and this
-///   call is the command's own rather than the operator's.
+/// Deliberately below the gate the ordinary call path goes through: no
+/// [`PreparedCall`], since `daemon.status` takes no selection and this
+/// call is the command's own rather than the operator's, so a command
+/// that only wanted to annotate a listing cannot fail on a selection it
+/// never used.
 ///
 /// Every failure collapses to `None`: no daemon, an unreachable socket,
 /// a daemon that does not answer inside [`SERVED_PROBE_WINDOW`], or a
@@ -156,19 +153,11 @@ fn daemon_libraries_from(status: &Value) -> Option<DaemonLibraries> {
     Some(DaemonLibraries { served, unmounted })
 }
 
-/// Install, once a connection exists, the library name this invocation
-/// puts on its calls: the `--library` it was given, or none.
-pub(super) fn settle_library_selection() {
-    if let Some(selection) = library_param::pending() {
-        library_param::init(selection.library.clone().map(Selected::named));
-    }
-}
-
 /// The daemon's `status` payload.
 ///
-/// Calls `status` directly rather than through [`dispatch`]: `status`
-/// reports on the process itself and is one of the methods that refuses
-/// a library selection. Its callers read process-level fields only —
+/// Calls `status` directly rather than through a [`PreparedCall`]:
+/// `status` reports on the process itself and is one of the methods
+/// that refuses a library selection. Its callers read process-level fields only —
 /// the queue verbs act on the process, and `index-profile apply` names
 /// its own target on every action it sends afterwards — so a selection
 /// has nowhere to go here.
@@ -190,27 +179,6 @@ pub(super) fn reports_queue_worker(status: &Value) -> bool {
 /// Whether the daemon runs a queue worker, read off [`daemon_status`].
 pub(super) async fn queue_worker_enabled(client: &ControlClient) -> Result<bool> {
     Ok(reports_queue_worker(&daemon_status(client).await?))
-}
-
-/// Send one JSON-RPC request and return the `result` payload.
-///
-/// Pure RPC: no event subscription, no rendering, no printing. The
-/// building block underneath every other call helper in this module
-/// and the unit of work subcommands compose with the wait in
-/// `job_wait` when they want to wait for queue completion.
-/// The library a read's answer came from, or `None` when nobody can
-/// say.
-///
-/// A named invocation already knows: the selection is what routed the
-/// call. An unnamed one has to ask the daemon, because the library it
-/// reaches is the registry default among the served set.
-pub(super) async fn answering_library(client: &ControlClient) -> Option<String> {
-    let selected = library_param::selected();
-    if selected.is_some() {
-        return card_library(selected, None);
-    }
-    let status = dispatch(client, "status", Value::Null).await.ok();
-    card_library(None, status.as_ref())
 }
 
 /// Send one request and return its result, the operator's call as
@@ -287,17 +255,22 @@ fn attach_version_skew_hint(data: Option<Value>, running: &str, this: &str) -> O
     }
 }
 
-pub async fn dispatch(client: &ControlClient, method: &str, params: Value) -> Result<Value> {
-    let params = library_param::apply(method, params)?;
-    call_rpc(client, method, params)
+/// Send one prepared call and return its `result` payload.
+///
+/// Pure RPC: no event subscription, no rendering, no printing. The unit
+/// of work subcommands compose with the wait in `job_wait` when they
+/// want to wait for queue completion.
+pub async fn dispatch(client: &ControlClient, call: PreparedCall) -> Result<Value> {
+    let (method, params) = call.into_parts();
+    call_rpc(client, &method, params)
         .await
         .with_context(|| format!("{method} rpc"))
 }
 
-/// Call the named RPC, await the response, and pretty-print the
+/// Send one prepared call, await the response, and pretty-print the
 /// `result` on stdout.
-pub async fn call_and_print(client: &ControlClient, method: &str, params: Value) -> Result<()> {
-    let value = dispatch(client, method, params).await?;
+pub async fn call_and_print(client: &ControlClient, call: PreparedCall) -> Result<()> {
+    let value = dispatch(client, call).await?;
     print_value(&value);
     Ok(())
 }
@@ -305,29 +278,34 @@ pub async fn call_and_print(client: &ControlClient, method: &str, params: Value)
 /// Run a long-lived command: subscribe to the broadcast, kick off
 /// the call concurrently, render every event that arrives while the
 /// call is in flight, then print the final response.
-pub async fn call_with_progress(
-    client: Arc<ControlClient>,
-    method: &str,
-    params: Value,
-) -> Result<()> {
-    let value = call_with_progress_value(client, method, params).await?;
+pub async fn call_with_progress(client: Arc<ControlClient>, call: PreparedCall) -> Result<()> {
+    let value = call_with_progress_value(client, call).await?;
     print_value(&value);
     Ok(())
+}
+
+/// Connect to the daemon and send `call` through
+/// [`call_with_progress_value`]. Taking the prepared call as an
+/// argument is what orders the two: a call the client refuses is
+/// refused before a connection is opened, whether or not a daemon is
+/// there.
+pub async fn send(runtime_dir: Option<&Path>, call: PreparedCall) -> Result<Value> {
+    let client = connect(runtime_dir).await?;
+    call_with_progress_value(client, call).await
 }
 
 /// Variant of [`call_with_progress`] that returns the RPC result
 /// instead of printing it. Callers that want to render a structured
 /// response themselves use this.
+///
+/// The subscription comes after the call is prepared, so a call the
+/// client refuses never subscribes.
 pub async fn call_with_progress_value(
     client: Arc<ControlClient>,
-    method: &str,
-    params: Value,
+    call: PreparedCall,
 ) -> Result<Value> {
-    // The second chokepoint: this one calls `call_raw` itself rather
-    // than going through `dispatch`, and every long-running write
-    // arrives here. Injecting in one place only would leave exactly
-    // the calls that act on a library without a library.
-    let params = library_param::apply(method, params)?;
+    let (method, params) = call.into_parts();
+    let method = method.as_str();
     let mut events = client
         .subscribe()
         .await
@@ -481,15 +459,15 @@ pub fn outcome_line(
 
 /// Drive the two-step pinned destructive RPC protocol used by
 /// `corpus.rebuild`, `vectors.reembed`, `remove`, and their paper
-/// peers. Sends the dry-run leg with `selectors`, prints the
-/// structured plan, then — unless the user passed `--dry-run` or
-/// declined a confirmation prompt — sends the execute leg with the
-/// returned `plan_id` and prints the outcome.
+/// peers. Sends the dry-run leg `call`, prints the structured plan,
+/// then — unless the user passed `--dry-run` or declined a
+/// confirmation prompt — sends the execute leg with the returned
+/// `plan_id` and prints the outcome.
 ///
-/// `selectors` is the JSON object that names what the dry-run should
-/// plan for (e.g. `{ "book": 7, "stale_only": true }`). The helper
-/// merges in `dry_run = true` for the first call and
-/// `{ yes = true, plan_id = … }` for the second.
+/// `call` carries the selectors that name what the dry run should plan
+/// for (e.g. `{ "book": 7, "stale_only": true }`). The helper merges in
+/// `dry_run = true` for the first leg; the second carries
+/// `{ yes = true, plan_id = … }` and the library the first one named.
 ///
 /// When `user_yes` is `false` the helper prompts via
 /// [`bookrack_cli::render::confirm::confirm_destructive`] in `Soft`
@@ -499,22 +477,16 @@ pub fn outcome_line(
 /// of a run that changed nothing.
 pub async fn run_pinned_destructive(
     client: std::sync::Arc<ControlClient>,
-    method: &str,
-    selectors: Value,
+    call: PreparedCall,
     user_dry_run: bool,
     user_yes: bool,
     confirm_prompt: &str,
 ) -> Result<()> {
     use bookrack_cli::render::confirm::{ConfirmMode, confirm_destructive};
 
-    run_pinned_destructive_with(
-        client,
-        method,
-        selectors,
-        user_dry_run,
-        confirm_prompt,
-        |text| confirm_destructive(text, ConfirmMode::Soft, user_yes),
-    )
+    run_pinned_destructive_with(client, call, user_dry_run, confirm_prompt, |text| {
+        confirm_destructive(text, ConfirmMode::Soft, user_yes)
+    })
     .await
 }
 
@@ -526,8 +498,7 @@ pub async fn run_pinned_destructive(
 // Parallel implementation: destructive-roundtrip.
 async fn run_pinned_destructive_with<F>(
     client: std::sync::Arc<ControlClient>,
-    method: &str,
-    mut selectors: Value,
+    call: PreparedCall,
     user_dry_run: bool,
     confirm_prompt: &str,
     confirm: F,
@@ -535,8 +506,10 @@ async fn run_pinned_destructive_with<F>(
 where
     F: FnOnce(&str) -> std::io::Result<Confirmation>,
 {
-    selectors["dry_run"] = Value::Bool(true);
-    let plan = call_with_progress_value(client.clone(), method, selectors).await?;
+    let method = call.method().to_string();
+    let method = method.as_str();
+    let dry_run = call.clone().with("dry_run", Value::Bool(true));
+    let plan = call_with_progress_value(client.clone(), dry_run).await?;
     print_value(&plan);
 
     if user_dry_run {
@@ -559,11 +532,11 @@ where
         return Ok(());
     }
 
-    let execute_params = serde_json::json!({
+    let execute = call.follow_up(serde_json::json!({
         "yes": true,
         "plan_id": plan_id,
-    });
-    let outcome = call_with_progress_value(client, method, execute_params).await?;
+    }));
+    let outcome = call_with_progress_value(client, execute).await?;
     print_value(&outcome);
     Ok(())
 }
@@ -618,12 +591,15 @@ pub struct DestructivePrompt<'a> {
 /// pinned plan id (`vectors.reset`, `vectors.drop`, and their paper
 /// peers). Sister of [`run_pinned_destructive`].
 ///
-/// `params` MUST be a JSON object; the helper merges `yes: true` into
-/// it before dispatching, so call sites should construct it as
+/// `call`'s params MUST be a JSON object; the helper merges `yes: true`
+/// into them before dispatching, so call sites should construct them as
 /// `json!({})` or `json!({ "resume": resume })` rather than
 /// `Value::Null`. The assertion at the top of the function catches the
 /// misuse loudly instead of silently turning a malformed payload into
 /// `{ "yes": true }`.
+///
+/// The call is prepared before the prompt, so a call the client
+/// refuses is refused before anyone is asked to confirm it.
 ///
 /// Confirmation behaviour:
 ///
@@ -645,8 +621,7 @@ pub struct DestructivePrompt<'a> {
 /// `prompt.outcome`.
 pub async fn run_destructive(
     client: Arc<ControlClient>,
-    method: &str,
-    params: Value,
+    call: PreparedCall,
     user_yes: bool,
     confirmation_exempt: bool,
     prompt: DestructivePrompt<'_>,
@@ -655,8 +630,7 @@ pub async fn run_destructive(
 
     run_destructive_with(
         client,
-        method,
-        params,
+        call,
         user_yes,
         confirmation_exempt,
         prompt,
@@ -670,8 +644,7 @@ pub async fn run_destructive(
 /// is observable without a terminal.
 async fn run_destructive_with<F>(
     client: Arc<ControlClient>,
-    method: &str,
-    mut params: Value,
+    call: PreparedCall,
     user_yes: bool,
     confirmation_exempt: bool,
     prompt: DestructivePrompt<'_>,
@@ -681,9 +654,12 @@ where
     F: FnOnce(&str, ConfirmMode<'_>) -> std::io::Result<Confirmation>,
 {
     assert!(
-        params.is_object(),
-        "run_destructive: params must be a JSON object; got {params:?}"
+        call.params().is_object(),
+        "run_destructive: params must be a JSON object; got {:?}",
+        call.params()
     );
+    let method = call.method().to_string();
+    let method = method.as_str();
 
     match destructive_confirmation_decision(user_yes, confirmation_exempt) {
         DestructiveConfirmation::Skip => {}
@@ -698,12 +674,8 @@ where
         }
     }
 
-    params
-        .as_object_mut()
-        .expect("params verified as an object above")
-        .insert("yes".to_string(), Value::Bool(true));
-
-    let reply = call_with_progress_value(client, method, params).await?;
+    let call = call.with("yes", Value::Bool(true));
+    let reply = call_with_progress_value(client, call).await?;
     emit_outcome(&reply, (prompt.outcome)(&reply));
     Ok(())
 }
@@ -774,13 +746,14 @@ mod tests {
         }
     }
 
-    /// The selection gate lives on the path to `call_raw` and to
-    /// `call_rpc`, which wraps it, so a call site that reaches for
-    /// either on its own is a call that can skip it.
+    /// The selection gate is [`PreparedCall`]: the call helpers take
+    /// nothing else. `call_raw` and `call_rpc`, which wraps it, take a
+    /// method and params, so a call site that reaches for either on its
+    /// own is a call that can skip the gate.
     ///
     /// Two files legitimately do: `doctor` sits between two
     /// no-daemon fallbacks and `quit` swallows the shutdown race.
-    /// Both pass the gate anyway, and this asserts that they do —
+    /// Both prepare their call anyway, and this asserts that they do —
     /// an exemption from the call shape is not an exemption from the
     /// rules.
     #[test]
@@ -796,7 +769,7 @@ mod tests {
                 continue;
             }
             assert!(
-                source.contains("library_param::apply("),
+                source.contains("library_param::prepare("),
                 "{name} sends a bare call without passing the selection gate"
             );
         }
@@ -808,14 +781,7 @@ mod tests {
     /// from a variable contributes nothing — the literal behind it, if
     /// any, is out of reach from here.
     fn method_literals_in_call_position() -> Vec<(String, String)> {
-        const CALLS: [&str; 6] = [
-            "dispatch(",
-            "call_and_print(",
-            "call_with_progress(",
-            "call_with_progress_value(",
-            "call_raw(",
-            "call_rpc(",
-        ];
+        const CALLS: [&str; 3] = ["prepare(", "call_raw(", "call_rpc("];
         let mut found = Vec::new();
         for (name, source) in client_sources() {
             for call in CALLS {
@@ -1067,7 +1033,9 @@ mod destructive_wire_tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::Mutex;
 
-    use super::{DestructivePrompt, run_destructive_with, run_pinned_destructive_with};
+    use super::{
+        DestructivePrompt, PreparedCall, run_destructive_with, run_pinned_destructive_with,
+    };
 
     /// A control socket that answers every request with one canned
     /// result and records the `(method, params)` pairs it received, in
@@ -1154,6 +1122,16 @@ mod destructive_wire_tests {
         }
     }
 
+    /// `method` with `params`, prepared under a selection of `alpha`.
+    fn alpha(method: &str, params: Value) -> PreparedCall {
+        bookrack_cli::library_param::prepare_with(
+            Some(&bookrack_cli::library_param::Selected::named("alpha")),
+            method,
+            params,
+        )
+        .expect("a routed method takes the selection")
+    }
+
     fn prompt() -> DestructivePrompt<'static> {
         DestructivePrompt {
             mode: ConfirmMode::Hard { token: "RESET" },
@@ -1169,8 +1147,7 @@ mod destructive_wire_tests {
         let client = stub.client().await;
         run_destructive_with(
             Arc::clone(&client),
-            "vectors.reset",
-            json!({}),
+            alpha("vectors.reset", json!({})),
             false,
             false,
             prompt(),
@@ -1190,8 +1167,7 @@ mod destructive_wire_tests {
         let client = stub.client().await;
         run_destructive_with(
             Arc::clone(&client),
-            "vectors.reset",
-            json!({"resume": false}),
+            alpha("vectors.reset", json!({"resume": false})),
             false,
             false,
             prompt(),
@@ -1204,7 +1180,7 @@ mod destructive_wire_tests {
             calls,
             vec![(
                 "vectors.reset".to_string(),
-                json!({"resume": false, "yes": true})
+                json!({"resume": false, "library": "alpha", "yes": true})
             )],
             "the confirmed call is dispatched exactly once, with yes merged in"
         );
@@ -1222,8 +1198,7 @@ mod destructive_wire_tests {
         let asked = std::cell::Cell::new(false);
         run_destructive_with(
             Arc::clone(&client),
-            "vectors.reset",
-            json!({}),
+            alpha("vectors.reset", json!({})),
             false,
             false,
             prompt(),
@@ -1237,7 +1212,10 @@ mod destructive_wire_tests {
         assert!(asked.get(), "the operator must be asked, not refused");
         assert_eq!(
             stub.drain(&client).await,
-            vec![("vectors.reset".to_string(), json!({"yes": true}))],
+            vec![(
+                "vectors.reset".to_string(),
+                json!({"library": "alpha", "yes": true})
+            )],
             "an answer that agrees dispatches regardless of where it came from"
         );
     }
@@ -1252,8 +1230,7 @@ mod destructive_wire_tests {
         let client = stub.client().await;
         let err = run_destructive_with(
             Arc::clone(&client),
-            "vectors.reset",
-            json!({}),
+            alpha("vectors.reset", json!({})),
             false,
             false,
             prompt(),
@@ -1280,8 +1257,7 @@ mod destructive_wire_tests {
             let client = stub.client().await;
             run_destructive_with(
                 Arc::clone(&client),
-                "vectors.reset",
-                json!({}),
+                alpha("vectors.reset", json!({})),
                 user_yes,
                 confirmation_exempt,
                 prompt(),
@@ -1291,7 +1267,10 @@ mod destructive_wire_tests {
             .expect("consent dispatches without a prompt");
             assert_eq!(
                 stub.drain(&client).await,
-                vec![("vectors.reset".to_string(), json!({"yes": true}))],
+                vec![(
+                    "vectors.reset".to_string(),
+                    json!({"library": "alpha", "yes": true})
+                )],
             );
         }
     }
@@ -1302,8 +1281,7 @@ mod destructive_wire_tests {
         let client = stub.client().await;
         run_pinned_destructive_with(
             Arc::clone(&client),
-            "corpus.rebuild",
-            json!({"stale_only": true}),
+            alpha("corpus.rebuild", json!({"stale_only": true})),
             false,
             "Type 'yes' to continue:",
             |_| Ok(Confirmation::Declined),
@@ -1314,7 +1292,7 @@ mod destructive_wire_tests {
             stub.drain(&client).await,
             vec![(
                 "corpus.rebuild".to_string(),
-                json!({"stale_only": true, "dry_run": true})
+                json!({"stale_only": true, "library": "alpha", "dry_run": true})
             )],
             "declining must leave the execute leg unsent"
         );
@@ -1333,8 +1311,7 @@ mod destructive_wire_tests {
         let client = stub.client().await;
         let err = run_pinned_destructive_with(
             Arc::clone(&client),
-            "corpus.rebuild",
-            json!({"stale_only": true}),
+            alpha("corpus.rebuild", json!({"stale_only": true})),
             false,
             "Type 'yes' to continue:",
             |_| Ok(Confirmation::Unanswerable(NoAnswer::EndOfStream)),
@@ -1356,7 +1333,7 @@ mod destructive_wire_tests {
             stub.drain(&client).await,
             vec![(
                 "corpus.rebuild".to_string(),
-                json!({"stale_only": true, "dry_run": true})
+                json!({"stale_only": true, "library": "alpha", "dry_run": true})
             )],
             "an unanswered confirmation must leave the execute leg unsent"
         );
@@ -1368,8 +1345,7 @@ mod destructive_wire_tests {
         let client = stub.client().await;
         run_pinned_destructive_with(
             Arc::clone(&client),
-            "corpus.rebuild",
-            json!({"stale_only": true}),
+            alpha("corpus.rebuild", json!({"stale_only": true})),
             false,
             "Type 'yes' to continue:",
             |_| Ok(Confirmation::Agreed),
@@ -1381,11 +1357,11 @@ mod destructive_wire_tests {
             vec![
                 (
                     "corpus.rebuild".to_string(),
-                    json!({"stale_only": true, "dry_run": true})
+                    json!({"stale_only": true, "library": "alpha", "dry_run": true})
                 ),
                 (
                     "corpus.rebuild".to_string(),
-                    json!({"yes": true, "plan_id": "plan-7"})
+                    json!({"yes": true, "plan_id": "plan-7", "library": "alpha"})
                 ),
             ],
             "the execute leg carries the plan id the daemon pinned, not the selectors"
@@ -1398,8 +1374,7 @@ mod destructive_wire_tests {
         let client = stub.client().await;
         run_pinned_destructive_with(
             Arc::clone(&client),
-            "corpus.rebuild",
-            json!({"book": 4}),
+            alpha("corpus.rebuild", json!({"book": 4})),
             true,
             "Type 'yes' to continue:",
             |_| panic!("--dry-run must return before any confirmation"),
@@ -1410,7 +1385,7 @@ mod destructive_wire_tests {
             stub.drain(&client).await,
             vec![(
                 "corpus.rebuild".to_string(),
-                json!({"book": 4, "dry_run": true})
+                json!({"book": 4, "library": "alpha", "dry_run": true})
             )],
         );
     }
@@ -1424,8 +1399,7 @@ mod destructive_wire_tests {
         let client = stub.client().await;
         let err = run_pinned_destructive_with(
             Arc::clone(&client),
-            "corpus.rebuild",
-            json!({}),
+            alpha("corpus.rebuild", json!({})),
             false,
             "Type 'yes' to continue:",
             |_| panic!("an unpinnable plan must not reach the confirmation"),

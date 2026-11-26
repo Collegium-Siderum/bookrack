@@ -38,7 +38,7 @@ pub async fn run(runtime_dir: Option<PathBuf>) -> Result<()> {
     // is process-facing and the gate is a no-op on it: the exemption
     // the source check grants this file is about the call shape, not
     // about skipping the selection rules.
-    let params = library_param::apply("daemon.shutdown", Value::Null)?;
-    let _ = client.call_raw("daemon.shutdown", params).await;
+    let (method, params) = library_param::prepare("daemon.shutdown", Value::Null)?.into_parts();
+    let _ = client.call_raw(&method, params).await;
     Ok(())
 }

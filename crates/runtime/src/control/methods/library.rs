@@ -91,7 +91,12 @@ mod tests {
         }
     }
 
-    async fn lookup(dir: &Path, params: Value) -> Result<Value, RpcError> {
+    /// A `reference.lookup` naming the context's library, `alpha`,
+    /// unless `params` name one.
+    async fn lookup(dir: &Path, mut params: Value) -> Result<Value, RpcError> {
+        if let Some(body) = params.as_object_mut() {
+            body.entry("library").or_insert_with(|| json!("alpha"));
+        }
         call(dir, "reference.lookup", Some(params)).await
     }
 
@@ -155,16 +160,25 @@ mod tests {
             .expect("stamp the version");
     }
 
-    /// A read whose params are all optional takes none at all, absent
-    /// or `null`.
+    /// A read whose other params are all optional takes the library
+    /// alone; absent or `null` params name no library and are refused.
     #[tokio::test]
-    async fn a_read_with_only_optional_params_takes_none() {
+    async fn a_read_with_only_optional_params_takes_the_library_alone() {
         let dir = tempfile::tempdir().unwrap();
+        let page = call(
+            dir.path(),
+            "library.list_books",
+            Some(json!({ "library": "alpha" })),
+        )
+        .await
+        .expect("the library alone is enough");
+        assert_eq!(page["books"], json!([]), "{page}");
         for params in [None, Some(Value::Null)] {
-            let page = call(dir.path(), "library.list_books", params.clone())
+            let err = call(dir.path(), "library.list_books", params.clone())
                 .await
-                .unwrap_or_else(|e| panic!("{params:?}: {e:?}"));
-            assert_eq!(page["books"], json!([]), "{page}");
+                .expect_err("no library named");
+            assert_eq!(err.code, INVALID_PARAMS, "{params:?}");
+            assert_eq!(err.message, "this call names no library", "{params:?}");
         }
     }
 
@@ -173,9 +187,13 @@ mod tests {
     #[tokio::test]
     async fn a_missing_required_field_is_refused_naming_the_method() {
         let dir = tempfile::tempdir().unwrap();
-        let err = call(dir.path(), "library.show_book", None)
-            .await
-            .expect_err("intake_id is required");
+        let err = call(
+            dir.path(),
+            "library.show_book",
+            Some(json!({ "library": "alpha" })),
+        )
+        .await
+        .expect_err("intake_id is required");
         assert_eq!(err.code, INVALID_PARAMS);
         assert!(err.message.contains("library.show_book"), "{}", err.message);
     }

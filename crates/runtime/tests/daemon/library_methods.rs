@@ -24,7 +24,7 @@ use bookrack_test_support::{ProcessEnv, process_env};
 use eyre::{Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 async fn call(
     reader: &mut Reader,
@@ -133,9 +133,8 @@ const OVERLAY_KEY: &str = "country";
 
 /// `reference.overlay_set` is a control-plane method: an edit lands and
 /// the next lookup reads it, an overlay key outside the property
-/// catalog is caller input, and the call names its library because a
-/// write is never routed to whichever library the default happens to
-/// be.
+/// catalog is caller input, and a call naming no library is refused
+/// as caller input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reference_overlay_set_over_control_plane() -> Result<()> {
     with_seeded_daemon(seed_reference, |sock, _root, ()| async move {
@@ -165,7 +164,7 @@ async fn reference_overlay_set_over_control_plane() -> Result<()> {
             &mut w,
             3,
             "reference.lookup",
-            json!({ "book": "book_a", "entry_key": "ashgrovewren" }),
+            json!({ "library": library, "book": "book_a", "entry_key": "ashgrovewren" }),
         )
         .await?;
         let hit = &found["hits"][0];
@@ -291,7 +290,7 @@ async fn the_book_report_grades_under_the_librarys_profile_overlay() -> Result<(
             &mut w,
             2,
             "library.show_metadata_report",
-            json!({ "intake_id": book }),
+            json!({ "library": LIBRARY, "intake_id": book }),
         )
         .await?;
         assert!(
@@ -310,7 +309,7 @@ async fn the_book_report_grades_under_the_librarys_profile_overlay() -> Result<(
             &mut w,
             3,
             "library.show_metadata_report",
-            json!({ "intake_id": book }),
+            json!({ "library": LIBRARY, "intake_id": book }),
         )
         .await?;
         assert!(

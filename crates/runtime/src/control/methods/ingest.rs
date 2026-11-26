@@ -45,8 +45,7 @@ pub struct IngestSubmitParams {
     /// with `source`.
     #[serde(default)]
     allow_partial: bool,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
     #[serde(default)]
     priority: Option<PriorityRepr>,
     #[serde(default)]
@@ -113,7 +112,7 @@ pub async fn submit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
         bookrack_audit_profile::ALL_BUILT_IN_NAMES,
     )
     .map_err(ops_err)?;
-    let library = super::resolve_submit_target(ctx, parsed.library.as_deref())?;
+    let library = super::resolve_submit_target(ctx, parsed.library.as_str())?;
     let priority = parsed
         .priority
         .take()
@@ -249,7 +248,7 @@ async fn submit_rule(
     library: String,
     priority: Priority,
 ) -> Result<Value, RpcError> {
-    let handle = super::select_library(ctx, Some(&library))?;
+    let handle = super::select_library(ctx, &library)?;
     let (checked_rule, checked_source) = (rule.clone(), parsed.source.clone());
     tokio::task::spawn_blocking(move || {
         handle.check_rule_submission(&checked_rule, checked_source.as_deref())

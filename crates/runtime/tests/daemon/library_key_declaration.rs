@@ -8,9 +8,9 @@
 //! The params each case sends are **built from the declaration**: the
 //! key comes from `library_key_for`, never from a literal here. A row
 //! that names the wrong key therefore sends the wrong key, the handler
-//! resolves the registry default instead, and the call succeeds where
-//! this test demands `-32010`. Asserting the key by eye would leave
-//! exactly that mistake invisible.
+//! finds no library under the key it reads and refuses with `-32602`
+//! where this test demands `-32010`. Asserting the key by eye would
+//! leave exactly that mistake invisible.
 //!
 //! The other two axes are covered by their own negative: a
 //! process-facing method and an unrouted one both answer normally with
@@ -81,23 +81,26 @@ async fn call(
     recv(reader).await
 }
 
-/// Structural half: every row declares exactly one of the three
-/// selections, and carries a key if and only if it says it is routed.
-/// A row that claims to be routed without a key would make
-/// `library_key_for` answer `None` and the client would silently drop
-/// the selection.
+/// Structural half: every row declares exactly one of the four
+/// selections, and carries a key if and only if it takes a library —
+/// routed, or optional. A row that claims to take one without a key
+/// would make `library_key_for` answer `None` and the client would
+/// silently drop the selection.
 #[test]
 fn every_row_declares_a_selection_and_a_key_that_agree() {
     for sig in method_signatures() {
         assert!(
-            matches!(sig.selection, "routed" | "process" | "unrouted"),
+            matches!(
+                sig.selection,
+                "routed" | "optional" | "process" | "unrouted"
+            ),
             "{} declares an unknown selection {:?}",
             sig.name,
             sig.selection
         );
         assert_eq!(
             sig.library_key.is_some(),
-            sig.selection == "routed",
+            matches!(sig.selection, "routed" | "optional"),
             "{} declares selection {:?} with library_key {:?}",
             sig.name,
             sig.selection,

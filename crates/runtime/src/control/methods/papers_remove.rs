@@ -29,10 +29,8 @@ pub struct PapersRemoveParams {
     /// on execute; the call returns INVALID_PARAMS when this is absent.
     #[serde(default)]
     plan_id: Option<String>,
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
 
 /// Serialized form of a registered `papers.remove` plan. The
@@ -70,7 +68,7 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
     match parsed.plan_id.as_deref() {
         Some(id) => {
             require_yes("papers.remove", parsed.yes, false)?;
-            remove_execute_from_plan(id.to_string(), parsed.library.as_deref(), ctx).await
+            remove_execute_from_plan(id.to_string(), parsed.library.as_str(), ctx).await
         }
         None => Err(RpcError::new(
             INVALID_PARAMS,
@@ -86,7 +84,7 @@ async fn remove_dry_run(
 ) -> Result<Value, RpcError> {
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     let library_name = handle.name().to_string();
@@ -128,7 +126,7 @@ async fn remove_dry_run(
 
 async fn remove_execute_from_plan(
     plan_id: String,
-    library: Option<&str>,
+    library: &str,
     ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
     // Resolve the target before the plan: the plan registry scopes an
