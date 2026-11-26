@@ -23,10 +23,7 @@ fn two_library_world() -> Sandbox {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     sandbox
 }
 
@@ -302,7 +299,7 @@ async fn config_effective_under_a_running_daemon_resolves_the_library_the_flag_n
     std::fs::write(beta.join("config.toml"), "[search]\ntop_k = 3\n").expect("write config");
     stand_in
         .sandbox
-        .write_registry_entries(None, &[("beta", beta.as_path())]);
+        .write_registry_entries(&[("beta", beta.as_path())]);
 
     let out = stand_in
         .run(&["--library", "beta", "--json", "config", "effective"])

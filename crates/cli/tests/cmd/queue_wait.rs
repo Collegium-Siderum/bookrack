@@ -131,7 +131,7 @@ fn ids_and_states(report: &Value) -> Vec<(String, String)> {
 async fn wait_reports_ended_and_awaited_jobs_through_the_command_entry() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root(LIBRARY);
-    sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
+    sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
     std::fs::write(
         sandbox.daemon_state_dir().join("queue.json"),
         serde_json::to_vec(&seeded_document()).expect("serialise the seed"),

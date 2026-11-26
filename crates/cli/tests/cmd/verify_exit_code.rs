@@ -133,14 +133,11 @@ async fn verify_exits_one_on_a_missing_intake_file_and_zero_on_a_whole_library()
     papers_with_one_intake(&torn, true);
     books_with_one_intake(&torn_papers, true);
     papers_with_one_intake(&torn_papers, false);
-    sandbox.write_registry_entries(
-        Some("whole"),
-        &[
-            ("whole", whole.as_path()),
-            ("torn", torn.as_path()),
-            ("torn-papers", torn_papers.as_path()),
-        ],
-    );
+    sandbox.write_registry_entries(&[
+        ("whole", whole.as_path()),
+        ("torn", torn.as_path()),
+        ("torn-papers", torn_papers.as_path()),
+    ]);
     let daemon = spawn_daemon(&sandbox).await;
 
     // The control: a library whose stores read back and whose files
@@ -233,13 +230,10 @@ async fn verify_judges_a_root_holding_only_a_reference_store() {
     };
     stores(&readable);
     stores(&behind);
-    sandbox.write_registry_entries(
-        Some("reference"),
-        &[
-            ("reference", readable.as_path()),
-            ("reference-behind", behind.as_path()),
-        ],
-    );
+    sandbox.write_registry_entries(&[
+        ("reference", readable.as_path()),
+        ("reference-behind", behind.as_path()),
+    ]);
     let daemon = spawn_daemon(&sandbox).await;
 
     // The control: the store this build reads, and nothing else.

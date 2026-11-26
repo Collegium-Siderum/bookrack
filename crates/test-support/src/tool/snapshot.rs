@@ -209,7 +209,7 @@ mod tests {
         std::fs::write(alpha.join("a.txt"), b"one").expect("write");
         std::fs::write(alpha.join("b.txt"), b"two").expect("write");
         std::fs::write(host.cwd().join("c.txt"), b"three").expect("write");
-        host.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+        host.write_registry_entries(&[("alpha", alpha.as_path())]);
         switch(&paths, Direction::Snapshot, &mut |_| Ok(())).expect("first snapshot");
         (dir, paths)
     }

@@ -24,8 +24,7 @@
 use std::path::Path;
 
 use bookrack_config::{
-    LibraryEntryFields, LibraryKind, new_manifest, upsert_library_entry_claiming_default,
-    write_manifest,
+    LibraryEntryFields, LibraryKind, new_manifest, upsert_library_entry, write_manifest,
 };
 use bookrack_ops::registry::UnmountedLibrary;
 use bookrack_runtime::{DaemonRuntime, RuntimeOpts};
@@ -38,7 +37,7 @@ use crate::common::{connect, join_with_deadline, recv, send};
 /// Register `name` at `root` with `uuid` cached on the entry, the way
 /// `libraries add` records a root whose manifest it wrote.
 fn register(sandbox: &Sandbox, name: &str, root: &Path, uuid: &str) {
-    upsert_library_entry_claiming_default(
+    upsert_library_entry(
         &sandbox.registry_path(),
         name,
         &LibraryEntryFields {
@@ -242,7 +241,7 @@ async fn a_bare_root_beside_a_served_library_is_skipped_with_the_mounts_wording(
     let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-served");
     let beta = sandbox.data_root("beta-mount");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     register(
         sandbox,
         "beta",
@@ -276,7 +275,7 @@ async fn a_swapped_root_beside_a_served_library_is_skipped_with_the_mounts_wordi
     let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-served");
     let beta = sandbox.data_root("beta-swapped");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let present = new_manifest("other", LibraryKind::Test, None);
     write_manifest(&beta, &present)?;
     let manifest_path = beta.join(bookrack_config::MANIFEST_FILENAME);
@@ -398,7 +397,7 @@ async fn mount_refuses_a_registered_root_without_its_manifest() -> Result<()> {
     let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-served");
     let beta = sandbox.data_root("beta-mount");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let runtime_root = tempfile::tempdir()?;
     let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
     register(

@@ -58,7 +58,7 @@ fn rendered(events: &[Value]) -> String {
 async fn a_retired_variable_is_logged_when_the_daemon_starts() {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let lock_path = sandbox.tty_lock_path();
 
     let mut daemon_cmd = Command::from(

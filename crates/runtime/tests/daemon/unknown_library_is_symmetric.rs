@@ -60,10 +60,7 @@ async fn every_handler_resolving_a_library_param_refuses_an_unknown_name_alike()
             bookrack_corpus::Corpus::open_for_write(&root.join(db))?;
         }
     }
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let mut opts = RuntimeOpts::headless(None);

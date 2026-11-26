@@ -280,26 +280,16 @@ impl Sandbox {
         path
     }
 
-    /// Overwrite the registry with `entries`, plus an optional
-    /// `default`, and return its path.
+    /// Overwrite the registry with `entries` and return its path.
     ///
     /// Each entry is registered by [`register_root`], so a root that
     /// exists carries a manifest and its entry the manifest's identity.
-    /// `default` must name one of `entries`; a registry whose default
-    /// points nowhere is written with [`Sandbox::write_registry`].
-    pub fn write_registry_entries(
-        &self,
-        default: Option<&str>,
-        entries: &[(&str, &Path)],
-    ) -> PathBuf {
+    /// A registry carrying keys no writer emits, such as the retired
+    /// `default`, is written with [`Sandbox::write_registry`].
+    pub fn write_registry_entries(&self, entries: &[(&str, &Path)]) -> PathBuf {
         let path = self.write_registry("");
         for (name, root) in entries {
             register_root(&path, name, root);
-        }
-        if let Some(name) = default {
-            bookrack_config::set_default_library(&path, name).unwrap_or_else(|err| {
-                panic!("point the sandbox registry's default at {name}: {err}")
-            });
         }
         path
     }
@@ -420,25 +410,23 @@ mod tests {
         );
     }
 
-    /// The registry writer emits what the parser reads back, including
-    /// the `default` key — the two multi-library suites relied on two
-    /// verbatim copies of this TOML before.
+    /// The registry writer emits what the parser reads back, and
+    /// nothing the caller did not describe.
     #[test]
     fn written_entries_parse_back_as_the_registry_the_caller_described() {
         let sandbox = Sandbox::new();
         let alpha = sandbox.data_root("alpha");
         let beta = sandbox.data_root("beta");
-        let path = sandbox.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-        );
-        let entries = bookrack_config::list_libraries_at(&path).expect("registry parses");
-        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        let path =
+            sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
+        let loaded = bookrack_config::list_libraries_with_notices_at_if_present(&path)
+            .expect("registry parses")
+            .expect("registry written");
+        let names: Vec<&str> = loaded.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["alpha", "beta"]);
-        assert_eq!(entries[0].data_dir, alpha);
-        assert_eq!(entries[1].data_dir, beta);
-        assert!(entries[0].is_default, "default = \"alpha\" was not written");
-        assert!(!entries[1].is_default);
+        assert_eq!(loaded.entries[0].data_dir, alpha);
+        assert_eq!(loaded.entries[1].data_dir, beta);
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
     }
 
     /// Every root an entry names gets a manifest, and the entry caches
@@ -448,7 +436,7 @@ mod tests {
     fn a_written_entry_carries_the_identity_of_its_roots_manifest() {
         let sandbox = Sandbox::new();
         let alpha = sandbox.data_root("alpha");
-        let path = sandbox.write_registry_entries(None, &[("alpha", alpha.as_path())]);
+        let path = sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
         let manifest = bookrack_config::load_manifest(&alpha)
             .expect("manifest parses")
             .expect("the root carries a manifest");
@@ -470,7 +458,7 @@ mod tests {
         bookrack_config::write_manifest(&alpha, &own).expect("write manifest");
         let before =
             std::fs::read(alpha.join(bookrack_config::MANIFEST_FILENAME)).expect("read manifest");
-        let path = sandbox.write_registry_entries(None, &[("alpha", alpha.as_path())]);
+        let path = sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
         let after =
             std::fs::read(alpha.join(bookrack_config::MANIFEST_FILENAME)).expect("read manifest");
         assert_eq!(before, after, "an existing manifest was rewritten");
@@ -486,7 +474,7 @@ mod tests {
     fn a_missing_root_is_recorded_by_path_alone() {
         let sandbox = Sandbox::new();
         let gone = sandbox.path().join("roots").join("gone");
-        let path = sandbox.write_registry_entries(None, &[("gone", gone.as_path())]);
+        let path = sandbox.write_registry_entries(&[("gone", gone.as_path())]);
         assert!(!gone.exists(), "a missing root was created");
         let entries = bookrack_config::list_libraries_at(&path).expect("registry parses");
         assert_eq!(entries[0].data_dir, gone);
@@ -500,7 +488,7 @@ mod tests {
     fn naming_the_data_root_adds_an_entry_beside_the_others() {
         let sandbox = Sandbox::new();
         let alpha = sandbox.data_root("alpha");
-        sandbox.write_registry_entries(None, &[("alpha", alpha.as_path())]);
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
         let root = sandbox.name_data_dir("main");
         assert_eq!(root, sandbox.data_dir());
         let entries =
@@ -513,18 +501,6 @@ mod tests {
             .expect("manifest parses")
             .expect("the data root carries a manifest");
         assert_eq!(main.uuid.as_deref(), Some(manifest.uuid.as_str()));
-    }
-
-    /// A registry written without a default has none, so the tests
-    /// that assert an unconfigured resolution keep failing for the
-    /// reason they name.
-    #[test]
-    fn written_entries_without_a_default_carry_none() {
-        let sandbox = Sandbox::new();
-        let alpha = sandbox.data_root("alpha");
-        let path = sandbox.write_registry_entries(None, &[("alpha", alpha.as_path())]);
-        let entries = bookrack_config::list_libraries_at(&path).expect("registry parses");
-        assert!(entries.iter().all(|e| !e.is_default));
     }
 
     /// A kept tree outlives its `Sandbox`, is held canonically, opens

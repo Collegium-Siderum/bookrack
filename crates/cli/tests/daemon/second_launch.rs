@@ -30,7 +30,7 @@ const LIBRARY: &str = "main";
 /// Register `data_dir` as [`LIBRARY`] and return headless options that
 /// serve it by that name from `runtime_dir`.
 fn build_opts(sandbox: &Sandbox, data_dir: &Path, runtime_dir: PathBuf) -> RuntimeOpts {
-    sandbox.write_registry_entries(None, &[(LIBRARY, data_dir)]);
+    sandbox.write_registry_entries(&[(LIBRARY, data_dir)]);
     let mut opts = RuntimeOpts::headless(Some(LIBRARY.to_string()));
     opts.runtime_dir = Some(runtime_dir);
     opts
@@ -164,7 +164,7 @@ async fn stale_lock_exits_three() -> Result<()> {
     // A registered library keeps the run from failing on library
     // resolution; the stale-lock check must be what terminates the
     // process.
-    sandbox.write_registry_entries(None, &[(LIBRARY, data_root.path())]);
+    sandbox.write_registry_entries(&[(LIBRARY, data_root.path())]);
     let out = tokio::process::Command::from(
         bookrack_cmd!(sandbox)
             .runtime_dir(runtime_root.path())
@@ -256,7 +256,7 @@ async fn held_lock_pointing_to_foreign_socket_is_refused_without_dialing() -> Re
     writeln!(writer, "control_sock={}", foreign.display())?;
     writer.flush()?;
 
-    sandbox.write_registry_entries(None, &[(LIBRARY, data_root.path())]);
+    sandbox.write_registry_entries(&[(LIBRARY, data_root.path())]);
     for (args, code) in [
         (&["run", "--no-mcp"][..], 1),
         (&["status"][..], 1),
@@ -303,7 +303,7 @@ async fn a_relative_runtime_dir_is_recorded_as_a_clean_absolute_path() -> Result
         std::fs::create_dir(work.path().join("side"))?;
         let runtime_dir = work.path().join("rt");
         let lock_path = runtime_dir.join("bookrack.tty.lock");
-        sandbox.write_registry_entries(None, &[(LIBRARY, data_root.path())]);
+        sandbox.write_registry_entries(&[(LIBRARY, data_root.path())]);
 
         let mut daemon_cmd = tokio::process::Command::from(
             bookrack_cmd!(sandbox)

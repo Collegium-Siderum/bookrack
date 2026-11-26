@@ -31,7 +31,7 @@ const LIBRARY: &str = "main";
 /// Register `data_dir` as [`LIBRARY`] and return options that serve it
 /// by that name from `runtime_dir`, with MCP on a kernel-assigned port.
 fn opts_serving_mcp(sandbox: &Sandbox, data_dir: &Path, runtime_dir: PathBuf) -> RuntimeOpts {
-    sandbox.write_registry_entries(None, &[(LIBRARY, data_dir)]);
+    sandbox.write_registry_entries(&[(LIBRARY, data_dir)]);
     let mut opts = RuntimeOpts::headless_with_flags(
         Some(LIBRARY.to_string()),
         bookrack_config::DaemonFlags {

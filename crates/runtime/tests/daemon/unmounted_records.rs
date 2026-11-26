@@ -85,10 +85,7 @@ async fn naming_an_unmounted_library_points_at_mount() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(runtime_root.path()).await?;
 
@@ -179,13 +176,10 @@ async fn a_failed_mount_records_its_reason() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.path().join("roots").join("beta-missing");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(runtime_root.path()).await?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
@@ -253,10 +247,7 @@ async fn a_failed_mount_refreshes_the_unmounted_reason() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let held = RootLock::acquire(&beta, std::process::id(), "test").expect("hold beta's root");
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(runtime_root.path()).await?;
@@ -329,10 +320,7 @@ async fn a_removed_library_leaves_the_unmounted_table() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.path().join("roots").join("beta-missing");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(runtime_root.path()).await?;
     let registry = Arc::clone(&runtime.registry);
@@ -392,10 +380,7 @@ async fn an_unreadable_registry_leaves_the_unmounted_table_alone() -> Result<()>
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.path().join("roots").join("beta-missing");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(runtime_root.path()).await?;
     let registry_path = sandbox.registry_path();
@@ -431,7 +416,7 @@ async fn an_unreadable_registry_leaves_the_unmounted_table_alone() -> Result<()>
             "a missing registry prunes nothing: {status}"
         );
 
-        sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
         let status = call(&mut reader, &mut w, 4, "daemon.status", Value::Null).await?;
         assert!(
             unmounted_names(&status)?.is_empty(),

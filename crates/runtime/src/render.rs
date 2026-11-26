@@ -181,8 +181,8 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
     match daemon {
         Some(daemon) => {
             println!(
-                "{:<20}  {:<10}  {:<8}  {:<14}  {:<8}  data_dir",
-                "name", "default", "kind", "mount_at_start", "served"
+                "{:<20}  {:<8}  {:<14}  {:<8}  data_dir",
+                "name", "kind", "mount_at_start", "served"
             );
             for entry in entries {
                 let served = if daemon.served.contains(&entry.name) {
@@ -193,9 +193,8 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
                     ""
                 };
                 println!(
-                    "{:<20}  {:<10}  {:<8}  {:<14}  {:<8}  {}",
+                    "{:<20}  {:<8}  {:<14}  {:<8}  {}",
                     entry.name,
-                    default_mark(entry),
                     entry.kind.as_str(),
                     mount_mark(entry),
                     served,
@@ -215,14 +214,13 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
         }
         None => {
             println!(
-                "{:<20}  {:<10}  {:<8}  {:<14}  data_dir",
-                "name", "default", "kind", "mount_at_start"
+                "{:<20}  {:<8}  {:<14}  data_dir",
+                "name", "kind", "mount_at_start"
             );
             for entry in entries {
                 println!(
-                    "{:<20}  {:<10}  {:<8}  {:<14}  {}",
+                    "{:<20}  {:<8}  {:<14}  {}",
                     entry.name,
-                    default_mark(entry),
                     entry.kind.as_str(),
                     mount_mark(entry),
                     entry.data_dir.display(),
@@ -230,10 +228,6 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
             }
         }
     }
-}
-
-fn default_mark(entry: &LibraryEntry) -> &'static str {
-    if entry.is_default { "yes" } else { "" }
 }
 
 fn mount_mark(entry: &LibraryEntry) -> &'static str {
@@ -263,8 +257,6 @@ pub fn libraries_list_json(entries: Option<&[LibraryEntry]>, daemon: Option<&Dae
         write_string_field(&mut out, "data_dir", &entry.data_dir.display().to_string());
         out.push(',');
         write_string_field(&mut out, "kind", entry.kind.as_str());
-        out.push(',');
-        out.push_str(&format!("\"is_default\":{}", entry.is_default));
         out.push(',');
         out.push_str(&format!("\"mount_at_start\":{}", entry.mount_at_start));
         if let Some(daemon) = daemon {

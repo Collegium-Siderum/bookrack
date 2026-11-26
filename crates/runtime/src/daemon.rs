@@ -386,16 +386,28 @@ impl DaemonRuntime {
         // 3e. The registry the libraries are mounted from. No file is a
         //     machine where nothing is registered yet, and the daemon
         //     serves nothing; a file that cannot be read refuses the
-        //     start, as an unreadable queue document does.
+        //     start, as an unreadable queue document does. A key the
+        //     file carries that this build ignores is logged.
         let registry_path = bookrack_config::registry_target_path();
         let listing = match &registry_path {
             // root identity: mount-checked; step 4 judges each entry it mounts
-            Some(path) => bookrack_config::list_libraries_with_default_at_if_present(path)
+            Some(path) => bookrack_config::list_libraries_with_notices_at_if_present(path)
                 .map_err(|err| StartRefusal::unreadable_registry(&err))?,
             None => None,
         };
         let registry_present = listing.is_some();
-        let (registry_entries, registry_default) = listing.unwrap_or_default();
+        let bookrack_config::LoadedRegistry {
+            entries: registry_entries,
+            notices: registry_notices,
+        } = listing.unwrap_or_default();
+        for notice in &registry_notices {
+            tracing::warn!(
+                key = notice.key(),
+                kind = notice.kind(),
+                help = notice.help(),
+                "the library registry carries a key this build ignores",
+            );
+        }
 
         // 4. The mount layer: which registered libraries this start
         //    mounts. A start named with `--library` mounts that library
@@ -452,9 +464,7 @@ impl DaemonRuntime {
         for entry in selected {
             let name = &entry.name;
             // root identity: mount-checked; verify_registered_identity below
-            let lib_cfg = match Config::resolve(&LibrarySelection {
-                library: Some(name.clone()),
-            }) {
+            let lib_cfg = match Config::resolve(name, &daemon_config) {
                 Ok(lib_cfg) => lib_cfg,
                 Err(err) => {
                     skips.push(
@@ -479,39 +489,25 @@ impl DaemonRuntime {
             candidates.push(Candidate::new(name, Arc::new(lib_cfg)));
         }
 
-        // 4c. One library per root. The default claims its root first,
-        //     then the rest in registry order; a later claimant on a
-        //     claimed root is skipped with a reason naming both.
+        // 4c. One library per root, claimed in registry order: a later
+        //     claimant on a claimed root is skipped with a reason naming
+        //     both.
         let mut roots_seen: HashMap<PathBuf, String> = HashMap::new();
-        let mut claim_order: Vec<usize> = (0..candidates.len()).collect();
-        if let Some(default) = registry_default.as_deref()
-            && let Some(position) = candidates
-                .iter()
-                .position(|candidate| candidate.name == default)
-        {
-            claim_order.remove(position);
-            claim_order.insert(0, position);
-        }
-        let mut duplicates: Vec<usize> = Vec::new();
-        for index in claim_order {
-            let candidate = &candidates[index];
-            if let Some(previous) =
-                claim_unique_root(&mut roots_seen, candidate.cfg.data_dir(), &candidate.name)
-            {
-                let root = candidate.cfg.data_dir();
-                skips.push(
-                    &candidate.name,
-                    root,
-                    crate::mount::duplicate_root_problem(&previous, root),
-                    Repair::InPlace,
-                );
-                duplicates.push(index);
+        candidates.retain(|candidate| {
+            let root = candidate.cfg.data_dir();
+            match claim_unique_root(&mut roots_seen, root, &candidate.name) {
+                None => true,
+                Some(previous) => {
+                    skips.push(
+                        &candidate.name,
+                        root,
+                        crate::mount::duplicate_root_problem(&previous, root),
+                        Repair::InPlace,
+                    );
+                    false
+                }
             }
-        }
-        duplicates.sort_unstable();
-        for index in duplicates.into_iter().rev() {
-            candidates.remove(index);
-        }
+        });
 
         // 4d. Take every candidate's root lock before anything expensive
         //     comes up, so a contended root is skipped with no reranker
@@ -692,7 +688,6 @@ impl DaemonRuntime {
         // leaves it.
         let registry = LibraryRegistry::from_mounts_with_sink(
             mounts,
-            registry_default.clone(),
             Arc::new(DaemonChangeSink::new(event_stream.clone())),
             registry_path.clone(),
         );
@@ -723,7 +718,6 @@ impl DaemonRuntime {
         tracing::info!(
             libraries = served,
             unmounted = skips.iter().count(),
-            default = ?registry_default,
             "library registry warmed up",
         );
 
@@ -1346,7 +1340,7 @@ pub(crate) async fn build_library_handle(
     // The library's rows as this mount resolved them, kept on the
     // handle so `daemon.config` reports what is in use rather than what
     // the files say now.
-    let config_rows = bookrack_config::library_origins(daemon.env(), cfg, profile_model.as_deref());
+    let config_rows = bookrack_config::library_origins(cfg, profile_model.as_deref());
     Ok(LibraryHandle::with_templates(
         name,
         Arc::clone(&cfg_arc),

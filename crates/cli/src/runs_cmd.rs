@@ -30,8 +30,13 @@ use crate::render::distribution::render_histogram_bars;
 
 /// Dispatch the requested `bookrack runs` action.
 pub fn run(selection: &bookrack_config::LibrarySelection, action: RunsAction) -> Result<()> {
+    let verb = match &action {
+        RunsAction::List { .. } => "runs list",
+        RunsAction::Show { .. } => "runs show",
+    };
+    let library = crate::library_param::offline_library(selection, verb)?;
     // root identity: read-only
-    let cfg = Config::resolve(selection).context("resolve configuration")?;
+    let cfg = crate::library_param::resolve_named(library).context("resolve configuration")?;
     let catalogs = open_run_catalogs(&cfg)?;
     match action {
         RunsAction::List { last, command } => list(&catalogs, last, command.as_deref()),

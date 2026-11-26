@@ -431,9 +431,9 @@ fn should_load_dotenv(get: impl Fn(&str) -> Option<String>) -> bool {
     }
 }
 
-/// Resolved configuration. Construct with [`Config::load`] (from the
-/// environment) or [`Config::new`] (from an explicit data root, e.g. a
-/// CLI override).
+/// Resolved configuration. Construct with [`Config::resolve`] (a
+/// registered library, by name) or [`Config::new`] (an explicit data
+/// root, taken as given).
 #[derive(Debug, Clone)]
 pub struct Config {
     data_dir: PathBuf,
@@ -441,30 +441,21 @@ pub struct Config {
     source: ResolutionSource,
     root_config: RootConfig,
     config_notices: Vec<ConfigNotice>,
+    backup_dir: KnobOrigin,
 }
 
 /// How the data root in a resolved [`Config`] was selected.
 ///
-/// Surfaced to operators by `bookrack doctor` so the precedence ladder
-/// inside [`Config::resolve`] is no longer a black box: a wrong root is
-/// diagnosed by reading the source, not by guessing. Every rung names a
-/// library in a registry; a root is never selected by its path.
+/// Surfaced to operators by `bookrack doctor` and `config effective`,
+/// so a wrong root is diagnosed by reading the source, not by guessing.
+/// A library is selected by its registry name and nothing else; a root
+/// is never selected by its path, and the registry names no default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolutionSource {
     /// Won by `--library <name>`, with the path looked up in the
     /// registry — the [`REGISTRY_ENV`] one when set, else the
     /// platform-default one.
     LibraryFlag,
-    /// Won by the registry's `default = "<name>"` entry — the registry
-    /// named by [`REGISTRY_ENV`].
-    RegistryDefault,
-    /// Won by the `default` entry of the registry at the platform
-    /// config-directory path. Written by `bookrack init`.
-    ///
-    /// Unreachable while [`REGISTRY_ENV`] carries a non-blank value:
-    /// that registry is then the only one loaded, and this rung has
-    /// nothing to read.
-    DefaultRegistryDefault,
     /// Constructed directly via [`Config::new`], bypassing resolution.
     Explicit,
 }
@@ -477,34 +468,20 @@ impl ResolutionSource {
     /// a rung that can win, it is the mark of a [`Config::new`] that
     /// never climbed. A row for such a config reports that one source
     /// alone, because no other could have applied.
-    pub(crate) const LADDER: [ResolutionSource; 3] = [
-        ResolutionSource::LibraryFlag,
-        ResolutionSource::RegistryDefault,
-        ResolutionSource::DefaultRegistryDefault,
-    ];
+    pub(crate) const LADDER: [ResolutionSource; 1] = [ResolutionSource::LibraryFlag];
 
     /// The knob layer this rung stands for, and the site within it.
-    ///
-    /// The two registry rungs share [`Layer::Registry`] and differ by
-    /// site: the layer answers which kind of source won, the site which
-    /// particular one — the same division every other knob's row uses.
     pub(crate) fn as_layer(self) -> (Layer, &'static str) {
         match self {
             ResolutionSource::LibraryFlag => (Layer::Flag, "--library"),
-            ResolutionSource::RegistryDefault => {
-                (Layer::Registry, "the registry named by the environment")
-            }
-            ResolutionSource::DefaultRegistryDefault => {
-                (Layer::Registry, "the platform config-directory registry")
-            }
             ResolutionSource::Explicit => (Layer::Flag, "constructed directly"),
         }
     }
 }
 
 /// How the library to operate on was selected on the command line.
-/// With no name, resolution falls back to the registry's default
-/// library.
+/// With no name, a command that acts on one library has nothing to act
+/// on and refuses before it resolves anything.
 #[derive(Debug, Default, Clone)]
 pub struct LibrarySelection {
     /// A registry library name, from `--library`.
@@ -514,13 +491,6 @@ pub struct LibrarySelection {
 /// Why configuration resolution failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    /// No source selected a data root: no `--library` and no registry
-    /// default. The wizard creates one.
-    #[error(
-        "no library configured: run `bookrack init` to set one up, \
-         or pass --library <name>"
-    )]
-    MissingDataDir,
     /// The selected data root is not an existing directory — usually a
     /// registry entry whose root was moved or is on a volume that is
     /// not mounted.
@@ -605,42 +575,45 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// Resolve the data root and everything derived from it, reading the
-    /// process environment.
+    /// Resolve the library registered as `name`: its data root, its
+    /// `config.toml`, and the values derived from both.
     ///
-    /// The precedence ladder lives in [`select_root`]; what this
-    /// function adds is the environment it reads: which registry to
-    /// consult.
-    ///
-    /// [`REGISTRY_ENV`], when it carries a non-blank value, names the
-    /// only registry consulted: the platform-default one is not read.
+    /// The registry is the one [`REGISTRY_ENV`] names when it carries a
+    /// non-blank value, and the platform-default one otherwise; the
+    /// other is then not read. The backup directory is settled here,
+    /// from the environment `daemon` was resolved from, so the value a
+    /// write uses and the row a report shows come from one reading.
     ///
     /// Only the process environment is read. `.env` is loaded by the
     /// binaries, at their entry points — see [`load_dotenv`] — so a
     /// caller that embeds this crate as a library gets exactly the
     /// environment it set.
-    pub fn resolve(selection: &LibrarySelection) -> Result<Config, ConfigError> {
+    pub fn resolve(name: &str, daemon: &DaemonConfig) -> Result<Config, ConfigError> {
         let registries = load_registries(std::env::var(REGISTRY_ENV).ok(), load_default_registry);
         let selected = select_root(
-            selection,
+            name,
             registries.env.as_ref(),
             registries.platform_default.as_ref(),
         );
-        finish(raise_deferred_registry_failure(
-            selected,
-            registries.failure,
-        )?)
+        let env = daemon.env();
+        finish(
+            raise_deferred_registry_failure(selected, registries.failure)?,
+            |data_dir| backup_dir_knob(data_dir, env.get(BACKUP_DIR_ENV), env.dotenv()),
+        )
     }
 
     /// A configuration for `data_dir` taken as given: no registry is
-    /// consulted and no `config.toml` is read.
+    /// consulted, no `config.toml` is read, and no environment either —
+    /// backups go to `<data_dir>/backup`.
     pub fn new(data_dir: PathBuf) -> Config {
+        let backup_dir = backup_dir_knob(&data_dir, None, NO_DOTENV_RECORD);
         Config {
             data_dir,
             library: None,
             source: ResolutionSource::Explicit,
             root_config: RootConfig::default(),
             config_notices: Vec::new(),
+            backup_dir,
         }
     }
 
@@ -661,9 +634,8 @@ impl Config {
         &self.data_dir
     }
 
-    /// The registry library name the data root was selected from: the
-    /// `--library` name or the registry's `default`. `None` only for a
-    /// [`Config::new`].
+    /// The registry library name the data root was selected from.
+    /// `None` only for a [`Config::new`], which names no library.
     pub fn library(&self) -> Option<&str> {
         self.library.as_deref()
     }
@@ -750,22 +722,19 @@ impl Config {
     }
 
     /// Directory database backups are written to before a schema
-    /// migration. The [`BACKUP_DIR_ENV`] override wins when set;
-    /// otherwise `<data_dir>/backup`, beside the database files it
-    /// snapshots.
+    /// migration: the [`BACKUP_DIR_ENV`] override when the resolution
+    /// saw one, otherwise `<data_dir>/backup`, beside the database files
+    /// it snapshots. Settled when the configuration was resolved; a
+    /// later change to the environment does not move it.
     pub fn backup_dir(&self) -> PathBuf {
-        backup_dir_from(&self.data_dir, std::env::var(BACKUP_DIR_ENV).ok())
+        PathBuf::from(knob_value(&self.backup_dir, String::new()))
     }
-}
 
-/// Pure resolution logic for [`Config::backup_dir`], factored out so it can
-/// be tested without mutating process-global environment variables. The
-/// override wins when set and non-blank; otherwise `<data_dir>/backup`.
-fn backup_dir_from(data_dir: &Path, override_dir: Option<String>) -> PathBuf {
-    PathBuf::from(knob_value(
-        &backup_dir_knob(data_dir, override_dir, NO_DOTENV_RECORD),
-        String::new(),
-    ))
+    /// How [`Config::backup_dir`] was settled, as the row a report
+    /// shows for it.
+    pub fn backup_dir_origin(&self) -> &KnobOrigin {
+        &self.backup_dir
+    }
 }
 
 /// The reference-store database under `data_dir`. The single
@@ -800,17 +769,14 @@ fn daemon_state_dir_from(override_dir: Option<String>) -> Result<PathBuf, Config
         .ok_or(ConfigError::DaemonStateDirUnavailable)
 }
 
-/// One entry in the library registry: a name, its data root, and a flag
-/// for the registry's `default = "..."` selection.
+/// One entry in the library registry: a name, its data root, and the
+/// metadata the registry caches for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryEntry {
     /// Short symbolic name a caller passes to `--library`.
     pub name: String,
     /// Absolute data root the registry maps the name to.
     pub data_dir: PathBuf,
-    /// True when the registry's `default = "<this name>"` picks this
-    /// entry as the resolution fallback.
-    pub is_default: bool,
     /// Library kind. A legacy bare-path entry reports the default
     /// [`LibraryKind::Prod`].
     pub kind: LibraryKind,
@@ -842,44 +808,68 @@ pub struct LibraryEntry {
 /// error; a missing platform-default file is simply `Ok(None)`.
 pub fn list_libraries() -> Result<Option<Vec<LibraryEntry>>, ConfigError> {
     // root identity: registry
-    Ok(list_libraries_with_default()?.map(|(entries, _)| entries))
+    Ok(list_libraries_with_notices()?.map(|loaded| loaded.entries))
 }
 
-/// [`list_libraries`] plus the registry's `default` pointer as written,
-/// `None` when the file declares none. Both come from one read of the
+/// [`list_libraries`] plus a notice for each key the registry carries
+/// that this build reads and ignores. Both come from one read of the
 /// file, so a registry rewritten between two reads cannot hand back the
-/// entries of one version and the pointer of another. The pointer is
-/// returned as declared: a `default` naming no entry is `Some`, which
-/// no entry's `is_default` can show.
-pub fn list_libraries_with_default() -> Result<Option<RegistryListing>, ConfigError> {
-    if let Some(listing) = libraries_with_default_from(std::env::var(REGISTRY_ENV).ok())? {
-        return Ok(Some(listing));
+/// entries of one version and the notices of another.
+pub fn list_libraries_with_notices() -> Result<Option<LoadedRegistry>, ConfigError> {
+    if let Some(loaded) = libraries_with_notices_from(std::env::var(REGISTRY_ENV).ok())? {
+        return Ok(Some(loaded));
     }
-    Ok(load_default_registry()?.map(|registry| libraries_with_default(&registry)))
+    Ok(load_default_registry()?.map(|registry| LoadedRegistry::from(&registry)))
 }
 
-/// The [`REGISTRY_ENV`] layer of [`list_libraries_with_default`], pure
+/// The [`REGISTRY_ENV`] layer of [`list_libraries_with_notices`], pure
 /// so tests do not mutate the process environment. `Ok(None)` means the
 /// env var is unset or blank; the caller falls through to the platform
 /// default.
-fn libraries_with_default_from(
-    env: Option<String>,
-) -> Result<Option<RegistryListing>, ConfigError> {
+fn libraries_with_notices_from(env: Option<String>) -> Result<Option<LoadedRegistry>, ConfigError> {
     let Some(registry) = load_registry(env)? else {
         return Ok(None);
     };
-    Ok(Some(libraries_with_default(&registry)))
+    Ok(Some(LoadedRegistry::from(&registry)))
 }
 
-/// [`library_entries`] beside the registry's `default` pointer as
-/// declared.
-fn libraries_with_default(registry: &Registry) -> RegistryListing {
-    (library_entries(registry), registry.default.clone())
+/// A registry read in full: its entries, sorted by name, and one notice
+/// for each key it carries that this build reads and ignores.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedRegistry {
+    /// The entries, sorted by name.
+    pub entries: Vec<LibraryEntry>,
+    /// What the file carries that selects nothing, sorted by key.
+    pub notices: Vec<ConfigNotice>,
 }
 
-/// A registry read in full: its entries, sorted by name, and its
-/// `default` pointer as declared, `None` when it declares none.
-pub type RegistryListing = (Vec<LibraryEntry>, Option<String>);
+impl From<&Registry> for LoadedRegistry {
+    fn from(registry: &Registry) -> LoadedRegistry {
+        LoadedRegistry {
+            entries: library_entries(registry),
+            notices: registry_notices(registry),
+        }
+    }
+}
+
+/// What [`ConfigNotice::help`] says about a registry's `default` key.
+const RETIRED_REGISTRY_DEFAULT_HELP: &str = "a registry names no default library any more -- a command that acts on one library \
+     names it with `--library <name>`, and an entry's `mount_at_start` decides what a \
+     daemon mounts when it starts; the key is ignored, and kept so an older build sharing \
+     the file still finds its default";
+
+/// The notices a parsed registry draws: today one, for a `default` key.
+fn registry_notices(registry: &Registry) -> Vec<ConfigNotice> {
+    registry
+        .default
+        .iter()
+        .map(|value| ConfigNotice::Retired {
+            key: "default".to_string(),
+            help: RETIRED_REGISTRY_DEFAULT_HELP,
+            value: value.clone(),
+        })
+        .collect()
+}
 
 /// List the entries of the registry at an explicit `path`, bypassing
 /// [`REGISTRY_ENV`] and the platform default. A missing file resolves
@@ -897,12 +887,12 @@ pub fn list_libraries_at_if_present(path: &Path) -> Result<Option<Vec<LibraryEnt
     Ok(read_registry_at(path)?.map(|registry| library_entries(&registry)))
 }
 
-/// [`list_libraries_at_if_present`] plus the registry's `default`
-/// pointer as declared, both from one read of the file.
-pub fn list_libraries_with_default_at_if_present(
+/// [`list_libraries_at_if_present`] plus the notices the registry
+/// draws, both from one read of the file.
+pub fn list_libraries_with_notices_at_if_present(
     path: &Path,
-) -> Result<Option<RegistryListing>, ConfigError> {
-    Ok(read_registry_at(path)?.map(|registry| libraries_with_default(&registry)))
+) -> Result<Option<LoadedRegistry>, ConfigError> {
+    Ok(read_registry_at(path)?.map(|registry| LoadedRegistry::from(&registry)))
 }
 
 /// Project a parsed [`Registry`] into a sorted entry list. Pure so the
@@ -914,7 +904,6 @@ fn library_entries(registry: &Registry) -> Vec<LibraryEntry> {
         .map(|(name, raw)| LibraryEntry {
             name: name.clone(),
             data_dir: raw.data_dir().to_path_buf(),
-            is_default: registry.default.as_deref() == Some(name.as_str()),
             kind: raw.kind(),
             description: raw.description().map(str::to_string),
             index_profile: raw.index_profile().map(str::to_string),
@@ -971,7 +960,8 @@ const RETIRED_ROOT_CONFIG_KEYS: &[(&str, &str)] = &[
     (
         "embed_model",
         "the embed model is declared by the index profile now -- run \
-         `bookrack index-profile current` to see what resolves, then drop the line \
+         `bookrack index-profile current --library <name>` to see what resolves, then drop \
+         the line \
          (`bookrack libraries config <name> --unset embed_model`)",
     ),
     (
@@ -1103,10 +1093,11 @@ pub fn retired_seen_in_process() -> Vec<RetiredVariable> {
     retired_seen(|name| std::env::var_os(name).is_some())
 }
 
-/// Something a `config.toml` carries that this build does not resolve.
+/// Something a configuration file — a library's `config.toml`, or the
+/// library registry — carries that this build does not resolve.
 ///
-/// A notice never fails a load: the file is shared by every build that
-/// opens the library, so a key one build retired or another introduced
+/// A notice never fails a load: both files are shared by every build
+/// that opens them, so a key one build retired or another introduced
 /// is reported and ignored. The serialized form is `kind`, `key`, and
 /// `help`; a retired key's value stays in the process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2191,10 +2182,8 @@ pub(crate) fn ollama_url_knob(env: Option<String>, dotenv: Option<DotenvSupply<'
 }
 
 /// The backup directory, by precedence `env var > beside the data root`.
-///
-/// `read_at` is [`ReadAt::PerCall`] because [`Config::backup_dir`]
-/// re-reads the variable on every call rather than snapshotting it at
-/// resolution, unlike every sibling accessor.
+/// Settled once per resolution: [`Config::backup_dir`] reads the row
+/// this returns.
 pub(crate) fn backup_dir_knob(
     data_dir: &Path,
     env: Option<String>,
@@ -2203,7 +2192,7 @@ pub(crate) fn backup_dir_knob(
     resolve_knob(
         "backup_dir",
         KnobReach::Machine,
-        ReadAt::PerCall,
+        ReadAt::DuringResolution,
         env_over(
             dotenv,
             BACKUP_DIR_ENV,
@@ -2290,7 +2279,7 @@ pub(crate) fn unrooted_backup_dir_knob(
     resolve_knob(
         "backup_dir",
         KnobReach::Machine,
-        ReadAt::PerCall,
+        ReadAt::DuringResolution,
         env_over(
             dotenv,
             BACKUP_DIR_ENV,
@@ -2328,14 +2317,9 @@ pub(crate) fn unresolved_data_dir_knob() -> KnobOrigin {
     )
 }
 
-/// Every rung of the data-root ladder, with the resolved value on the
-/// one that won.
-///
-/// The whole ladder rather than just the winner, so the row names the
-/// places a root can be selected from even when one already was. A
-/// rung below the winner offers nothing: resolution short-circuits, so
-/// what a registry's default would have produced was never computed
-/// and must not be guessed at here.
+/// Every place a data root can be selected from, with the resolved
+/// value on the one that won: the row names it whether or not a root
+/// was selected.
 fn data_dir_candidates(resolved: Option<(&Path, ResolutionSource)>) -> Vec<Candidate> {
     let winner = resolved.map(|(_, source)| source);
     let value = resolved.map(|(dir, _)| dir.display().to_string());
@@ -2417,72 +2401,28 @@ struct Resolved {
     library: Option<String>,
 }
 
-/// Pick the data root by precedence, without checking that the chosen
-/// path exists. Pure over its inputs so the precedence rules can be
-/// tested without mutating the environment or writing registry files.
+/// Look up the data root of the library registered as `name`, without
+/// checking that the path exists. Pure over its inputs so the lookup
+/// can be tested without mutating the environment or writing registry
+/// files.
 ///
-/// Every rung names a library; a root is never selected by its path.
-/// Highest first:
-///
-/// 1. the `--library` flag (looked up in the registry, then the
-///    platform-default registry),
-/// 2. the registry's default library,
-/// 3. the platform-default registry's default library.
-///
-/// Both registries are parameters because the function is pure, not
-/// because both are ever populated at once: [`Config::resolve`] passes
-/// at most one of them, so rungs 1 and 3 fall back to the second table
-/// only in tests that construct one directly.
+/// The name is looked up in the [`REGISTRY_ENV`] registry, then in the
+/// platform-default one. Both are parameters because the function is
+/// pure, not because both are ever populated at once:
+/// [`Config::resolve`] passes at most one of them, so the fallback to
+/// the second table runs only in tests that construct one directly. A
+/// registry's `default` key selects nothing.
 fn select_root(
-    selection: &LibrarySelection,
+    name: &str,
     registry: Option<&Registry>,
     default_registry: Option<&Registry>,
 ) -> Result<Resolved, ConfigError> {
-    if let Some(name) = &selection.library {
-        let data_dir = lookup_library_either(registry, default_registry, name)?;
-        return Ok(Resolved {
-            data_dir,
-            source: ResolutionSource::LibraryFlag,
-            library: Some(name.clone()),
-        });
-    }
-    if let Some(registry) = registry
-        && let Some(name) = &registry.default
-    {
-        let data_dir = lookup_library(registry, name)?;
-        return Ok(Resolved {
-            data_dir,
-            source: ResolutionSource::RegistryDefault,
-            library: Some(name.clone()),
-        });
-    }
-    if let Some(registry) = default_registry
-        && let Some(name) = &registry.default
-    {
-        let data_dir = lookup_library(registry, name)?;
-        return Ok(Resolved {
-            data_dir,
-            source: ResolutionSource::DefaultRegistryDefault,
-            library: Some(name.clone()),
-        });
-    }
-    Err(ConfigError::MissingDataDir)
-}
-
-/// Look up a named library's root in the registry.
-fn lookup_library(registry: &Registry, name: &str) -> Result<PathBuf, ConfigError> {
-    registry
-        .libraries
-        .get(name)
-        .map(|entry| entry.data_dir().to_path_buf())
-        .ok_or_else(|| {
-            let mut available: Vec<String> = registry.libraries.keys().cloned().collect();
-            available.sort();
-            ConfigError::UnknownLibrary {
-                name: name.to_string(),
-                available,
-            }
-        })
+    let data_dir = lookup_library_either(registry, default_registry, name)?;
+    Ok(Resolved {
+        data_dir,
+        source: ResolutionSource::LibraryFlag,
+        library: Some(name.to_string()),
+    })
 }
 
 /// Look up a named library across both registries, the [`REGISTRY_ENV`]
@@ -2537,8 +2477,12 @@ pub fn same_root(a: &Path, b: &Path) -> bool {
 /// Validate the chosen root and build a [`Config`]. The root must be an
 /// existing directory; a relative one is joined to the working
 /// directory first, so the lock file, the registry, and every reported
-/// path carry the same absolute form.
-fn finish(resolved: Resolved) -> Result<Config, ConfigError> {
+/// path carry the same absolute form. `backup_dir` settles the backup
+/// directory against that absolute root.
+fn finish(
+    resolved: Resolved,
+    backup_dir: impl FnOnce(&Path) -> KnobOrigin,
+) -> Result<Config, ConfigError> {
     let Resolved {
         data_dir,
         source,
@@ -2559,34 +2503,14 @@ fn finish(resolved: Resolved) -> Result<Config, ConfigError> {
         config: root_config,
         notices: config_notices,
     } = load_root_config(&data_dir)?;
+    let backup_dir = backup_dir(&data_dir);
     Ok(Config {
         data_dir,
         library,
         source,
         root_config,
         config_notices,
-    })
-}
-
-/// Point the registry's `default = "..."` selection at `name`, writing
-/// the change straight to disk. Unlike
-/// [`upsert_library_entry_claiming_default`], which records a default
-/// only when none exists yet, this overwrites any existing
-/// default — it is the explicit "make this the default" entry point
-/// behind `bookrack libraries default`, and the change persists across
-/// daemon restarts. Errors with [`ConfigError::UnknownLibrary`] when
-/// the registry does not define `name`, so the default can never point
-/// at a missing library.
-pub fn set_default_library(path: &Path, name: &str) -> Result<(), ConfigError> {
-    update_registry_table(path, |doc| {
-        if !registry_has_library(doc, name) {
-            return Err(ConfigError::UnknownLibrary {
-                name: name.to_string(),
-                available: registry_library_names(doc),
-            });
-        }
-        doc.insert("default".to_string(), toml::Value::String(name.to_string()));
-        Ok(())
+        backup_dir,
     })
 }
 
@@ -2599,11 +2523,12 @@ pub fn remove_library_from_registry(path: &Path, name: &str) -> Result<(), Confi
 
 /// Insert or replace a full registry entry, writing every metadata
 /// field the caller sets, and creating the file (with its parent
-/// directories) when absent. The `default` pointer is never touched:
-/// this is the write for a cache refresh or an unattended registration,
-/// where choosing a default is not part of what the caller was asked
-/// to do. This is the write-side counterpart of the read-side entry
-/// table.
+/// directories) when absent. Refuses a relative root before taking the
+/// lock, then writes the entry — over an existing table by
+/// [`LibraryEntryFields::update_toml_table`], so keys this build does
+/// not know stay. Every other top-level key, a retired `default`
+/// included, is kept as written. This is the write-side counterpart of
+/// the read-side entry table.
 ///
 /// Entries record absolute roots: a relative `data_dir` is refused
 /// with [`ConfigError::RelativeDataRoot`] before the file is touched.
@@ -2614,36 +2539,6 @@ pub fn upsert_library_entry(
     name: &str,
     entry: &LibraryEntryFields,
 ) -> Result<(), ConfigError> {
-    write_library_entry(path, name, entry, false).map(|_| ())
-}
-
-/// [`upsert_library_entry`], plus: when the registry records no
-/// `default` yet, `name` becomes it in the same write. Returns whether
-/// it did. This is the write behind the verbs an operator runs to bring
-/// a library in by hand — `libraries add`, `register`, `fork`, the
-/// wizard — where a first library with no default would otherwise leave
-/// every unqualified command with nowhere to go. An operator who has
-/// already chosen a default is never overridden.
-pub fn upsert_library_entry_claiming_default(
-    path: &Path,
-    name: &str,
-    entry: &LibraryEntryFields,
-) -> Result<bool, ConfigError> {
-    write_library_entry(path, name, entry, true)
-}
-
-/// The one entry write behind both public forms. Refuses a relative
-/// root before taking the lock, then writes the entry — over an
-/// existing table by [`LibraryEntryFields::update_toml_table`], so keys
-/// this build does not know stay — and, with
-/// `claim_default`, points an absent `default` at it inside the same
-/// read-modify-write window. Returns whether the default was claimed.
-fn write_library_entry(
-    path: &Path,
-    name: &str,
-    entry: &LibraryEntryFields,
-    claim_default: bool,
-) -> Result<bool, ConfigError> {
     if !entry.data_dir.is_absolute() {
         return Err(ConfigError::RelativeDataRoot {
             name: name.to_string(),
@@ -2662,11 +2557,7 @@ fn write_library_entry(
                 libraries.insert(name.to_string(), toml::Value::Table(entry.to_toml_table()));
             }
         }
-        let claimed = claim_default && !doc.contains_key("default");
-        if claimed {
-            doc.insert("default".to_string(), toml::Value::String(name.to_string()));
-        }
-        Ok(claimed)
+        Ok(())
     })
 }
 
@@ -2784,11 +2675,6 @@ pub struct AddOptions {
     /// rewriting its identity manifest. Resolves a uuid clash by turning
     /// the new root into a genuine copy with its own identity.
     pub new_uuid: bool,
-    /// Make the entry the registry `default` when none is recorded.
-    /// On for the verbs an operator runs one library at a time, off
-    /// for a bulk sweep, where which root the walk reached first is no
-    /// basis for choosing one.
-    pub default_when_absent: bool,
     /// The entry's `mount_at_start`, as [`LibraryEntryFields`] takes it:
     /// `None` keeps what an existing entry records.
     pub mount_at_start: Option<bool>,
@@ -2839,9 +2725,6 @@ pub struct AddReport {
     /// True when the manifest write was skipped because the root is
     /// read-only, so the entry carries no uuid cache.
     pub read_only_degraded: bool,
-    /// True when this entry became the registry default (none was
-    /// recorded before).
-    pub became_default: bool,
 }
 
 /// Register a data root under the registry at `registry_path`, writing an
@@ -2972,8 +2855,7 @@ where
         uuid: uuid.clone(),
         mount_at_start: opts.mount_at_start,
     };
-    let became_default =
-        write_library_entry(registry_path, &key, &fields, opts.default_when_absent)?;
+    upsert_library_entry(registry_path, &key, &fields)?;
 
     Ok(AddOutcome::Registered(AddReport {
         key,
@@ -2981,7 +2863,6 @@ where
         uuid,
         wrote_manifest,
         read_only_degraded,
-        became_default,
     }))
 }
 
@@ -3064,14 +2945,13 @@ pub struct RemoveReport {
     /// The data root the forgotten entry mapped to. `--purge` deletes it
     /// after the entry is dropped.
     pub data_dir: PathBuf,
-    /// True when the removed entry was the registry default, so the
-    /// `default` pointer was cleared to avoid a dangling reference.
-    pub default_cleared: bool,
 }
 
 /// Remove the library named `name` from the registry, returning the data
-/// root it mapped to and whether the default pointer was cleared. The
-/// data root itself is never touched. Errors with
+/// root it mapped to. The data root itself is never touched. A retired
+/// `default` key naming the removed entry goes with it: the name it
+/// points at is gone, and an older build sharing the file would
+/// otherwise resolve it to nothing. Errors with
 /// [`ConfigError::UnknownLibrary`] when no such entry exists.
 pub fn remove_library(registry_path: &Path, name: &str) -> Result<RemoveReport, ConfigError> {
     update_registry_table(registry_path, |doc| {
@@ -3091,14 +2971,10 @@ pub fn remove_library(registry_path: &Path, name: &str) -> Result<RemoveReport, 
             .and_then(toml::Value::as_str)
             .map(PathBuf::from)
             .unwrap_or_default();
-        let default_cleared = doc.get("default").and_then(toml::Value::as_str) == Some(name);
-        if default_cleared {
+        if doc.get("default").and_then(toml::Value::as_str) == Some(name) {
             doc.remove("default");
         }
-        Ok(RemoveReport {
-            data_dir,
-            default_cleared,
-        })
+        Ok(RemoveReport { data_dir })
     })
 }
 
@@ -3431,29 +3307,24 @@ fn load_registries(
     }
 }
 
-/// Decide what a deferred registry read failure means for the ladder's
+/// Decide what a deferred registry read failure means for the lookup's
 /// verdict.
 ///
 /// [`load_registries`] fills at most one registry, so a deferred
 /// failure always means *both* are `None` — the failure belongs to the
 /// one that was attempted, and nothing else was. That narrows the
-/// verdicts [`select_root`] can reach to two:
-/// [`ConfigError::RegistryNotConfigured`], from a `--library` that had
-/// no table to look in, and [`ConfigError::MissingDataDir`], from
-/// falling off the end past the two default rungs. Both are symptoms of
-/// the read failure, and both are replaced by it, so the caller is told
-/// the registry could not be read rather than that no library is
-/// configured. [`ConfigError::UnknownLibrary`] cannot occur: naming it
-/// requires a table that parsed, and every rung consumes the registry,
-/// so no resolution succeeds past a failed read.
+/// verdict [`select_root`] can reach to
+/// [`ConfigError::RegistryNotConfigured`], from a name that had no
+/// table to look in. It is a symptom of the read failure, and is
+/// replaced by it, so the caller is told the registry could not be read
+/// rather than that none exists. [`ConfigError::UnknownLibrary`] cannot
+/// occur: naming it requires a table that parsed.
 fn raise_deferred_registry_failure(
     selected: Result<Resolved, ConfigError>,
     deferred: Option<ConfigError>,
 ) -> Result<Resolved, ConfigError> {
     match selected {
-        Err(symptom @ (ConfigError::RegistryNotConfigured | ConfigError::MissingDataDir)) => {
-            Err(deferred.unwrap_or(symptom))
-        }
+        Err(symptom @ ConfigError::RegistryNotConfigured) => Err(deferred.unwrap_or(symptom)),
         other => other,
     }
 }
@@ -3569,8 +3440,8 @@ fn registry_target_path_from(env: Option<String>, default: Option<PathBuf>) -> O
 }
 
 /// Load the platform-default registry, if present. A missing file is
-/// not an error: the resolver simply falls through to
-/// [`ConfigError::MissingDataDir`].
+/// not an error: a name looked up with no registry anywhere is
+/// [`ConfigError::RegistryNotConfigured`].
 ///
 /// [`Config::resolve`] reaches this only when [`REGISTRY_ENV`] names no
 /// registry; see [`load_registries`].
@@ -3691,13 +3562,13 @@ mod tests {
         let registry =
             parse_registry(&toml::to_string(&toml::Value::Table(top)).expect("serialize"))
                 .expect("the registry parses");
-        let selection = LibrarySelection {
-            library: Some(name.to_string()),
-        };
-        finish(select_root(&selection, Some(&registry), None)?)
+        finish(select_root(name, Some(&registry), None)?, |data_dir| {
+            backup_dir_knob(data_dir, None, NO_DOTENV_RECORD)
+        })
     }
 
-    /// A two-entry registry with `prod` the default, for selection tests.
+    /// A two-entry registry whose retired `default` names `prod`, for
+    /// selection tests: the key must select nothing.
     fn sample_registry() -> Registry {
         parse_registry(
             "default = \"prod\"\n\
@@ -3730,12 +3601,10 @@ mod tests {
 
     #[test]
     fn library_flag_looks_up_the_registry() {
-        let selection = LibrarySelection {
-            library: Some("test".to_string()),
-        };
-        // Wins over the registry default, which names `prod`.
+        // The registry's retired `default` names `prod` and selects
+        // nothing.
         let resolved =
-            select_root(&selection, Some(&sample_registry()), None).expect("the library resolves");
+            select_root("test", Some(&sample_registry()), None).expect("the library resolves");
         assert_eq!(resolved.data_dir, PathBuf::from("/roots/test"));
         assert_eq!(resolved.source, ResolutionSource::LibraryFlag);
         assert_eq!(resolved.library.as_deref(), Some("test"));
@@ -3743,10 +3612,7 @@ mod tests {
 
     #[test]
     fn unknown_library_is_an_error() {
-        let selection = LibrarySelection {
-            library: Some("staging".to_string()),
-        };
-        match select_root(&selection, Some(&sample_registry()), None) {
+        match select_root("staging", Some(&sample_registry()), None) {
             Err(ConfigError::UnknownLibrary { name, available }) => {
                 assert_eq!(name, "staging");
                 // sample_registry holds `prod` and `test`, sorted.
@@ -3788,11 +3654,8 @@ mod tests {
 
     #[test]
     fn library_without_a_registry_is_an_error() {
-        let selection = LibrarySelection {
-            library: Some("prod".to_string()),
-        };
         assert!(matches!(
-            select_root(&selection, None, None),
+            select_root("prod", None, None),
             Err(ConfigError::RegistryNotConfigured)
         ));
     }
@@ -3801,10 +3664,7 @@ mod tests {
     fn library_flag_falls_back_to_the_default_registry() {
         // No BOOKRACK_REGISTRY file: the platform-default registry
         // serves the `--library` lookup.
-        let selection = LibrarySelection {
-            library: Some("prod".to_string()),
-        };
-        let resolved = select_root(&selection, None, Some(&sample_registry()))
+        let resolved = select_root("prod", None, Some(&sample_registry()))
             .expect("the default registry serves --library");
         assert_eq!(resolved.data_dir, PathBuf::from("/roots/prod"));
         assert_eq!(resolved.source, ResolutionSource::LibraryFlag);
@@ -3818,10 +3678,7 @@ mod tests {
              prod = \"/env-roots/prod\"\n",
         )
         .expect("env registry parses");
-        let selection = LibrarySelection {
-            library: Some("prod".to_string()),
-        };
-        let resolved = select_root(&selection, Some(&env_registry), Some(&sample_registry()))
+        let resolved = select_root("prod", Some(&env_registry), Some(&sample_registry()))
             .expect("the env registry wins");
         assert_eq!(resolved.data_dir, PathBuf::from("/env-roots/prod"));
     }
@@ -3833,10 +3690,7 @@ mod tests {
              other = \"/env-roots/other\"\n",
         )
         .expect("env registry parses");
-        let selection = LibrarySelection {
-            library: Some("prod".to_string()),
-        };
-        let resolved = select_root(&selection, Some(&env_registry), Some(&sample_registry()))
+        let resolved = select_root("prod", Some(&env_registry), Some(&sample_registry()))
             .expect("the default registry serves the name the env registry lacks");
         assert_eq!(resolved.data_dir, PathBuf::from("/roots/prod"));
     }
@@ -3849,10 +3703,7 @@ mod tests {
              prod = \"/env-roots/prod\"\n",
         )
         .expect("env registry parses");
-        let selection = LibrarySelection {
-            library: Some("ghost".to_string()),
-        };
-        match select_root(&selection, Some(&env_registry), Some(&sample_registry())) {
+        match select_root("ghost", Some(&env_registry), Some(&sample_registry())) {
             Err(ConfigError::UnknownLibrary { name, available }) => {
                 assert_eq!(name, "ghost");
                 // Sorted union: `prod` appears in both registries once.
@@ -3865,17 +3716,20 @@ mod tests {
         }
     }
 
-    /// Default pointers: the registry default answers only once every
-    /// explicit target has abstained.
+    /// A retired `default` selects nothing: it is a notice beside the
+    /// entries, carrying the name it held, and no entry is marked by it.
     #[test]
-    fn registry_default_is_the_last_resort() {
-        let selection = LibrarySelection::default();
-        // No flag: fall to the registry default.
-        let resolved =
-            select_root(&selection, Some(&sample_registry()), None).expect("the default resolves");
-        assert_eq!(resolved.data_dir, PathBuf::from("/roots/prod"));
-        assert_eq!(resolved.source, ResolutionSource::RegistryDefault);
-        assert_eq!(resolved.library.as_deref(), Some("prod"));
+    fn a_registry_default_is_a_notice_and_selects_nothing() {
+        let loaded = LoadedRegistry::from(&sample_registry());
+        let names: Vec<&str> = loaded.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["prod", "test"]);
+        let [ConfigNotice::Retired { key, value, help }] = loaded.notices.as_slice() else {
+            panic!("expected one retired-key notice, got {:?}", loaded.notices);
+        };
+        assert_eq!(key, "default");
+        assert_eq!(value, "prod");
+        assert!(help.contains("--library"), "{help}");
+        assert!(help.contains("mount_at_start"), "{help}");
     }
 
     #[test]
@@ -3893,22 +3747,10 @@ mod tests {
     }
 
     #[test]
-    fn no_source_at_all_is_missing_data_dir() {
-        assert!(matches!(
-            select_root(&LibrarySelection::default(), None, None),
-            Err(ConfigError::MissingDataDir)
-        ));
-    }
-
-    #[test]
-    fn registry_without_a_default_falls_through() {
+    fn a_registry_without_a_default_draws_no_notice() {
         let registry = parse_registry("[libraries]\nprod = \"/roots/prod\"\n")
             .expect("registry without a default parses");
-        assert!(registry.default.is_none());
-        assert!(matches!(
-            select_root(&LibrarySelection::default(), Some(&registry), None),
-            Err(ConfigError::MissingDataDir)
-        ));
+        assert!(LoadedRegistry::from(&registry).notices.is_empty());
     }
 
     #[test]
@@ -3971,20 +3813,36 @@ mod tests {
         assert_eq!(daemon_state_dir_from(None).unwrap(), fallback);
     }
 
+    /// The backup directory is the one the resolution settled, from the
+    /// environment it was handed: unset and blank fall back to
+    /// `backup/` under the root, a set value wins as written, and the
+    /// row a report shows is that same reading. A configuration built
+    /// directly reads no environment.
     #[test]
-    fn backup_dir_defaults_under_the_data_root_and_honours_the_override() {
-        let root = PathBuf::from("root");
-        // Unset falls back to `backup/` under the data root.
-        assert_eq!(backup_dir_from(&root, None), root.join("backup"));
-        // Whitespace-only counts as unset.
+    fn backup_dir_is_settled_from_the_environment_the_resolution_was_handed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settle = |env: Option<&str>| {
+            let resolved = Resolved {
+                data_dir: dir.path().to_path_buf(),
+                source: ResolutionSource::LibraryFlag,
+                library: Some("x".to_string()),
+            };
+            finish(resolved, |data_dir| {
+                backup_dir_knob(data_dir, env.map(str::to_string), NO_DOTENV_RECORD)
+            })
+            .expect("an existing root resolves")
+        };
+        let root = std::path::absolute(dir.path()).expect("absolute");
+        assert_eq!(settle(None).backup_dir(), root.join("backup"));
+        assert_eq!(settle(Some("   ")).backup_dir(), root.join("backup"));
+        let set = settle(Some("/elsewhere/backups"));
+        assert_eq!(set.backup_dir(), PathBuf::from("/elsewhere/backups"));
+        let row = set.backup_dir_origin();
+        assert_eq!(row.value.as_deref(), Some("/elsewhere/backups"));
+        assert_eq!(row.read_at, ReadAt::DuringResolution);
         assert_eq!(
-            backup_dir_from(&root, Some("   ".to_string())),
-            root.join("backup")
-        );
-        // A set value wins, taken verbatim.
-        assert_eq!(
-            backup_dir_from(&root, Some("/elsewhere/backups".to_string())),
-            PathBuf::from("/elsewhere/backups")
+            Config::new(PathBuf::from("root")).backup_dir(),
+            PathBuf::from("root").join("backup")
         );
     }
 
@@ -4541,47 +4399,35 @@ mod tests {
     }
 
     #[test]
-    fn library_entries_lists_every_library_and_marks_the_default() {
+    fn library_entries_lists_every_library_sorted_by_name() {
         let entries = library_entries(&sample_registry());
         assert_eq!(entries.len(), 2);
-        // Sorted by name.
         assert_eq!(entries[0].name, "prod");
         assert_eq!(entries[1].name, "test");
-        assert!(entries[0].is_default);
-        assert!(!entries[1].is_default);
         assert_eq!(entries[0].data_dir, PathBuf::from("/roots/prod"));
         assert_eq!(entries[1].data_dir, PathBuf::from("/roots/test"));
     }
 
     #[test]
-    fn library_entries_marks_no_default_when_registry_has_none() {
-        let registry =
-            parse_registry("[libraries]\nprod = \"/roots/prod\"\n").expect("registry parses");
-        let entries = library_entries(&registry);
-        assert_eq!(entries.len(), 1);
-        assert!(!entries[0].is_default);
-    }
-
-    #[test]
-    fn libraries_with_default_from_returns_none_when_unset_or_blank() {
-        assert!(matches!(libraries_with_default_from(None), Ok(None)));
+    fn libraries_with_notices_from_returns_none_when_unset_or_blank() {
+        assert!(matches!(libraries_with_notices_from(None), Ok(None)));
         assert!(matches!(
-            libraries_with_default_from(Some("   ".to_string())),
+            libraries_with_notices_from(Some("   ".to_string())),
             Ok(None)
         ));
     }
 
-    /// The pointer travels as written: a `default` naming no entry is
-    /// `Some`, which the entries' `is_default` flags cannot show.
+    /// A `default` naming no entry draws the same notice as one naming
+    /// an entry: the key is reported for what it is, not judged.
     #[test]
-    fn libraries_with_default_keeps_a_dangling_pointer() {
+    fn a_dangling_default_draws_the_same_notice() {
         let registry: Registry =
             toml::from_str("default = \"ghost\"\n\n[libraries.beta]\ndata_dir = \"/roots/beta\"\n")
                 .expect("parse");
-        let (entries, default) = libraries_with_default(&registry);
-        assert_eq!(entries.len(), 1);
-        assert!(!entries[0].is_default);
-        assert_eq!(default.as_deref(), Some("ghost"));
+        let loaded = LoadedRegistry::from(&registry);
+        assert_eq!(loaded.entries.len(), 1);
+        let keys: Vec<&str> = loaded.notices.iter().map(ConfigNotice::key).collect();
+        assert_eq!(keys, ["default"]);
     }
 
     #[test]
@@ -4602,19 +4448,6 @@ mod tests {
         // executable's own directory to probe; an empty candidate list
         // would make the not-found report useless.
         assert!(!locate_pdfium("chromium/7881").probed.is_empty());
-    }
-
-    #[test]
-    fn missing_data_dir_error_points_at_init_wizard() {
-        let rendered = format!("{}", ConfigError::MissingDataDir);
-        assert!(
-            rendered.contains("bookrack init"),
-            "missing init pointer: {rendered}"
-        );
-        assert!(
-            rendered.contains("--library"),
-            "missing the selection flag: {rendered}"
-        );
     }
 
     #[test]
@@ -4759,17 +4592,15 @@ mod tests {
             source: toml::from_str::<toml::Value>("= not toml").expect_err("malformed"),
         };
 
-        for symptom in [
-            ConfigError::RegistryNotConfigured,
-            ConfigError::MissingDataDir,
-        ] {
-            let raised = raise_deferred_registry_failure(Err(symptom), Some(deferred()))
-                .expect_err("a consuming rung must raise");
-            assert!(
-                matches!(raised, ConfigError::RegistryMalformed { .. }),
-                "the read failure must replace the symptom, got {raised:?}",
-            );
-        }
+        let raised = raise_deferred_registry_failure(
+            Err(ConfigError::RegistryNotConfigured),
+            Some(deferred()),
+        )
+        .expect_err("a lookup with no table must raise");
+        assert!(
+            matches!(raised, ConfigError::RegistryMalformed { .. }),
+            "the read failure must replace the symptom, got {raised:?}",
+        );
 
         let resolved = raise_deferred_registry_failure(
             Ok(Resolved {
@@ -5030,42 +4861,6 @@ mod tests {
         let default = Some(PathBuf::from("/platform/registry.toml"));
         assert_eq!(registry_target_path_from(None, default.clone()), default);
         assert_eq!(registry_target_path_from(None, None), None);
-    }
-
-    /// Default pointers: the platform-default registry's default is the
-    /// last pointer before nothing resolves at all.
-    #[test]
-    fn default_registry_is_the_last_resort_before_missing_data_dir() {
-        // No flag and no explicit registry: the platform-default
-        // registry takes over.
-        let resolved = select_root(&LibrarySelection::default(), None, Some(&sample_registry()))
-            .expect("default registry resolves");
-        assert_eq!(resolved.data_dir, PathBuf::from("/roots/prod"));
-        assert_eq!(resolved.source, ResolutionSource::DefaultRegistryDefault);
-        assert_eq!(resolved.library.as_deref(), Some("prod"));
-    }
-
-    /// Default pointers among themselves: the registry named by the
-    /// environment outranks the platform-default registry.
-    #[test]
-    fn registry_default_beats_default_registry_default() {
-        // The explicit registry (named by BOOKRACK_REGISTRY) wins over
-        // the platform-default registry, so a user who opts in to a
-        // named registry never has their choice silently overridden.
-        let explicit = parse_registry(
-            "default = \"alpha\"\n\
-             [libraries]\n\
-             alpha = \"/roots/alpha\"\n",
-        )
-        .expect("explicit registry parses");
-        let resolved = select_root(
-            &LibrarySelection::default(),
-            Some(&explicit),
-            Some(&sample_registry()),
-        )
-        .expect("explicit wins");
-        assert_eq!(resolved.data_dir, PathBuf::from("/roots/alpha"));
-        assert_eq!(resolved.source, ResolutionSource::RegistryDefault);
     }
 
     #[test]
@@ -5564,7 +5359,8 @@ mod tests {
         upsert_library_entry(&path, "beta", &entry_fields(&beta_root)).expect("upsert");
         let registry = parse_registry(&std::fs::read_to_string(&path).expect("read"))
             .expect("registry parses");
-        // The default is untouched; both libraries are present.
+        // The retired default is kept as written; both libraries are
+        // present.
         assert_eq!(registry.default.as_deref(), Some("alpha"));
         assert_eq!(
             registry.libraries.get("alpha").map(|e| e.data_dir()),
@@ -5574,29 +5370,6 @@ mod tests {
             registry.libraries.get("beta").map(|e| e.data_dir()),
             Some(beta_root.as_path())
         );
-    }
-
-    #[test]
-    fn upsert_library_entry_claiming_default_keeps_an_existing_default() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("registry.toml");
-        std::fs::write(
-            &path,
-            "default = \"alpha\"\n\
-             [libraries]\n\
-             alpha = \"/roots/alpha\"\n",
-        )
-        .expect("seed");
-        let beta_root = tmp.path().join("beta");
-        std::fs::create_dir_all(&beta_root).expect("create beta");
-        let claimed =
-            upsert_library_entry_claiming_default(&path, "beta", &entry_fields(&beta_root))
-                .expect("upsert");
-        let registry = parse_registry(&std::fs::read_to_string(&path).expect("read"))
-            .expect("registry parses");
-        assert!(!claimed, "an existing default is never overridden");
-        assert_eq!(registry.default.as_deref(), Some("alpha"));
-        assert!(registry.libraries.contains_key("beta"));
     }
 
     #[test]
@@ -5692,7 +5465,7 @@ mod tests {
     }
 
     #[test]
-    fn set_default_upgrades_a_legacy_file_and_repoints_the_default() {
+    fn a_write_upgrades_a_legacy_file_and_keeps_its_default() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("registry.toml");
         std::fs::write(
@@ -5703,10 +5476,11 @@ mod tests {
              beta = \"/roots/beta\"\n",
         )
         .expect("seed");
-        set_default_library(&path, "beta").expect("set default");
+        upsert_library_entry(&path, "gamma", &entry_fields(Path::new("/roots/gamma")))
+            .expect("upsert");
         let text = std::fs::read_to_string(&path).expect("read");
         let registry = parse_registry(&text).expect("registry parses");
-        assert_eq!(registry.default.as_deref(), Some("beta"));
+        assert_eq!(registry.default.as_deref(), Some("alpha"));
         // The whole file is rewritten in table form: both legacy
         // entries are now tables, and both data roots survive.
         assert!(matches!(
@@ -5724,31 +5498,18 @@ mod tests {
     }
 
     #[test]
-    fn set_default_rejects_an_unknown_library() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("registry.toml");
-        std::fs::write(&path, "[libraries]\nalpha = \"/roots/alpha\"\n").expect("seed");
-        let err = set_default_library(&path, "ghost").expect_err("unknown library");
-        match err {
-            ConfigError::UnknownLibrary { name, available } => {
-                assert_eq!(name, "ghost");
-                assert_eq!(available, vec!["alpha".to_string()]);
-            }
-            other => panic!("expected UnknownLibrary, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn a_write_leaves_a_complete_reparsable_file() {
         // The atomic writer must never leave a truncated file: after a
         // write the registry reparses cleanly and reflects the change.
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("registry.toml");
         std::fs::write(&path, "[libraries]\nalpha = \"/roots/alpha\"\n").expect("seed");
-        set_default_library(&path, "alpha").expect("set default");
+        upsert_library_entry(&path, "beta", &entry_fields(Path::new("/roots/beta")))
+            .expect("upsert");
         let text = std::fs::read_to_string(&path).expect("read");
         let registry = parse_registry(&text).expect("file reparses after write");
-        assert_eq!(registry.default.as_deref(), Some("alpha"));
+        assert!(registry.libraries.contains_key("alpha"));
+        assert!(registry.libraries.contains_key("beta"));
     }
 
     #[test]
@@ -5762,7 +5523,8 @@ mod tests {
              alpha = \"/roots/alpha\"\n",
         )
         .expect("seed");
-        set_default_library(&path, "alpha").expect("set default");
+        upsert_library_entry(&path, "beta", &entry_fields(Path::new("/roots/beta")))
+            .expect("upsert");
         let doc = std::fs::read_to_string(&path)
             .expect("read")
             .parse::<toml::Table>()
@@ -5821,13 +5583,11 @@ mod tests {
             uuid: Some("01890a5d-0000-7000-8000-000000000000".to_string()),
             mount_at_start: None,
         };
-        let claimed = upsert_library_entry_claiming_default(&path, "prod", &entry).expect("upsert");
+        upsert_library_entry(&path, "prod", &entry).expect("upsert");
         let registry = parse_registry(&std::fs::read_to_string(&path).expect("read"))
             .expect("registry parses");
-        // The claiming form makes a first entry the default when none
-        // was recorded, and reports that it did.
-        assert!(claimed);
-        assert_eq!(registry.default.as_deref(), Some("prod"));
+        // A first entry claims no default.
+        assert_eq!(registry.default, None);
         let raw = &registry.libraries["prod"];
         assert_eq!(raw.data_dir(), Path::new("/roots/prod"));
         assert_eq!(raw.kind(), LibraryKind::Test);
@@ -5851,7 +5611,7 @@ mod tests {
     }
 
     #[test]
-    fn add_library_registers_a_manifestless_root_and_makes_it_default() {
+    fn add_library_registers_a_manifestless_root_and_claims_no_default() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let registry = tmp.path().join("registry.toml");
         let root = tmp.path().join("alpha");
@@ -5862,10 +5622,7 @@ mod tests {
             &root,
             None,
             None,
-            AddOptions {
-                default_when_absent: true,
-                ..AddOptions::default()
-            },
+            AddOptions::default(),
             |_m| Ok(true),
         )
         .expect("add");
@@ -5873,14 +5630,13 @@ mod tests {
             AddOutcome::Registered(report) => report,
             other => panic!("expected Registered, got {other:?}"),
         };
-        assert!(report.became_default);
         assert!(report.wrote_manifest);
         assert!(report.uuid.is_some());
         // The identity manifest landed and the entry carries its uuid.
         assert!(load_manifest(&root).expect("load").is_some());
         let parsed =
             parse_registry(&std::fs::read_to_string(&registry).expect("read")).expect("reg");
-        assert_eq!(parsed.default.as_deref(), Some("alpha"));
+        assert_eq!(parsed.default, None);
         assert_eq!(parsed.libraries["alpha"].uuid(), report.uuid.as_deref());
     }
 
@@ -6122,7 +5878,6 @@ mod tests {
         .expect("seed");
         let report = remove_library(&path, "alpha").expect("remove");
         assert_eq!(report.data_dir, PathBuf::from("/roots/alpha"));
-        assert!(report.default_cleared);
         let parsed = parse_registry(&std::fs::read_to_string(&path).expect("read")).expect("reg");
         assert_eq!(parsed.default, None);
         assert!(!parsed.libraries.contains_key("alpha"));
@@ -6205,15 +5960,14 @@ mod tests {
         ));
     }
 
-    /// The listing with the pointer reads the same three states, and
-    /// carries the `default` as the file declares it, one that names no
-    /// entry included.
+    /// The listing with its notices reads the same three states, and a
+    /// `default` naming no entry draws its notice like any other.
     #[test]
-    fn listing_a_registry_with_its_default_if_present_keeps_the_pointer_as_written() {
+    fn listing_a_registry_with_its_notices_if_present_reports_a_default_as_written() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("registry.toml");
         assert!(
-            list_libraries_with_default_at_if_present(&path)
+            list_libraries_with_notices_at_if_present(&path)
                 .expect("a missing file is not an error")
                 .is_none()
         );
@@ -6224,18 +5978,25 @@ mod tests {
             format!("default = \"ghost\"\n\n[libraries.lib]\ndata_dir = \"{root}\"\n"),
         )
         .expect("write");
-        let (entries, default) = list_libraries_with_default_at_if_present(&path)
+        let loaded = list_libraries_with_notices_at_if_present(&path)
             .expect("read")
             .expect("present");
-        assert_eq!(default.as_deref(), Some("ghost"));
+        let [ConfigNotice::Retired { key, value, .. }] = loaded.notices.as_slice() else {
+            panic!("expected one notice, got {:?}", loaded.notices);
+        };
+        assert_eq!((key.as_str(), value.as_str()), ("default", "ghost"));
         assert_eq!(
-            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            loaded
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
             ["lib"]
         );
 
         std::fs::write(&path, "libraries = [[[").expect("write");
         assert!(matches!(
-            list_libraries_with_default_at_if_present(&path),
+            list_libraries_with_notices_at_if_present(&path),
             Err(ConfigError::RegistryMalformed { .. })
         ));
     }

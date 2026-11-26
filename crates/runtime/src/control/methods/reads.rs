@@ -181,11 +181,8 @@ pub fn status(ctx: &MethodContext) -> Value {
 }
 
 /// Every library this daemon has mounted, one row each, sorted by name,
-/// from the registry snapshot `summaries` was read in.
-///
-/// `default` marks the library an unnamed call resolves to. `data_dir`
-/// is each library's own root, so a registry pointing two names at one
-/// root is visible as such.
+/// from the registry snapshot `summaries` was read in. `data_dir` is
+/// each library's own root.
 fn served_rows(summaries: Vec<LibrarySummary>) -> Value {
     let rows: Vec<Value> = summaries
         .into_iter()
@@ -193,7 +190,6 @@ fn served_rows(summaries: Vec<LibrarySummary>) -> Value {
             json!({
                 "name": s.name,
                 "data_dir": s.data_dir.display().to_string(),
-                "default": s.is_default,
             })
         })
         .collect();
@@ -366,7 +362,6 @@ fn library_list_value(summaries: Vec<bookrack_ops::registry::LibrarySummary>) ->
         .map(|s| {
             json!({
                 "name": s.name,
-                "default": s.is_default,
                 "dimension": s.dimension,
             })
         })
@@ -501,7 +496,6 @@ mod tests {
             json!([{
                 "name": "main",
                 "data_dir": dir.path().display().to_string(),
-                "default": true,
             }]),
             "{value}"
         );

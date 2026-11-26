@@ -414,12 +414,13 @@ async fn libraries_list_renders_the_registry_offline() -> Result<()> {
     Ok(())
 }
 
-/// `libraries default` resolves locally: with no daemon running it
-/// still writes the on-disk registry default and exits 0, rather than
-/// the daemon-not-running code 2. A legacy bare-path registry is
-/// rewritten into the entry-table form in the process.
+/// A registry verb resolves locally: with no daemon running, `libraries
+/// add` still writes the on-disk registry and exits 0, rather than the
+/// daemon-not-running code 2. A legacy bare-path registry is rewritten
+/// into the entry-table form in the process, and the retired `default`
+/// it carries is kept as written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn libraries_default_writes_the_registry_offline() -> Result<()> {
+async fn a_registry_write_upgrades_a_legacy_file_offline_and_keeps_its_default() -> Result<()> {
     let sandbox = Sandbox::new();
     let registry_dir = tempfile::tempdir()?;
     let registry_path = registry_dir.path().join("registry.toml");
@@ -430,9 +431,12 @@ async fn libraries_default_writes_the_registry_offline() -> Result<()> {
          alpha = \"/roots/alpha\"\n\
          beta = \"/roots/beta\"\n",
     )?;
+    let gamma = sandbox.data_root("gamma");
     let output =
         tokio::process::Command::from(bookrack_cmd!(&sandbox).registry(&registry_path).build())
-            .args(["libraries", "default", "beta"])
+            .args(["libraries", "add", "gamma"])
+            .arg(&gamma)
+            .arg("--yes")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -441,24 +445,19 @@ async fn libraries_default_writes_the_registry_offline() -> Result<()> {
     assert_eq!(
         output.status.code(),
         Some(0),
-        "libraries default should write offline and exit 0; stdout={:?} stderr={:?}",
+        "libraries add should write offline and exit 0; stdout={:?} stderr={:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("default library set to 'beta'"),
-        "stdout missing success line: {stdout}",
-    );
     let written = std::fs::read_to_string(&registry_path)?;
     assert!(
-        written.contains("default = \"beta\""),
-        "default pointer not repointed: {written}",
+        written.contains("default = \"alpha\""),
+        "the retired default is kept as written: {written}",
     );
     // The legacy bare-path entries are rewritten into table form, so
     // each now carries an explicit `data_dir` key.
     assert!(
-        written.contains("data_dir"),
+        written.matches("data_dir").count() >= 3,
         "registry not upgraded to entry-table form: {written}",
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -744,37 +743,6 @@ async fn a_stale_registry_reference_is_reported_as_drift_and_scan_repairs_it() -
         value["drift"],
         serde_json::json!([]),
         "scan should have refreshed the stale cache: {stdout}",
-    );
-    Ok(())
-}
-
-/// A `libraries default` naming a library the registry does not define
-/// is operator input, not a system fault: it exits 2 and does not
-/// disturb the file.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn libraries_default_rejects_an_unknown_name_with_exit_2() -> Result<()> {
-    let sandbox = Sandbox::new();
-    let registry_dir = tempfile::tempdir()?;
-    let registry_path = registry_dir.path().join("registry.toml");
-    std::fs::write(&registry_path, "[libraries]\nalpha = \"/roots/alpha\"\n")?;
-    let output =
-        tokio::process::Command::from(bookrack_cmd!(&sandbox).registry(&registry_path).build())
-            .args(["libraries", "default", "ghost"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "an unknown library name is a user error (exit 2); stderr={:?}",
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("no library named"),
-        "stderr should name the unknown library: {stderr}",
     );
     Ok(())
 }
@@ -1166,17 +1134,15 @@ async fn libraries_scan_register_rebuilds_the_registry() -> Result<()> {
             "rebuilt registry missing {needle:?}: {written}",
         );
     }
-    // A bulk rebuild records entries only: which of them is the default
-    // is the operator's call afterwards, not the scan order's — and the
-    // summary says so, naming the verb that makes the choice.
+    // A bulk rebuild records entries only, and asks for no default.
     assert!(
         !written.contains("default = "),
         "scan --register must not choose a default: {written}",
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("bookrack libraries default"),
-        "scan --register should name the verb that sets a default: {stdout}",
+        !stdout.contains("default"),
+        "scan --register must not ask for a default: {stdout}",
     );
     // The rebuilt registry serves `libraries list` again: both roots
     // show up under their manifest names, closing the recovery loop.

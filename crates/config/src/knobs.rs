@@ -47,18 +47,10 @@ pub fn selection_origins(env: &EnvSnapshot) -> Vec<KnobOrigin> {
 
 /// The rows that are one library's, for the library `cfg` resolved to:
 /// how its root was chosen, where its backups go, the embed model its
-/// index profile declares, and its search preferences. `env` is the
-/// environment of the process serving it, which the backup row reads.
-pub fn library_origins(
-    env: &EnvSnapshot,
-    cfg: &Config,
-    profile_model: Option<&str>,
-) -> Vec<KnobOrigin> {
-    let get = |name: &str| env.get(name);
-    let mut rows = vec![
-        data_dir_row(Some(cfg)),
-        backup_dir_row(get, env.dotenv(), Some(cfg)),
-    ];
+/// index profile declares, and its search preferences. The backup row
+/// is the one `cfg` settled when it was resolved.
+pub fn library_origins(cfg: &Config, profile_model: Option<&str>) -> Vec<KnobOrigin> {
+    let mut rows = vec![data_dir_row(Some(cfg)), cfg.backup_dir_origin().clone()];
     rows.extend(
         LibraryConfig::resolve(&cfg.root_config, profile_model)
             .origins()
@@ -263,8 +255,7 @@ fn override_site(name: &str) -> Option<&'static str> {
 }
 
 /// The data-root row. Either way it carries the whole ladder, so the
-/// places a root can be selected from are named whether or not one
-/// was.
+/// place a root is selected from is named whether or not one was.
 fn data_dir_row(root: Option<&Config>) -> KnobOrigin {
     match root {
         Some(cfg) => crate::data_dir_knob(cfg.data_dir(), cfg.source()),
@@ -272,17 +263,17 @@ fn data_dir_row(root: Option<&Config>) -> KnobOrigin {
     }
 }
 
-/// The backup-directory row. Its lower layer is derived from the data
-/// root, so with no root that layer has nothing to offer.
+/// The backup-directory row: the one a resolved root settled, or, with
+/// no root, the environment layer over a lower layer that has nothing
+/// to offer.
 fn backup_dir_row(
     get: impl Fn(&str) -> Option<String>,
     dotenv: Option<DotenvSupply<'_>>,
     root: Option<&Config>,
 ) -> KnobOrigin {
-    let env = get(crate::BACKUP_DIR_ENV);
     match root {
-        Some(cfg) => crate::backup_dir_knob(cfg.data_dir(), env, dotenv),
-        None => crate::unrooted_backup_dir_knob(env, dotenv),
+        Some(cfg) => cfg.backup_dir_origin().clone(),
+        None => crate::unrooted_backup_dir_knob(get(crate::BACKUP_DIR_ENV), dotenv),
     }
 }
 
@@ -455,17 +446,12 @@ mod tests {
 
     /// The data-root row is derived from the rung the resolution
     /// already recorded, so it and `library.info` cannot disagree
-    /// about which source won. Every variant maps, and the two registry
-    /// rungs stay distinguishable by site.
+    /// about which source won. Every variant maps, each to a site of
+    /// its own.
     #[test]
     fn every_resolution_source_maps_to_a_layer_and_a_distinct_site() {
         use crate::ResolutionSource::*;
-        let all = [
-            LibraryFlag,
-            RegistryDefault,
-            DefaultRegistryDefault,
-            Explicit,
-        ];
+        let all = [LibraryFlag, Explicit];
 
         let mut sites = Vec::new();
         for source in all {
@@ -481,17 +467,6 @@ mod tests {
             assert_eq!(knob.site, site, "{source:?}");
             sites.push(site);
         }
-
-        assert_eq!(
-            RegistryDefault.as_layer().0,
-            DefaultRegistryDefault.as_layer().0,
-            "both registry rungs are the registry layer"
-        );
-        assert_ne!(
-            RegistryDefault.as_layer().1,
-            DefaultRegistryDefault.as_layer().1,
-            "the two registry rungs must stay distinguishable by site"
-        );
 
         let mut unique = sites.clone();
         unique.sort_unstable();
@@ -818,6 +793,7 @@ mod tests {
             source,
             root_config: RootConfig::default(),
             config_notices: Vec::new(),
+            backup_dir: crate::backup_dir_knob(std::path::Path::new(dir), None, None),
         }
     }
 

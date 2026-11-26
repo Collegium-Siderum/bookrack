@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bookrack_catalog::{Catalog, NewIntake, NewPublicationAttrs};
-use bookrack_config::{Config, DEFAULT_EMBED_MODEL, LibrarySelection};
+use bookrack_config::{Config, DEFAULT_EMBED_MODEL, DaemonConfig, DaemonFlags, EnvSnapshot};
 use bookrack_core::ItemKind;
 use bookrack_core::queue::{IngestJob, JobOp, JobState, Priority, QueueJob, QueueState};
 use bookrack_embed::OllamaEmbedClient;
@@ -84,11 +84,12 @@ impl Fixture {
             // under a lock so concurrent fixtures see their own entry.
             static REGISTRY: Mutex<()> = Mutex::new(());
             let _guard = REGISTRY.lock().expect("registry lock");
-            sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
+            sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
             Arc::new(
-                Config::resolve(&LibrarySelection {
-                    library: Some(LIBRARY.to_string()),
-                })
+                Config::resolve(
+                    LIBRARY,
+                    &DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default()),
+                )
                 .expect("resolve the fixture library"),
             )
         };
@@ -147,10 +148,8 @@ impl Fixture {
                 papers_dir: cfg.papers_dir(),
             },
         );
-        let registry = LibraryRegistry::from_handles(
-            [LibraryHandle::new(LIBRARY, Arc::clone(&cfg), ops)],
-            Some(LIBRARY.into()),
-        );
+        let registry =
+            LibraryRegistry::from_handles([LibraryHandle::new(LIBRARY, Arc::clone(&cfg), ops)]);
 
         let queue_state = Arc::new(Mutex::new(QueueState::default()));
         queue_state

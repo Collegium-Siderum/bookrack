@@ -350,8 +350,6 @@ methods! {
     // library admin
     read  no_queue sync    unrouted                   "library.list" => reads::library_list_rpc,
     write no_queue async   routed(LibraryForkParams)  "library.fork" => libraries::fork,
-    write no_queue async   unrouted
-        "library.set_default" => libraries::set_default,
     write no_queue async   unrouted                   "library.mount" => libraries::mount,
     write no_queue async   unrouted                   "library.unmount" => libraries::unmount,
 
@@ -789,7 +787,6 @@ pub(crate) fn test_method_context(
     MethodContext {
         registry: LibraryRegistry::from_handles_with_sink(
             [handle],
-            Some(name.to_string()),
             Arc::new(host_session::DaemonChangeSink::new(event_stream.clone())),
         ),
         mcp_addr: String::new(),

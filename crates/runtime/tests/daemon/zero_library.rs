@@ -128,10 +128,7 @@ async fn a_start_whose_every_candidate_fails_still_reaches_ready() -> Result<()>
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let gone = sandbox.path().join("roots").join("beta-gone");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", gone.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", gone.as_path())]);
     let _held = RootLock::acquire(&alpha, std::process::id(), "test")?;
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(None, runtime_root.path())
@@ -181,14 +178,11 @@ async fn run_with_a_library_mounts_only_that_library() -> Result<()> {
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     let gamma = sandbox.data_root("gamma-root");
-    let registry = sandbox.write_registry_entries(
-        Some("alpha"),
-        &[
-            ("alpha", alpha.as_path()),
-            ("beta", beta.as_path()),
-            ("gamma", gamma.as_path()),
-        ],
-    );
+    let registry = sandbox.write_registry_entries(&[
+        ("alpha", alpha.as_path()),
+        ("beta", beta.as_path()),
+        ("gamma", gamma.as_path()),
+    ]);
     turn_mount_at_start_off(&registry, "gamma");
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(Some("gamma"), runtime_root.path()).await?;
@@ -242,10 +236,8 @@ async fn an_entry_with_mount_at_start_off_is_not_mounted_at_start() -> Result<()
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    let registry = sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    let registry =
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     turn_mount_at_start_off(&registry, "beta");
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(None, runtime_root.path()).await?;
@@ -279,7 +271,7 @@ async fn an_entry_with_mount_at_start_off_is_not_mounted_at_start() -> Result<()
 async fn the_last_library_can_be_unmounted() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(Some("alpha"), runtime_root.path()).await?;
 

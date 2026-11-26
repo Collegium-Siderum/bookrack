@@ -56,7 +56,6 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use bookrack_catalog::CatalogError;
-use bookrack_config::ConfigError;
 use bookrack_core::{Explain, Problem};
 use bookrack_corpus::CorpusError;
 use bookrack_embed::EmbedError;
@@ -553,7 +552,7 @@ fn from_vectors(e: &VectorsError) -> ClassifiedError {
         DimensionMismatch { expected, .. } => ClassifiedError::new(
             ErrorKind::StateUnusable,
             problem.hint(format!(
-                "Run `bookrack vectors reset` to re-embed every chunk at the configured \
+                "Run `bookrack vectors reset --library <name>` to re-embed every chunk at the configured \
                  model's dimension; the store was built at {expected}."
             )),
         ),
@@ -612,7 +611,8 @@ fn from_vectors(e: &VectorsError) -> ClassifiedError {
 /// only the routes that can succeed on `rows` vectors.
 fn too_few_vectors_hint(rows: u64, required: u64, limit: &TrainingLimit) -> String {
     const KEEP_SCAN: &str = "To keep searching by exhaustive scan instead, run `bookrack vectors \
-                             drop` (`bookrack papers vectors drop` for papers).";
+                             drop --library <name>` (`bookrack papers vectors drop --library \
+                             <name>` for papers).";
     if rows == 0 {
         return format!(
             "The store holds no vectors yet; ingest before building an index. {KEEP_SCAN}"
@@ -723,14 +723,14 @@ fn from_corpus(e: &CorpusError) -> ClassifiedError {
         CorpusError::SchemaMismatch { .. } | CorpusError::IndexNotStamped => ClassifiedError::new(
             ErrorKind::StateUnusable,
             problem.hint(
-                "Run `bookrack corpus rebuild` to rewrite the corpus at this build's \
+                "Run `bookrack corpus rebuild --library <name>` to rewrite the corpus at this build's \
                      schema and stamps.",
             ),
         ),
         CorpusError::IndexStampMismatch { key, .. } => ClassifiedError::new(
             ErrorKind::StateUnusable,
             problem.hint(format!(
-                "Run `bookrack stamps reconcile` to see what the `{key}` stamp invalidates, \
+                "Run `bookrack stamps reconcile --library <name>` to see what the `{key}` stamp invalidates, \
                  then the refresh command it names."
             )),
         ),
@@ -742,7 +742,7 @@ fn from_corpus(e: &CorpusError) -> ClassifiedError {
         ),
         CorpusError::InvalidIntakeId(_) => ClassifiedError::new(
             ErrorKind::InvalidParams,
-            problem.hint("Pass a positive intake id; `bookrack list` prints them."),
+            problem.hint("Pass a positive intake id; `bookrack list --library <name>` prints them."),
         ),
         _ => ClassifiedError::new(ErrorKind::Internal, problem),
     }
@@ -756,9 +756,9 @@ pub fn from_registry(e: &RegistryError) -> ClassifiedError {
         RegistryError::LibraryUnknown { .. } | RegistryError::LibraryUnmounted { .. } => {
             ErrorKind::InvalidLibrary
         }
-        RegistryError::AlreadyMounted { .. }
-        | RegistryError::DefaultLockPoisoned
-        | RegistryError::LibsLockPoisoned => ErrorKind::Internal,
+        RegistryError::AlreadyMounted { .. } | RegistryError::LibsLockPoisoned => {
+            ErrorKind::Internal
+        }
     };
     ClassifiedError::new(kind, e.explain())
 }
@@ -775,17 +775,6 @@ pub fn from_params(e: &ParamsError) -> ClassifiedError {
 /// its full cause chain.
 pub fn from_server_fault(e: &(dyn Error + 'static)) -> ClassifiedError {
     ClassifiedError::new(ErrorKind::Internal, Problem::from_error_chain(e))
-}
-
-/// Judge a registry configuration failure. An unknown library named
-/// against the on-disk registry is caller input naming a library;
-/// every other registry fault is a fault on the serving side.
-pub fn from_config(e: &ConfigError) -> ClassifiedError {
-    let kind = match e {
-        ConfigError::UnknownLibrary { .. } => ErrorKind::InvalidLibrary,
-        _ => ErrorKind::Internal,
-    };
-    ClassifiedError::new(kind, Problem::from_error_chain(e))
 }
 
 #[cfg(test)]
@@ -884,15 +873,6 @@ mod tests {
             data(&c).hint.as_deref(),
             Some("Upgrade bookrack. Then run `bookrack libraries mount beta`.")
         );
-    }
-
-    #[test]
-    fn config_unknown_library_is_invalid_library() {
-        let c = from_config(&ConfigError::UnknownLibrary {
-            name: "ghost".into(),
-            available: vec!["main".into()],
-        });
-        assert_eq!(c.kind, ErrorKind::InvalidLibrary);
     }
 
     /// A command that talks to the embedder folds the failure through
@@ -1259,11 +1239,17 @@ mod tests {
         let empty = hint(0, 256, partitions);
         assert!(empty.contains("no vectors yet"), "{empty}");
         assert!(!empty.contains("num_partitions"), "{empty}");
-        assert!(empty.contains("`bookrack vectors drop`"), "{empty}");
+        assert!(
+            empty.contains("`bookrack vectors drop --library <name>`"),
+            "{empty}"
+        );
 
         let small = hint(4, 256, partitions);
         assert!(small.contains("`num_partitions` to at most 4"), "{small}");
-        assert!(small.contains("`bookrack papers vectors drop`"), "{small}");
+        assert!(
+            small.contains("`bookrack papers vectors drop --library <name>`"),
+            "{small}"
+        );
 
         let even = hint(100, 256, codebook(8, Some(2)));
         assert!(

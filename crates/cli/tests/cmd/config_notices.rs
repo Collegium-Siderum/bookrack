@@ -22,10 +22,7 @@ fn two_library_world(body: &str) -> Sandbox {
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     std::fs::write(beta.join("config.toml"), body).expect("write beta's config.toml");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     sandbox
 }
 

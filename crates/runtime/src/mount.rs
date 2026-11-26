@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bookrack_config::{Config, DaemonConfig, LibrarySelection};
+use bookrack_config::{Config, DaemonConfig};
 use bookrack_core::Problem;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_ops::registry::{
@@ -210,10 +210,7 @@ impl Mounter {
         };
         let cfg = Arc::new(
             // root identity: mount-checked; verify_registered_identity below
-            Config::resolve(&LibrarySelection {
-                library: Some(name.to_string()),
-            })
-            .map_err(unresolvable)?,
+            Config::resolve(name, &self.daemon_config).map_err(unresolvable)?,
         );
         if let Some(entry) = crate::identity_check::registry_entry(name).map_err(unresolvable)? {
             crate::identity_check::verify_registered_identity(&entry, cfg.data_dir())
@@ -300,11 +297,6 @@ impl Mounter {
     /// work** — a pending or running job against it would burn on the
     /// next pull, and the operator would see a failed ingest rather
     /// than a refused unmount.
-    ///
-    /// The registry default is not protected either: the registry
-    /// routes an unnamed call by what is mounted, and refuses it while
-    /// the declared default is not, so taking the default out costs the
-    /// unnamed route rather than breaking it.
     ///
     /// The library leaves the served set and enters the record of
     /// unserved libraries in one step, as unmounted by the operator.
@@ -466,17 +458,16 @@ mod tests {
         )
     }
 
-    /// `Drop` walks the registry's listing. A listing that treated an
-    /// unroutable unnamed call as its own failure would return early on
-    /// a two-library set with no default and leave both roots locked.
+    /// `Drop` walks the registry's listing and unmounts every library on
+    /// it, releasing each root's lock.
     #[test]
-    fn dropping_the_mounted_set_unmounts_every_library_without_a_default() {
+    fn dropping_the_mounted_set_unmounts_every_library() {
         let a = tempfile::tempdir().expect("tempdir");
         let b = tempfile::tempdir().expect("tempdir");
-        let registry = LibraryRegistry::from_handles(
-            [locked_handle("a", a.path()), locked_handle("b", b.path())],
-            None,
-        );
+        let registry = LibraryRegistry::from_handles([
+            locked_handle("a", a.path()),
+            locked_handle("b", b.path()),
+        ]);
         let observer = Arc::clone(&registry);
 
         drop(MountedSet::new(registry));
@@ -497,7 +488,7 @@ mod tests {
     #[test]
     fn the_last_mounted_library_unmounts() {
         let only = tempfile::tempdir().expect("tempdir");
-        let registry = LibraryRegistry::from_handles([locked_handle("only", only.path())], None);
+        let registry = LibraryRegistry::from_handles([locked_handle("only", only.path())]);
         let daemon = crate::cmd::test_fixtures::test_daemon();
         let mounter = Mounter::new(
             Arc::clone(&registry),

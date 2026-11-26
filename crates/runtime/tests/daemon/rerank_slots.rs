@@ -65,9 +65,8 @@ fn cross_encoder(top_k_out: u32) -> String {
 }
 
 /// Register each `(name, profile name, reranker section)` under its own
-/// root, with `default` as the registry default, and write the profiles
-/// where the daemon resolves user profiles.
-fn seed(sandbox: &Sandbox, default: &str, libraries: &[(&str, &str, String)]) {
+/// root, and write the profiles where the daemon resolves user profiles.
+fn seed(sandbox: &Sandbox, libraries: &[(&str, &str, String)]) {
     let profiles = sandbox.path().join("index-profiles");
     std::fs::create_dir_all(&profiles).expect("profile directory");
     let mut roots = Vec::new();
@@ -83,7 +82,7 @@ fn seed(sandbox: &Sandbox, default: &str, libraries: &[(&str, &str, String)]) {
         .iter()
         .map(|(name, root)| (*name, root.as_path()))
         .collect();
-    sandbox.write_registry_entries(Some(default), &entries);
+    sandbox.write_registry_entries(&entries);
     for ((name, profile, _), (_, root)) in libraries.iter().zip(&roots) {
         set_manifest_index_profile(
             root,
@@ -152,7 +151,6 @@ async fn a_library_whose_reranker_cannot_start_is_skipped_and_the_rest_serve() -
     let sandbox = process_env(ProcessEnv::daemon());
     seed(
         sandbox,
-        "beta",
         &[
             ("alpha", "plain", no_reranker()),
             ("beta", "reranked", cross_encoder(10)),
@@ -201,7 +199,6 @@ async fn libraries_with_and_without_a_reranker_mount_together() -> Result<()> {
     let sandbox = process_env(ProcessEnv::daemon());
     seed(
         sandbox,
-        "alpha",
         &[
             ("alpha", "plain", no_reranker()),
             ("beta", "reranked", cross_encoder(10)),
@@ -239,7 +236,6 @@ async fn each_library_reranks_with_its_own_window() -> Result<()> {
     let sandbox = process_env(ProcessEnv::daemon());
     seed(
         sandbox,
-        "alpha",
         &[
             ("alpha", "wide", cross_encoder(10)),
             ("beta", "narrow", cross_encoder(3)),
@@ -278,7 +274,6 @@ async fn a_library_that_fails_to_open_after_taking_its_backend_gives_it_back() -
     let sandbox = process_env(ProcessEnv::daemon());
     seed(
         sandbox,
-        "alpha",
         &[
             ("alpha", "plain", no_reranker()),
             ("beta", "reranked", cross_encoder(10)),
@@ -327,7 +322,6 @@ async fn unmount_gives_the_library_backend_back_before_it_replies() -> Result<()
     let sandbox = process_env(ProcessEnv::daemon());
     seed(
         sandbox,
-        "alpha",
         &[
             ("alpha", "plain", no_reranker()),
             ("beta", "reranked", cross_encoder(10)),

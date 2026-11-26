@@ -17,7 +17,7 @@ use bookrack_cli::library_param::prepare;
 use bookrack_cli::render::human::basename_or_dash;
 use bookrack_cli::render::progress::SurfaceKind;
 use bookrack_cli_grammar::IngestArgs;
-use bookrack_config::{Config, ConfigError, LibrarySelection};
+use bookrack_config::LibrarySelection;
 use bookrack_core::Explain;
 use bookrack_ops::audit_overlay;
 use bookrack_ops::rule::RuleDryrunReport;
@@ -113,9 +113,9 @@ enum AuditRules {
 /// produce as a book.
 ///
 /// Runs in this process. The audit profile, audit data, and heading
-/// patterns are the selected library's when a selection resolves and
-/// its overlay directory exists, and the shipped ones otherwise;
-/// a selection that names a library and resolves nowhere is an error.
+/// patterns are the named library's when the invocation names one and
+/// its overlay directory exists, and the shipped ones otherwise; a
+/// name that resolves nowhere is an error.
 /// No database is opened and nothing is written.
 pub fn dry_run(
     selection: &LibrarySelection,
@@ -134,11 +134,12 @@ pub fn dry_run(
         problem: refusal.explain(),
     })?;
 
-    // root identity: read-only
-    let cfg = match Config::resolve(selection) {
-        Ok(cfg) => Some(cfg),
-        Err(ConfigError::MissingDataDir) => None,
-        Err(e) => return Err(e).context("resolve configuration"),
+    let cfg = match selection.library.as_deref() {
+        Some(library) => Some(
+            // root identity: read-only
+            bookrack_cli::library_param::resolve_named(library).context("resolve configuration")?,
+        ),
+        None => None,
     };
     let overlay = cfg.as_ref().filter(|cfg| cfg.audit_rules_dir().is_dir());
     let (rules, data, profile, headings) = match overlay {

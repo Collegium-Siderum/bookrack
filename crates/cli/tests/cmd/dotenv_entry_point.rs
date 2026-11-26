@@ -15,13 +15,12 @@ use bookrack_test_support::{Sandbox, bookrack_cmd};
 use eyre::Result;
 
 /// Write a `.env` in the sandbox's working directory naming the
-/// sandbox registry, whose default is a data root nothing else names,
-/// and return that root. The child is started without the registry
+/// sandbox registry, which carries the one library `from-dotenv` at a
+/// root nothing else names, and return that root. The child is started without the registry
 /// variable, so the `.env` is the only thing that can name the file.
 fn seed_dotenv(sandbox: &Sandbox) -> std::path::PathBuf {
     let root = sandbox.data_root("from-dotenv");
-    let registry =
-        sandbox.write_registry_entries(Some("from-dotenv"), &[("from-dotenv", root.as_path())]);
+    let registry = sandbox.write_registry_entries(&[("from-dotenv", root.as_path())]);
     std::fs::write(
         sandbox.cwd().join(".env"),
         format!("BOOKRACK_REGISTRY={}\n", registry.display()),
@@ -30,22 +29,23 @@ fn seed_dotenv(sandbox: &Sandbox) -> std::path::PathBuf {
     root
 }
 
-/// Run `bookrack doctor --json` with no registry of its own, so the
-/// only thing that can supply one is the seeded `.env`, and return the
-/// value of its `data root` row, `None` when the report has none.
+/// Run `bookrack --library from-dotenv doctor --json` with no registry
+/// of its own, so the only thing that can supply one is the seeded
+/// `.env`, and return the value of its `data root` row, `None` when the
+/// report has none.
 ///
 /// `doctor` is the reader because it reports the root it resolved
 /// whether or not the resolution succeeded — the exit code tracks the
 /// health of the probes, which an offline sandbox fails for unrelated
-/// reasons — and leaves the row out exactly when nothing selected a
-/// root.
+/// reasons — and reads `(unresolved)` when the name found no registry
+/// to look in.
 async fn resolved_root(sandbox: &Sandbox, extra: &[(&str, &str)]) -> Result<Option<String>> {
     let mut spawn = bookrack_cmd!(sandbox).without_registry();
     for (key, value) in extra {
         spawn = spawn.extra_env(key, value);
     }
     let out: Output = tokio::process::Command::from(spawn.build())
-        .args(["doctor", "--json"])
+        .args(["--library", "from-dotenv", "doctor", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -98,8 +98,8 @@ async fn the_binary_loads_dotenv_from_its_working_directory() -> Result<()> {
 /// reach a file, and cargo runs every test binary from its package
 /// root, so without this switch the repository's own `.env` refills a
 /// scrubbed environment. With the file suppressed and the sandbox's
-/// platform registry absent, nothing is left to resolve from — so the
-/// run has to report exactly that, rather than resolving anything at
+/// platform registry absent, the name has no registry to look in — so
+/// the run has to report exactly that, rather than resolving anything at
 /// all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_dotenv_makes_the_binary_ignore_a_present_dotenv() -> Result<()> {
@@ -113,10 +113,11 @@ async fn no_dotenv_makes_the_binary_ignore_a_present_dotenv() -> Result<()> {
         "the suppressed .env still reached the binary",
     );
     assert_eq!(
-        resolved, None,
+        resolved.as_deref(),
+        Some("(unresolved)"),
         "with .env suppressed and no registry there is nothing left \
-         to resolve from, so the run must report on no library rather \
-         than resolve something else",
+         to resolve from, so the run must report the name unresolved \
+         rather than resolve something else",
     );
     Ok(())
 }

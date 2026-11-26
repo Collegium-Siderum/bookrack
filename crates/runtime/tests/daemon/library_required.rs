@@ -75,7 +75,7 @@ fn assert_names_no_library(method: &str, key: &str, resp: &Value, hint_has: &[&s
 async fn a_call_naming_no_library_is_refused_with_the_mounted_names() -> Result<()> {
     let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-root");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let mut opts = RuntimeOpts::headless(None);
@@ -144,7 +144,7 @@ async fn a_call_naming_no_library_is_refused_with_the_mounted_names() -> Result<
 async fn with_nothing_mounted_the_refusal_points_at_the_mount() -> Result<()> {
     let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-root");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let mut opts = RuntimeOpts::headless(None);
@@ -185,10 +185,7 @@ async fn doctor_naming_no_library_reports_the_process() -> Result<()> {
     let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        None,
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let mut opts = RuntimeOpts::headless(None);

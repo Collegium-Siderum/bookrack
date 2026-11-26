@@ -59,6 +59,11 @@ pub const EXAMPLES_OWED: &[&str] = &[
     "vectors reset",
 ];
 
+/// Leaves kept for one minor only to refuse with what replaced them.
+/// Each must be hidden and carry no examples: an example would teach a
+/// command that is refused. A path leaves the list with its command.
+pub const RETIRED: &[&str] = &["libraries default"];
+
 /// Commands whose grammar accepts any token sequence, so parsing an
 /// example proves nothing about it. There is no such command today —
 /// the control-plane escape hatch is fully typed — and an
@@ -132,6 +137,8 @@ pub enum ViolationKind {
     AfterHelpBelowRoot,
     ExamplesOnNode,
     RootTrailerMisplaced,
+    RetiredShown,
+    RetiredWithExamples,
 }
 
 impl fmt::Display for Violation {
@@ -209,6 +216,17 @@ impl fmt::Display for Violation {
                 "is a namespace, not a leaf, and sets `after_long_help`. \
                  Examples belong on the commands that run, where the length, \
                  path, and value rules reach them. Move them down."
+            ),
+            ViolationKind::RetiredShown => write!(
+                f,
+                "is filed as retired but is listed in its parent's help. Mark \
+                 it `#[command(hide = true)]`: a retired command is kept only to \
+                 refuse."
+            ),
+            ViolationKind::RetiredWithExamples => write!(
+                f,
+                "is filed as retired but carries examples, which teach a command \
+                 that is refused. Drop them."
             ),
             ViolationKind::RootTrailerMisplaced => write!(
                 f,
@@ -364,6 +382,21 @@ fn audit_examples(cmd: &clap::Command, path: &str, out: &mut Vec<Violation>) {
         .map(|block| block.to_string())
         .unwrap_or_default();
     let lines = example_lines(&block);
+    if is_retired(path) {
+        if !cmd.is_hide_set() {
+            out.push(Violation {
+                path: path.to_string(),
+                kind: ViolationKind::RetiredShown,
+            });
+        }
+        if !lines.is_empty() {
+            out.push(Violation {
+                path: path.to_string(),
+                kind: ViolationKind::RetiredWithExamples,
+            });
+        }
+        return;
+    }
     let owed = owes_examples(path);
     if lines.is_empty() {
         if !owed {
@@ -513,6 +546,11 @@ pub fn owes_examples(path: &str) -> bool {
     EXAMPLES_OWED.contains(&path)
 }
 
+/// Whether the leaf is on the retired list.
+pub fn is_retired(path: &str) -> bool {
+    RETIRED.contains(&path)
+}
+
 /// Whether the command's grammar makes a parse check vacuous.
 pub fn is_parse_exempt(path: &str) -> bool {
     PARSE_EXEMPT.contains(&path)
@@ -525,6 +563,7 @@ pub fn policy_defects() -> Vec<String> {
     let mut out = Vec::new();
     for (name, list) in [
         ("EXAMPLES_OWED", EXAMPLES_OWED),
+        ("RETIRED", RETIRED),
         ("PARSE_EXEMPT", PARSE_EXEMPT),
         ("EXAMPLE_QUOTED_VALUES", EXAMPLE_QUOTED_VALUES),
         ("GLOBAL_ARG_IDS", GLOBAL_ARG_IDS),
@@ -557,14 +596,15 @@ pub fn declared_global_ids(root: &clap::Command) -> Vec<String> {
     ids
 }
 
-/// Debt-list entries no command answers to. Only a walk of the whole
-/// binary can tell: an outer point sees one crate's leaves and would
-/// read every other crate's entries as stale.
+/// Debt-list and retired-list entries no command answers to. Only a
+/// walk of the whole binary can tell: an outer point sees one crate's
+/// leaves and would read every other crate's entries as stale.
 pub fn unclaimed_debt(root: &clap::Command) -> Vec<&'static str> {
     let mut live = BTreeSet::new();
     collect_leaves(root, "", &mut live);
     EXAMPLES_OWED
         .iter()
+        .chain(RETIRED)
         .copied()
         .filter(|path| !live.contains(*path))
         .collect()
@@ -680,6 +720,37 @@ mod tests {
             "expected the walk to report the leaf as carrying no examples, got: {}",
             report(&violations)
         );
+    }
+
+    /// A retired leaf passes hidden and without examples, and each of the
+    /// two ways out of that state is reported.
+    #[test]
+    fn a_retired_leaf_must_be_hidden_and_carry_no_examples() {
+        let tree = |hidden: bool, examples: bool| {
+            let mut leaf = clap::Command::new("default").about("Retired.").hide(hidden);
+            if examples {
+                leaf = leaf.after_long_help(format!(
+                    "Examples:\n{EXAMPLE_PREFIX}libraries default a\n\
+                     {EXAMPLE_PREFIX}libraries default b"
+                ));
+            }
+            let cmd = clap::Command::new("probe").subcommand(
+                clap::Command::new("libraries")
+                    .about("Namespace.")
+                    .subcommand(leaf),
+            );
+            audit_tree(&cmd, Scope::WholeBinary)
+        };
+        let kinds = |violations: &[Violation]| -> Vec<String> {
+            violations
+                .iter()
+                .filter(|v| v.path == "libraries default")
+                .map(|v| format!("{:?}", v.kind))
+                .collect()
+        };
+        assert_eq!(kinds(&tree(true, false)), Vec::<String>::new());
+        assert_eq!(kinds(&tree(false, false)), ["RetiredShown"]);
+        assert_eq!(kinds(&tree(true, true)), ["RetiredWithExamples"]);
     }
 
     /// One example cannot show both the typical invocation and a

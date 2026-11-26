@@ -70,10 +70,7 @@ async fn the_two_diagnostics_act_on_the_library_named_or_defaulted() -> Result<(
     let beta = sandbox.data_root("beta-root");
     seed_root(&alpha)?;
     seed_root(&beta)?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let mut opts = RuntimeOpts::headless(None);

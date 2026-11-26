@@ -223,7 +223,6 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let registry = LibraryRegistry::from_handles_with_sink(
             [Arc::clone(&handle)],
-            Some("alpha".into()),
             Arc::clone(&sink) as Arc<dyn ChangeSink>,
         );
         Fixture {

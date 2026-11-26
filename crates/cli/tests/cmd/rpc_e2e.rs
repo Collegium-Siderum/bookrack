@@ -182,7 +182,7 @@ async fn rpc_call_daemon_config_refuses_a_library_flag() {
     let sandbox = Sandbox::new();
     let lock_path = sandbox.tty_lock_path();
     let alpha = sandbox.data_root("alpha-root");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
 
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)

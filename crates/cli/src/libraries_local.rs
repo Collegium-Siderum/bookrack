@@ -186,19 +186,6 @@ fn scan_register(outcome: &ScanOutcome, kind: Option<LibraryKind>) -> Result<()>
              {clashed} clash(es), {} unreadable",
             outcome.skipped
         );
-        // A sweep records entries without choosing among them, so a
-        // registry that still has no default is named here rather than
-        // discovered by the next unqualified command.
-        if registered > 0
-            // root identity: registry
-            && let Ok(entries) = bookrack_config::list_libraries_at(&registry_path)
-            && !entries.iter().any(|e| e.is_default)
-        {
-            println!(
-                "no default library is set; choose one with \
-                 'bookrack libraries default <name>'"
-            );
-        }
     }
     Ok(())
 }
@@ -241,7 +228,6 @@ pub fn add(
         description,
         AddOptions {
             new_uuid,
-            default_when_absent: true,
             mount_at_start,
         },
         confirm,
@@ -410,9 +396,6 @@ pub fn remove(name: String, purge: bool, yes: bool) -> Result<()> {
             "removed '{name}'; data at {} kept",
             report.data_dir.display()
         );
-        if report.default_cleared {
-            println!("  default cleared; set a new one with 'bookrack libraries default <name>'");
-        }
         // The entry is gone from the file; the library may still be
         // open, holding its root, in a daemon that read the file
         // earlier.
@@ -748,8 +731,8 @@ fn has_sqlite_header(path: &Path) -> bool {
     }
 }
 
-/// Render a successful registration, plus a read-only warning and a
-/// became-default note where they apply.
+/// Render a successful registration, plus a read-only warning where it
+/// applies.
 fn render_add_report(report: &AddReport) {
     if ctx().is_json() {
         let value = serde_json::json!({
@@ -758,7 +741,6 @@ fn render_add_report(report: &AddReport) {
             "uuid": report.uuid,
             "wrote_manifest": report.wrote_manifest,
             "read_only": report.read_only_degraded,
-            "default": report.became_default,
         });
         println!("{value}");
         return;
@@ -779,9 +761,6 @@ fn render_add_report(report: &AddReport) {
         report.key,
         report.data_dir.display()
     );
-    if report.became_default {
-        println!("  set as the default library");
-    }
     // Registering is an offline write, so a running daemon has not
     // heard about it. Which of the two — an entry the daemon serves on
     // sight, or one it picks up when told — is a decision this line

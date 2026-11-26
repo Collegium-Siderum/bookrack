@@ -3,9 +3,8 @@
 //! Which library the `index-profile` verbs act on.
 //!
 //! The two library-selecting verbs — `current` and `apply` — resolve
-//! their data root through the shared resolver, so the whole precedence
-//! ladder applies: `--library`, then a registry `default`. These tests
-//! drive the
+//! their data root through the shared resolver: `--library`, and
+//! nothing else, a registry `default` included. These tests drive the
 //! real binary and assert on the root it names, because the failure mode
 //! being pinned is silent: a verb that ignored a selector answered a
 //! question about a different library without saying so.
@@ -87,11 +86,11 @@ const ALPHA_AND_BETA_IS_DEFAULT: &str = "default = \"beta\"\n\
      data_dir = \"{beta}\"\n\
      kind = \"test\"\n";
 
-/// `--library` selects the library `current` reports on. It sits at the
-/// top of the ladder, so it wins over a registry `default` naming another
-/// root — rather than being accepted and dropped.
+/// `--library` selects the library `current` reports on, and a registry
+/// `default` naming another root selects nothing: neither the root nor
+/// the name of the library it names reaches the report.
 #[test]
-fn the_library_flag_wins_over_the_registry_default() {
+fn the_library_flag_selects_and_the_registry_default_does_not() {
     let world = World::new(ALPHA_AND_BETA_IS_DEFAULT);
     let out = world.run(&["--library", "alpha", "index-profile", "current", "--json"]);
     let stdout = stdout_of(&out, "current --library alpha");
@@ -100,11 +99,6 @@ fn the_library_flag_wins_over_the_registry_default() {
         value["data_dir"],
         serde_json::json!(world.alpha.to_str().expect("utf-8 path")),
         "the flag's root must be the one reported: {stdout}",
-    );
-    assert_eq!(
-        value["registered"],
-        serde_json::json!(true),
-        "alpha is a registry entry: {stdout}",
     );
     assert!(
         !stdout.contains("beta"),
@@ -181,9 +175,9 @@ fn apply_does_not_set_an_absent_registry_default() {
     );
 }
 
-/// The registry leg still runs for a root the registry does carry: the
-/// entry's cached `index_profile` is refreshed alongside the manifest,
-/// and resolution through the registry `default` still reaches it.
+/// The registry leg runs for the named library: the entry's cached
+/// `index_profile` is refreshed alongside the manifest, and a registry
+/// `default` the file carries is kept as written.
 #[test]
 fn apply_refreshes_the_cached_copy_for_a_registered_root() {
     let world = World::new(
@@ -193,16 +187,19 @@ fn apply_refreshes_the_cached_copy_for_a_registered_root() {
          kind = \"test\"\n",
     );
     let stdout = stdout_of(
-        &world.run(&["index-profile", "apply", "qwen3-0.6b-default", "--yes"]),
-        "apply on the registry default",
+        &world.run(&[
+            "--library",
+            "alpha",
+            "index-profile",
+            "apply",
+            "qwen3-0.6b-default",
+            "--yes",
+        ]),
+        "apply on alpha",
     );
     assert!(
         stdout.contains(&format!("library: alpha ({})", world.alpha.display())),
-        "the registry default must resolve to its own root: {stdout}",
-    );
-    assert!(
-        !stdout.contains("the registry does not carry this data root"),
-        "a registered root has a cache to refresh: {stdout}",
+        "the named library must resolve to its own root: {stdout}",
     );
 
     let manifest = world
@@ -216,5 +213,9 @@ fn apply_refreshes_the_cached_copy_for_a_registered_root() {
     assert!(
         registry.contains("index_profile = \"qwen3-0.6b-default\""),
         "the registry cache must be refreshed: {registry}",
+    );
+    assert!(
+        registry.contains("default = \"alpha\""),
+        "the retired default is kept as written: {registry}",
     );
 }

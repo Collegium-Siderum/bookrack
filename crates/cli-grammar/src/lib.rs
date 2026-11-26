@@ -348,14 +348,14 @@ pub struct DryrunArgs {
 pub enum DistillAction {
     /// Build distilled entries for the books reachable from `<PATHS>`.
     #[command(after_long_help = crate::examples![
-        "distill build /path/to/book.epub",
-        "distill build /path/to/book.epub --dry-run",
+        "distill build /path/to/book.epub --library demo",
+        "distill build /path/to/book.epub --dry-run --library demo",
     ])]
     Build(DistillBuildArgs),
     /// Re-run distill in memory and diff against the live database.
     #[command(after_long_help = crate::examples![
-        "distill verify /path/to/book.epub",
         "distill verify /path/to/book.epub --library demo",
+        "distill verify /path/to/books --recursive --library demo",
     ])]
     Verify(DistillVerifyArgs),
     /// Validate each `book.toml` against the catalogs statically and
@@ -370,8 +370,8 @@ pub enum DistillAction {
     Lint(DistillLintArgs),
     /// List the registered reference books and their entry counts.
     #[command(after_long_help = crate::examples![
-        "distill list",
-        "distill list --json",
+        "distill list --library demo",
+        "distill list --json --library demo",
     ])]
     List(DistillListArgs),
 }
@@ -459,8 +459,8 @@ pub struct DistillListArgs {}
 pub enum RunsAction {
     /// List recent `pipeline_runs` rows.
     #[command(after_long_help = crate::examples![
-        "runs list",
-        "runs list --last 20",
+        "runs list --library demo",
+        "runs list --last 20 --library demo",
     ])]
     List {
         /// Cap the result to the most recent N runs. Default is no cap.
@@ -476,8 +476,8 @@ pub enum RunsAction {
     /// The summary's verdict, flag, and coverage distributions render
     /// as horizontal histograms.
     #[command(after_long_help = crate::examples![
-        "runs show ingest-20260101T000000Z-a1b2c3d4",
-        "runs show ingest-20260101T000000Z-a1b2c3d4 --json",
+        "runs show ingest-20260101T000000Z-a1b2c3d4 --library demo",
+        "runs show ingest-20260101T000000Z-a1b2c3d4 --json --library demo",
     ])]
     Show {
         /// The `pipeline_runs.pipeline_run_id` to show. The composite
@@ -494,8 +494,8 @@ pub enum RunsAction {
 pub enum RetrievalAction {
     /// List recent retrieval calls.
     #[command(after_long_help = crate::examples![
-        "retrieval list",
-        "retrieval list --corpus-fingerprint a1b2c3d4e5f60718",
+        "retrieval list --library demo",
+        "retrieval list --corpus-fingerprint a1b2c3d4e5f60718 --library demo",
     ])]
     List {
         /// Cap the result to the most recent N calls. Default is no cap.
@@ -509,8 +509,8 @@ pub enum RetrievalAction {
     /// Show one retrieval call by id: call metadata and its hits in
     /// rank order.
     #[command(after_long_help = crate::examples![
-        "retrieval show 42",
-        "retrieval show 42 --json",
+        "retrieval show 42 --library demo",
+        "retrieval show 42 --json --library demo",
     ])]
     Show {
         /// The `mcp_tool_calls.call_id` the retrieval was logged under.

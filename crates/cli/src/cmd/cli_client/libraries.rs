@@ -76,9 +76,9 @@ pub async fn run(action: LibrariesAction, runtime_dir: Option<PathBuf>) -> Resul
             Ok(())
         }
         LibrariesAction::Default { .. } => {
-            // `libraries default` writes the registry offline; `main`
-            // dispatches it before reaching this daemon-routed path.
-            unreachable!("libraries default is handled offline in main")
+            // `libraries default` is retired; `main` refuses it before
+            // reaching this daemon-routed path.
+            unreachable!("libraries default is refused in main")
         }
         LibrariesAction::Detect { .. } | LibrariesAction::Scan { .. } => {
             // `detect` / `scan` are read-only and resolve locally; `main`

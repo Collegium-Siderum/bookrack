@@ -60,7 +60,7 @@ fn status_of(root: &Path, pipeline_run_id: &str) -> String {
 async fn close_abandoned_runs(sandbox: &Sandbox, root: &Path, extra: &[&str]) -> (i32, String) {
     let mut args = vec!["doctor", "--close-abandoned-runs"];
     args.extend_from_slice(extra);
-    sandbox.write_registry_entries(None, &[(LIBRARY, root)]);
+    sandbox.write_registry_entries(&[(LIBRARY, root)]);
     let output = Command::from(bookrack_cmd!(sandbox).library(LIBRARY).build())
         .args(&args)
         .output()
@@ -187,7 +187,7 @@ async fn runs_list_marks_what_the_repair_would_close() {
     let _held = RunLock::acquire(&locks, &live).expect("this process owns the live run");
     leave_ownerless_record(&root, &dead);
 
-    sandbox.write_registry_entries(None, &[(LIBRARY, root.as_path())]);
+    sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
     let output = Command::from(bookrack_cmd!(&sandbox).library(LIBRARY).build())
         .args(["runs", "list"])
         .output()
@@ -343,7 +343,7 @@ async fn a_live_daemon_refuses_the_offline_repair_as_operator_input() {
     let data_root = tempfile::tempdir().expect("data root");
     let runtime_root = tempfile::tempdir().expect("runtime root");
 
-    sandbox.write_registry_entries(None, &[(LIBRARY, data_root.path())]);
+    sandbox.write_registry_entries(&[(LIBRARY, data_root.path())]);
     let mut opts = RuntimeOpts::headless(Some(LIBRARY.to_string()));
     opts.runtime_dir = Some(runtime_root.path().into());
     let runtime = DaemonRuntime::start(opts).await.expect("daemon starts");

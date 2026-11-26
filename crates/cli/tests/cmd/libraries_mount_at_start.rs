@@ -175,10 +175,7 @@ fn libraries_list_reports_mount_at_start_for_every_entry() {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha");
     let beta = sandbox.data_root("beta");
-    sandbox.write_registry_entries(
-        None,
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     assert_success(
         &run(
             &sandbox,

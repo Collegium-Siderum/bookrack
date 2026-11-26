@@ -56,7 +56,7 @@ async fn the_global_data_dir_flag_is_an_unknown_argument() {
 async fn the_data_root_variable_is_reported_as_retired_and_selects_nothing() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root("main");
-    sandbox.write_registry_entries(None, &[]);
+    sandbox.write_registry_entries(&[]);
 
     let out = Command::from(
         bookrack_cmd!(&sandbox)
@@ -126,7 +126,7 @@ async fn a_daemon_started_with_the_data_root_variable_does_not_serve_that_root()
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let stray = sandbox.data_root("stray-root");
-    let registry = sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    let registry = sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let registry_before = std::fs::read_to_string(&registry).expect("read the registry");
     let lock_path = sandbox.tty_lock_path();
 

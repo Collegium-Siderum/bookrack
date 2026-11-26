@@ -37,15 +37,19 @@ pub async fn run(action: CorpusAction, runtime_dir: Option<PathBuf>) -> Result<(
          then re-embed each book's chunks into LanceDB. This is\n\
          irreversible (the existing corpus tree is replaced).\n\
          Type 'yes' to continue: "
+            .to_string()
     } else {
-        "About to overwrite corpus.db node rows for the intakes above.\n\
-         LanceDB will retain its current chunks; the index_meta build\n\
-         stamps are re-stamped from the existing chunks so search can\n\
-         continue to run. Re-embed with `bookrack vectors reembed`\n\
-         if you bumped the chunking or normalization algorithm.\n\
-         This is irreversible (the existing corpus tree is replaced).\n\
-         Type 'yes' to continue: "
+        format!(
+            "About to overwrite corpus.db node rows for the intakes above.\n\
+             LanceDB will retain its current chunks; the index_meta build\n\
+             stamps are re-stamped from the existing chunks so search can\n\
+             continue to run. Re-embed with `bookrack vectors reembed --library {}`\n\
+             if you bumped the chunking or normalization algorithm.\n\
+             This is irreversible (the existing corpus tree is replaced).\n\
+             Type 'yes' to continue: ",
+            call.library().unwrap_or("<name>")
+        )
     };
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    helpers::run_pinned_destructive(client, call, dry_run, yes, prompt).await
+    helpers::run_pinned_destructive(client, call, dry_run, yes, &prompt).await
 }

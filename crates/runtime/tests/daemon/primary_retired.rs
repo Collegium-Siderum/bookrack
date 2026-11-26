@@ -35,7 +35,7 @@ const UNNAMED_JOB: &str = "this job names no library; submit it again with --lib
 fn world() -> (&'static Sandbox, PathBuf) {
     let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-root");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     (sandbox, alpha)
 }
 

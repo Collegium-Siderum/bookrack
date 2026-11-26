@@ -72,7 +72,7 @@ async fn queue_bound_writes_short_circuit_without_a_worker() -> Result<()> {
         let req = json!({
             "jsonrpc": "2.0",
             "id": 11,
-            "method": "library.set_default",
+            "method": "library.mount",
             "params": {"name": "no-such-library"},
         });
         send(&mut w, &req.to_string()).await?;

@@ -14,7 +14,6 @@
 
 use std::path::PathBuf;
 
-use bookrack_config::LibrarySelection;
 use bookrack_index_profile::{IndexProfile, PROFILE_QWEN3_06B_DEFAULT};
 use bookrack_runtime::cmd::index_profile::{PipelineFilter, plan_apply};
 use bookrack_runtime::profile::{Pipeline, PipelinePlan, PlannedAction};
@@ -56,13 +55,11 @@ fn stamped_root(sandbox: &Sandbox, name: &str) -> PathBuf {
     root
 }
 
-/// Register `root` in the sandbox registry under `name` and select it
-/// by that name.
-fn selection(sandbox: &Sandbox, name: &str, root: &std::path::Path) -> LibrarySelection {
+/// Register `root` in the sandbox registry under `name`, and hand the
+/// name back for the call that selects it.
+fn registered<'a>(sandbox: &Sandbox, name: &'a str, root: &std::path::Path) -> &'a str {
     register_root(&sandbox.registry_path(), name, root);
-    LibrarySelection {
-        library: Some(name.to_string()),
-    }
+    name
 }
 
 #[tokio::test]
@@ -74,7 +71,7 @@ async fn planning_a_reembed_leaves_an_unbuilt_vector_store_unbuilt() {
 
     let plan = plan_apply(
         PROFILE_QWEN3_06B_DEFAULT,
-        &selection(sandbox, "plan-unbuilt", &root),
+        registered(sandbox, "plan-unbuilt", &root),
         PipelineFilter::Books,
     )
     .await

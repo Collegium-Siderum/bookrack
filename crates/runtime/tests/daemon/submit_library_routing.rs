@@ -38,10 +38,7 @@ fn world() -> &'static Sandbox {
     SEEDED.get_or_init(|| {
         let alpha = sandbox.data_root("alpha-root");
         let beta = sandbox.data_root("beta-root");
-        sandbox.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-        );
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     });
     sandbox
 }
@@ -147,11 +144,6 @@ async fn a_submit_naming_no_library_is_refused_before_enqueueing() -> Result<()>
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
-    assert_eq!(
-        runtime.registry.default_name()?.as_deref(),
-        Some("alpha"),
-        "the fixture declares a default the refusal must not fall back to"
-    );
     let queue_state_path = bookrack_config::daemon_state_dir()
         .map_err(|e| eyre!("resolve the daemon state directory: {e}"))?
         .join("queue.json");

@@ -44,9 +44,12 @@ pub async fn run(
     yes: bool,
     runtime_dir: Option<&Path>,
 ) -> Result<()> {
+    // The library comes first: an invocation that names none is
+    // refused before a plan is derived, dry run included.
+    let library = bookrack_cli::library_param::offline_library(selection, "index-profile apply")?;
     // Plan derivation is offline and read-only; refusals that are the
     // operator's to fix map to the user-error exit code.
-    let mut plan = plan_apply(name, selection, pipeline)
+    let mut plan = plan_apply(name, library, pipeline)
         .await
         .map_err(as_user_error)?;
     // The registry's remarks are for a person reading the plan: a
@@ -90,15 +93,7 @@ pub async fn run(
     }
 
     // Executing routes through the daemon that owns the library, and
-    // every action names the plan's own target. A target with no
-    // registry entry has no name to deliver: the selection that
-    // produced it was refused before the plan was built, so the only
-    // way here is a root the registry claims.
-    debug_assert!(
-        plan.target.entry.is_some(),
-        "an apply reached execution with an unnamed target"
-    );
-
+    // every action names the plan's own target.
     let client = helpers::connect(runtime_dir).await?;
     let status = helpers::daemon_status(&client).await?;
     if !helpers::reports_queue_worker(&status) {
@@ -133,13 +128,13 @@ pub async fn run(
     // Self-check: re-derive against the on-disk state the actions left
     // behind. Anything but a no-op plan means the apply did not
     // converge and the operator should look before re-running.
-    let verify = plan_apply(name, selection, pipeline).await?;
+    let verify = plan_apply(name, library, pipeline).await?;
     if !verify.is_noop() {
         eyre::bail!(
             "every action completed but the library still diverges from '{name}'{}; \
-             `bookrack index-profile current` on {} shows the remaining findings",
+             `bookrack index-profile current --library {}` shows the remaining findings",
             dimension_divergence(&verify),
-            plan.target.data_dir().display()
+            plan.target.label()
         );
     }
     println!("profile applied and verified");
@@ -295,11 +290,6 @@ where
 /// crash in between leaves a stale cache that `doctor` reports and
 /// `libraries scan` repairs. It cannot split the truth, because there is
 /// only one copy of it.
-///
-/// A data root the registry does not carry has no cache to refresh, so
-/// the declaration stops at the manifest and says so: minting a registry
-/// entry for a root the operator never registered would be a second
-/// decision the command was not asked to make.
 fn declare_target(plan: &ApplyPlan, name: &str) -> Result<()> {
     let data_dir = plan.target.data_dir();
     let had_manifest = matches!(load_manifest(data_dir), Ok(Some(_)));
@@ -310,7 +300,7 @@ fn declare_target(plan: &ApplyPlan, name: &str) -> Result<()> {
             name: plan.target.label(),
             kind: &plan.target.kind(),
             description: plan.target.description(),
-            registered_uuid: plan.target.entry.as_ref().and_then(|e| e.uuid.as_deref()),
+            registered_uuid: plan.target.entry.uuid.as_deref(),
         },
     )
     .with_context(|| {
@@ -321,36 +311,29 @@ fn declare_target(plan: &ApplyPlan, name: &str) -> Result<()> {
         )
     })?;
 
-    match &plan.target.entry {
-        Some(entry) => {
-            let registry_path = registry_target_path().ok_or_else(|| {
-                eyre::eyre!(
-                    "no registry location: set BOOKRACK_REGISTRY=<path> or ensure the platform \
-                     config directory is available"
-                )
-            })?;
-            let fields = LibraryEntryFields {
-                data_dir: data_dir.to_path_buf(),
-                kind: entry.kind.clone(),
-                description: entry.description.clone(),
-                index_profile: Some(name.to_string()),
-                created_at: entry.created_at.clone(),
-                uuid: entry.uuid.clone(),
-                mount_at_start: None,
-            };
-            upsert_library_entry(&registry_path, &entry.name, &fields).with_context(|| {
-                format!(
-                    "record index_profile on '{}' in {}",
-                    entry.name,
-                    registry_path.display()
-                )
-            })?;
-        }
-        None => println!(
-            "note: the registry does not carry this data root, so there is no cached copy \
-             to refresh; `bookrack libraries add` registers it"
-        ),
-    }
+    let entry = &plan.target.entry;
+    let registry_path = registry_target_path().ok_or_else(|| {
+        eyre::eyre!(
+            "no registry location: set BOOKRACK_REGISTRY=<path> or ensure the platform \
+             config directory is available"
+        )
+    })?;
+    let fields = LibraryEntryFields {
+        data_dir: data_dir.to_path_buf(),
+        kind: entry.kind.clone(),
+        description: entry.description.clone(),
+        index_profile: Some(name.to_string()),
+        created_at: entry.created_at.clone(),
+        uuid: entry.uuid.clone(),
+        mount_at_start: None,
+    };
+    upsert_library_entry(&registry_path, &entry.name, &fields).with_context(|| {
+        format!(
+            "record index_profile on '{}' in {}",
+            entry.name,
+            registry_path.display()
+        )
+    })?;
 
     println!("declared: index_profile = '{name}' (library manifest)");
     if !had_manifest {
@@ -370,7 +353,7 @@ async fn execute_plan(client: &Arc<ControlClient>, plan: &ApplyPlan, name: &str)
         let label = action_label(*pipeline, *action);
         println!("[{}/{total}] {label} ...", index + 1);
         if let Err(err) = execute_action(client, *pipeline, *action, plan).await {
-            print_interruption(&actions, index, name);
+            print_interruption(&actions, index, name, plan.target.label());
             return Err(err);
         }
         println!("[{}/{total}] {label}: done", index + 1);
@@ -385,7 +368,12 @@ fn action_label(pipeline: Pipeline, action: PlannedAction) -> String {
 
 /// The completed / not-started summary and the recovery pointers an
 /// interrupted apply leaves behind.
-fn print_interruption(actions: &[(Pipeline, PlannedAction)], failed: usize, name: &str) {
+fn print_interruption(
+    actions: &[(Pipeline, PlannedAction)],
+    failed: usize,
+    name: &str,
+    library: &str,
+) {
     println!();
     println!(
         "apply interrupted at {}",
@@ -402,17 +390,17 @@ fn print_interruption(actions: &[(Pipeline, PlannedAction)], failed: usize, name
         println!("not started: {}", action_label(*pipeline, *action));
     }
     println!(
-        "the declaration is already written, so `bookrack index-profile current` \
-         reports the remaining divergence"
+        "the declaration is already written, so `bookrack index-profile current --library \
+         {library}` reports the remaining divergence"
     );
     println!(
         "check `bookrack queue list` before retrying — the daemon-side job may still be running"
     );
     println!(
-        "rerun `bookrack index-profile apply {name}` to re-derive the remaining actions; \
-         when the error offers --resume, an interrupted reset can also be finished with \
-         `bookrack vectors reset --resume` (books) or `bookrack papers vectors reset --resume` \
-         (papers)"
+        "rerun `bookrack index-profile apply {name} --library {library}` to re-derive the \
+         remaining actions; when the error offers --resume, an interrupted reset can also be \
+         finished with `bookrack vectors reset --resume --library {library}` (books) or \
+         `bookrack papers vectors reset --resume --library {library}` (papers)"
     );
 }
 
@@ -434,25 +422,18 @@ fn method_for(pipeline: Pipeline, action: PlannedAction) -> &'static str {
 
 /// The library name every call in this apply carries: the plan's own
 /// target, taken from [`ApplyPlan`] at each call site.
-fn plan_library(plan: &ApplyPlan) -> Option<&str> {
-    plan.target.entry.as_ref().map(|entry| entry.name.as_str())
+fn plan_library(plan: &ApplyPlan) -> &str {
+    plan.target.label()
 }
 
 /// Name `library` on an outgoing call, overriding whatever selection
 /// the client would otherwise inject.
 ///
-/// The invocation's `--library` is not the right answer here: the plan
-/// was derived against the target this apply resolved, which may come
-/// from the registry default with no flag in sight. Naming it
-/// explicitly is what puts the actions on the library the plan was
-/// computed for.
-///
-/// `None` is a target with no registry entry — a root selected by path,
-/// which has no name to send. Those are refused before any action runs.
-fn with_library(library: Option<&str>, mut params: Value) -> Value {
-    let Some(name) = library else {
-        return params;
-    };
+/// The plan was derived against the target this apply resolved, and
+/// naming that target on every action is what keeps the actions on the
+/// library the plan was computed for, whatever else the client would
+/// inject.
+fn with_library(name: &str, mut params: Value) -> Value {
     if params.is_null() {
         params = Value::Object(serde_json::Map::new());
     }
@@ -580,7 +561,7 @@ mod tests {
     /// the real call takes.
     #[test]
     fn the_plans_target_outranks_the_invocations_selection() {
-        let params = with_library(Some("beta"), json!({ "yes": true }));
+        let params = with_library("beta", json!({ "yes": true }));
         assert_eq!(params["library"], "beta");
 
         let prepared = bookrack_cli::library_param::prepare_with(
@@ -605,16 +586,8 @@ mod tests {
     /// the wrong store.
     #[test]
     fn an_action_with_no_params_still_names_its_library() {
-        let params = with_library(Some("beta"), Value::Null);
+        let params = with_library("beta", Value::Null);
         assert_eq!(params, json!({ "library": "beta" }));
-    }
-
-    /// A target selected by path has no name to send, and inventing one
-    /// would be a guess. Those plans are refused before any action runs.
-    #[test]
-    fn a_path_rooted_target_sends_no_library() {
-        let params = with_library(None, json!({ "yes": true }));
-        assert_eq!(params, json!({ "yes": true }));
     }
 
     /// A plan with nothing destructive and nothing soft runs

@@ -115,13 +115,47 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **A registry names no default library — breaking.** A registry's
+  `default = "<name>"` selects nothing any more: a command that acts on
+  one library and names none is refused, whatever the key says. The
+  commands that act on one library in the calling process are refused
+  the way the daemon-routed ones are — `runs`, `retrieval`, `distill
+  build`, `verify` and `list`, `index-profile current` and `apply`
+  (`--dry-run` included), and the `doctor` repairs
+  `--close-abandoned-runs` and `--rename-envelopes` — with exit `2`,
+  `this command names no library`, and `--library` in the hint, before
+  anything is installed or a daemon is probed. `ingest --rule --dry-run`
+  and `distill lint` still run without one, and `doctor` and `config
+  effective` report on the process, as before. Every reader of the
+  registry reports the key as one it ignores: `libraries list` on
+  stderr, `config effective` in a new `registry_notices` section (always
+  present in `--json`, as `kind`, `key`, `help`), `bookrack doctor` in a
+  `registry` warning row, and the daemon in its log when it starts.
+  Every registry write keeps the key as written, for an older build that
+  shares the file, and `libraries remove` drops one that names the
+  removed entry. `libraries add`, `register`, `fork`, and `bookrack
+  init` no longer make the first library the default, and `libraries
+  scan --register` no longer asks for one. Two
+  entries on one root are claimed in name order at start, where the
+  default used to claim its root first (`docs/UPGRADE.md`, *A registry
+  names no default library*).
+- **The backup directory is settled when a library is resolved.**
+  `BOOKRACK_BACKUP_DIR` is read once, as the library is resolved — by
+  the daemon at mount, by an offline command at its start — instead of
+  at every snapshot, so the `backup_dir` row of `config effective` and
+  `daemon.config` is the value the snapshots use; its `read_at` reads
+  `during_resolution`.
+- **A hint that gives a command acting on one library names the
+  library.** Where the message knows the library, it is the library's
+  own name; where it does not, `--library <name>`. A hint pointing at a
+  command by name alone is unchanged.
 - **Every library-level call names its library — breaking.** A control
   plane method or MCP tool that acts on one library requires it —
   `library`, or `name` for the control plane's `library.info` — and a
   call whose params lack it, carry `null`, or carry an empty string is
   answered `-32602`, `this call names no library`, the mounted libraries
   in the hint, before the method runs. One mounted library is no
-  exception, and a registry `default` does not stand in. Each library
+  exception. Each library
   tool's input schema lists `library` as required. A CLI command that
   acts on one library is refused without `--library` in the same terms,
   exit `2`, before it connects, asks for a confirmation, or subscribes
@@ -191,14 +225,14 @@ release workflow extracts the matching section verbatim from this file.
   being routed to the registry default.
 - **`bookrack status` reports the libraries a daemon serves, not one
   library.** The card lists every served library under
-  `library.served`, a single one included, the registry default
-  marked, beside the libraries it does not serve; a daemon serving none
+  `library.served`, a single one included, beside the libraries it does
+  not serve; a daemon serving none
   shows `(none)`, with `libraries register` and `libraries mount` in
   the hint. A daemon too old to report the served set gets a card
   without the `library` section and a hint naming both versions.
 - **`bookrack doctor` and `config effective` report on the process
-  when no library is named.** With no `--library` and no registry
-  default, `doctor` used to fail on
+  when no library is named.** With no `--library`, `doctor` used to
+  fail on
   a `data root (none configured)` row and judge the embed model of a
   library nobody chose. It now leaves out every library-level row — the
   data root and its stores, `config.toml`, open runs, free disk, the
@@ -542,6 +576,10 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Deprecated
 
+- **`bookrack libraries default`** is refused: exit `2`, `there is no
+  default library any more`, with `--library` and `--mount-at-start` in
+  the hint, and the registry is left as it was. The subcommand is hidden
+  from `--help` and removed in the next minor release.
 - **`bookrack doctor --install-pdfium` and `--install-reranker`** are
   replaced by `bookrack setup pdfium` and `bookrack setup reranker`.
   Each still runs the same install before the report, and prints a
@@ -746,6 +784,19 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Removed
 
+- **The registry default.** The control plane loses
+  `library.set_default` (`-32601`, as for any method this build does
+  not serve). `daemon.status` and `status`'s `served` rows lose
+  `default`, `library.list` its `default`, and the MCP `session.info`
+  tool `default_library` and each library's `default`. `bookrack status
+  --json` loses `library.default_library`, its human card the
+  `(default)` mark, and the card a stopped daemon gets replaces
+  `registry.default` with `registry.registered` and
+  `registry.mount_at_start`, the counts of registered libraries and of
+  those a daemon mounts when it starts. `libraries list` loses its
+  `default` column and `--json` its `is_default`, `libraries add
+  --json` its `default`, and `index-profile current --json` its
+  `registered`, which every library a command can name now is.
 - **Routing a call that names no library.** No call goes to the
   registry default or to the only mounted library on its own: the
   refusal that named the mounted libraries with `-32010` when a call

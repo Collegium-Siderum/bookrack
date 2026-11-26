@@ -106,17 +106,17 @@ async fn write_handlers_surface_invalid_params_not_internal() -> Result<()> {
     let driver = tokio::spawn(async move {
         let (mut reader, mut w) = connect(&sock).await?;
 
-        // `library.set_default` with an unknown name has always returned
-        // INVALID_LIBRARY (-32010); this guards the regression.
+        // A write naming a library the registry does not carry is
+        // INVALID_LIBRARY (-32010).
         let (code, _) = rpc_code(
             &mut w,
             &mut reader,
             1,
-            "library.set_default",
+            "library.mount",
             serde_json::json!({ "name": "ghost-library" }),
         )
         .await?;
-        assert_eq!(code, INVALID_LIBRARY, "library.set_default unknown name");
+        assert_eq!(code, INVALID_LIBRARY, "library.mount unknown name");
 
         // `metadata.set` with an intake id that does not exist now
         // surfaces `OpsError::IntakeNotFound` as INVALID_PARAMS instead

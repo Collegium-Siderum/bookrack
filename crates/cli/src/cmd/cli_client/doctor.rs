@@ -99,22 +99,35 @@ pub async fn run(
     dry_run: bool,
     runtime_dir: Option<PathBuf>,
 ) -> Result<bool> {
-    // The catalog-writing repair is judged first, before any install
+    // A repair writes into one library's root, so it names that library
+    // before anything else happens: before the daemon is probed and
+    // before any install, which would otherwise land first and then be
+    // followed by the refusal.
+    let repair = match (rename_envelopes, close_abandoned_runs) {
+        (_, true) => Some("doctor --close-abandoned-runs"),
+        (true, false) => Some("doctor --rename-envelopes"),
+        (false, false) => None,
+    };
+    let repair_library = repair
+        .map(|command| library_param::offline_library(selection, command))
+        .transpose()?;
+    // The catalog-writing repair is judged next, before any install
     // runs: a refusal that arrives after a download has already landed
     // would report the one and hide the other.
     if close_abandoned_runs {
         refuse_repair_under_a_daemon(runtime_dir.as_deref(), "--close-abandoned-runs").await?;
     }
     // Every repair writes into the data root, so the root's identity is
-    // judged here too, before any install. A root that does not resolve
-    // is left to the repair's own resolution, which reports it with the
-    // repair's context.
-    if (rename_envelopes || close_abandoned_runs)
-        // root identity: gated; the gate for every repair below
-        && let Ok(cfg) = bookrack_config::Config::resolve(selection)
-    {
-        bookrack_runtime::identity_check::refuse_offline_write(&cfg)?;
-    }
+    // judged here too, before any install.
+    let repair_cfg = match repair_library {
+        Some(library) => {
+            // root identity: gated; the gate for every repair below
+            let cfg = library_param::resolve_named(library)?;
+            bookrack_runtime::identity_check::refuse_offline_write(&cfg)?;
+            Some(cfg)
+        }
+        None => None,
+    };
     // The installs are host-level actions: they land in the per-user
     // managed directories regardless of whether a daemon is running,
     // so they happen before the report path forks. A running daemon
@@ -125,23 +138,22 @@ pub async fn run(
     if install_reranker {
         bookrack_cli::setup_cmd::install_reranker(json).await?;
     }
-    // Envelope rename is also a host-level filesystem walk; it runs
-    // before the report path forks so the operator gets a self-
-    // contained result.
-    if rename_envelopes {
-        let report = bookrack_runtime::doctor::rename_envelopes(selection, dry_run).await?;
-        bookrack_runtime::doctor::render_rename_report(&report, json);
-        return Ok(!report.has_failures());
-    }
-    // Closing abandoned runs writes the registry, which would race the
-    // daemon's exclusive write handle, and one of the daemon's own runs
-    // may be in flight. It is an offline repair, guarded above; the dry
-    // run is guarded too, because a plan computed against a live
-    // library describes a moment that has already passed.
-    if close_abandoned_runs {
-        // root identity: gated; judged at the top of run, before any install
-        let cfg = bookrack_config::Config::resolve(selection)?;
-        let report = bookrack_runtime::open_runs::close_abandoned_runs(&cfg, dry_run);
+    if let Some(cfg) = &repair_cfg {
+        // Envelope rename is a filesystem walk; it runs before the
+        // report path forks so the operator gets a self-contained
+        // result.
+        if rename_envelopes {
+            let report = bookrack_runtime::doctor::rename_envelopes(cfg, dry_run);
+            bookrack_runtime::doctor::render_rename_report(&report, json);
+            return Ok(!report.has_failures());
+        }
+        // Closing abandoned runs writes the registry, which would race
+        // the daemon's exclusive write handle, and one of the daemon's
+        // own runs may be in flight. It is an offline repair, guarded
+        // above; the dry run is guarded too, because a plan computed
+        // against a live library describes a moment that has already
+        // passed.
+        let report = bookrack_runtime::open_runs::close_abandoned_runs(cfg, dry_run);
         bookrack_runtime::open_runs::render_close_report(&report, json);
         return Ok(!report.has_failures());
     }

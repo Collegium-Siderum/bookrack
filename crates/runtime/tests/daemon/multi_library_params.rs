@@ -93,10 +93,7 @@ fn world() -> &'static Sandbox {
 
         let alpha = sandbox.data_root("alpha-root");
         let beta = sandbox.data_root("beta-root");
-        sandbox.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-        );
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
 
         // Only alpha deviates: its own model, and its own audit rules.
         set_manifest_index_profile(

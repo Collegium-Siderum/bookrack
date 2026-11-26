@@ -140,8 +140,8 @@ fn whole_reference_book() -> Problem {
              itself.",
         )
         .hint(
-            "Name an entry as `reference:<slug>/<key>`. `bookrack distill list` lists the \
-             reference books.",
+            "Name an entry as `reference:<slug>/<key>`. `bookrack distill list --library \
+             <name>` lists the reference books.",
         )
 }
 
@@ -167,7 +167,7 @@ pub(super) fn not_found_problem(id: &TypedItemId, library: Option<&str>) -> Prob
         ),
         TypedItemId::Reference { .. } => (
             "The lookup tried the key as given and in its latin form.".to_string(),
-            "Run `bookrack distill list` to see the reference books.".to_string(),
+            format!("Run `bookrack distill list{on}` to see the reference books."),
         ),
     };
     Problem::new(summary).detail(detail).hint(hint)

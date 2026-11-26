@@ -168,7 +168,7 @@ async fn registering_a_library_ends_the_run_after_the_registration() {
 async fn a_name_another_root_holds_refuses_the_registration() {
     let sandbox = process_env(ProcessEnv::isolated());
     let other = sandbox.data_root("other-library");
-    let before = sandbox.write_registry_entries(None, &[("stick", other.as_path())]);
+    let before = sandbox.write_registry_entries(&[("stick", other.as_path())]);
     let before = std::fs::read_to_string(&before).expect("read the registry");
     let root = sandbox.data_root("portable-library");
     write_manifest(&root, &new_manifest("stick", LibraryKind::Prod, None)).expect("manifest");
@@ -211,7 +211,7 @@ async fn an_identity_registered_under_another_name_refuses_the_registration() {
     // collides.
     let original = sandbox.data_root("original-library");
     write_manifest(&original, &new_manifest("stick", LibraryKind::Prod, None)).expect("manifest");
-    let before = sandbox.write_registry_entries(None, &[("original", original.as_path())]);
+    let before = sandbox.write_registry_entries(&[("original", original.as_path())]);
     let before = std::fs::read_to_string(&before).expect("read the registry");
     let copy = sandbox.data_root("portable-library");
     std::fs::copy(

@@ -103,9 +103,8 @@ async fn full_card(runtime_dir: Option<&Path>, lock_path: &Path, info: &LockInfo
 /// responses. Endpoint rows (`lock`, `pid`, `mcp`, `control`) come from
 /// the lock; everything else comes from the daemon.
 ///
-/// The `library` section holds the served set, the unserved one when
-/// there is one, and the served library the registry's default pointer
-/// names. A daemon whose
+/// The `library` section holds the served set, and the unserved one
+/// when there is one. A daemon whose
 /// `status` carries no `served` predates the set, and its card has no
 /// such section: the libraries it serves are not something the card can
 /// say.
@@ -136,9 +135,6 @@ fn compose_card(lock_path: &Path, info: &LockInfo, identity: &Value, status: &Va
         return card;
     };
     card["library"] = json!({ "served": served });
-    if let Some(default) = default_served(served) {
-        card["library"]["default_library"] = Value::String(default.to_string());
-    }
     // The libraries the daemon does not serve: a section only when
     // there is one, each with its root and reason.
     if let Some(unmounted) = unmounted_libraries(status) {
@@ -166,20 +162,6 @@ fn unmounted_libraries(status: &Value) -> Option<Value> {
         );
     }
     (!out.is_empty()).then_some(Value::Object(out))
-}
-
-/// The name of the served row the daemon marks default — the library
-/// the registry's default pointer names — or `None` when no served row
-/// carries the mark.
-///
-/// Read off the daemon's own served set rather than inferred from
-/// anything the client knows.
-fn default_served(served: &Value) -> Option<&str> {
-    served
-        .as_array()?
-        .iter()
-        .find(|row| row["default"] == true)?["name"]
-        .as_str()
 }
 
 /// The footer a full card ends on: the one next step the card's
@@ -257,48 +239,42 @@ fn worker_label(enabled: Option<&Value>) -> Value {
 /// Short card for "no daemon": no lock, or a leftover lock nobody
 /// holds. Exit 0 — the question was answered.
 ///
-/// Carries one row the full card has no use for: the registry's default
-/// library, the one a command resolving a data root in this process
-/// falls back to.
+/// Carries the rows the full card takes from the daemon instead: how
+/// many libraries are registered, and how many of them a daemon mounts
+/// when it starts.
 fn not_running_card(lock_path: &Path) -> Result<()> {
     let card = json!({
         "daemon": {
             "running": false,
             "lock": lock_path.display().to_string(),
         },
-        "registry": {
-            // root identity: registry
-            "default": registry_default(bookrack_config::list_libraries()),
-        },
+        // root identity: registry
+        "registry": registry_counts(bookrack_config::list_libraries()),
     });
     emit_card(&card, "start a daemon with 'bookrack run'")
 }
 
-/// The `registry.default` row's three states, from one registry read.
+/// The `registry` rows, from one registry read: `registered` and
+/// `mount_at_start`, both zero when there is no registry.
 ///
-/// A registry that cannot be read is reported **in the row** rather
+/// A registry that cannot be read is reported **in the section** rather
 /// than bubbled: this card's whole job is to answer "is a daemon
 /// running" for a machine that may not be configured at all, and
 /// failing the command over the follow-up question would take the
-/// answer away with it. The card still exits 0.
-///
-/// * a `default` entry — its name;
-/// * no registry, or a registry naming no default — `null`, rendered
-///   `(none)`. Both are "nobody has been chosen", and a card that
-///   distinguished them would be answering a question about files;
-/// * a registry that could not be read — `{"error": "<one line>"}`,
-///   rendered `(unreadable: …)`, so a machine-readable consumer can
-///   tell it from a name and from `null`.
-fn registry_default(
+/// answer away with it. The card still exits 0, and the section is
+/// `{"error": "<one line>"}`, rendered `(unreadable: …)`, so a
+/// machine-readable consumer can tell it from a count.
+fn registry_counts(
     entries: Result<Option<Vec<bookrack_config::LibraryEntry>>, bookrack_config::ConfigError>,
 ) -> Value {
     match entries {
-        Ok(entries) => entries
-            .unwrap_or_default()
-            .into_iter()
-            .find(|e| e.is_default)
-            .map(|e| Value::String(e.name))
-            .unwrap_or(Value::Null),
+        Ok(entries) => {
+            let entries = entries.unwrap_or_default();
+            json!({
+                "registered": entries.len(),
+                "mount_at_start": entries.iter().filter(|e| e.mount_at_start).count(),
+            })
+        }
         Err(e) => json!({ "error": e.to_string() }),
     }
 }
@@ -359,9 +335,9 @@ fn emit_card(card: &Value, hint: &str) -> Result<()> {
 /// table what it renders well — one `library.served.<name>` row each —
 /// and an empty set reads `(none)`.
 ///
-/// The registry row: `null` flattens to an empty cell and the
-/// unreadable state to a nested `registry.default.error` row, neither
-/// of which reads as the answer it is. Both become words.
+/// The registry section: the unreadable state would flatten to a
+/// nested `registry.error` row, which does not read as the answer it
+/// is. It becomes words.
 ///
 /// The `--json` twin keeps the shapes the daemon and the registry
 /// reported, so no consumer has to parse these strings back.
@@ -383,16 +359,8 @@ fn for_human(card: &Value) -> Value {
     {
         human["library"]["unmounted"] = Value::Object(unmounted_rows(unmounted));
     }
-    match card.pointer("/registry/default") {
-        Some(Value::Null) => {
-            human["registry"]["default"] = Value::String("(none)".to_string());
-        }
-        Some(Value::Object(state)) => {
-            if let Some(reason) = state.get("error").and_then(Value::as_str) {
-                human["registry"]["default"] = Value::String(format!("(unreadable: {reason})"));
-            }
-        }
-        _ => {}
+    if let Some(reason) = card.pointer("/registry/error").and_then(Value::as_str) {
+        human["registry"] = Value::String(format!("(unreadable: {reason})"));
     }
     human
 }
@@ -411,8 +379,7 @@ fn unmounted_rows(unmounted: &serde_json::Map<String, Value>) -> serde_json::Map
     rows
 }
 
-/// One `<name>: <root>` entry per served library, the root marked
-/// `(default)` on the library the registry's default pointer names.
+/// One `<name>: <root>` entry per served library.
 fn served_rows(served: &[Value]) -> serde_json::Map<String, Value> {
     let mut rows = serde_json::Map::new();
     for row in served {
@@ -420,12 +387,7 @@ fn served_rows(served: &[Value]) -> serde_json::Map<String, Value> {
             continue;
         };
         let root = row["data_dir"].as_str().unwrap_or("(unknown root)");
-        let rendered = if row["default"] == true {
-            format!("{root} (default)")
-        } else {
-            root.to_string()
-        };
-        rows.insert(name.to_string(), Value::String(rendered));
+        rows.insert(name.to_string(), Value::String(root.to_string()));
     }
     rows
 }
@@ -464,7 +426,7 @@ mod tests {
             "queue_pending": 1,
             "queue_running": 0,
             "queue_worker_enabled": true,
-            "served": [{ "name": "main", "data_dir": "/data/main", "default": true }],
+            "served": [{ "name": "main", "data_dir": "/data/main" }],
             "unmounted": [],
         });
         let card = card(&version, &status);
@@ -555,58 +517,57 @@ mod tests {
         assert!(hint.contains("libraries mount beta"), "{hint}");
     }
 
-    /// The three states of the short card's registry row, and how each
-    /// reads once the table has it. The unreadable one is the reason
-    /// this is a row rather than a bubbled error: the card's own
-    /// question — is a daemon running — was answered.
+    /// The short card's registry section: the two counts, both zero with
+    /// no registry, and the unreadable state, reported in the section
+    /// rather than bubbled — the card's own question, is a daemon
+    /// running, was answered.
     #[test]
-    fn the_registry_row_separates_a_name_from_nobody_from_unreadable() {
+    fn the_registry_section_counts_the_entries_or_says_it_is_unreadable() {
         use bookrack_config::{ConfigError, LibraryEntry, LibraryKind};
 
-        let entry = |name: &str, is_default: bool| LibraryEntry {
+        let entry = |name: &str, mount_at_start: bool| LibraryEntry {
             name: name.to_string(),
             data_dir: PathBuf::from(format!("/data/{name}")),
-            is_default,
             kind: LibraryKind::Prod,
             description: None,
             index_profile: None,
             created_at: None,
             uuid: None,
-            mount_at_start: true,
+            mount_at_start,
         };
 
         assert_eq!(
-            registry_default(Ok(Some(vec![entry("alpha", false), entry("beta", true)]))),
-            "beta",
+            registry_counts(Ok(Some(vec![
+                entry("alpha", true),
+                entry("beta", false),
+                entry("gamma", true),
+            ]))),
+            json!({ "registered": 3, "mount_at_start": 2 }),
         );
-
-        // No registry and a registry naming no default are the same
-        // answer: nobody has been chosen.
-        assert_eq!(registry_default(Ok(None)), Value::Null);
         assert_eq!(
-            registry_default(Ok(Some(vec![entry("alpha", false)]))),
-            Value::Null
+            registry_counts(Ok(None)),
+            json!({ "registered": 0, "mount_at_start": 0 })
         );
 
-        let unreadable = registry_default(Err(ConfigError::RegistryUnreadable {
+        let unreadable = registry_counts(Err(ConfigError::RegistryUnreadable {
             path: PathBuf::from("/x/registry.toml"),
             source: std::io::Error::other("unexpected character"),
         }));
         assert!(
             unreadable["error"].as_str().is_some_and(|e| !e.is_empty()),
-            "the state is machine-distinguishable from a name and from null: {unreadable}",
+            "the state is machine-distinguishable from a count: {unreadable}",
         );
 
-        let human = for_human(&json!({ "registry": { "default": Value::Null } }));
-        assert_eq!(human["registry"]["default"], "(none)");
-        let human = for_human(&json!({ "registry": { "default": { "error": "boom" } } }));
-        assert_eq!(human["registry"]["default"], "(unreadable: boom)");
+        let human = for_human(&json!({ "registry": { "error": "boom" } }));
+        assert_eq!(human["registry"], "(unreadable: boom)");
+        let human = for_human(&json!({ "registry": { "registered": 1, "mount_at_start": 1 } }));
+        assert_eq!(human["registry"]["registered"], 1);
     }
 
-    /// More than one library: every one is listed, and the default row
-    /// names the library the registry's pointer names.
+    /// More than one library: every one is listed, and none is marked,
+    /// even when an older daemon's rows still carry a `default` field.
     #[test]
-    fn a_multi_library_daemon_lists_them_and_marks_the_registry_default() {
+    fn a_multi_library_daemon_lists_them_and_marks_none() {
         let status = json!({
             "served": [
                 { "name": "alpha", "data_dir": "/data/alpha", "default": true },
@@ -618,26 +579,16 @@ mod tests {
             .as_array()
             .unwrap_or_else(|| panic!("served list missing: {card}"));
         assert_eq!(served.len(), 2, "{card}");
-        assert_eq!(card["library"]["default_library"], "alpha", "{card}");
+        assert!(card["library"].get("default_library").is_none(), "{card}");
 
-        // The human table gets one row per library, the default marked;
-        // the JSON twin above keeps the array.
+        // The human table gets one row per library, each its root alone;
+        // the JSON twin above keeps the array as the daemon sent it.
         let human = for_human(&card);
         assert_eq!(
-            human["library"]["served"]["alpha"], "/data/alpha (default)",
-            "{human}",
+            human["library"]["served"]["alpha"], "/data/alpha",
+            "{human}"
         );
         assert_eq!(human["library"]["served"]["beta"], "/data/beta", "{human}");
-    }
-
-    /// A served set with no default row carries no default row.
-    #[test]
-    fn no_default_among_the_served_is_no_default_row() {
-        let status = json!({
-            "served": [{ "name": "beta", "data_dir": "/data/beta", "default": false }],
-        });
-        let card = card(&json!({ "version": "0.1.0" }), &status);
-        assert!(card["library"].get("default_library").is_none(), "{card}");
     }
 
     /// A library the daemon does not serve gets a section with its root
@@ -647,7 +598,7 @@ mod tests {
     #[test]
     fn a_skipped_library_gets_a_section_a_line_and_the_mount_hint() {
         let status = json!({
-            "served": [{ "name": "alpha", "data_dir": "/data/alpha", "default": true }],
+            "served": [{ "name": "alpha", "data_dir": "/data/alpha" }],
             "unmounted": [{
                 "name": "beta",
                 "data_dir": "/data/beta",
@@ -728,14 +679,14 @@ mod tests {
     #[test]
     fn a_single_library_daemon_lists_it() {
         let status = json!({
-            "served": [{ "name": "main", "data_dir": "/data/main", "default": true }],
+            "served": [{ "name": "main", "data_dir": "/data/main" }],
             "unmounted": [],
         });
         let card = card(&json!({ "version": "0.1.0" }), &status);
         assert_eq!(card["library"]["served"], status["served"], "{card}");
         assert_eq!(
             for_human(&card)["library"]["served"]["main"],
-            "/data/main (default)",
+            "/data/main",
             "{card}"
         );
     }
@@ -746,8 +697,8 @@ mod tests {
     fn the_json_library_section_holds_only_the_served_and_unmounted_sets() {
         let status = json!({
             "served": [
-                { "name": "alpha", "data_dir": "/data/alpha", "default": true },
-                { "name": "beta", "data_dir": "/data/beta", "default": false },
+                { "name": "alpha", "data_dir": "/data/alpha" },
+                { "name": "beta", "data_dir": "/data/beta" },
             ],
             "unmounted": [{
                 "name": "gamma",
@@ -761,8 +712,7 @@ mod tests {
             .map(|section| section.keys().map(String::as_str).collect())
             .unwrap_or_default();
         keys.sort_unstable();
-        assert_eq!(keys, ["default_library", "served", "unmounted"], "{card}");
-        assert_eq!(card["library"]["default_library"], "alpha", "{card}");
+        assert_eq!(keys, ["served", "unmounted"], "{card}");
     }
 
     /// A daemon that predates the served set gets the process card

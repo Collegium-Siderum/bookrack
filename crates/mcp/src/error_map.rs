@@ -222,13 +222,8 @@ mod tests {
             let err = registry_err(&e);
             assert_eq!(err.code, ErrorCode(INVALID_LIBRARY), "{}", err.message);
         }
-        for poisoned in [
-            RegistryError::DefaultLockPoisoned,
-            RegistryError::LibsLockPoisoned,
-        ] {
-            let err = registry_err(&poisoned);
-            assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{}", err.message);
-        }
+        let err = registry_err(&RegistryError::LibsLockPoisoned);
+        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{}", err.message);
     }
 
     /// The reference tools' failures: caller input, a store this build

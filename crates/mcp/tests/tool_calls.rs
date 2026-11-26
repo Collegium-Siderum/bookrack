@@ -30,8 +30,8 @@
 //! * `library.metadata.reaudit` and `library.show_metadata_report`
 //!   grade under the library's audit overlays, read when the call
 //!   arrives;
-//! * `session.info` lists each mounted library with its own root and
-//!   default mark, and its default name follows the registry's pointer;
+//! * `session.info` lists each mounted library with its own root, and
+//!   names no default;
 //! * `session.queue_status` filters `recent` on a state before capping
 //!   it, counts the whole queue, refuses a state no job can be in, and
 //!   carries a failure's cause as the job recorded it;
@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bookrack_catalog::{Catalog, IntakeStatus, NewIntake};
-use bookrack_config::{Config, LibrarySelection};
+use bookrack_config::{Config, DaemonConfig, DaemonFlags, EnvSnapshot};
 use bookrack_core::queue::{IngestJob, JobOp, JobState, Priority, QueueJob, QueueState};
 use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_embed::OllamaEmbedClient;
@@ -75,14 +75,13 @@ use tokio::time::timeout;
 
 struct Fixture {
     _tmp: tempfile::TempDir,
-    /// Root of the default library, `fixture`.
+    /// Root of the first registered library, `fixture`.
     root: PathBuf,
     /// Root of the second registered library, `second`.
     second_root: PathBuf,
     catalog_db: PathBuf,
     intake_id: i64,
-    /// The registry `serve` routes through, held so a test can move the
-    /// default pointer while the server runs.
+    /// The registry `serve` routes through.
     registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
     /// What the registry's sessions told their host.
     changes: Arc<RecordingSink>,
@@ -94,7 +93,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Seed a one-book catalog under the default library's root, add an
+    /// Seed a one-book catalog under the first library's root, add an
     /// empty second library on its own root, boot `serve` on an
     /// ephemeral port, and wait until the listener accepts.
     async fn start() -> Fixture {
@@ -114,13 +113,10 @@ impl Fixture {
             // under a lock so concurrent fixtures see their own entries.
             static REGISTRY: Mutex<()> = Mutex::new(());
             let _guard = REGISTRY.lock().expect("registry lock");
-            sandbox.write_registry_entries(
-                Some("fixture"),
-                &[
-                    ("fixture", root.as_path()),
-                    ("second", second_root.as_path()),
-                ],
-            );
+            sandbox.write_registry_entries(&[
+                ("fixture", root.as_path()),
+                ("second", second_root.as_path()),
+            ]);
             (resolve("fixture"), resolve("second"))
         };
         let catalog_db = root.join("catalog.db");
@@ -143,7 +139,6 @@ impl Fixture {
         let changes = Arc::new(RecordingSink::default());
         let registry = LibraryRegistry::from_handles_with_sink(
             [handle("fixture", cfg), handle("second", second_cfg)],
-            Some("fixture".into()),
             Arc::clone(&changes) as Arc<dyn ChangeSink>,
         );
 
@@ -238,7 +233,7 @@ impl Fixture {
         intake_id
     }
 
-    /// Write `contents` as `file` under the default library's
+    /// Write `contents` as `file` under the first library's
     /// `audit-rules/` overlay directory.
     fn write_audit_rule(&self, file: &str, contents: &str) {
         let rules = self.root.join("audit-rules");
@@ -317,9 +312,10 @@ impl ChangeSink for RecordingSink {
 /// each library it serves.
 fn resolve(name: &str) -> Arc<Config> {
     Arc::new(
-        Config::resolve(&LibrarySelection {
-            library: Some(name.to_string()),
-        })
+        Config::resolve(
+            name,
+            &DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default()),
+        )
         .expect("resolve a registered library"),
     )
 }
@@ -585,8 +581,8 @@ async fn a_passage_read_of_the_reference_kind_is_invalid_params() {
 }
 
 /// A tool call naming no library is refused as bad params, with the
-/// mounted libraries in the hint, though the registry declares a
-/// default: a library-level tool always names its library.
+/// mounted libraries in the hint: a library-level tool always names
+/// its library.
 #[tokio::test]
 async fn a_tool_call_naming_no_library_is_invalid_params_with_the_mounted_names() {
     let fx = Fixture::start().await;
@@ -911,14 +907,14 @@ async fn library_info_reports_the_selected_librarys_identity() {
         "the card reports another library's root: {body}"
     );
 
-    // Named back to the registry default, the card follows the name.
+    // Named back to the first library, the card follows the name.
     let result = client
         .call_tool(call(
             "library.info",
             serde_json::json!({ "library": "fixture" }),
         ))
         .await
-        .expect("library.info for the default library");
+        .expect("library.info for the fixture library");
     let body = body_json(&result);
     assert_eq!(body["library_name"].as_str(), Some("fixture"), "{body}");
     assert_eq!(
@@ -932,60 +928,34 @@ async fn library_info_reports_the_selected_librarys_identity() {
 }
 
 /// `session.info` lists every mounted library as a row carrying its own
-/// root and default mark, and names the default from that same set. A
-/// card with one top-level root beside a default name that follows the
-/// registry's pointer pairs two libraries once the pointer moves off
-/// the library the daemon came up on.
+/// root, and names no default anywhere: no row is marked, and the card
+/// carries no default name beside the rows.
 #[tokio::test]
-async fn session_info_rows_carry_each_librarys_root_and_follow_the_default() {
+async fn session_info_rows_carry_each_librarys_root_and_no_default() {
     let fx = Fixture::start().await;
     let client = fx.connect().await;
 
-    let before = body_json(
+    let card = body_json(
         &client
             .call_tool(call("session.info", serde_json::json!({})))
             .await
-            .expect("session.info before the default moves"),
+            .expect("session.info"),
     );
-    fx.registry
-        .set_default("second")
-        .expect("move the default pointer");
-    let after = body_json(
-        &client
-            .call_tool(call("session.info", serde_json::json!({})))
-            .await
-            .expect("session.info after the default moves"),
-    );
-    let both = format!("before: {before}\nafter: {after}");
-
     assert!(
-        after.get("data_dir").is_none(),
-        "the card carries a root outside the library rows:\n{both}"
+        card.get("data_dir").is_none(),
+        "the card carries a root outside the library rows: {card}"
     );
+    assert!(card.get("default_library").is_none(), "{card}");
     let root = fx.root.display().to_string();
     let second_root = fx.second_root.display().to_string();
     assert_eq!(
-        before["libraries"],
+        card["libraries"],
         serde_json::json!([
-            { "name": "fixture", "data_dir": root, "default": true },
-            { "name": "second", "data_dir": second_root, "default": false },
+            { "name": "fixture", "data_dir": root },
+            { "name": "second", "data_dir": second_root },
         ]),
-        "rows before the default moves:\n{both}"
+        "{card}"
     );
-    assert_eq!(
-        before["default_library"].as_str(),
-        Some("fixture"),
-        "{both}"
-    );
-    assert_eq!(
-        after["libraries"],
-        serde_json::json!([
-            { "name": "fixture", "data_dir": root, "default": false },
-            { "name": "second", "data_dir": second_root, "default": true },
-        ]),
-        "rows after the default moves:\n{both}"
-    );
-    assert_eq!(after["default_library"].as_str(), Some("second"), "{both}");
 
     let _ = client.cancel().await;
     fx.stop().await;
@@ -1669,7 +1639,6 @@ async fn session_info_reports_the_daemons_identity() {
     for kept in [
         "uptime_seconds",
         "libraries",
-        "default_library",
         "unmounted",
         "mcp_addr",
         "ollama_url",
@@ -1681,7 +1650,7 @@ async fn session_info_reports_the_daemons_identity() {
     }
     assert_eq!(
         body.as_object().map(|o| o.len()),
-        Some(12),
+        Some(11),
         "session.info carries a field outside the contract: {body}"
     );
 }

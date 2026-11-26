@@ -74,12 +74,6 @@ pub enum RegistryError {
         reason: Box<Problem>,
     },
 
-    /// The internal `RwLock` guarding the default-library name was
-    /// poisoned. Indicates a bug — a panic while a writer held the lock
-    /// — rather than a misuse path the caller can recover from.
-    #[error("internal: default-library lock poisoned")]
-    DefaultLockPoisoned,
-
     /// The internal `RwLock` guarding the mounted-library map was
     /// poisoned. Indicates a bug — a panic while a writer held the lock
     /// — rather than a misuse path the caller can recover from.
@@ -115,7 +109,7 @@ impl Explain for RegistryError {
                     })
             }
             // A poisoned lock is a bug: there is no next step to write.
-            Self::DefaultLockPoisoned | Self::LibsLockPoisoned => Problem::from_error_chain(self),
+            Self::LibsLockPoisoned => Problem::from_error_chain(self),
         }
     }
 }
@@ -612,8 +606,6 @@ pub struct LibrarySummary {
     /// The embedder dimension the vector store was opened at; `None`
     /// for catalog-only handles.
     pub dimension: Option<usize>,
-    /// Whether this is the registry's current default library.
-    pub is_default: bool,
 }
 
 /// A registered library the host does not serve, and why: bring-up
@@ -660,8 +652,7 @@ impl UnmountedLibrary {
 /// serves and the ones it recorded as not served.
 #[derive(Debug, Clone)]
 pub struct RegistrySnapshot {
-    /// The served libraries, sorted by name, with the default pointer's
-    /// library marked as [`LibraryRegistry::list`] marks it.
+    /// The served libraries, sorted by name.
     pub mounted: Vec<LibrarySummary>,
     /// The libraries recorded as not served, sorted by name.
     pub unmounted: Vec<UnmountedLibrary>,
@@ -675,17 +666,7 @@ struct Sets<E: Embedder> {
 }
 
 /// The in-process scheduler: a map of registered libraries keyed by
-/// short name, plus a mutable pointer to the registry's default
-/// library. Every lookup names its library; the pointer only marks a
-/// row in the listings.
-///
-/// The default pointer is a cache of the on-disk registry's `default`
-/// selection, not a second source of truth: it is seeded from the
-/// registry at bring-up and re-synced whenever `library.set_default`
-/// writes the registry, so the two agree after every write the daemon
-/// performs. An external write to the registry does not push into this
-/// cache; a restart re-seeds it. The pointer may name a library that is
-/// not mounted, or nothing at all.
+/// short name. Every lookup names its library.
 ///
 /// Beside the mounted set the registry keeps the libraries the host
 /// does not serve, each with its reason ([`record_unmounted`],
@@ -714,7 +695,6 @@ struct Sets<E: Embedder> {
 /// [`unmount_and_record`]: LibraryRegistry::unmount_and_record
 pub struct LibraryRegistry<E: Embedder> {
     sets: RwLock<Sets<E>>,
-    default: RwLock<Option<String>>,
     write_guard: Arc<AsyncMutex<()>>,
     sink: Arc<dyn ChangeSink>,
     /// The on-disk registry the unmounted records are pruned against;
@@ -723,34 +703,24 @@ pub struct LibraryRegistry<E: Embedder> {
 }
 
 impl<E: Embedder> LibraryRegistry<E> {
-    /// Build a registry from an iterator of [`LibraryHandle`]s and the
-    /// registry's `default` pointer as declared, `None` when it declares
-    /// none. The pointer need not name a handle: a default the mounted
-    /// set lacks is kept, and no row is marked for as long as that is
-    /// so. An iterator that yields no handle builds a registry that
-    /// serves none, which a mount adds to.
+    /// Build a registry from an iterator of [`LibraryHandle`]s. An
+    /// iterator that yields no handle builds a registry that serves
+    /// none, which a mount adds to.
     ///
     /// Its sessions tell no sink anything; a host with subscribers
     /// builds through [`Self::from_handles_with_sink`].
     pub fn from_handles(
         handles: impl IntoIterator<Item = Arc<LibraryHandle<E>>>,
-        default: Option<String>,
     ) -> Arc<LibraryRegistry<E>> {
-        Self::from_handles_with_sink(handles, default, Arc::new(NoopChangeSink))
+        Self::from_handles_with_sink(handles, Arc::new(NoopChangeSink))
     }
 
     /// [`Self::from_handles`] whose sessions report to `sink`.
     pub fn from_handles_with_sink(
         handles: impl IntoIterator<Item = Arc<LibraryHandle<E>>>,
-        default: Option<String>,
         sink: Arc<dyn ChangeSink>,
     ) -> Arc<LibraryRegistry<E>> {
-        Self::from_mounts_with_sink(
-            handles.into_iter().map(Mounted::unleased),
-            default,
-            sink,
-            None,
-        )
+        Self::from_mounts_with_sink(handles.into_iter().map(Mounted::unleased), sink, None)
     }
 
     /// [`Self::from_handles_with_sink`] over libraries the host already
@@ -762,7 +732,6 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// they are read. `None` reads no file.
     pub fn from_mounts_with_sink(
         mounts: impl IntoIterator<Item = Mounted<E>>,
-        default: Option<String>,
         sink: Arc<dyn ChangeSink>,
         registry_path: Option<PathBuf>,
     ) -> Arc<LibraryRegistry<E>> {
@@ -775,29 +744,26 @@ impl<E: Embedder> LibraryRegistry<E> {
                 mounted,
                 unmounted: BTreeMap::new(),
             }),
-            default: RwLock::new(default),
             write_guard: Arc::new(AsyncMutex::new(())),
             sink,
             registry_path,
         })
     }
 
-    /// Build a one-element registry whose default is the wrapped
-    /// handle's name. The phase-1 chokepoint for callers that still
-    /// hold a single [`Ops`]: pass it through this constructor and from
-    /// then on go through [`get`].
+    /// Build a one-element registry serving the wrapped handle. The
+    /// chokepoint for callers that hold a single [`Ops`]: pass it
+    /// through this constructor and from then on go through [`get`].
     ///
     /// [`get`]: LibraryRegistry::get
     pub fn single(handle: Arc<LibraryHandle<E>>) -> Arc<LibraryRegistry<E>> {
         let name = handle.name().to_string();
         let mut mounted: HashMap<String, Mounted<E>> = HashMap::new();
-        mounted.insert(name.clone(), Mounted::unleased(handle));
+        mounted.insert(name, Mounted::unleased(handle));
         Arc::new(LibraryRegistry {
             sets: RwLock::new(Sets {
                 mounted,
                 unmounted: BTreeMap::new(),
             }),
-            default: RwLock::new(Some(name)),
             write_guard: Arc::new(AsyncMutex::new(())),
             sink: Arc::new(NoopChangeSink),
             registry_path: None,
@@ -876,13 +842,6 @@ impl<E: Embedder> LibraryRegistry<E> {
             .map_err(|_| RegistryError::LibsLockPoisoned)
     }
 
-    fn read_default(&self) -> Result<Option<String>> {
-        self.default
-            .read()
-            .map(|guard| guard.clone())
-            .map_err(|_| RegistryError::DefaultLockPoisoned)
-    }
-
     /// Look up the handle `name` names.
     ///
     /// A name recorded as not served is
@@ -906,27 +865,6 @@ impl<E: Embedder> LibraryRegistry<E> {
                 }),
             },
         }
-    }
-
-    /// Move the default-library pointer to `name`. Returns
-    /// [`RegistryError::LibraryUnknown`] if the name is not mounted;
-    /// no state is changed in that case.
-    pub fn set_default(&self, name: &str) -> Result<()> {
-        {
-            let sets = self.read_sets()?;
-            if !sets.mounted.contains_key(name) {
-                return Err(RegistryError::LibraryUnknown {
-                    name: name.to_string(),
-                    available: sorted_names(&sets.mounted),
-                });
-            }
-        }
-        let mut guard = self
-            .default
-            .write()
-            .map_err(|_| RegistryError::DefaultLockPoisoned)?;
-        *guard = Some(name.to_string());
-        Ok(())
     }
 
     /// Add a library to the mounted set, clearing any record of it as
@@ -1009,19 +947,11 @@ impl<E: Embedder> LibraryRegistry<E> {
         Ok(entry)
     }
 
-    /// Read the current default-library name; `None` when the registry
-    /// declares none.
-    pub fn default_name(&self) -> Result<Option<String>> {
-        self.read_default()
-    }
-
-    /// Project every registered library to a [`LibrarySummary`], sorted
-    /// by name. `is_default` marks the library the registry's default
-    /// pointer names, when it is mounted.
+    /// Project every mounted library to a [`LibrarySummary`], sorted
+    /// by name.
     pub fn list(&self) -> Result<Vec<LibrarySummary>> {
-        let default = self.read_default()?;
         let sets = self.read_sets()?;
-        Ok(summaries(&sets.mounted, default.as_deref()))
+        Ok(summaries(&sets.mounted))
     }
 
     /// The libraries recorded as not served, sorted by name, less those
@@ -1040,10 +970,9 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// [`unmounted`]: LibraryRegistry::unmounted
     pub fn snapshot(&self) -> Result<RegistrySnapshot> {
         self.prune_unregistered(None)?;
-        let default = self.read_default()?;
         let sets = self.read_sets()?;
         Ok(RegistrySnapshot {
-            mounted: summaries(&sets.mounted, default.as_deref()),
+            mounted: summaries(&sets.mounted),
             unmounted: sets.unmounted.values().cloned().collect(),
         })
     }
@@ -1119,12 +1048,8 @@ fn registered_names(path: &Path) -> Option<std::collections::HashSet<String>> {
     }
 }
 
-/// The mounted set as sorted summaries, with the default pointer's
-/// library marked.
-fn summaries<E: Embedder>(
-    mounted: &HashMap<String, Mounted<E>>,
-    default: Option<&str>,
-) -> Vec<LibrarySummary> {
+/// The mounted set as sorted summaries.
+fn summaries<E: Embedder>(mounted: &HashMap<String, Mounted<E>>) -> Vec<LibrarySummary> {
     let mut out: Vec<LibrarySummary> = mounted
         .values()
         .map(|entry| &entry.handle)
@@ -1132,7 +1057,6 @@ fn summaries<E: Embedder>(
             name: h.name().to_string(),
             data_dir: h.cfg().data_dir().to_path_buf(),
             dimension: h.ops().dimension(),
-            is_default: Some(h.name()) == default,
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1334,9 +1258,8 @@ mod tests {
     }
 
     #[test]
-    fn single_registers_one_default() {
+    fn single_registers_one_library() {
         let reg = LibraryRegistry::single(handle("prod"));
-        assert_eq!(reg.default_name().unwrap().as_deref(), Some("prod"));
         assert_eq!(reg.get("prod").unwrap().name(), "prod");
         assert_eq!(reg.len(), 1);
         assert!(!reg.is_empty());
@@ -1344,15 +1267,14 @@ mod tests {
 
     #[test]
     fn get_named_returns_named_handle() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into()));
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")]);
         assert_eq!(reg.get("b").unwrap().name(), "b");
         assert_eq!(reg.get("a").unwrap().name(), "a");
     }
 
     #[test]
     fn get_unknown_lists_available_sorted() {
-        let reg =
-            LibraryRegistry::from_handles([handle("paper"), handle("books")], Some("paper".into()));
+        let reg = LibraryRegistry::from_handles([handle("paper"), handle("books")]);
         match reg.get("missing") {
             Err(RegistryError::LibraryUnknown { name, available }) => {
                 assert_eq!(name, "missing");
@@ -1363,37 +1285,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn set_default_moves_pointer_and_the_listing_follows() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into()));
-        reg.set_default("b").unwrap();
-        assert_eq!(reg.default_name().unwrap().as_deref(), Some("b"));
-        let marked: Vec<String> = reg
-            .list()
-            .unwrap()
-            .into_iter()
-            .filter(|row| row.is_default)
-            .map(|row| row.name)
-            .collect();
-        assert_eq!(marked, ["b"]);
-    }
-
-    #[test]
-    fn set_default_unknown_rejects_without_mutation() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into()));
-        assert!(matches!(
-            reg.set_default("zzz"),
-            Err(RegistryError::LibraryUnknown { .. })
-        ));
-        assert_eq!(reg.default_name().unwrap().as_deref(), Some("a"));
-    }
-
     /// No handle is a registry serving none: it lists nothing, a name
     /// is unknown, and a mount adds the first one.
     #[test]
     fn from_handles_accepts_an_empty_set() {
         let empty: [std::sync::Arc<LibraryHandle<FakeEmbedder>>; 0] = [];
-        let reg = LibraryRegistry::from_handles(empty, None);
+        let reg = LibraryRegistry::from_handles(empty);
         assert!(reg.list().unwrap().is_empty());
         assert!(reg.is_empty());
         assert!(matches!(
@@ -1402,33 +1299,6 @@ mod tests {
         ));
         reg.mount(handle("a")).unwrap();
         assert_eq!(reg.get("a").unwrap().name(), "a");
-    }
-
-    /// A default the mounted set lacks is kept as declared and marks no
-    /// row; a lone library is not marked unless the pointer names it.
-    #[test]
-    fn list_marks_the_default_pointer_only() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("ghost".into()));
-        assert_eq!(reg.default_name().unwrap().as_deref(), Some("ghost"));
-        let rows = reg.list().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows.iter().all(|row| !row.is_default), "{rows:?}");
-
-        let one_no_default = LibraryRegistry::from_handles([handle("a")], None);
-        let rows = one_no_default.list().unwrap();
-        assert!(!rows[0].is_default, "{rows:?}");
-
-        let pointed = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("b".into()));
-        let marked: Vec<(String, bool)> = pointed
-            .list()
-            .unwrap()
-            .into_iter()
-            .map(|row| (row.name, row.is_default))
-            .collect();
-        assert_eq!(
-            marked,
-            [(String::from("a"), false), (String::from("b"), true)]
-        );
     }
 
     /// Compile-time registration: every variant is named here, so a
@@ -1444,7 +1314,6 @@ mod tests {
                 RegistryError::LibraryUnknown { .. }
                 | RegistryError::AlreadyMounted { .. }
                 | RegistryError::LibraryUnmounted { .. }
-                | RegistryError::DefaultLockPoisoned
                 | RegistryError::LibsLockPoisoned => {}
             }
         }
@@ -1525,7 +1394,7 @@ mod tests {
 
     #[test]
     fn mount_adds_a_name_to_the_listing() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
+        let reg = LibraryRegistry::from_handles([handle("a")]);
         reg.mount(handle("b")).unwrap();
         let names: Vec<String> = reg.list().unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
@@ -1536,7 +1405,7 @@ mod tests {
     #[test]
     fn unmount_removes_it_and_drops_the_guard() {
         let (b, flag) = guarded_handle("b");
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
+        let reg = LibraryRegistry::from_handles([handle("a")]);
         reg.mount(b).unwrap();
         assert!(
             !released(&flag),
@@ -1566,7 +1435,7 @@ mod tests {
     #[test]
     fn unmount_keeps_the_guard_alive_while_a_handle_clone_lives() {
         let (b, flag) = guarded_handle("b");
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
+        let reg = LibraryRegistry::from_handles([handle("a")]);
         reg.mount(b).unwrap();
 
         let in_flight = reg.get("b").unwrap();
@@ -1585,7 +1454,7 @@ mod tests {
 
     #[test]
     fn mount_refuses_a_name_already_mounted() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
+        let reg = LibraryRegistry::from_handles([handle("a")]);
         match reg.mount(handle("a")) {
             Err(RegistryError::AlreadyMounted { name }) => assert_eq!(name, "a"),
             Err(other) => panic!("expected AlreadyMounted, got {other:?}"),
@@ -1596,7 +1465,7 @@ mod tests {
 
     #[test]
     fn unmount_refuses_a_name_that_is_not_mounted() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
+        let reg = LibraryRegistry::from_handles([handle("a")]);
         match reg.unmount("ghost") {
             Err(RegistryError::LibraryUnknown { name, available }) => {
                 assert_eq!(name, "ghost");
@@ -1608,19 +1477,14 @@ mod tests {
     }
 
     #[test]
-    fn list_returns_sorted_entries_with_default_flagged() {
-        let reg = LibraryRegistry::from_handles(
-            [handle("paper"), handle("books"), handle("journals")],
-            Some("books".into()),
-        );
+    fn list_returns_sorted_entries() {
+        let reg =
+            LibraryRegistry::from_handles([handle("paper"), handle("books"), handle("journals")]);
         let summaries = reg.list().unwrap();
         assert_eq!(summaries.len(), 3);
         assert_eq!(summaries[0].name, "books");
-        assert!(summaries[0].is_default);
         assert_eq!(summaries[1].name, "journals");
-        assert!(!summaries[1].is_default);
         assert_eq!(summaries[2].name, "paper");
-        assert!(!summaries[2].is_default);
         for summary in summaries {
             assert!(summary.dimension.is_none());
         }
@@ -1646,21 +1510,17 @@ mod tests {
     #[test]
     fn a_poisoned_lock_explains_without_a_hint() {
         use bookrack_core::Explain;
-        for err in [
-            RegistryError::DefaultLockPoisoned,
-            RegistryError::LibsLockPoisoned,
-        ] {
-            let problem = err.explain();
-            assert_eq!(problem.summary, err.to_string());
-            assert!(problem.data.hint.is_none(), "{:?}", problem.data.hint);
-        }
+        let err = RegistryError::LibsLockPoisoned;
+        let problem = err.explain();
+        assert_eq!(problem.summary, err.to_string());
+        assert!(problem.data.hint.is_none(), "{:?}", problem.data.hint);
     }
 
     /// A library recorded as not served is refused by name with its
     /// reason, listed as unmounted, and both end when it is mounted.
     #[test]
     fn a_recorded_unmounted_library_is_refused_with_its_reason_until_mounted() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
+        let reg = LibraryRegistry::from_handles([handle("a")]);
         reg.record_unmounted(super::UnmountedLibrary::new(
             "b",
             "/disk/library/b",
@@ -1720,7 +1580,7 @@ mod tests {
 
     #[test]
     fn recording_a_mounted_name_as_unmounted_is_refused() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
+        let reg = LibraryRegistry::from_handles([handle("a")]);
         let err = reg
             .record_unmounted(super::UnmountedLibrary::new(
                 "a",
@@ -1732,11 +1592,10 @@ mod tests {
         assert!(reg.unmounted().unwrap().is_empty());
     }
 
-    /// The snapshot reads both tables under one lock and marks the
-    /// default pointer's library as the listing does.
+    /// The snapshot reads both tables under one lock.
     #[test]
     fn snapshot_reads_both_tables_at_once() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("b".into()));
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")]);
         reg.record_unmounted(super::UnmountedLibrary::new(
             "c",
             "/disk/library/c",
@@ -1744,12 +1603,12 @@ mod tests {
         ))
         .unwrap();
         let snapshot = reg.snapshot().unwrap();
-        let mounted: Vec<(&str, bool)> = snapshot
+        let mounted: Vec<&str> = snapshot
             .mounted
             .iter()
-            .map(|row| (row.name.as_str(), row.is_default))
+            .map(|row| row.name.as_str())
             .collect();
-        assert_eq!(mounted, vec![("a", false), ("b", true)]);
+        assert_eq!(mounted, vec!["a", "b"]);
         assert_eq!(snapshot.unmounted.len(), 1);
         assert_eq!(snapshot.unmounted[0].name(), "c");
     }
@@ -1765,7 +1624,6 @@ mod tests {
             mounted
                 .iter()
                 .map(|name| super::Mounted::unleased(handle(name))),
-            None,
             std::sync::Arc::new(crate::write_session::NoopChangeSink),
             Some(path.to_path_buf()),
         );
@@ -1855,7 +1713,7 @@ mod tests {
             "a readable file prunes again"
         );
 
-        let unbound = LibraryRegistry::from_handles([handle("a")], None);
+        let unbound = LibraryRegistry::from_handles([handle("a")]);
         unbound
             .record_unmounted(super::UnmountedLibrary::new(
                 "b",
@@ -1870,7 +1728,7 @@ mod tests {
     /// other in one step, recorded at the root the handle was open on.
     #[test]
     fn unmount_and_record_moves_the_library_to_the_record() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], None);
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")]);
         let entry = reg
             .unmount_and_record(
                 "b",

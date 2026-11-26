@@ -3,9 +3,8 @@
 //! The `rich` preset: a sandbox whose libraries are in every state a
 //! command meets, built by the binary under test itself.
 //!
-//! Five libraries, every one marked to mount at start: `alpha` is the
-//! default, with two books, a paper, a failed job, an index and a
-//! reference book; `beta` has two books and an index; `gamma` has a
+//! Five libraries, every one marked to mount at start: `alpha` has
+//! two books, a paper, a failed job, an index and a reference book; `beta` has two books and an index; `gamma` has a
 //! book, no index, and a job left pending behind a paused queue; `delta`
 //! has lost its identity manifest and `epsilon` its root, so neither
 //! can be mounted. Every input is generated here, ASCII and the same
@@ -585,20 +584,6 @@ pub fn check_shape(readings: &Readings) -> Vec<ShapeFinding> {
             "status.served",
             got == served,
             format!("library.served names {got:?}"),
-        );
-        let defaults: Vec<String> = library["served"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|r| r["default"] == true)
-                    .filter_map(|r| r["name"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        expect(
-            "status.default",
-            defaults == ["alpha"],
-            format!("the default served library is {defaults:?}"),
         );
         let unmounted = library["unmounted"].as_object();
         let mut keys: Vec<&String> = unmounted.map(|m| m.keys().collect()).unwrap_or_default();
@@ -1335,8 +1320,6 @@ impl Session {
             let args = os(&["libraries", "add", lib, &path, "--yes", "--kind", "test"]);
             self.preset_step(call, &mut n, &args, 0).await?;
         }
-        self.preset_step(call, &mut n, &os(&["libraries", "default", "alpha"]), 0)
-            .await?;
         for lib in &LIBRARIES[..4] {
             let args = os(&["libraries", "config", lib, "index_profile=sandbox-flat"]);
             self.preset_step(call, &mut n, &args, 0).await?;
@@ -2006,14 +1989,14 @@ mod tests {
     /// Readings in the shapes the binary under test gives, trimmed to
     /// the fields the check reads, for a preset that reached its state.
     fn frozen() -> Readings {
-        let served = |name: &str, default: bool| json!({ "name": name, "data_dir": format!("/h/roots/{name}"), "default": default });
+        let served = |name: &str| json!({ "name": name, "data_dir": format!("/h/roots/{name}") });
         let reason = |summary: &str| {
             json!({ "data_dir": "/h/roots/x", "reason": { "summary": summary,
                     "detail": "d", "hint": "h", "retryable": false } })
         };
         let entry = |name: &str, served: bool| {
             json!({ "name": name, "data_dir": format!("/h/roots/{name}"), "kind": "test",
-                    "is_default": name == "alpha", "served": served })
+                    "served": served })
         };
         let job = |path: &str, state: &str| json!({ "op": { "type": "ingest", "path": path }, "state": state, "kind": "book" });
         let list = |books: u64, papers: u64| {
@@ -2044,8 +2027,7 @@ mod tests {
                     "pid": 1, "uptime": "1s", "control": "/h/run/control.sock",
                 },
                 "library": {
-                    "served": [served("alpha", true), served("beta", false),
-                               served("gamma", false)],
+                    "served": [served("alpha"), served("beta"), served("gamma")],
                     "unmounted": { "delta": reason("no manifest"), "epsilon": reason("no root") },
                 },
             }),
@@ -2103,11 +2085,6 @@ mod tests {
                     .as_array_mut()
                     .unwrap()
                     .pop();
-            }),
-            ("status.default", |r| {
-                let served = &mut r.get_mut("status").unwrap()["library"]["served"];
-                served[0]["default"] = json!(false);
-                served[1]["default"] = json!(true);
             }),
             ("status.unmounted", |r| {
                 r.get_mut("status").unwrap()["library"]["unmounted"]
@@ -2374,7 +2351,7 @@ mod tests {
         }
         readings.distill_list = Some(Reading::Parsed(json!({ "books": [
             { "slug": "names", "entry_count": 3, "authority_rank": 10 } ] })));
-        let mut registry = String::from("default = \"alpha\"\n\n");
+        let mut registry = String::new();
         for lib in LIBRARIES {
             registry.push_str(&format!(
                 "[libraries.{lib}]\ndata_dir = \"/h/roots/{lib}\"\nuuid = \"uuid-{lib}\"\n\n"

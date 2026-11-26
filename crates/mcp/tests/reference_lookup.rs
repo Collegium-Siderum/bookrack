@@ -24,7 +24,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bookrack_config::{Config, LibrarySelection};
+use bookrack_config::{Config, DaemonConfig, DaemonFlags, EnvSnapshot};
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_mcp::ProcessEndpoints;
@@ -74,21 +74,18 @@ impl Fixture {
         let (with_cfg, without_cfg) = {
             static REGISTRY: Mutex<()> = Mutex::new(());
             let _guard = REGISTRY.lock().expect("registry lock");
-            sandbox.write_registry_entries(
-                Some("with"),
-                &[
-                    ("with", with_root.as_path()),
-                    ("without", without_root.as_path()),
-                ],
-            );
+            sandbox.write_registry_entries(&[
+                ("with", with_root.as_path()),
+                ("without", without_root.as_path()),
+            ]);
             (resolve("with"), resolve("without"))
         };
         seed(&with_cfg.reference_db());
 
-        let registry = LibraryRegistry::from_handles(
-            [handle("with", with_cfg), handle("without", without_cfg)],
-            Some("with".into()),
-        );
+        let registry = LibraryRegistry::from_handles([
+            handle("with", with_cfg),
+            handle("without", without_cfg),
+        ]);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -206,9 +203,10 @@ impl Fixture {
 
 fn resolve(name: &str) -> Arc<Config> {
     Arc::new(
-        Config::resolve(&LibrarySelection {
-            library: Some(name.to_string()),
-        })
+        Config::resolve(
+            name,
+            &DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default()),
+        )
         .expect("resolve a registered library"),
     )
 }

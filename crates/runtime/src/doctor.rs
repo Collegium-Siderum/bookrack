@@ -40,8 +40,9 @@ use bookrack_catalog::Catalog;
 use bookrack_config::{
     Config, ConfigError, ConfigNotice, DEFAULT_EMBED_MODEL, DaemonConfig, DaemonFlags, EnvSnapshot,
     LibraryEntry, LibrarySelection, ManifestError, ProfileRefDrift, ProfileRefOrigin,
-    ResolutionSource, default_registry_path, effective_profile_reference, list_libraries,
-    load_manifest, locate_pdfium, pdfium_library_filename, profile_reference_drift,
+    ResolutionSource, default_registry_path, effective_profile_reference,
+    list_libraries_with_notices, load_manifest, locate_pdfium, pdfium_library_filename,
+    profile_reference_drift,
 };
 use bookrack_core::bytes_human;
 use bookrack_corpus::IndexStamps;
@@ -186,21 +187,22 @@ pub enum LibraryTarget {
     /// states why, and the library-level rows that need a root are
     /// left out.
     Failed(ConfigError),
-    /// No library was named and nothing selected one.
+    /// No library was named.
     Unnamed,
 }
 
 impl LibraryTarget {
-    /// The target `selection` resolves to in this process. A selection
-    /// that names nothing, and finds no source that selects a root, is
-    /// [`LibraryTarget::Unnamed`]; every other failure is
-    /// [`LibraryTarget::Failed`].
-    pub fn resolve(selection: &LibrarySelection) -> Self {
-        let names_nothing = selection.library.is_none();
+    /// The target `selection` resolves to in this process, against the
+    /// environment `daemon` was resolved from. A selection that names
+    /// no library is [`LibraryTarget::Unnamed`]; a name that does not
+    /// resolve is [`LibraryTarget::Failed`].
+    pub fn resolve(selection: &LibrarySelection, daemon: &DaemonConfig) -> Self {
+        let Some(name) = selection.library.as_deref() else {
+            return Self::Unnamed;
+        };
         // root identity: read-only; the report probes and writes nothing
-        match Config::resolve(selection) {
+        match Config::resolve(name, daemon) {
             Ok(cfg) => Self::Resolved(Arc::new(cfg)),
-            Err(ConfigError::MissingDataDir) if names_nothing => Self::Unnamed,
             Err(err) => Self::Failed(err),
         }
     }
@@ -224,7 +226,7 @@ impl LibraryTarget {
 pub async fn gather(selection: &LibrarySelection, runtime_dir: Option<&Path>) -> Report {
     let daemon = DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default());
     gather_with(
-        LibraryTarget::resolve(selection),
+        LibraryTarget::resolve(selection, &daemon),
         &daemon,
         Reporter::InProcess { runtime_dir },
     )
@@ -272,11 +274,17 @@ pub async fn gather_with(
         push_disk_free_row(&mut rows, cfg);
     }
     push_daemon_state_rows(&mut rows, daemon);
-    // One resolution feeds both registry-backed sections, so they can
-    // never disagree about what the registry says.
+    // One read feeds every registry-backed section, so they can never
+    // disagree about what the registry says.
     // root identity: registry
-    let registry = probe_registry(list_libraries());
+    let listed = list_libraries_with_notices();
+    let notices = match &listed {
+        Ok(Some(loaded)) => loaded.notices.clone(),
+        Ok(None) | Err(_) => Vec::new(),
+    };
+    let registry = probe_registry(listed.map(|loaded| loaded.map(|loaded| loaded.entries)));
     push_registry_consistency_rows(&mut rows, &registry);
+    push_registry_notice_row(&mut rows, &notices);
     push_index_profile_coherence_rows(&mut rows, &registry);
     if unnamed {
         push_ollama_reachability_row(&mut rows, &daemon.ollama_url).await;
@@ -348,15 +356,9 @@ pub struct RenameFailure {
 /// [`RenameReport::target_exists`].
 ///
 /// With `dry_run = true` the plan is computed and returned without
-/// touching the disk.
-pub async fn rename_envelopes(selection: &LibrarySelection, dry_run: bool) -> Result<RenameReport> {
-    // root identity: gated; the CLI doctor::run judges the root before calling this
-    let cfg = Config::resolve(selection).context("resolve config for envelope rename")?;
-    Ok(rename_envelopes_in(
-        &cfg.books_dir(),
-        &cfg.papers_dir(),
-        dry_run,
-    ))
+/// touching the disk. The caller judges `cfg`'s root before it calls.
+pub fn rename_envelopes(cfg: &Config, dry_run: bool) -> RenameReport {
+    rename_envelopes_in(&cfg.books_dir(), &cfg.papers_dir(), dry_run)
 }
 
 /// Pure, sync core of [`rename_envelopes`]: scans the two given
@@ -1084,12 +1086,12 @@ fn push_retired_variables_row(rows: &mut Vec<Row>, seen: &[bookrack_config::Reti
 enum Absent {
     /// The library is expected to carry it, so its absence is a
     /// warning: something the operator meant to have is not there.
-    Expected(&'static str),
+    Expected(String),
     /// Normal for a library that does not use that pipeline. The row
     /// still appears, saying the store was looked for and found
     /// missing — "checked and legitimately absent" and "never checked"
     /// are different answers.
-    Optional(&'static str),
+    Optional(String),
 }
 
 /// Every store under the resolved data root, in a fixed order: present
@@ -1102,20 +1104,22 @@ enum Absent {
 fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
     const BOOKS_ABSENT: &str = "no books ingested yet; the first `bookrack ingest` creates it";
     const PAPERS_ABSENT: &str = "no papers ingested yet; the first `bookrack glean` creates it";
+    let on = library_flag(cfg.library());
 
     let books_index = if cfg.corpus_db().exists() {
-        Absent::Expected(
-            "books are ingested but no vector index is built; run `bookrack vectors rebuild`",
-        )
+        Absent::Expected(format!(
+            "books are ingested but no vector index is built; run `bookrack vectors rebuild{on}`"
+        ))
     } else {
-        Absent::Optional("no vector index built yet; ingesting books builds one")
+        Absent::Optional("no vector index built yet; ingesting books builds one".to_string())
     };
     let papers_index = if cfg.papers_corpus_db().exists() {
-        Absent::Expected(
-            "papers are ingested but no vector index is built; run `bookrack papers vectors rebuild`",
-        )
+        Absent::Expected(format!(
+            "papers are ingested but no vector index is built; run \
+             `bookrack papers vectors rebuild{on}`"
+        ))
     } else {
-        Absent::Optional("no paper vector index built yet; ingesting papers builds one")
+        Absent::Optional("no paper vector index built yet; ingesting papers builds one".to_string())
     };
 
     for (label, path, door, absent) in [
@@ -1123,13 +1127,13 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
             "catalog.db",
             cfg.catalog_db(),
             Door::Catalog,
-            Absent::Expected(BOOKS_ABSENT),
+            Absent::Expected(BOOKS_ABSENT.to_string()),
         ),
         (
             "corpus.db",
             cfg.corpus_db(),
             Door::Corpus,
-            Absent::Expected(BOOKS_ABSENT),
+            Absent::Expected(BOOKS_ABSENT.to_string()),
         ),
         (
             "lancedb/",
@@ -1141,13 +1145,13 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
             "papers_catalog.db",
             cfg.papers_catalog_db(),
             Door::Catalog,
-            Absent::Optional(PAPERS_ABSENT),
+            Absent::Optional(PAPERS_ABSENT.to_string()),
         ),
         (
             "papers_corpus.db",
             cfg.papers_corpus_db(),
             Door::Corpus,
-            Absent::Optional(PAPERS_ABSENT),
+            Absent::Optional(PAPERS_ABSENT.to_string()),
         ),
         (
             "lancedb_papers/",
@@ -1160,7 +1164,7 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
             cfg.reference_db(),
             Door::Refs,
             Absent::Optional(
-                "no reference books distilled yet; `bookrack distill build` creates it",
+                "no reference books distilled yet; `bookrack distill build` creates it".to_string(),
             ),
         ),
     ] {
@@ -1202,18 +1206,21 @@ fn store_row(label: &str, path: &std::path::Path, door: Door, absent: Absent) ->
         Absent::Expected(note) => Row {
             label: label.to_string(),
             value: "(not initialised)".to_string(),
-            status: Status::Warn {
-                note: note.to_string(),
-            },
+            status: Status::Warn { note },
         },
         Absent::Optional(note) => Row {
             label: label.to_string(),
             value: "(absent)".to_string(),
-            status: Status::Ok {
-                note: Some(note.to_string()),
-            },
+            status: Status::Ok { note: Some(note) },
         },
     }
+}
+
+/// The ` --library <name>` a runnable command in a note carries: the
+/// library's own name when the report knows it, a placeholder when it
+/// does not.
+fn library_flag(library: Option<&str>) -> String {
+    format!(" --library {}", library.unwrap_or("<name>"))
 }
 
 /// The directory a schema migration snapshots databases into before it
@@ -1469,6 +1476,31 @@ fn push_registry_consistency_rows(rows: &mut Vec<Row>, probe: &RegistryProbe) {
     }
 }
 
+/// One warning row naming every key the registry carries that this
+/// build ignores, when it carries any.
+fn push_registry_notice_row(rows: &mut Vec<Row>, notices: &[ConfigNotice]) {
+    if notices.is_empty() {
+        return;
+    }
+    let each: Vec<String> = notices
+        .iter()
+        .map(|notice| match notice {
+            ConfigNotice::Retired { key, help, .. } => format!("`{key}` is retired: {help}"),
+            ConfigNotice::Unknown { key } => format!("`{key}` is not a key this build reads"),
+        })
+        .collect();
+    rows.push(Row {
+        label: "registry".to_string(),
+        value: match notices.len() {
+            1 => "1 key ignored".to_string(),
+            n => format!("{n} keys ignored"),
+        },
+        status: Status::Warn {
+            note: each.join("; "),
+        },
+    });
+}
+
 /// The registry row when no registry file exists. `path` is where the
 /// write verbs would create it; with no location at all, nothing can
 /// register a library until one is named.
@@ -1588,8 +1620,8 @@ fn stamp_issue(
             };
             Some(format!(
                 "the {pipeline} index of '{entry_name}' disagrees with index profile \
-                 {profile_label}: {}{consequence} (`bookrack index-profile current` compares \
-                 every stamp)",
+                 {profile_label}: {}{consequence} (`bookrack index-profile current --library \
+                 {entry_name}` compares every stamp)",
                 summarise_findings(&findings)
             ))
         }
@@ -1649,7 +1681,8 @@ fn drift_issue(entry_name: &str, effective: &str, drift: &[ProfileRefDrift]) -> 
         .join(", ");
     Some(format!(
         "'{entry_name}' runs under index profile '{effective}' but {stale}; \
-         re-run `bookrack index-profile apply {effective}` to rewrite the stale copies, \
+         re-run `bookrack index-profile apply {effective} --library {entry_name}` to rewrite \
+         the stale copies, \
          or `bookrack libraries config {entry_name} --unset index_profile` to clear a \
          stale config.toml declaration"
     ))
@@ -2168,8 +2201,6 @@ fn ollama_rows(base_url: &str, embed_model: &str, state: EmbedBackendState) -> [
 fn resolution_source_label(source: ResolutionSource) -> &'static str {
     match source {
         ResolutionSource::LibraryFlag => "--library flag",
-        ResolutionSource::RegistryDefault => "registry default",
-        ResolutionSource::DefaultRegistryDefault => "default registry default",
         ResolutionSource::Explicit => "explicit",
     }
 }
@@ -2702,7 +2733,6 @@ mod tests {
         LibraryEntry {
             name: name.to_string(),
             data_dir: std::path::PathBuf::from(format!("/roots/{name}")),
-            is_default: false,
             kind: bookrack_config::LibraryKind::Prod,
             description: None,
             index_profile: None,

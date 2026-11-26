@@ -150,7 +150,6 @@ impl Fixture {
         let announced = Arc::new(Announced::default());
         let registry = LibraryRegistry::from_handles_with_sink(
             [Arc::clone(&handle)],
-            Some("alpha".to_owned()),
             Arc::clone(&announced) as Arc<dyn ChangeSink>,
         );
         Fixture {

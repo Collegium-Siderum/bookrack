@@ -111,7 +111,8 @@ pub fn render(report: &VerifyReport, library: Option<&str>) -> String {
         let _ = writeln!(out, "  none of its databases is on disk;");
         let _ = writeln!(
             out,
-            "  run `bookrack ingest <path>` to create them, then verify again."
+            "  run `bookrack ingest <path> --library {}` to create them, then verify again.",
+            library.unwrap_or("<name>")
         );
         return out;
     }

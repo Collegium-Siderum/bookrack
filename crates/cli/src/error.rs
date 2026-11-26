@@ -174,7 +174,7 @@ pub enum BookrackCliError {
     RpcMethodNotNamespaced { method: String },
 
     /// A locally-resolved command (one that acts on the registry or a
-    /// data root without a daemon, e.g. `libraries default <name>`
+    /// data root without a daemon, e.g. `libraries remove <name>`
     /// naming a library the registry does not define) rejected the
     /// operator's input. Shares the exit-2 user-error bucket; carries
     /// the underlying message verbatim so the reason is self-contained.

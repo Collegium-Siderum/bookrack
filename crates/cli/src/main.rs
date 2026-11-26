@@ -24,7 +24,7 @@ use bookrack_cli_grammar::{
     PapersAction, QueueAction, RemoveArgs, RpcAction, SearchArgs, StampsAction,
     WriteMetadataAction, WriteVectorsAction,
 };
-use bookrack_config::{ConfigError, LibrarySelection};
+use bookrack_config::LibrarySelection;
 use bookrack_runtime::cmd::audit_profile::AuditProfileAction;
 use bookrack_runtime::cmd::index_profile::IndexProfileAction;
 use bookrack_runtime::cmd::libraries::CopyMode;
@@ -263,15 +263,15 @@ enum Command {
     /// with a non-zero status when any row fails, so a script can
     /// branch on the result.
     ///
-    /// The repair flags are mutually exclusive and replace the report
-    /// with the repair's own summary; `--dry-run` qualifies one of
-    /// them. The two deprecated install flags run first and the report
+    /// The repair flags are mutually exclusive, act on the library
+    /// `--library` names, and replace the report with the repair's own
+    /// summary; `--dry-run` qualifies one of them. The two deprecated install flags run first and the report
     /// follows.
     #[command(
         after_long_help = bookrack_cli_grammar::examples![
             "doctor",
             "doctor --json",
-            "doctor --close-abandoned-runs --dry-run",
+            "doctor --close-abandoned-runs --dry-run --library demo",
         ],
         group(clap::ArgGroup::new("repair").multiple(false).args([
             "rename_envelopes",
@@ -600,7 +600,8 @@ pub(crate) enum ConfigAction {
 pub(crate) enum LibrariesAction {
     /// List every entry in the registry.
     ///
-    /// Marks the `default = "..."` fallback when one is set.
+    /// A key the registry carries that this build ignores, such as a
+    /// retired `default`, is reported on stderr.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "libraries list",
         "libraries list --json",
@@ -620,22 +621,19 @@ pub(crate) enum LibrariesAction {
         "libraries info --name demo",
     ])]
     Info {
-        /// Library short name. When omitted, the daemon routes the
-        /// call as it does one naming no library.
+        /// Library short name. The global `--library` names it too; a
+        /// command naming neither is refused.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
     },
-    /// Set the registry's default-library pointer to `name`.
+    /// Retired: a registry names no default library any more.
     ///
-    /// Writes straight to the on-disk registry, so it needs no running
-    /// daemon and the change persists across restarts. Errors if the
-    /// registry does not define `name`.
-    #[command(after_long_help = bookrack_cli_grammar::examples![
-        "libraries default demo",
-        "libraries default demo --json",
-    ])]
+    /// Refused with what replaced it: `--library` on every command that
+    /// acts on one library, and `mount_at_start` for what a daemon
+    /// mounts when it starts.
+    #[command(hide = true)]
     Default {
-        /// Library short name to record as the registry default.
+        /// The library a registry default once named.
         name: String,
     },
     /// Mount a registered library into the running daemon.
@@ -657,9 +655,7 @@ pub(crate) enum LibrariesAction {
     /// The daemon stops serving the library and lets go of its root
     /// lock, so an offline command can touch that root. Refused for a
     /// library with queued work; the last mounted library unmounts too,
-    /// leaving the daemon serving none. The registry default can be
-    /// unmounted; a command naming no library is then refused until one
-    /// is named or the default is mounted again.
+    /// leaving the daemon serving none.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "libraries unmount demo",
         "libraries unmount demo --json",
@@ -1271,24 +1267,32 @@ async fn run() -> Result<()> {
                 IndexProfileAction::Diff { json, .. } => *json = *json || json_global,
                 _ => {}
             }
-            // Both library-selecting verbs resolve the data root through
-            // the shared resolver, so the global selection reaches them
-            // whole — no per-field bridging.
+            // The two verbs that act on one library take it from
+            // `--library`, and are refused here when it names none.
             //
             // `apply` orchestrates control-plane calls (planning offline
             // under `--dry-run`), so it dispatches to the daemon client;
             // every other verb resolves locally.
-            if let IndexProfileAction::Apply {
-                name,
-                pipeline,
-                dry_run,
-                yes,
-            } = action
-            {
-                cmd::cli_client::index_profile::run(&name, &selection, pipeline, dry_run, yes, None)
+            match action {
+                IndexProfileAction::Apply {
+                    name,
+                    pipeline,
+                    dry_run,
+                    yes,
+                } => {
+                    cmd::cli_client::index_profile::run(
+                        &name, &selection, pipeline, dry_run, yes, None,
+                    )
                     .await
-            } else {
-                bookrack_runtime::cmd::index_profile::run(action, &selection)
+                }
+                IndexProfileAction::Current { json } => {
+                    let library = bookrack_cli::library_param::offline_library(
+                        &selection,
+                        "index-profile current",
+                    )?;
+                    bookrack_runtime::cmd::index_profile::current(library, json)
+                }
+                other => bookrack_runtime::cmd::index_profile::run(other),
             }
         }
         Command::Verify => cmd::cli_client::verify::run(None).await,
@@ -1316,92 +1320,15 @@ async fn run() -> Result<()> {
                         bookrack_runtime::cmd::libraries::list(json, daemon.as_ref())
                     }
                 }
-                LibrariesAction::Default { name } => {
-                    // A running daemon caches this pointer, and a
-                    // registry write it never hears about leaves the two
-                    // disagreeing: `libraries list` would read the new
-                    // default off disk while unnamed calls kept going to
-                    // the old one. So hand the change to the daemon when
-                    // one is there — it writes the same registry file and
-                    // refreshes its own cache — and write the registry
-                    // here only when nothing is listening.
-                    match cmd::cli_client::helpers::connect(None).await {
-                        Ok(client) => {
-                            let params = serde_json::json!({ "name": name });
-                            let call = bookrack_cli::library_param::prepare(
-                                "library.set_default",
-                                params,
-                            )?;
-                            let response =
-                                cmd::cli_client::helpers::dispatch(&client, call).await?;
-                            if bookrack_cli::render::ctx().is_json() {
-                                cmd::cli_client::helpers::print_value(&response);
-                            } else if !bookrack_cli::render::ctx().is_quiet() {
-                                println!(
-                                    "default library set to '{name}'; \
-                                     the running daemon follows it now"
-                                );
-                            }
-                            return Ok(());
-                        }
-                        // Only "nothing is listening" falls through to the
-                        // offline write. A daemon that is there but cannot
-                        // be reached is a failure to report, not a reason
-                        // to write behind its back and leave the two
-                        // answers disagreeing.
-                        Err(err) => {
-                            let absent = err
-                                .downcast_ref::<bookrack_cli::error::BookrackCliError>()
-                                .is_some_and(|e| {
-                                    matches!(
-                                        e,
-                                        bookrack_cli::error::BookrackCliError::DaemonNotRunning
-                                    )
-                                });
-                            if !absent {
-                                return Err(err);
-                            }
-                        }
+                // Retired: a registry names no default library. Kept
+                // hidden for one minor so a script that still runs it is
+                // told what replaced it, rather than meeting an unknown
+                // subcommand.
+                LibrariesAction::Default { .. } => {
+                    Err(bookrack_cli::error::BookrackCliError::InputRefused {
+                        problem: no_default_library(),
                     }
-                    // No daemon: write the registry directly, so the
-                    // pointer still persists across restarts. Resolve the
-                    // registry file the same way the daemon's fork helper
-                    // does.
-                    let registry_path =
-                        bookrack_config::registry_target_path().ok_or_else(|| {
-                            eyre::eyre!(
-                                "no registry location: set BOOKRACK_REGISTRY=<path> or ensure \
-                                 the platform config directory is available"
-                            )
-                        })?;
-                    bookrack_config::set_default_library(&registry_path, &name).map_err(|err| {
-                        match err {
-                            // An unknown name is operator input, not a
-                            // system fault: exit 2, not the exit-1 fallback.
-                            ConfigError::UnknownLibrary { .. } => eyre::Report::new(
-                                bookrack_cli::error::BookrackCliError::LocalUserError {
-                                    message: err.to_string(),
-                                },
-                            ),
-                            other => eyre::Report::new(other),
-                        }
-                    })?;
-                    if bookrack_cli::render::ctx().is_json() {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "ok": true,
-                                "name": name,
-                                "registry": registry_path.display().to_string(),
-                            })
-                        );
-                    } else if !bookrack_cli::render::ctx().is_quiet() {
-                        println!(
-                            "default library set to '{name}' ({})",
-                            registry_path.display()
-                        );
-                    }
-                    Ok(())
+                    .into())
                 }
                 // `detect` / `scan` are read-only and resolve locally,
                 // never touching a daemon.
@@ -1578,6 +1505,21 @@ fn deprecation_notice(command: &Command) -> Vec<&'static str> {
         }
     }
     notices
+}
+
+/// The refusal the retired `libraries default` earns: a registry names
+/// no default library, so there is none to set.
+fn no_default_library() -> bookrack_core::Problem {
+    bookrack_core::Problem::new("there is no default library any more")
+        .detail(
+            "A command that acts on one library names it with --library, and which libraries \
+             a daemon mounts when it starts is each registry entry's mount_at_start.",
+        )
+        .hint(
+            "Run `bookrack --library <name> ...` to act on a library, and \
+             `bookrack libraries add <name> <path> --mount-at-start` to have a daemon mount it \
+             when it starts.",
+        )
 }
 
 /// The entry's `mount_at_start` a `libraries add` or `register` asks
@@ -1822,8 +1764,8 @@ mod tests {
     /// The library selector on the library-selecting verbs is the
     /// global flag, accepted after the subcommand as well as before it,
     /// and it reaches the verb as a [`LibrarySelection`] rather than as
-    /// a subcommand-local field. The bare form is legal too: resolution
-    /// then falls through to the registry default.
+    /// a subcommand-local field. The bare form parses too, and the verb
+    /// refuses it for naming no library.
     #[test]
     fn index_profile_selection_comes_from_the_global_flags() {
         for argv in [
@@ -3079,6 +3021,45 @@ mod tests {
         ("verify", &["verify.run"]),
     ];
 
+    /// Whether each command that resolves in this process, and has
+    /// examples, acts on one library — keyed as [`SENT_BY_COMMAND`] is,
+    /// and as exhaustive: a new local command fails the gate below until
+    /// it is filed here. These take their library from `--library` and
+    /// are refused without it, as the daemon-routed ones are.
+    const LOCAL_BY_COMMAND: &[(&str, bool)] = &[
+        ("audit-profile diff", false),
+        ("audit-profile list", false),
+        ("audit-profile show", false),
+        ("config effective", false),
+        ("config fixed", false),
+        ("config knobs", false),
+        ("distill build", true),
+        ("distill lint", false),
+        ("distill list", true),
+        ("distill verify", true),
+        ("index-profile apply", true),
+        ("index-profile current", true),
+        ("index-profile diff", false),
+        ("index-profile list", false),
+        ("index-profile show", false),
+        ("index-profile validate", false),
+        ("ingest", false),
+        ("init", false),
+        ("libraries add", false),
+        ("libraries config", false),
+        ("libraries detect", false),
+        ("libraries register", false),
+        ("libraries remove", false),
+        ("libraries scan", false),
+        ("retrieval list", true),
+        ("retrieval show", true),
+        ("run", false),
+        ("runs list", true),
+        ("runs show", true),
+        ("setup pdfium", false),
+        ("setup reranker", false),
+    ];
+
     /// The library key `method` must carry, read off the method table:
     /// `Some` for a method that acts on one library.
     fn required_library_key(method: &str) -> Option<&'static str> {
@@ -3101,14 +3082,33 @@ mod tests {
         use clap::CommandFactory;
 
         let table: BTreeMap<&str, &[&str]> = SENT_BY_COMMAND.iter().copied().collect();
+        let local: BTreeMap<&str, bool> = LOCAL_BY_COMMAND.iter().copied().collect();
         let mut unfiled: BTreeSet<String> = BTreeSet::new();
         let mut unnamed: Vec<String> = Vec::new();
         for (path, invocation) in help_gate::examples_in_tree(&Cli::command()) {
             let tokens = help_gate::split_example(&invocation).expect("balanced quotes");
             let argv = std::iter::once("bookrack".to_string()).chain(tokens.iter().cloned());
             let parsed = Cli::try_parse_from(argv).expect("every example parses");
+            let names_library = tokens.iter().any(|t| t == "--library");
             if selection_routing::resolves_root_locally(&parsed.command) {
+                match local.get(path.as_str()) {
+                    None => {
+                        unfiled.insert(path);
+                    }
+                    Some(true) if !names_library => unnamed.push(invocation.clone()),
+                    Some(_) => {}
+                }
                 continue;
+            }
+            // The doctor repairs act on one library in this process,
+            // whatever the report around them does.
+            if path == "doctor"
+                && tokens
+                    .iter()
+                    .any(|t| t == "--close-abandoned-runs" || t == "--rename-envelopes")
+                && !names_library
+            {
+                unnamed.push(invocation.clone());
             }
             let Some(sent) = table.get(path.as_str()) else {
                 unfiled.insert(path);
@@ -3136,7 +3136,8 @@ mod tests {
         }
         assert!(
             unfiled.is_empty(),
-            "commands with examples that SENT_BY_COMMAND does not file: {unfiled:?}"
+            "commands with examples that SENT_BY_COMMAND or LOCAL_BY_COMMAND does not \
+             file: {unfiled:?}"
         );
         assert!(
             unnamed.is_empty(),

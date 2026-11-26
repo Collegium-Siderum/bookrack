@@ -42,8 +42,7 @@ line says how to add a library. The set is not fixed at bring-up:
 `bookrack libraries unmount <name>` takes one back out, both without a
 restart. `libraries unmount` refuses only a library with queue jobs
 still to run; the last mounted library unmounts too, leaving the daemon
-serving none. The registry default can be taken out like any other
-library. `bookrack libraries fork` mounts the clone it
+serving none. `bookrack libraries fork` mounts the clone it
 creates, so a forked library is served on the same command.
 
 A library whose index profile declares a reranker takes its backend
@@ -65,8 +64,8 @@ reason and next step listed under the table (`--json` carries the
 reason as `unmounted` on the entry). With no daemon the column is
 absent rather than empty: nobody was asked, which is not the same
 answer as nobody serving them. `bookrack status` reports the same sets
-from the other side, with each library's root, which one is the
-registry default, and the skipped libraries with their reasons. The
+from the other side, with each library's root and the skipped
+libraries with their reasons. The
 `bookrack run` ready output names what was skipped on the lines after
 the ready line.
 
@@ -483,7 +482,7 @@ One no-argument call answers "is a daemon running, which libraries
 does it serve, is it busy". With a live daemon it renders a single card
 in three sections — `daemon.*` (version, pid, uptime, state, MCP and
 control endpoints, open file descriptors against the limit), `library.*`
-(each served library with its root, the registry default marked),
+(each served library with its root),
 `queue.*` (pending,
 running, worker) — and a hint pointing at `bookrack doctor` for the
 health probes the card deliberately skips (embedder and reranker
@@ -505,21 +504,20 @@ without the `library` section, and a hint naming both versions. When
 the open descriptors reach 75% of the limit, the `daemon.fds` row says
 so and the hint asks for a restart (see *Long ingestions*).
 
-The short card answers one thing the full card has no use for: the
-`registry.default` row names the registry's default library, the one a
-command that resolves a data root in this process falls back to. It
-reads `(none)` when no registry is set
-or none of its entries is the default, and `(unreadable: …)` when the
-registry file exists but could not be read — reported in the row rather
-than as a failure, since the card's own question was answered. `--json`
-carries the same three states as a name, `null`, and `{"error": "…"}`.
+The short card reads the registry in the daemon's place: the
+`registry.registered` row counts the registered libraries and
+`registry.mount_at_start` those a daemon mounts when it starts, both `0`
+when no registry is set. A registry file that exists but could not be
+read reads `(unreadable: …)` — reported in the section rather than as a
+failure, since the card's own question was answered — and `--json`
+carries it as `{"error": "…"}`.
 
 The card distinguishes four verdicts:
 
 | Verdict | How it is decided | Output | Exit |
 | --- | --- | --- | --- |
 | running | session lock held, control plane answers the probe | full card | 0 |
-| not running | no lock, or a leftover lock nobody holds | short card pointing at `bookrack run`, with the registry's default library | 0 |
+| not running | no lock, or a leftover lock nobody holds | short card pointing at `bookrack run`, with the registry's counts | 0 |
 | stale | lock held, the daemon it records does not answer the probe | error naming the recorded pid, with the steps to find the holder | 3 |
 | unprobeable | lock held but records no control socket | short card with the recorded pid | 0 |
 
@@ -685,15 +683,17 @@ where each component was found and every place that was checked.
 same installs before the report and print a deprecation warning; they
 go in the next minor release.
 
-Two maintenance flags cover one-off repairs; `--dry-run` computes
-either one's plan without touching disk:
+Two maintenance flags cover one-off repairs on the library `--library`
+names — one naming none is refused before anything runs; `--dry-run`
+computes either one's plan without touching disk:
 
-- `bookrack doctor --rename-envelopes` migrates envelope files from
-  older libraries into the kind-prefixed filename layout. A legacy file
-  whose new name is already taken is left beside the file holding it
-  and reported as skipped; nothing is overwritten.
-- `bookrack doctor --close-abandoned-runs` closes registry rows left
-  at `running` by a command whose process died, stamping each
+- `bookrack --library <name> doctor --rename-envelopes` migrates
+  envelope files from older libraries into the kind-prefixed filename
+  layout. A legacy file whose new name is already taken is left beside
+  the file holding it and reported as skipped; nothing is overwritten.
+- `bookrack --library <name> doctor --close-abandoned-runs` closes
+  registry rows left at `running` by a command whose process died,
+  stamping each
   `abandoned`. See the `pipeline runs` row below for how a run's owner
   is judged; only rows proven ownerless are touched. A catalog the
   pass cannot read — behind this build, newer than it, or damaged — is
@@ -743,8 +743,8 @@ top-level command that drives a pipeline over a set of items, grouped
 with the audit rows it wrote:
 
 ```sh
-bookrack runs list [--last N] [--command <name>]
-bookrack runs show <run-id>       # profiles, verdict / flag / coverage histograms
+bookrack --library <name> runs list [--last N] [--command <name>]
+bookrack --library <name> runs show <run-id>  # profiles, verdict / flag / coverage histograms
 ```
 
 Everything `runs show` prints below the header is the rollup the run
@@ -783,6 +783,6 @@ per single-store search invocation, stamped with the 16-hex corpus
 fingerprint that served it and its per-hit detail:
 
 ```sh
-bookrack retrieval list [--last N] [--corpus-fingerprint <hex>]
-bookrack retrieval show <call-id>
+bookrack --library <name> retrieval list [--last N] [--corpus-fingerprint <hex>]
+bookrack --library <name> retrieval show <call-id>
 ```

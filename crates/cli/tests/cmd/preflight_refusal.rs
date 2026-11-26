@@ -267,10 +267,7 @@ async fn no_servable_library_still_comes_up_naming_each() {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.path().join("roots").join("beta-missing");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     // `alpha` resolves and is then skipped because this process holds
     // its root; `beta` has no root at all.
     let _held = bookrack_session::RootLock::acquire(&alpha, std::process::id(), "test")
@@ -317,7 +314,7 @@ fn retire_catalog(root: &std::path::Path) {
 async fn a_lone_library_holding_retired_labels_is_skipped_naming_its_removal() {
     let sandbox = Sandbox::new();
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(Some("beta"), &[("beta", beta.as_path())]);
+    sandbox.write_registry_entries(&[("beta", beta.as_path())]);
     retire_catalog(&beta);
 
     let (status, _) = status_of_a_start(&sandbox, EmbedStub::shared().url().to_string()).await;

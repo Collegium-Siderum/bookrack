@@ -29,10 +29,7 @@ fn world() -> &'static Sandbox {
     SEEDED.get_or_init(|| {
         let alpha = sandbox.data_root("alpha-root");
         let beta = sandbox.data_root("beta-root");
-        sandbox.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-        );
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     });
     sandbox
 }
@@ -47,11 +44,9 @@ async fn a_start_named_with_no_library_mounts_every_registered_library() -> Resu
 
     let runtime = DaemonRuntime::start(opts).await?;
 
-    // Both registered libraries answer a registry lookup; the default
-    // pointer starts at the registry's default entry.
+    // Both registered libraries answer a registry lookup.
     assert!(runtime.registry.get("alpha").is_ok());
     assert!(runtime.registry.get("beta").is_ok());
-    assert_eq!(runtime.registry.default_name()?.as_deref(), Some("alpha"));
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
@@ -82,9 +77,9 @@ async fn a_start_named_with_no_library_mounts_every_registered_library() -> Resu
 }
 
 /// `daemon.status` reports the whole served set, each library with its
-/// own root, and marks the registry default.
+/// own root, and marks none of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn status_reports_every_served_library_marking_the_default() -> Result<()> {
+async fn status_reports_every_served_library_with_its_root() -> Result<()> {
     world();
     let runtime_root = tempfile::tempdir()?;
 
@@ -113,20 +108,14 @@ async fn status_reports_every_served_library_marking_the_default() -> Result<()>
             "every mounted library is reported, sorted by name: {resp}"
         );
 
-        let defaults: Vec<&str> = served
-            .iter()
-            .filter(|e| e["default"] == true)
-            .filter_map(|e| e["name"].as_str())
-            .collect();
-        assert_eq!(
-            defaults,
-            ["alpha"],
-            "exactly the registry default carries `default`: {resp}"
-        );
-
-        // Each row's root is its own, so a client can tell which library
-        // an unnamed call would reach without asking a second method.
+        // Each row is a name and its own root, and nothing else.
         for row in served {
+            let mut keys: Vec<&str> = row
+                .as_object()
+                .map(|o| o.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            keys.sort_unstable();
+            assert_eq!(keys, ["data_dir", "name"], "{resp}");
             let name = row["name"].as_str().unwrap_or_default();
             let root = row["data_dir"]
                 .as_str()

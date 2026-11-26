@@ -35,9 +35,16 @@
 //! only fills a key that is absent, so `bookrack rpc call` stays an
 //! escape hatch rather than a surface with opinions. A method this
 //! build does not know is forwarded untouched.
+//!
+//! A command that acts on one library in this process, with no daemon,
+//! takes its library through [`offline_library`] or [`resolve_offline`]
+//! instead, and is refused in the same words when it names none.
 
 use std::sync::OnceLock;
 
+use bookrack_config::{
+    Config, ConfigError, DaemonConfig, DaemonFlags, EnvSnapshot, LibrarySelection,
+};
 use bookrack_core::{Problem, ProblemData};
 use bookrack_runtime::control::methods::{library_key_for, refuses_library, requires_library};
 use serde_json::Value;
@@ -208,19 +215,64 @@ fn names_a_library(params: &Value, key: &str) -> bool {
 /// is the one the command spells the key with.
 fn library_required(method: &str, key: &str) -> Problem {
     let flag = if key == "name" { "--name" } else { "--library" };
+    names_no_library(
+        format!(
+            "The `{method}` call behind it acts on one library, and the invocation names none."
+        ),
+        flag,
+    )
+}
+
+/// The three parts of a refusal for an invocation that names no
+/// library: `detail` says what needed one, the hint names `flag`.
+fn names_no_library(detail: String, flag: &str) -> Problem {
     Problem {
         summary: "this command names no library".to_string(),
         data: ProblemData {
-            detail: Some(format!(
-                "The `{method}` call behind it acts on one library, and the invocation \
-                 names none."
-            )),
+            detail: Some(detail),
             hint: Some(format!(
                 "Pass `{flag} <name>`; `bookrack libraries list` shows the registered names."
             )),
             retryable: false,
         },
     }
+}
+
+/// The library `command`, which acts on one library in this process,
+/// is run against: the invocation's `--library`. An invocation that
+/// names none is refused before anything is resolved, in the words a
+/// daemon-routed command is refused in.
+pub fn offline_library<'a>(
+    selection: &'a LibrarySelection,
+    command: &str,
+) -> Result<&'a str, BookrackCliError> {
+    selection
+        .library
+        .as_deref()
+        .ok_or_else(|| BookrackCliError::LibraryRequired {
+            problem: names_no_library(
+                format!("`bookrack {command}` acts on one library, and the invocation names none."),
+                "--library",
+            ),
+        })
+}
+
+/// [`offline_library`], resolved: the named library's configuration,
+/// against a daemon configuration resolved from this process's
+/// environment.
+pub fn resolve_offline(selection: &LibrarySelection, command: &str) -> eyre::Result<Config> {
+    let name = offline_library(selection, command)?;
+    // root identity: gated; every caller of resolve_offline carries its own marker
+    Ok(resolve_named(name)?)
+}
+
+/// Resolve the library registered as `name` against a daemon
+/// configuration resolved from this process's environment: the one
+/// resolution every command that reads a library in this process makes.
+pub fn resolve_named(name: &str) -> Result<Config, ConfigError> {
+    let daemon = DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default());
+    // root identity: gated; every caller of resolve_named carries its own marker
+    Config::resolve(name, &daemon)
 }
 
 /// The refusal a method that cannot take a selection earns.

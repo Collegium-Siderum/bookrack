@@ -18,13 +18,17 @@
 
 use bookrack_catalog::{Catalog, RetrievalCallHit, RetrievalCallListing};
 use bookrack_cli_grammar::RetrievalAction;
-use bookrack_config::Config;
 use eyre::{Context as _, Result};
 
 /// Dispatch the requested `bookrack retrieval` action.
 pub fn run(selection: &bookrack_config::LibrarySelection, action: RetrievalAction) -> Result<()> {
+    let verb = match &action {
+        RetrievalAction::List { .. } => "retrieval list",
+        RetrievalAction::Show { .. } => "retrieval show",
+    };
+    let library = crate::library_param::offline_library(selection, verb)?;
     // root identity: read-only
-    let cfg = Config::resolve(selection).context("resolve configuration")?;
+    let cfg = crate::library_param::resolve_named(library).context("resolve configuration")?;
     let catalog_db = cfg.catalog_db();
     // A missing catalog means nothing was ever recorded: report the
     // explicit zero instead of materialising a database to read it.

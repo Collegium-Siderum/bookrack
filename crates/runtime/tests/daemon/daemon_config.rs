@@ -31,10 +31,7 @@ fn world() -> (&'static Sandbox, PathBuf, PathBuf) {
             bookrack_corpus::Corpus::open_for_write(&root.join(db)).expect("seed corpus");
         }
     }
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     (sandbox, alpha, beta)
 }
 

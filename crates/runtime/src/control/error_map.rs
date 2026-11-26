@@ -275,14 +275,6 @@ pub(crate) fn registry_err(e: RegistryError) -> RpcError {
     rpc_from_classified(error_class::from_registry(&e))
 }
 
-/// Map a directly-held [`ConfigError`] from a registry write onto the
-/// corresponding wire code. An unknown library named against the
-/// on-disk registry is caller input ([`INVALID_LIBRARY`]); every other
-/// registry fault is a server-side [`INTERNAL_ERROR`].
-pub(crate) fn config_err(e: ConfigError) -> RpcError {
-    rpc_from_classified(error_class::from_config(&e))
-}
-
 /// Map a refused runtime mount of `name` onto the corresponding wire
 /// code.
 ///
@@ -521,12 +513,6 @@ mod tests {
         });
         assert_eq!(unknown.code, INVALID_LIBRARY);
         assert_eq!(unknown.message, "no library named \"ghost\"");
-
-        let config = config_err(ConfigError::UnknownLibrary {
-            name: "ghost".into(),
-            available: vec!["main".into()],
-        });
-        assert_eq!(config.code, INVALID_LIBRARY);
 
         let reference = reference_err(ReferenceError::Open {
             path: std::path::PathBuf::from("/some/where/reference.db"),

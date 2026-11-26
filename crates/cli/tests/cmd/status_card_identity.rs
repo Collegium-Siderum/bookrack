@@ -55,10 +55,7 @@ async fn the_card_lists_the_served_libraries_and_counts_come_from_the_one_named(
         Catalog::open_for_write_unbacked(&beta.join("catalog.db")).expect("open the beta catalog"),
     );
     // `alpha` is the registry default.
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
 
     let lock_path = sandbox.tty_lock_path();
     let mut daemon_cmd = Command::from(

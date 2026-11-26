@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use bookrack_config::{
-    Config, LibraryEntryFields, LibraryKind, load_manifest, new_manifest,
-    upsert_library_entry_claiming_default, write_manifest,
+    Config, LibraryEntryFields, LibraryKind, load_manifest, new_manifest, upsert_library_entry,
+    write_manifest,
 };
 use eyre::{Context, ContextCompat, Result, bail};
 
@@ -49,13 +49,26 @@ impl DaemonLibraries {
 /// answered — the registry read itself never needs a daemon, so the
 /// listing is the same either way apart from the served column and the
 /// skipped libraries' reasons.
+///
+/// A key the registry carries that this build ignores is reported on
+/// stderr, under either output mode, so the listing on stdout keeps
+/// its shape.
 pub fn list(json: bool, daemon: Option<&DaemonLibraries>) -> Result<()> {
     // root identity: registry
-    let entries = bookrack_config::list_libraries().context("list libraries")?;
+    let loaded = bookrack_config::list_libraries_with_notices().context("list libraries")?;
+    let entries = loaded.as_ref().map(|loaded| loaded.entries.as_slice());
     if json {
-        render::libraries_list_json(entries.as_deref(), daemon);
+        render::libraries_list_json(entries, daemon);
     } else {
-        render::libraries_list(entries.as_deref(), daemon);
+        render::libraries_list(entries, daemon);
+    }
+    for notice in loaded.iter().flat_map(|loaded| &loaded.notices) {
+        eprintln!(
+            "notice: the registry key `{}` is {} and ignored: {}",
+            notice.key(),
+            notice.kind(),
+            notice.help()
+        );
     }
     Ok(())
 }
@@ -192,7 +205,7 @@ where
         uuid: Some(manifest.uuid.clone()),
         mount_at_start: None,
     };
-    upsert_library_entry_claiming_default(registry_path, new_name, &entry)
+    upsert_library_entry(registry_path, new_name, &entry)
         .with_context(|| format!("register '{}' in {}", new_name, registry_path.display()))?;
 
     println!();

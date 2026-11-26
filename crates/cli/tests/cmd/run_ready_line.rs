@@ -42,10 +42,7 @@ async fn the_ready_line_is_unchanged_and_skipped_libraries_follow_it() {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let _held = bookrack_session::RootLock::acquire(&beta, std::process::id(), "test")
         .expect("hold the beta root");
     let lock_path = sandbox.tty_lock_path();

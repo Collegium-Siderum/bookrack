@@ -66,10 +66,7 @@ async fn a_listing_names_the_library_its_rows_came_from() {
     seed(&alpha, "alpha");
     seed(&beta, "beta");
     // `alpha` is the registry default; both libraries are served.
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
 
     let lock_path = sandbox.tty_lock_path();
     let mut daemon_cmd = Command::from(

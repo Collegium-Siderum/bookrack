@@ -19,8 +19,6 @@
 //! string entries in place.
 //!
 //! ```toml
-//! default = "prod"
-//!
 //! [libraries.prod]
 //! data_dir = "/abs/path/to/prod-root"
 //! kind     = "prod"
@@ -34,10 +32,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// A parsed registry: named libraries and an optional default.
+/// A parsed registry: named libraries, and the retired `default` key
+/// when the file still carries one.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Registry {
-    /// Library used when no `--library` selects one. Optional.
+    /// The `default = "<name>"` an older build wrote. It selects
+    /// nothing: it is read so the registry's readers can report it.
     #[serde(default)]
     pub default: Option<String>,
     /// Named libraries, each mapping to an absolute data root in one of

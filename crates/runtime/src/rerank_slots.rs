@@ -952,7 +952,6 @@ mod tests {
                     handle,
                     lease: Some(acquired.lease.into_mount_lease()),
                 }],
-                None,
                 Arc::new(bookrack_ops::write_session::NoopChangeSink),
                 None,
             );

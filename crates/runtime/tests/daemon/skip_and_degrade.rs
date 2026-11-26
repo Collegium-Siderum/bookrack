@@ -228,10 +228,7 @@ async fn a_library_whose_catalog_this_build_cannot_read_is_skipped() -> Result<(
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     break_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
@@ -285,7 +282,7 @@ async fn a_reference_store_behind_this_build_is_migrated_at_bring_up() -> Result
     use bookrack_refs::{TARGET_VERSION, fixtures};
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let store = alpha.join("reference.db");
     fixtures::create_at_version(&store, TARGET_VERSION - 1);
     let runtime_root = tempfile::tempdir()?;
@@ -314,10 +311,7 @@ async fn a_library_whose_reference_store_is_newer_than_this_build_is_skipped() -
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let store = beta.join("reference.db");
     drop(bookrack_refs::Refs::open_for_write(&store, &beta.join("backup")).expect("seed"));
     bookrack_dbkit::open_production(&store)
@@ -383,10 +377,7 @@ async fn a_library_whose_root_another_process_holds_is_skipped() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let _held = hold_root(&beta);
     let runtime_root = tempfile::tempdir()?;
 
@@ -409,10 +400,7 @@ async fn a_library_skipped_for_its_profile_leaves_the_daemon_up() -> Result<()> 
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     declare_profile(&beta, "beta", "ghost");
     let runtime_root = tempfile::tempdir()?;
 
@@ -433,10 +421,7 @@ async fn a_missing_root_on_another_library_is_skipped() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.path().join("roots").join("beta-missing");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
@@ -457,23 +442,21 @@ async fn a_missing_root_on_another_library_is_skipped() -> Result<()> {
     stop(runtime).await
 }
 
-/// Two entries on one root: the default claims it, the other is skipped
-/// with a reason naming both.
+/// Two entries on one root: the first by name claims it, whatever
+/// order the file lists them in, and the other is skipped with a reason
+/// naming both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_duplicate_root_keeps_the_default() -> Result<()> {
+async fn a_duplicate_root_is_claimed_in_name_order() -> Result<()> {
     let sandbox = world();
     let shared = sandbox.data_root("shared-root");
-    sandbox.write_registry_entries(
-        Some("zeta"),
-        &[("alpha", shared.as_path()), ("zeta", shared.as_path())],
-    );
+    sandbox.write_registry_entries(&[("zeta", shared.as_path()), ("alpha", shared.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let runtime = start(runtime_root.path(), false).await?;
-    assert!(runtime.registry.get("zeta").is_ok());
-    let record = skip_record(&runtime, "alpha")?;
+    assert!(runtime.registry.get("alpha").is_ok());
+    let record = skip_record(&runtime, "zeta")?;
     let detail = record.reason().data.detail.as_deref().unwrap_or("");
-    assert!(detail.contains("\"zeta\""), "{detail}");
+    assert!(detail.contains("\"alpha\""), "{detail}");
     assert!(
         detail.contains(&shared.display().to_string()),
         "the reason names the shared root: {detail}"
@@ -490,14 +473,11 @@ async fn libraries_sharing_a_bad_embed_backend_are_all_named() -> Result<()> {
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     let gamma = sandbox.data_root("gamma-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[
-            ("alpha", alpha.as_path()),
-            ("beta", beta.as_path()),
-            ("gamma", gamma.as_path()),
-        ],
-    );
+    sandbox.write_registry_entries(&[
+        ("alpha", alpha.as_path()),
+        ("beta", beta.as_path()),
+        ("gamma", gamma.as_path()),
+    ]);
     declare_profile(&beta, "beta", "offmodel");
     declare_profile(&gamma, "gamma", "offmodel");
     let runtime_root = tempfile::tempdir()?;
@@ -522,10 +502,7 @@ async fn an_unnamed_submit_is_refused_when_the_default_was_skipped() -> Result<(
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let _held = hold_root(&alpha);
     let fixture_dir = tempfile::tempdir()?;
     let book = fixture_dir.path().join("synthetic-ledger.txt");
@@ -598,10 +575,7 @@ async fn unnamed_jobs_are_failed_rather_than_pinned() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let rows = vec![
         unnamed_row("0a000000-0000-7000-8000-000000000001", "", "pending"),
         unnamed_row("0b000000-0000-7000-8000-000000000002", "", "failed"),
@@ -653,10 +627,7 @@ async fn no_library_coming_up_leaves_the_daemon_serving_none() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     break_catalog(&alpha);
     let held = hold_root(&beta);
     let runtime_root = tempfile::tempdir()?;
@@ -685,10 +656,7 @@ async fn jobs_against_a_skipped_library_fail_at_bring_up() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     break_catalog(&beta);
     let beta_pending = "0e000000-0000-7000-8000-000000000005";
     let beta_running = "0f000000-0000-7000-8000-000000000006";
@@ -750,10 +718,7 @@ async fn a_retry_keeps_the_bring_up_failure_on_a_skipped_librarys_row() -> Resul
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     break_catalog(&beta);
     let beta_pending = "11000000-0000-7000-8000-000000000008";
     let alpha_failed = "12000000-0000-7000-8000-000000000009";
@@ -837,10 +802,7 @@ async fn a_named_call_to_a_skipped_library_says_why_and_a_repair_clears_it() -> 
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     break_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
@@ -911,14 +873,11 @@ async fn a_failing_default_leaves_each_library_its_own_reranker() -> Result<()> 
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     let gamma = sandbox.data_root("gamma-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[
-            ("alpha", alpha.as_path()),
-            ("beta", beta.as_path()),
-            ("gamma", gamma.as_path()),
-        ],
-    );
+    sandbox.write_registry_entries(&[
+        ("alpha", alpha.as_path()),
+        ("beta", beta.as_path()),
+        ("gamma", gamma.as_path()),
+    ]);
     declare_profile(&beta, "beta", "plain");
     declare_profile(&gamma, "gamma", "reranked");
     let _held = hold_root(&alpha);
@@ -955,14 +914,11 @@ async fn a_runtime_mount_of_a_still_broken_library_refuses_with_the_skips_wordin
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     let gamma = sandbox.path().join("roots").join("gamma-missing");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[
-            ("alpha", alpha.as_path()),
-            ("beta", beta.as_path()),
-            ("gamma", gamma.as_path()),
-        ],
-    );
+    sandbox.write_registry_entries(&[
+        ("alpha", alpha.as_path()),
+        ("beta", beta.as_path()),
+        ("gamma", gamma.as_path()),
+    ]);
     break_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
@@ -1062,10 +1018,7 @@ async fn a_held_root_says_mount_once_on_the_record_the_mount_and_a_read() -> Res
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let held = hold_root(&beta);
     let runtime_root = tempfile::tempdir()?;
 
@@ -1168,10 +1121,7 @@ async fn a_catalog_holding_retired_labels_is_skipped_with_the_removal_and_no_mou
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     retire_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
@@ -1245,10 +1195,7 @@ async fn libraries_holding_retired_labels_leave_the_daemon_serving_none() -> Res
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     retire_catalog(&alpha);
     retire_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
@@ -1271,10 +1218,7 @@ async fn jobs_against_a_library_holding_retired_labels_are_told_no_retry() -> Re
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     retire_catalog(&beta);
     let beta_pending = "11000000-0000-7000-8000-000000000008";
     seed_queue(vec![unnamed_row(beta_pending, "beta", "pending")])?;

@@ -14,8 +14,8 @@ use bookrack_config::{
     AddOptions, AddOutcome, Config, DaemonConfig, DaemonFlags, EmbedConfig, EnvSnapshot,
     LibraryConfig, LibraryEntryFields, LibraryKind, LibraryManifest, MANIFEST_FILENAME, RootConfig,
     add_library, default_data_root, load_manifest, locate_pdfium, new_manifest,
-    pdfium_library_filename, portable_data_dir, registry_target_path,
-    upsert_library_entry_claiming_default, write_manifest,
+    pdfium_library_filename, portable_data_dir, registry_target_path, upsert_library_entry,
+    write_manifest,
 };
 
 use bookrack_corpus::Corpus;
@@ -161,7 +161,6 @@ pub(super) async fn register_existing_library(root: &Path) -> Result<RegisterSum
         None,
         AddOptions {
             new_uuid: false,
-            default_when_absent: true,
             mount_at_start: None,
         },
         // The root carries a manifest, so none is written and this is
@@ -419,7 +418,7 @@ fn build_embedder(embed_cfg: &EmbedConfig) -> Result<OllamaEmbedClient> {
 fn finalize(data_root: &Path) -> Result<FinalizeSummary> {
     create_data_root_skeleton(data_root)?;
     let (manifest, manifest_kept) = ensure_library_manifest(data_root, "default")?;
-    let registry = write_default_registry(data_root, &manifest)?;
+    let registry = write_registry_entry(data_root, &manifest)?;
     Ok(FinalizeSummary {
         data_root: data_root.to_path_buf(),
         name: String::from("default"),
@@ -455,12 +454,12 @@ fn ensure_library_manifest(data_root: &Path, name: &str) -> Result<(LibraryManif
     Ok((manifest, false))
 }
 
-/// Register `default = <data_root>` in the registry the write-side
-/// commands target (`BOOKRACK_REGISTRY` when set, else the
+/// Register `data_root` under the name `default` in the registry the
+/// write-side commands target (`BOOKRACK_REGISTRY` when set, else the
 /// platform-default file), caching the manifest's identity fields in
 /// the entry. Returns `None` when no registry path could be resolved;
 /// the driver then says how to register the library later.
-fn write_default_registry(data_root: &Path, manifest: &LibraryManifest) -> Result<Option<PathBuf>> {
+fn write_registry_entry(data_root: &Path, manifest: &LibraryManifest) -> Result<Option<PathBuf>> {
     let Some(path) = registry_target_path() else {
         return Ok(None);
     };
@@ -473,7 +472,7 @@ fn write_default_registry(data_root: &Path, manifest: &LibraryManifest) -> Resul
         uuid: Some(manifest.uuid.clone()),
         mount_at_start: None,
     };
-    upsert_library_entry_claiming_default(&path, "default", &entry)
+    upsert_library_entry(&path, "default", &entry)
         .with_context(|| format!("register {} into registry", data_root.display()))?;
     Ok(Some(path))
 }

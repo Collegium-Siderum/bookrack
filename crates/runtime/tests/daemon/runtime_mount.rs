@@ -32,7 +32,7 @@ fn world() -> (&'static Sandbox, PathBuf, PathBuf) {
     let beta = sandbox.data_root("beta-root");
     initialize(&alpha);
     initialize(&beta);
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     (sandbox, alpha, beta)
 }
 
@@ -50,7 +50,7 @@ fn initialize(root: &Path) {
 
 /// Add `beta` to the on-disk registry after the daemon is already up.
 fn register_beta(sandbox: &Sandbox, alpha: &Path, beta: &Path) {
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha), ("beta", beta)]);
+    sandbox.write_registry_entries(&[("alpha", alpha), ("beta", beta)]);
 }
 
 async fn start(runtime_root: &Path) -> Result<DaemonRuntime> {
@@ -186,10 +186,7 @@ async fn mount_refuses_a_root_another_mount_already_claims() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(runtime_root.path()).await?;
     // `twin` names the root `alpha` is already served from.
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("twin", alpha.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("twin", alpha.as_path())]);
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
@@ -242,10 +239,7 @@ async fn unmount_releases_the_data_root_lock() -> Result<()> {
 
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime = start(runtime_root.path()).await?;
 
     // Held while served, so the release below is a change of state and
@@ -301,10 +295,7 @@ async fn unmount_releases_the_data_root_lock() -> Result<()> {
 async fn unmount_refuses_a_library_with_queued_work() -> Result<()> {
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
@@ -379,10 +370,7 @@ async fn unmount_refuses_a_library_with_queued_work() -> Result<()> {
 async fn unmount_takes_the_default_and_then_the_last_library() -> Result<()> {
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime = start(runtime_root.path()).await?;
 
     let sock = runtime.control_sock.path.clone();
@@ -594,14 +582,11 @@ async fn a_forked_library_is_served_without_a_restart() -> Result<()> {
 async fn fork_reports_when_the_new_library_could_not_be_mounted() -> Result<()> {
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime = start(runtime_root.path()).await?;
     // Somebody else edits the registry: `beta` is served but no longer
     // registered, so its name is free as far as `fork` can tell.
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
 
     let clone_parent = tempfile::tempdir()?;
     let clone_root = clone_parent.path().join("beta-clone-root");
@@ -667,73 +652,6 @@ async fn fork_reports_when_the_new_library_could_not_be_mounted() -> Result<()> 
             root.ends_with("beta-root"),
             "the failed mount displaced the library already serving that name: {resp}"
         );
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":99,"method":"daemon.shutdown"}"#,
-        )
-        .await?;
-        let _ = recv(&mut reader).await?;
-        Ok::<(), eyre::Report>(())
-    });
-    join_with_deadline(runtime, repl_handle, driver).await
-}
-
-/// Moving the default pointer at a library the daemon is not serving
-/// mounts the target, so the daemon serves the library the pointer
-/// names.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn set_default_mounts_a_registered_but_unmounted_library() -> Result<()> {
-    let (sandbox, alpha, beta) = world();
-    let runtime_root = tempfile::tempdir()?;
-    let runtime = start(runtime_root.path()).await?;
-    register_beta(sandbox, &alpha, &beta);
-    assert!(
-        runtime.registry.get("beta").is_err(),
-        "the fixture has to start with beta registered but unmounted",
-    );
-
-    let sock = runtime.control_sock.path.clone();
-    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
-
-    let driver = tokio::spawn(async move {
-        let (mut reader, mut w) = connect(&sock).await?;
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":1,"method":"library.set_default","params":{"name":"beta"}}"#,
-        )
-        .await?;
-        let resp = recv(&mut reader).await?;
-        assert!(
-            resp["error"].is_null(),
-            "a registered library the daemon had not mounted was refused: {resp}"
-        );
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"library.list"}"#,
-        )
-        .await?;
-        let resp = recv(&mut reader).await?;
-        let mut names = library_names(&resp)?;
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            ["alpha", "beta"],
-            "the new default has to be served, not just pointed at: {resp}"
-        );
-
-        // A read naming it reaches the root the mount opened.
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":3,"method":"library.info","params":{"name":"beta"}}"#,
-        )
-        .await?;
-        let resp = recv(&mut reader).await?;
-        let root = resp["result"]["data_dir"]
-            .as_str()
-            .ok_or_else(|| eyre!("library.info carries no data_dir: {resp}"))?;
-        assert!(root.ends_with("beta-root"), "{resp}");
 
         send(
             &mut w,

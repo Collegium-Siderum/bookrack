@@ -114,7 +114,7 @@ async fn run(spawn: Spawn, args: &[&str]) -> (Option<i32>, String, String) {
 async fn apply_executes_under_each_library_selector() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root(LIBRARY);
-    let registry = sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
+    let registry = sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
     let profiles = registry
         .parent()
         .expect("the registry has a parent")

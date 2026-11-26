@@ -479,7 +479,7 @@ async fn a_library_scoped_row_names_the_root_it_was_read_from() -> Result<()> {
     let b = sandbox.data_root("b");
     std::fs::write(a.join("config.toml"), "[search]\ntop_k = 5\n")?;
     std::fs::write(b.join("config.toml"), "[search]\ntop_k = 7\n")?;
-    sandbox.write_registry_entries(None, &[("a", &a), ("b", &b)]);
+    sandbox.write_registry_entries(&[("a", &a), ("b", &b)]);
 
     let out = run(&sandbox, &["--json", "--library", "b"], &[]).await?;
     let report = report(&out)?;
@@ -630,7 +630,7 @@ async fn two_libraries_keep_their_own_top_k_under_one_environment() -> Result<()
     let sandbox = Sandbox::new();
     let a = sandbox.data_root("a");
     let b = sandbox.data_root("b");
-    sandbox.write_registry_entries(None, &[("a", &a), ("b", &b)]);
+    sandbox.write_registry_entries(&[("a", &a), ("b", &b)]);
     std::fs::write(a.join("config.toml"), "[search]\ntop_k = 2\n")?;
     let env = [("BOOKRACK_SEARCH_TOP_K", "9")];
 

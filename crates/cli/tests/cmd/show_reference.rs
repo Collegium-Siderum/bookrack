@@ -61,10 +61,7 @@ async fn serve_alpha_and_beta() -> (Sandbox, DaemonProcess) {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     build_tiny_reference_book(&sandbox, "alpha", &alpha).await;
 
     let lock_path = sandbox.tty_lock_path();

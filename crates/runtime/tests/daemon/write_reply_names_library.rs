@@ -4,9 +4,8 @@
 //! success reply, the library it acted on.
 //!
 //! The name is the one the call's `library` parameter carries. Two
-//! libraries, both served: `alpha` is the registry default and `beta`
-//! is not, so a reply that named the default pointer instead of the
-//! library it was given is observable. The embedder probe daemon
+//! libraries, both served, so a reply that named another library than
+//! the one it was given is observable. The embedder probe daemon
 //! bring-up performs is answered by `bookrack_test_support::EmbedStub`,
 //! so no Ollama daemon is required.
 
@@ -29,36 +28,25 @@ struct Roots {
     alpha: PathBuf,
 }
 
-/// Isolate the process and seed a two-library registry: `alpha` (the
-/// registry default) and `beta`, each with its own data root under the
-/// sandbox.
+/// Isolate the process and seed a two-library registry, `alpha` and
+/// `beta`, each with its own data root under the sandbox.
 fn world() -> &'static Roots {
     static ROOTS: OnceLock<Roots> = OnceLock::new();
     let sandbox: &Sandbox = process_env(ProcessEnv::daemon());
     ROOTS.get_or_init(|| {
         let alpha = sandbox.data_root("alpha-root");
         let beta = sandbox.data_root("beta-root");
-        sandbox.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-        );
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
         Roots { alpha }
     })
 }
 
-/// Bring the daemon up serving `alpha`, the registry default, and
-/// `beta` beside it.
+/// Bring the daemon up serving `alpha` and `beta`.
 async fn start_beside_beta(runtime_root: &Path) -> Result<DaemonRuntime> {
     let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
-    assert_eq!(
-        runtime.registry.default_name()?.as_deref(),
-        Some("alpha"),
-        "the fixture's default pointer has to name one of the two served \
-         libraries for this test to discriminate"
-    );
     assert_eq!(runtime.registry.len(), 2);
     Ok(runtime)
 }
@@ -89,8 +77,7 @@ async fn ok_result(
 }
 
 /// A planning write answers with its plan and with the library it was
-/// planned against: the one it named, whether or not that is the
-/// registry default.
+/// planned against: the one it named, for each of the two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_planning_write_names_the_library_it_was_given() -> Result<()> {
     world();
@@ -103,19 +90,14 @@ async fn a_planning_write_names_the_library_it_was_given() -> Result<()> {
         let (mut reader, mut w) = connect(&sock).await?;
         let mut id = 0u64;
 
-        // Control: the daemon itself marks `alpha` as the default among
-        // two served rows, so a wrong answer below is the reply's doing
-        // and not the fixture's.
+        // Control: the daemon serves both, so a wrong answer below is the
+        // reply's doing and not the fixture's.
         id += 1;
         let status = ok_result(&mut reader, &mut w, id, "daemon.status", Value::Null).await?;
         let served = status["served"]
             .as_array()
             .with_context(|| format!("status carries no served rows: {status}"))?;
-        let default_row = served
-            .iter()
-            .find(|row| row["default"] == Value::Bool(true))
-            .with_context(|| format!("no default row in served: {status}"))?;
-        assert_eq!(default_row["name"], "alpha", "{status}");
+        assert_eq!(served.len(), 2, "{status}");
 
         for library in ["alpha", "beta"] {
             id += 1;

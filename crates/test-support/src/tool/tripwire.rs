@@ -955,10 +955,9 @@ mod tests {
         let fixture = Fixture::new();
         let elsewhere = tempfile::tempdir().expect("tempdir");
         let alpha = fixture.host.data_root("alpha");
-        fixture.host.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", elsewhere.path())],
-        );
+        fixture
+            .host
+            .write_registry_entries(&[("alpha", alpha.as_path()), ("beta", elsewhere.path())]);
         assert_trips(&fixture.check(), Rule::T2Registry, "\"beta\"");
     }
 
@@ -980,7 +979,7 @@ mod tests {
         let alpha = fixture.host.data_root("alpha");
         fixture
             .host
-            .write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+            .write_registry_entries(&[("alpha", alpha.as_path())]);
         let copy = tempfile::tempdir().expect("tempdir");
         let copied = copy.path().join("registry.toml");
         std::fs::copy(fixture.host.registry_path(), &copied).expect("copy registry");

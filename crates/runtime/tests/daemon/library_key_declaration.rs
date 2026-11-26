@@ -132,10 +132,7 @@ async fn a_routed_method_honours_the_key_the_registry_declares() -> Result<()> {
             bookrack_corpus::Corpus::open_for_write(&root.join(db))?;
         }
     }
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let mut opts = RuntimeOpts::headless(None);

@@ -34,7 +34,7 @@
 use std::path::{Path, PathBuf};
 
 use bookrack_config::{
-    Config, ConfigError, LibraryEntry, MANIFEST_FILENAME, list_libraries, load_manifest, same_root,
+    Config, ConfigError, LibraryEntry, MANIFEST_FILENAME, list_libraries, load_manifest,
 };
 use bookrack_core::{Explain, Problem};
 
@@ -157,25 +157,24 @@ impl Explain for OfflineWriteRefusal {
 }
 
 /// Refuse a write to the root `config` resolved, when the registry
-/// entry that root belongs to caches a uuid the root does not carry.
-/// The entry is the one the resolution named, or, for a configuration
-/// built directly with no name, the one whose data root is that path. A root no
-/// entry claims either way has nothing to compare and passes.
+/// entry it was resolved from caches a uuid the root does not carry. A
+/// configuration built directly names no library, so no entry vouches
+/// for its root and it passes; so does a name the registry no longer
+/// carries.
 ///
 /// A registry that cannot be read is an error, not a pass: the
 /// resolution that produced `config` read the same file a moment ago.
 pub fn refuse_offline_write(config: &Config) -> eyre::Result<()> {
-    let root = config.data_dir();
-    // root identity: registry; the offline gate looks its entry up here
-    let entries = list_libraries()?.unwrap_or_default();
-    let entry = match config.library() {
-        Some(name) => entries.into_iter().find(|entry| entry.name == name),
-        None => entries
-            .into_iter()
-            .find(|entry| same_root(&entry.data_dir, root)),
+    let Some(name) = config.library() else {
+        return Ok(());
     };
+    // root identity: registry; the offline gate looks its entry up here
+    let entry = list_libraries()?
+        .unwrap_or_default()
+        .into_iter()
+        .find(|entry| entry.name == name);
     match entry {
-        Some(entry) => verify_registered_identity(&entry, root)
+        Some(entry) => verify_registered_identity(&entry, config.data_dir())
             .map_err(|fault| OfflineWriteRefusal(fault).into()),
         None => Ok(()),
     }
@@ -245,7 +244,6 @@ mod tests {
         LibraryEntry {
             name: name.to_string(),
             data_dir: root.to_path_buf(),
-            is_default: false,
             kind: LibraryKind::Test,
             description: None,
             index_profile: None,

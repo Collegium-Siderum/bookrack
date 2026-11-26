@@ -337,18 +337,22 @@ async fn corpus(action: PapersCorpusAction, runtime_dir: Option<PathBuf>) -> Res
                  above, then re-embed each paper's abstract into lancedb_papers.\n\
                  This is irreversible (the existing corpus tree is replaced).\n\
                  Type 'yes' to continue: "
+                    .to_string()
             } else {
-                "About to overwrite papers_corpus.db node rows for the intakes\n\
-                 above. lancedb_papers will retain its current chunks; the\n\
-                 index_meta build stamps are re-stamped from the existing chunks\n\
-                 so search can continue to run. Re-embed with\n\
-                 `bookrack papers vectors reembed` if you bumped the chunking\n\
-                 or normalization algorithm. This is irreversible (the existing\n\
-                 corpus tree is replaced).\n\
-                 Type 'yes' to continue: "
+                format!(
+                    "About to overwrite papers_corpus.db node rows for the intakes\n\
+                     above. lancedb_papers will retain its current chunks; the\n\
+                     index_meta build stamps are re-stamped from the existing chunks\n\
+                     so search can continue to run. Re-embed with\n\
+                     `bookrack papers vectors reembed --library {}` if you bumped the\n\
+                     chunking or normalization algorithm. This is irreversible (the\n\
+                     existing corpus tree is replaced).\n\
+                     Type 'yes' to continue: ",
+                    call.library().unwrap_or("<name>")
+                )
             };
             let client = helpers::connect(runtime_dir.as_deref()).await?;
-            helpers::run_pinned_destructive(client, call, dry_run, yes, prompt).await
+            helpers::run_pinned_destructive(client, call, dry_run, yes, &prompt).await
         }
     }
 }

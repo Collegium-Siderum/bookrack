@@ -53,10 +53,7 @@ async fn the_named_library_reaches_doctor_and_diagnose_through_the_daemon() -> R
     let beta = sandbox.data_root("beta-root");
     seed_root(&alpha)?;
     seed_root(&beta)?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
     let mut opts = RuntimeOpts::headless(None);

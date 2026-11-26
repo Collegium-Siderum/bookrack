@@ -469,7 +469,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("registry.toml");
         std::fs::write(&path, "[libraries\nthis is not TOML\n").expect("write the registry");
-        let err = bookrack_config::list_libraries_with_default_at_if_present(&path)
+        let err = bookrack_config::list_libraries_with_notices_at_if_present(&path)
             .expect_err("the fixture does not parse");
         let ConfigError::RegistryMalformed { source, .. } = &err else {
             panic!("a parse failure is RegistryMalformed: {err:?}");

@@ -104,7 +104,7 @@ pub enum CmdInputError {
 /// The next step for both "the selector resolved to nothing" variants.
 /// Shared as one constant because the two differ only in which
 /// selector was used, which the summary already says.
-const LIST_INTAKES: &str = "Run `bookrack list` to see the registered intakes.";
+const LIST_INTAKES: &str = "Run `bookrack list --library <name>` to see the registered intakes.";
 
 impl Explain for CmdInputError {
     fn explain(&self) -> Problem {

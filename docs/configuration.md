@@ -6,33 +6,39 @@ running a library day to day see [operating.md](operating.md); the
 authoritative, commented list of every environment variable is
 [`.env.example`](../.env.example).
 
-## Data-root resolution order
+## Selecting a library
 
-bookrack selects a library by its registry name, and the library's
-data root is the one its registry entry records. A root is never
-selected by its path: one that is not registered yet is registered
-first, with `bookrack libraries register <path>`. Three sources, highest
-first:
+A library is selected by `--library <name>`, nothing else, and its data
+root is the one its registry entry records. A root is never selected by
+its path: one that is not registered yet is registered first, with
+`bookrack libraries register <path>`. The name is looked up in the
+registry `BOOKRACK_REGISTRY` names, and otherwise in the
+platform-default registry at `<config_dir>/bookrack/registry.toml`; a
+variable that names a registry makes that registry the only one
+consulted. `<config_dir>` is:
 
-1. `--library <name>` flag (looked up in the registry named by
-   `BOOKRACK_REGISTRY`)
-2. The `default` entry of the registry named by `BOOKRACK_REGISTRY`
-3. The `default` entry of the platform-default registry at
-   `<config_dir>/bookrack/registry.toml` — **only when
-   `BOOKRACK_REGISTRY` is unset or blank**; a variable that names a
-   registry makes that registry the only one consulted, and this rung
-   is not reached. `<config_dir>` is:
+| Platform | `<config_dir>` |
+| --- | --- |
+| macOS | `~/Library/Application Support` |
+| Linux | `$XDG_CONFIG_HOME`, or `~/.config` if unset |
+| Windows | `%APPDATA%` (the Roaming AppData directory) |
 
-   | Platform | `<config_dir>` |
-   | --- | --- |
-   | macOS | `~/Library/Application Support` |
-   | Linux | `$XDG_CONFIG_HOME`, or `~/.config` if unset |
-   | Windows | `%APPDATA%` (the Roaming AppData directory) |
+`bookrack init` writes the platform-default registry. A registry that
+cannot be read fails the lookup, and it fails naming the registry
+rather than reporting that no library is configured.
 
-`bookrack init` writes step 3's registry file by default. The order
-applies to a command that resolves a data root in this process; a
-command that acts through a running daemon takes the library from
-`--library` alone (*Selecting a library on a running daemon* below).
+A command that acts on one library needs `--library`: without it the
+command is refused with exit code 2, `this command names no library`,
+before it connects to a daemon or reads anything, whether it acts
+through a running daemon or in its own process (`runs`, `retrieval`,
+`distill build`, `verify` and `list`, `index-profile current` and
+`apply`, the `doctor` repairs). A registry's `default` key does not
+stand in for it — it selects nothing (*The library registry* below) —
+and neither does a daemon that happens to serve one library.
+`libraries info` takes the name as `--name` as well. `doctor` and
+`config effective` without a library report the process alone, and
+`ingest --rule --dry-run` previews a rule against the shipped audit
+data, and `distill lint` reads only its source files, without one.
 
 `BOOKRACK_DATA_DIR` is retired: a value set in the environment or in
 `.env` selects nothing, and is reported as retired by `bookrack config
@@ -41,29 +47,16 @@ effective`, `bookrack doctor`, and the daemon's log at start. The
 `bookrack init` offers to create a library there or, when it already
 holds one, to register it.
 
-Every source reads the registry, so a registry that cannot be read
-fails the resolution, and it fails naming the registry rather than
-reporting that no library is configured.
-
 ## Selecting a library on a running daemon
 
-The order above chooses a data root for a command that resolves one
-itself. A command that routes through a running daemon does not: the
-daemon already serves its libraries, and what travels with the call is
-the library's name.
-
-`--library <name>` travels as itself, and a command that acts on one
-library needs it: without it the command is refused before it connects,
-whether or not a daemon is running, with exit code 2. The registry's
-`default` does not stand in for it, and neither does a daemon that
-happens to serve one library. `libraries info` takes the name as
-`--name` as well, and `doctor` without a library reports the process
-alone. A daemon started with no library named mounts every registered
-library whose `mount_at_start` is on, so any served one is reachable; a
-name the registry does not hold is refused by the daemon as caller
-input, and one it does not serve — left out of the start, skipped at
-bring-up, unmounted, or refused by a mount — is refused with the
-recorded reason and the `libraries mount` command that brings it in.
+A command that routes through a running daemon sends the library's
+name with the call: the daemon already serves its libraries. A daemon
+started with no library named mounts every registered library whose
+`mount_at_start` is on, so any served one is reachable; a name the
+registry does not hold is refused by the daemon as caller input, and
+one it does not serve — left out of the start, skipped at bring-up,
+unmounted, or refused by a mount — is refused with the recorded reason
+and the `libraries mount` command that brings it in.
 `bookrack --library <name> run` mounts that library alone.
 
 Over the control socket and MCP the rule is the same: a library-level
@@ -73,8 +66,8 @@ and the mounted libraries in the hint ([control-plane.md](control-plane.md),
 
 ## The library registry
 
-The registry maps short names to data roots and records the machine's
-`default`. Its entries are metadata-bearing tables — `data_dir`,
+The registry maps short names to data roots. Its entries are
+metadata-bearing tables — `data_dir`,
 `kind`, `description`, `index_profile`, `uuid`, `created_at`,
 `mount_at_start` — and the
 legacy bare-path form (`name = "/path"`) stays permanently readable; a
@@ -110,9 +103,8 @@ Every registry verb resolves locally with no running daemon, so it
 works during a fresh install or a recovery:
 
 ```sh
-bookrack libraries list                       # entries, marking the default
-bookrack libraries info [--name <name>]        # per-library status card
-bookrack libraries default <name>              # persist the default pointer
+bookrack libraries list                       # every entry
+bookrack libraries info --name <name>          # per-library status card
 bookrack libraries add <name> <path>           # register a root under a name
 bookrack libraries register <path>             # name taken from the manifest
 bookrack libraries remove <name> [--purge]     # forget an entry (data kept)
@@ -124,9 +116,8 @@ bookrack libraries fork <name> --data-dir <p>  # clone into a sibling library
 
 `add` and `register` write an identity manifest to a root that lacks one
 (previewed and confirmed first, unless `--yes`); `--new-uuid` re-mints
-the identity so a copied root registers as a distinct library. When the
-registry records no `default`, the entry they write becomes it, and the
-command says so. `--no-mount-at-start` records `mount_at_start = false`
+the identity so a copied root registers as a distinct library.
+`--no-mount-at-start` records `mount_at_start = false`
 on the entry; `--mount-at-start` removes it again, since an entry
 without the key reads as `true`. Running `add` or `register` on an entry
 with neither flag, and every other registry write, leaves the key as it
@@ -138,11 +129,17 @@ its key says. `remove` never deletes data unless `--purge` is given,
 which is gated on a detect verdict and a typed confirmation. `scan
 --register` brings every confirmed root it finds into the registry —
 turning `scan --volumes --register` into a one-command rebuild after a
-reinstall. It records entries only: the `default` pointer is left for
-`libraries default`, as it is by every write that merely refreshes an
-entry (`index-profile apply`, `libraries config`). A running daemon
-routes no call by the pointer: every library-level call names its
-library.
+reinstall.
+
+A registry an earlier build wrote may carry `default = "<name>"`. The
+key selects nothing: no command resolves a library through it, and no
+daemon mounts or routes by it — `mount_at_start` decides what a start
+mounts. Every reader reports it as a key this build ignores —
+`libraries list` on stderr, `config effective` under `registry_notices`,
+`doctor` in a `registry` row, the daemon in its log at start — and every
+write keeps it as written, so an older build sharing the file still
+finds it; `libraries remove` drops it when it names the removed entry.
+`bookrack libraries default` is retired and refused.
 
 ## Per-library settings: `config.toml`
 
@@ -356,10 +353,8 @@ so it stays lost — a variable that is set but blank, or set to text the
 knob cannot parse, offers nothing itself and still does not hand the
 file's line its chance back. The value in that case comes from the
 built-in default, and the table shows the file's line beneath it. The
-data root has no variable of its own: its row names `--library` and
-the two registry defaults, and the rungs below the one that won are not
-shown, because resolution never computed what they would have
-produced.
+data root has no variable of its own: its row names `--library`, the
+one place a library is selected from.
 
 ### How far `.env` reaches
 
@@ -524,15 +519,13 @@ bookrack libraries config <name> index_profile=<profile>
 ```
 
 Five read-only verbs resolve locally with no daemon. `current` needs a
-library and takes it from the ordinary selection — `--library`, then
-the registry default — so it reports on the same root every other
-command would use:
+library and takes it from `--library`, as every other command does:
 
 ```sh
 bookrack index-profile list                 # built-ins + user profiles
 bookrack index-profile show <name>          # source and validation result
 bookrack index-profile validate <name>      # static checks; non-zero on error
-bookrack index-profile current              # what a library runs under, vs its stamps
+bookrack index-profile current --library <name>  # what it runs under, vs its stamps
 bookrack index-profile diff <a> <b>         # two profiles, field by field
 ```
 

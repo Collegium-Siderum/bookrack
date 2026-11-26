@@ -351,8 +351,9 @@ impl WizardDriver for CliWizardDriver {
         match &summary.registry {
             Some(path) => {
                 console.line(&format!(
-                    "      Wrote {} (default = \"default\")",
-                    path.display()
+                    "      Wrote {} (library \"{}\")",
+                    path.display(),
+                    summary.name
                 ));
             }
             None => {

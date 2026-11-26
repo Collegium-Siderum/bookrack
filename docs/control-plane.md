@@ -67,7 +67,7 @@ whether or not the daemon serves the library in question.
 
 The registry lock is different in kind: short, not long. The library
 registry has two kinds of writer — the offline CLI verbs and the daemon
-(`library.fork`, `library.set_default`) — so bare atomic replacement is
+(`library.fork`) — so bare atomic replacement is
 not enough, since two writers' read-modify-write cycles would swallow
 each other. Every registry write verb takes the lock around its read,
 modify, and atomic write, then releases it; readers take no lock and the
@@ -430,7 +430,7 @@ the kind of failure without parsing stderr.
 | --- | --- | --- |
 | `0` | success | — |
 | `1` | internal / unexpected error | color-eyre fallback for unclassified errors; `-32700 parse error`, `-32600 invalid request`, `-32603 internal error`, and unknown JSON-RPC codes; `SessionLockUnreadable` (`bookrack run` on a lock it cannot interpret; an offline `doctor` repair on a lock it cannot read, or a held one naming no control socket, since neither shows the library unserved); `doctor` reported a FAIL row; `verify` judged a finding as damage (see `verify.run` below for the table); `libraries detect` returned a not-a-library or unreadable-manifest verdict |
-| `2` | user / preflight error | daemon not running or unreachable; `show` or `papers show` given an id the library does not hold (a `null` body for a book or paper, no hits for a reference entry); `--library` on a command that reports on the daemon or every library rather than one; `-32601 method not found`, `-32602 invalid params`, `-32010 invalid library`, `-32011 job not found`, `-32012 confirmation required`, `-32013..-32016` plan-id mismatches and plan-target drift, `-32018 state unusable` (a store from another build or with drifted stamps; the hint names the rebuild or the build to run); an offline `doctor` repair (`--close-abandoned-runs`) asked for while a daemon answers on the session lock's control socket; a locally-resolved command rejected operator input (a global `--audit-profile` on a subcommand that does not consume it, judged before any dispatch so the four subcommands that run ahead of the shared resolver — `doctor`, `init`, `run`, `rpc` — refuse it too; `libraries default` naming an unknown library, `libraries detect` given a missing or non-directory path, `libraries add`/`register` given a bad target, a name clash, or a uuid clash it cannot resolve non-interactively, `libraries remove`/`remove --purge` naming an unknown library or a `--purge` target that fails the detect gate, `config effective` given a data root that does not resolve — the report is still printed, with the failure at its head, because a configuration report that fails when the configuration is broken is useless exactly when it is needed); a command that writes to a library from the CLI process — `distill build` (dry run included), `index-profile apply` (dry run included), `libraries config` with an edit, a `doctor` repair, `libraries remove --purge` — found the library's registered data root carrying no identity manifest, or one recording another uuid, judged before anything there is read or written; a wait on queue jobs was refused — `bookrack queue wait`, or `bookrack ingest` and `bookrack glean` once they have submitted and wait — because a `--job` fragment matches no job or more than one, a selected job is pending on a paused queue, the daemon has no queue worker, or the daemon disconnected before every selected job ended (its event stream closed, or a queue read found the connection gone); the queue is read and judged when the wait attaches and again whenever the event stream goes quiet, drops events, or carries `daemon.state = degraded`, and the report of what the wait had seen still goes to stdout (the jobs that had ended as records, the rest by id under `unfinished`); a destructive command needed a confirmation and stdin could not carry one (the stream ended before any byte arrived) — distinct from a typed-in decline, which exits `0`; `bookrack run` refused to start because its registry file cannot be read, or because `--library` names a library the registry does not carry — either is judged before any library is opened, so nothing was half-started. No library stops a start: one that fails — its embed backend unusable (the model is not pulled, or the Ollama endpoint does not answer), its root missing or carrying another library's identity, its reranker backend not to be had — is skipped with its reason and reached again through `libraries mount` once repaired, and a start whose every library failed comes up serving none. The same judgement on a live write or search RPC splits: an unpulled model stays `-32602` and exit `2`, while an unreachable or overloaded backend is `-32017` and exit `4`, because a call that failed mid-session may succeed on the next attempt; `bookrack rpc call` was handed params that are not valid JSON (`RpcParamsInvalid`) or a method name carrying no namespace (`RpcMethodNotNamespaced`), both judged locally before the call is sent; `bookrack init` refused on its input or the host (`--non-interactive` without `--data-dir`, a data root inside the application bundle, a path that is not a directory, a root that already holds a library without `--force`, Ollama unreachable or the embed model not pulled) — each decided before anything is written |
+| `2` | user / preflight error | daemon not running or unreachable; `show` or `papers show` given an id the library does not hold (a `null` body for a book or paper, no hits for a reference entry); `--library` on a command that reports on the daemon or every library rather than one; `-32601 method not found`, `-32602 invalid params`, `-32010 invalid library`, `-32011 job not found`, `-32012 confirmation required`, `-32013..-32016` plan-id mismatches and plan-target drift, `-32018 state unusable` (a store from another build or with drifted stamps; the hint names the rebuild or the build to run); an offline `doctor` repair (`--close-abandoned-runs`) asked for while a daemon answers on the session lock's control socket; a command that acts on one library named none (`this command names no library`, judged before it connects, asks for a confirmation, or reads anything; the offline ones — `runs`, `retrieval`, `distill build` / `verify` / `list`, `index-profile current` / `apply`, the `doctor` repairs — included); a locally-resolved command rejected operator input (a global `--audit-profile` on a subcommand that does not consume it, judged before any dispatch so the four subcommands that run ahead of the shared resolver — `doctor`, `init`, `run`, `rpc` — refuse it too; the retired `libraries default`, `libraries detect` given a missing or non-directory path, `libraries add`/`register` given a bad target, a name clash, or a uuid clash it cannot resolve non-interactively, `libraries remove`/`remove --purge` naming an unknown library or a `--purge` target that fails the detect gate, `config effective` given a data root that does not resolve — the report is still printed, with the failure at its head, because a configuration report that fails when the configuration is broken is useless exactly when it is needed); a command that writes to a library from the CLI process — `distill build` (dry run included), `index-profile apply` (dry run included), `libraries config` with an edit, a `doctor` repair, `libraries remove --purge` — found the library's registered data root carrying no identity manifest, or one recording another uuid, judged before anything there is read or written; a wait on queue jobs was refused — `bookrack queue wait`, or `bookrack ingest` and `bookrack glean` once they have submitted and wait — because a `--job` fragment matches no job or more than one, a selected job is pending on a paused queue, the daemon has no queue worker, or the daemon disconnected before every selected job ended (its event stream closed, or a queue read found the connection gone); the queue is read and judged when the wait attaches and again whenever the event stream goes quiet, drops events, or carries `daemon.state = degraded`, and the report of what the wait had seen still goes to stdout (the jobs that had ended as records, the rest by id under `unfinished`); a destructive command needed a confirmation and stdin could not carry one (the stream ended before any byte arrived) — distinct from a typed-in decline, which exits `0`; `bookrack run` refused to start because its registry file cannot be read, or because `--library` names a library the registry does not carry — either is judged before any library is opened, so nothing was half-started. No library stops a start: one that fails — its embed backend unusable (the model is not pulled, or the Ollama endpoint does not answer), its root missing or carrying another library's identity, its reranker backend not to be had — is skipped with its reason and reached again through `libraries mount` once repaired, and a start whose every library failed comes up serving none. The same judgement on a live write or search RPC splits: an unpulled model stays `-32602` and exit `2`, while an unreachable or overloaded backend is `-32017` and exit `4`, because a call that failed mid-session may succeed on the next attempt; `bookrack rpc call` was handed params that are not valid JSON (`RpcParamsInvalid`) or a method name carrying no namespace (`RpcMethodNotNamespaced`), both judged locally before the call is sent; `bookrack init` refused on its input or the host (`--non-interactive` without `--data-dir`, a data root inside the application bundle, a path that is not a directory, a root that already holds a library without `--force`, Ollama unreachable or the embed model not pulled) — each decided before anything is written |
 | `3` | needs operator cleanup | a held session lock whose recorded daemon does not answer (`bookrack run`, `bookrack status`, and the offline `doctor` repairs all judge it the same way); the operator finds and stops the process holding it, which releases it; the file is never removed by hand |
 | `4` | busy / not ready (retryable) | `-32001 busy`, `-32002 not ready` and `queue worker disabled`; `-32017 backend unavailable` (the Ollama daemon or the reranker did not answer, or reported itself overloaded); a scripted caller can sleep and retry |
 | `5` | async job batch had failures | `bookrack ingest`, `bookrack glean`, and `bookrack queue wait` return this when the wait saw every job end and at least one ended in `Failed` or `Cancelled` — for `queue wait`, a job named with `--job` that had already ended counts too. A wait refused before every job ended exits `2` instead, with the failures it had seen in the report on stdout. `Done`, `SkippedDuplicate`, and `NeedsOcr` are terminal successes and do not trigger it — a batch of scan sources that all end in `needs_ocr` returns `0`; `bookrack find --scope book --awaiting-text` lists them. The per-job summary on stdout names the offenders; `--no-wait` returns `0` because the batch is not awaited |
@@ -457,8 +457,8 @@ the key, carry `null`, or carry an empty string is refused with
 library mounted is no exception. The message is `this call names no
 library`, the detail names the method and the key, and the hint lists
 the mounted libraries, or says how to mount one when none is. No call
-is routed to a library it did not name: the registry's `default`
-pointer marks a row in the listings and selects nothing.
+is routed to a library it did not name, and a registry's `default` key
+selects nothing.
 `doctor.gather` is the one method whose library is optional; see its
 entry.
 
@@ -525,10 +525,7 @@ entry.
   answering is the identity fields.
 
   `served` is one row per mounted library, sorted by name, each
-  `{ name, data_dir, default }`. `default` marks the library the
-  registry's default pointer names, while it is mounted; no row carries
-  it when the pointer names none or names a library the daemon does not
-  serve. `served` is `[]` for a daemon serving no library, a legal
+  `{ name, data_dir }`. `served` is `[]` for a daemon serving no library, a legal
   state: a start whose every library failed comes up so, and the last
   mounted library can be unmounted. It is `null` when the registry
   could not be read.
@@ -598,8 +595,8 @@ entry.
     data among the process-level rest, so it is `routed`.
   - `unrouted` — the method answers about the daemon itself, or about
     every library at once: `status`, `daemon.status`, `daemon.config`,
-    `events.snapshot`, `library.list`, `library.set_default`,
-    `library.mount`, `library.unmount`. It has
+    `events.snapshot`, `library.list`, `library.mount`,
+    `library.unmount`. It has
     no key to carry a selection, so a client holding an explicit one
     must refuse the call rather than send it and let the selection
     evaporate. The daemon cannot make that refusal for the client: a
@@ -676,7 +673,7 @@ entry.
   record's own hint, which already closes with the mount, only the
   retry follows.
   The state check comes first. Emits one `queue.tick`.
-- `library.list` — array of `{ name, default, dimension }` entries,
+- `library.list` — array of `{ name, dimension }` entries,
   one per mounted library: the daemon's served set.
 - `library.info` — full status card for one library;
   `params.name` selects which.
@@ -730,8 +727,7 @@ entry.
   `name` and give its data root back. Any library unmounts, the last
   one included, which leaves the daemon serving none. One is refused: a
   library with pending or running queue jobs (each would fail on its
-  next pull), as `-32602` naming the next step. The
-  registry default is not protected. The root lock is
+  next pull), as `-32602` naming the next step. The root lock is
   released when the last caller still using the library is done, which
   may be after this call returns: a read in flight when the unmount
   landed keeps the root held until it finishes, so a client that must
@@ -743,18 +739,6 @@ entry.
   command as its hint, so a call naming it is refused with that reason
   rather than as an unknown name.
   Fires `library.changed`.
-- `library.set_default` — `{ name }` → `{ ok: true, name }`. Move
-  the registry's default-library pointer to `name`. The change is
-  persisted to the on-disk registry, and the running daemon's
-  in-memory pointer — a cache of the on-disk value — follows it
-  immediately, so the default survives a restart. Registry writes
-  are serialized by a sibling lock file, so a concurrent CLI write
-  verb and this RPC cannot clobber each other. A `name` the registry
-  carries but this daemon is not serving is mounted first, so the
-  pointer names a library the daemon serves. Returns `-32010`
-  (invalid library) when `name` is not registered at all, with the
-  names the registry does carry in `error.data.hint`.
-  Fires a `library.changed` event so subscribers can refresh their view.
 - `events.subscribe` — `{ subscribed: true }` followed by an
   immediate snapshot bundle of `daemon.state`, `queue.list`,
   `queue.tick`, `library.list`, `mcp.availability`, `daemon.version`.
@@ -1754,8 +1738,9 @@ whether the write was refused or its answer was lost.
   being fixed at bring-up. New methods: `library.mount` and
   `library.unmount`, both `unrouted` writes taking their own `name`
   key. `library.fork` mounts the clone it creates and reports whether
-  it succeeded (`mounted`, `mount_error`); `library.set_default` mounts
-  a registered library it is not serving rather than refusing it. No
+  it succeeded (`mounted`, `mount_error`); `library.set_default`
+  mounted a registered library it was not serving rather than refusing
+  it (the method was removed in 0.15, with the registry default). No
   new event types and no new error codes: mount and unmount publish
   `library.changed`, and their refusals reuse `-32010`, `-32602`, and
   `-32017`. Each served root's lock moves onto that library's handle,

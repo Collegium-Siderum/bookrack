@@ -118,6 +118,29 @@ or client configuration that relied on the default names the library
 on every call. `daemon.methods` files `doctor.gather` under a new
 selection, `optional`.
 
+### A registry names no default library
+
+From 0.15.0 a registry's `default = "<name>"` selects nothing. The
+commands that act on one library in the calling process — `runs`,
+`retrieval`, `distill build`, `verify` and `list`, `index-profile
+current` and `apply`, the `doctor` repairs — take `--library <name>` as
+the daemon-routed ones do, and are refused with exit code 2 without it,
+where an earlier build resolved the registry's default. Which libraries
+a daemon mounts when it starts is each entry's `mount_at_start`
+(*Which libraries a start mounts* above), never the default.
+
+Nothing needs rewriting: the key is left where it is, reported by
+`libraries list`, `config effective`, `doctor`, and the daemon's log as
+a key this build ignores, and kept by every registry write, so an older
+build sharing the registry still finds its default. Delete the line by
+hand once no older build reads the file. `bookrack libraries default`
+is refused for this release and removed in the next; a script that ran
+it drops the call. The control plane no longer serves
+`library.set_default` (`-32601`), and the `default` marks are gone from
+`daemon.status`, `library.list`, the MCP `session.info` tool,
+`bookrack status`, and `libraries list`; a client that read the default
+from one of them names the library it wants instead.
+
 ### A queue file under a library's root
 
 Builds before 0.10.0 kept the ingest queue as `.bookrack-queue.json`
@@ -840,21 +863,19 @@ The recommended path. The old library stays intact while a trial
 clone runs against the new model.
 
 ```sh
-# with the daemon running on the source library:
-bookrack libraries fork trial --data-dir /abs/path/to/trial
+# with the daemon serving the source library, <name>:
+bookrack libraries fork trial --data-dir /abs/path/to/trial --library <name>
 bookrack quit
 # point the clone at a profile declaring the new model (offline):
 bookrack libraries config trial index_profile=qwen3-4b-quality
 # restart against the clone:
 bookrack --library trial run
 # from a second shell; type RESET at the prompt (--yes skips it):
-bookrack vectors reset
+bookrack vectors reset --library trial
 # evaluate the clone, compare with the original library
 # decide:
-#   keep the new model: rm -rf <old data root>, point the registry's
-#     default at 'trial'
-#   discard: rm -rf /abs/path/to/trial, remove the trial entry from
-#     the registry
+#   keep the new model: bookrack libraries remove <name> --purge
+#   discard: bookrack libraries remove trial --purge
 ```
 
 `fork` hardlinks the envelope store (`books/`) by default, so the
@@ -872,7 +893,7 @@ bookrack libraries config <name> index_profile=qwen3-4b-quality
 # restart the daemon so it picks the declaration up:
 bookrack quit && bookrack run
 # from a second shell; type RESET at the prompt (--yes skips it):
-bookrack vectors reset
+bookrack vectors reset --library <name>
 # restart the daemon once the reset completes
 ```
 
