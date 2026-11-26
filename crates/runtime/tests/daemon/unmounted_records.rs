@@ -37,7 +37,7 @@ fn world() -> &'static Sandbox {
 }
 
 async fn start(runtime_root: &Path) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     DaemonRuntime::start(opts).await
 }

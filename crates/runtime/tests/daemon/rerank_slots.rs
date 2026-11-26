@@ -127,13 +127,10 @@ async fn ready_rerank_server() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// Start the daemon under `library`, against `rerank_url` when given.
-async fn start(
-    runtime_root: &Path,
-    library: &str,
-    rerank_url: Option<String>,
-) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(Some(library.to_string()));
+/// Start the daemon with no library named, so every registered library
+/// is a candidate, against `rerank_url` when given.
+async fn start(runtime_root: &Path, rerank_url: Option<String>) -> Result<DaemonRuntime> {
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     opts.daemon_config.reranker.url = rerank_url;
     DaemonRuntime::start(opts).await
@@ -163,7 +160,7 @@ async fn a_library_whose_reranker_cannot_start_is_skipped_and_the_rest_serve() -
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start(runtime_root.path(), "alpha", None)
+    let runtime = start(runtime_root.path(), None)
         .await
         .map_err(|err| eyre!("a reranker that cannot start refused bring-up: {err:#}"))?;
 
@@ -213,7 +210,7 @@ async fn libraries_with_and_without_a_reranker_mount_together() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
     let url = ready_rerank_server().await;
 
-    let runtime = start(runtime_root.path(), "alpha", Some(url)).await?;
+    let runtime = start(runtime_root.path(), Some(url)).await?;
 
     let unmounted = runtime.registry.unmounted()?;
     assert!(
@@ -251,7 +248,7 @@ async fn each_library_reranks_with_its_own_window() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
     let url = ready_rerank_server().await;
 
-    let runtime = start(runtime_root.path(), "alpha", Some(url)).await?;
+    let runtime = start(runtime_root.path(), Some(url)).await?;
 
     let unmounted = runtime.registry.unmounted()?;
     assert!(
@@ -294,7 +291,7 @@ async fn a_library_that_fails_to_open_after_taking_its_backend_gives_it_back() -
     let runtime_root = tempfile::tempdir()?;
     let url = ready_rerank_server().await;
 
-    let runtime = start(runtime_root.path(), "alpha", Some(url)).await?;
+    let runtime = start(runtime_root.path(), Some(url)).await?;
 
     let skipped = runtime.registry.unmounted()?;
     assert!(
@@ -338,7 +335,7 @@ async fn unmount_gives_the_library_backend_back_before_it_replies() -> Result<()
     );
     let runtime_root = tempfile::tempdir()?;
     let url = ready_rerank_server().await;
-    let runtime = start(runtime_root.path(), "alpha", Some(url)).await?;
+    let runtime = start(runtime_root.path(), Some(url)).await?;
     let slots = Arc::clone(&runtime.rerank_slots);
     let held = slots.backends().await;
     assert_eq!(held.len(), 1, "beta holds its backend: {held:?}");

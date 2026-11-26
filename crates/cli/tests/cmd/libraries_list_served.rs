@@ -5,14 +5,11 @@
 //!
 //! The two facts come from different places — the entries from the
 //! registry file, the served set from the daemon — and the listing has
-//! to keep them apart. Three shapes cover that:
+//! to keep them apart. The shapes that cover it:
 //!
-//! * a daemon whose primary is registered mounts every entry, so every
-//!   row is served;
-//! * a daemon started on a root no entry claims mounts that root alone,
-//!   so **no** row is served even though the registry is unchanged —
-//!   this is the case an implementation that copied `is_default`, or
-//!   the entry list itself, into the column would fail;
+//! * a daemon started with no library named mounts every entry, so
+//!   every row is served;
+//! * an entry the daemon could not bring up is marked with its reason;
 //! * with no daemon the column is absent, rather than a column of noes:
 //!   nobody was asked, which is not the same as nobody serving them.
 //!
@@ -69,7 +66,7 @@ async fn every_entry_is_served_when_the_daemon_came_up_through_the_registry() {
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))
@@ -114,7 +111,7 @@ async fn a_skipped_entry_is_marked_with_its_reason() {
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))

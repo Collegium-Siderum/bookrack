@@ -48,7 +48,7 @@ async fn a_library_the_daemon_serves_answers_for_itself() {
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&lock_path, Duration::from_secs(20))
@@ -72,7 +72,7 @@ async fn a_library_the_daemon_serves_answers_for_itself() {
     );
     assert!(
         stdout.contains("\"library_name\": \"beta\""),
-        "the answer must come from beta, not from the library the daemon came up under: {stdout}",
+        "the answer must come from beta, not from the registry default: {stdout}",
     );
 
     // The other direction: an unknown name is caller input, not a

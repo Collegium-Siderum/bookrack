@@ -100,14 +100,10 @@ impl From<PreflightRefusal> for MountRefusal {
 /// What an unmount has to know about the daemon around it.
 ///
 /// Read by the handler from its own context and passed in, rather than
-/// reached for here: the mounter owns the registry, and the two facts
-/// below belong to the bring-up snapshot and the queue, which it does
-/// not.
+/// reached for here: the mounter owns the registry, and the fact below
+/// belongs to the queue, which it does not.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UnmountFacts<'a> {
-    /// The library this daemon came up under, `None` for a root
-    /// selected by path — which has no registry name to be.
-    pub primary: Option<&'a str>,
+pub struct UnmountFacts {
     /// How many jobs against the library are pending or running.
     pub queued_jobs: usize,
 }
@@ -299,19 +295,15 @@ impl Mounter {
     /// to give up with [`Self::release`], outside any lock it holds:
     /// giving up the last lease on a backend waits for it to stop.
     ///
-    /// Three libraries are refused, each because unmounting it would
-    /// leave the daemon describing something it no longer serves:
+    /// Any library unmounts, the last one too: a daemon serving none
+    /// is a legal state. One is refused: a library with **queued
+    /// work** — a pending or running job against it would burn on the
+    /// next pull, and the operator would see a failed ingest rather
+    /// than a refused unmount.
     ///
-    /// * the **primary** — the daemon's identity is a bring-up fact, so
-    ///   the `status` card would go on naming a library that left;
-    /// * the **last mounted library** — a daemon serves at least one;
-    /// * a library with **queued work** — a pending or running job
-    ///   against it would burn on the next pull, and the operator would
-    ///   see a failed ingest rather than a refused unmount.
-    ///
-    /// The registry default is not protected: the registry routes an
-    /// unnamed call by what is mounted, and refuses it while the
-    /// declared default is not, so taking the default out costs the
+    /// The registry default is not protected either: the registry
+    /// routes an unnamed call by what is mounted, and refuses it while
+    /// the declared default is not, so taking the default out costs the
     /// unnamed route rather than breaking it.
     ///
     /// The library leaves the served set and enters the record of
@@ -319,51 +311,14 @@ impl Mounter {
     pub fn unmount(
         &self,
         name: &str,
-        facts: UnmountFacts<'_>,
+        facts: UnmountFacts,
     ) -> Result<Mounted<OllamaEmbedClient>, MountRefusal> {
         // Resolve first: a name the daemon does not serve gets the
-        // "unknown library" refusal rather than one of the three below,
-        // which would describe a library that is not there.
+        // "unknown library" refusal rather than the one below, which
+        // would describe a library that is not there.
         self.registry
             .get(Some(name))
             .map_err(MountRefusal::Registry)?;
-
-        if facts.primary == Some(name) {
-            return Err(MountRefusal::Refused {
-                library: name.to_string(),
-                problem: Problem::new("cannot unmount the library the daemon came up under")
-                    .detail(
-                        "The daemon's identity — what `bookrack status` reports as its \
-                         library and data root — is fixed at bring-up, so unmounting this \
-                         one would leave the status card describing a library that is no \
-                         longer served."
-                            .to_string(),
-                    )
-                    .hint(
-                        "Stop the daemon with `bookrack quit` and start it under another \
-                         library; changing which library a daemon is identified by means \
-                         changing the daemon."
-                            .to_string(),
-                    ),
-            });
-        }
-
-        if self.registry.len() == 1 {
-            return Err(MountRefusal::Refused {
-                library: name.to_string(),
-                problem: Problem::new("cannot unmount the last mounted library")
-                    .detail(
-                        "A daemon serves at least one library; with this one gone it would \
-                         answer for none."
-                            .to_string(),
-                    )
-                    .hint(
-                        "Use `bookrack quit` to stop the daemon, or mount another library \
-                         first with `bookrack libraries mount <name>`."
-                            .to_string(),
-                    ),
-            });
-        }
 
         // Pending and running both, not running alone: a pending job
         // left behind starts after the handle is gone and fails, which
@@ -523,8 +478,7 @@ mod tests {
         let registry = LibraryRegistry::from_handles(
             [locked_handle("a", a.path()), locked_handle("b", b.path())],
             None,
-        )
-        .expect("two libraries, no default");
+        );
         let observer = Arc::clone(&registry);
 
         drop(MountedSet::new(registry));
@@ -539,13 +493,13 @@ mod tests {
         }
     }
 
-    /// A one-library daemon keeps its library: with no default rule to
-    /// catch it, the last mounted library has a refusal of its own.
+    /// The last mounted library unmounts like any other: a daemon
+    /// serving none is a legal state, and the library is on the record
+    /// as unmounted by the operator.
     #[test]
-    fn unmount_refuses_the_last_mounted_library() {
+    fn the_last_mounted_library_unmounts() {
         let only = tempfile::tempdir().expect("tempdir");
-        let registry = LibraryRegistry::from_handles([locked_handle("only", only.path())], None)
-            .expect("one library");
+        let registry = LibraryRegistry::from_handles([locked_handle("only", only.path())], None);
         let daemon = crate::cmd::test_fixtures::test_daemon();
         let mounter = Mounter::new(
             Arc::clone(&registry),
@@ -556,21 +510,14 @@ mod tests {
             ),
             Arc::new(daemon),
         );
-        let facts = UnmountFacts {
-            primary: None,
-            queued_jobs: 0,
-        };
-        match mounter.unmount("only", facts) {
-            Err(MountRefusal::Refused { library, problem }) => {
-                assert_eq!(library, "only");
-                assert!(problem.summary.contains("last"), "{}", problem.summary);
-                let hint = problem.data.hint.expect("hint");
-                assert!(hint.contains("bookrack quit"), "{hint}");
-                assert!(hint.contains("libraries mount"), "{hint}");
-            }
-            Err(other) => panic!("expected a refusal, got {other:?}"),
-            Ok(_) => panic!("the last mounted library must not unmount"),
-        }
-        assert_eq!(registry.len(), 1, "a refused unmount changes nothing");
+        let facts = UnmountFacts { queued_jobs: 0 };
+        let entry = mounter
+            .unmount("only", facts)
+            .unwrap_or_else(|err| panic!("the last mounted library unmounts: {err:?}"));
+        assert_eq!(entry.handle.name(), "only");
+        assert!(registry.is_empty(), "the daemon serves none");
+        let unmounted = registry.unmounted().expect("read the record");
+        assert_eq!(unmounted.len(), 1);
+        assert_eq!(unmounted[0].reason().summary, "unmounted by the operator");
     }
 }

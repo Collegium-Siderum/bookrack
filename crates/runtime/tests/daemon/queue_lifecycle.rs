@@ -49,8 +49,11 @@ async fn pause_resume_clear_round_trip_through_control_plane() -> Result<()> {
         assert_eq!(resp["result"]["subscribed"], Value::Bool(true), "{resp}");
         // Drain the snapshot bundle so the ticks awaited below are the
         // mutation broadcasts, not the pre-mutation snapshot.
-        for _ in 0..7 {
-            let _ = recv(&mut obs_reader).await?;
+        loop {
+            let frame = recv(&mut obs_reader).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut wr_reader, mut wr_w) = connect(&sock).await?;

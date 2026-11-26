@@ -228,7 +228,7 @@ async fn crash_recovery_resets_a_running_job_to_pending_on_restart() -> Result<(
         paused: true,
         jobs: vec![QueueJob {
             id: "01890000-0000-7000-8000-000000000001".into(),
-            library: String::new(),
+            library: crate::common::LIBRARY.into(),
             priority: Priority::Normal,
             kind: ItemKind::Book,
             op: JobOp::Ingest(IngestJob::file("/tmp/crash-recovery-fixture.txt")),

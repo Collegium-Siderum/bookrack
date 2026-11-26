@@ -5,15 +5,14 @@
 //! through the registry at enqueue time.
 //!
 //! An unnamed submit lands on the registry's current default pointer,
-//! not on the library the daemon came up under; a submit naming a
+//! not on another served library; a submit naming a
 //! library the registry does not hold is refused with `-32010` before
 //! a job is written; and the name a job carries is fixed when it is
 //! enqueued, so moving the default pointer afterwards does not move
 //! the job.
 //!
-//! Two libraries: `alpha` is the registry default, and the daemon is
-//! brought up under `beta`, so the primary and the default differ —
-//! which is what makes the fallback's source observable. The queue is
+//! Two libraries, both served: `alpha` is the registry default and
+//! `beta` is not, which is what makes the fallback's source observable. The queue is
 //! paused before anything is submitted, so the rows stay pending and
 //! the assertions read a stable queue. The embedder probe daemon
 //! bring-up performs is answered by
@@ -174,16 +173,16 @@ async fn an_unnamed_submit_lands_on_the_registry_default() -> Result<()> {
     let fixture_dir = tempfile::tempdir()?;
     let f = fixtures(fixture_dir.path())?;
 
-    // `alpha` is the registry default; come up under `beta`.
-    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
+    // `alpha` is the registry default; `beta` is served beside it.
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     assert_eq!(
         runtime.registry.get(None)?.name(),
         "alpha",
-        "the fixture's default pointer has to differ from the primary \
-         for this test to discriminate"
+        "the fixture's default pointer has to name one of the two served \
+         libraries for this test to discriminate"
     );
 
     let sock = runtime.control_sock.path.clone();
@@ -193,12 +192,11 @@ async fn an_unnamed_submit_lands_on_the_registry_default() -> Result<()> {
         let (mut reader, mut w) = connect(&sock).await?;
         let mut id = 0u64;
 
-        // Control: the daemon itself reports the primary and the
-        // default on different rows, so a wrong answer below is the
-        // fallback's doing and not the fixture's.
+        // Control: the daemon itself marks `alpha` as the default among
+        // two served rows, so a wrong answer below is the fallback's
+        // doing and not the fixture's.
         id += 1;
         let status = call(&mut reader, &mut w, id, "daemon.status", Value::Null).await?;
-        assert_eq!(status["result"]["library"], "beta", "{status}");
         let served = status["result"]["served"]
             .as_array()
             .with_context(|| format!("status carries no served rows: {status}"))?;
@@ -272,7 +270,7 @@ async fn a_submit_naming_an_unknown_library_is_refused_before_enqueueing() -> Re
     let fixture_dir = tempfile::tempdir()?;
     let f = fixtures(fixture_dir.path())?;
 
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;

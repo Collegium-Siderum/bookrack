@@ -225,7 +225,7 @@ async fn the_rich_preset_builds_and_its_check_finds_each_kind_of_damage() {
         .await
         .unwrap_or_else(|o| panic!("restore: {o:?}"));
     session
-        .daemon_start(DaemonStart::library("beta"))
+        .daemon_start(DaemonStart::default())
         .await
         .unwrap_or_else(|o| panic!("start: {o:?}"));
     let list = stdout_json(&mut session, &["--library", "beta", "list", "--json"]).await;
@@ -377,7 +377,7 @@ async fn a_golden_missing_a_book_fails_acceptance() {
         .await
         .unwrap_or_else(|o| panic!("restore: {o:?}"));
     session
-        .daemon_start(DaemonStart::library("beta"))
+        .daemon_start(DaemonStart::default())
         .await
         .unwrap_or_else(|o| panic!("start: {o:?}"));
     let list = stdout_json(&mut session, &["--library", "beta", "list", "--json"]).await;

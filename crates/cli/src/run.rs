@@ -26,9 +26,14 @@ use bookrack_runtime::backend_probe::PreflightRefusal;
 use bookrack_runtime::control::{HealthProbe, SessionLockState, classify_session_lock_at};
 use bookrack_runtime::mcp_endpoint::McpBindRefusal;
 use bookrack_runtime::queue::QueueLoadError;
-use bookrack_runtime::unmounted::NoServableLibrary;
+use bookrack_runtime::unmounted::StartRefusal;
 use bookrack_runtime::{DaemonRuntime, RuntimeOpts};
 use eyre::{Context, Result};
+
+/// The line that follows the ready line when the daemon serves no
+/// library and has none on the record either: nothing is registered.
+const NOTHING_REGISTERED: &str = "no library is mounted; register one with bookrack libraries \
+                                  register <path> or create one with bookrack init";
 
 /// The lines that follow the ready line when bring-up skipped a
 /// library: each skipped library with its reason's summary, then where
@@ -50,7 +55,9 @@ fn not_mounted_lines(unmounted: &[UnmountedLibrary]) -> Option<String> {
 
 /// CLI inputs for [`run_daemon`]. Parsed from the `Run` clap variant.
 pub struct RunOpts {
-    /// Library selection forwarded to [`Config::resolve`].
+    /// The library the start is named with: `--library x` mounts `x`
+    /// alone, and none mounts every registry entry whose
+    /// `mount_at_start` is on.
     pub selection: LibrarySelection,
     /// Override the MCP listener address; falls back to the variable,
     /// then the compiled-in default.
@@ -71,6 +78,21 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
     let runtime_dir = bookrack_session::resolve_runtime_dir(opts.runtime_dir.as_deref())
         .context("resolve BOOKRACK_RUNTIME_DIR")?;
     let lock_path = runtime_dir.join(bookrack_session::tty_lock_name());
+
+    // A first install — no registry file, and no library named — is
+    // offered the wizard on a terminal, unless a daemon already holds
+    // the session; whatever the answer, the daemon then starts. Off a
+    // terminal it starts serving nothing and says how to add a library.
+    if opts.selection.library.is_none()
+        && bookrack_config::registry_target_path().is_some_and(|path| !path.exists())
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && matches!(
+            classify_session_lock_at(&lock_path).await,
+            SessionLockState::NotHeld { .. }
+        )
+    {
+        offer_init().await?;
+    }
 
     // The process-level configuration is resolved here, once, before
     // the daemon takes the session lock: the environment and these
@@ -117,10 +139,10 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
                 }
                 .into());
             }
-            // No registered library could be served, and there was
-            // more than one to try: each is named with its reason, and
-            // each reason carries its own next step.
-            if let Some(refusal) = err.downcast_ref::<NoServableLibrary>() {
+            // A registry that cannot be read, or a `--library` it does
+            // not carry: the start cannot be honoured, and the refusal
+            // says why and what to do.
+            if let Some(refusal) = err.downcast_ref::<StartRefusal>() {
                 return Err(BookrackCliError::PreflightRefused {
                     problem: refusal.explain(),
                 }
@@ -150,9 +172,14 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
         runtime.control_sock.path.display(),
     );
     // The libraries bring-up did not mount, after the ready line and
-    // never in it: tooling matches the first line as it always has.
-    if let Some(lines) = not_mounted_lines(&runtime.registry.unmounted().unwrap_or_default()) {
+    // never in it: tooling matches the first line as it always has. A
+    // daemon serving none with none on the record has nothing
+    // registered, and says how to add a library.
+    let unmounted = runtime.registry.unmounted().unwrap_or_default();
+    if let Some(lines) = not_mounted_lines(&unmounted) {
         println!("{lines}");
+    } else if runtime.registry.is_empty() {
+        println!("{NOTHING_REGISTERED}");
     }
     println!("stop with Ctrl-C or `bookrack quit`");
 
@@ -169,6 +196,35 @@ pub async fn run_daemon(opts: RunOpts) -> Result<()> {
     });
 
     runtime.run_until_shutdown(mcp_handle, fg_handle).await
+}
+
+/// Offer the setup wizard on a first install, and run it on a yes. A no
+/// leaves the daemon to start serving nothing.
+async fn offer_init() -> Result<()> {
+    use std::io::{BufRead, Write};
+    eprintln!("No library is registered yet.");
+    print!("Launch the setup wizard now? [Y/n]: ");
+    std::io::stdout().flush().context("flush stdout")?;
+    let mut buf = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut buf)
+        .context("read line")?;
+    let answer = buf.trim();
+    if !(answer.is_empty()
+        || answer.eq_ignore_ascii_case("y")
+        || answer.eq_ignore_ascii_case("yes"))
+    {
+        return Ok(());
+    }
+    crate::init::run(crate::init::Args {
+        data_dir: None,
+        non_interactive: false,
+        force: false,
+        no_smoke: false,
+    })
+    .await
+    .context("setup wizard")
 }
 
 /// Resolve a session-lock conflict by probing the running daemon. A

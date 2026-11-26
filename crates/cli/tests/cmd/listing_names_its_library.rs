@@ -5,11 +5,9 @@
 //! The name and the rows are produced by two different calls: the rows
 //! come from `library.list_books` / `library.list_papers`, and the name
 //! from the served set `status` reports. An unnamed invocation reaches
-//! the registry's default pointer, while `status`'s own `library` field
-//! reports the primary — the library the daemon came up under. On a
-//! daemon started under a library that is not the default, an
-//! implementation reading that field would print one library's name
-//! above another library's rows.
+//! the registry's default pointer; an implementation that took the name
+//! from any other served library would print one library's name above
+//! another library's rows.
 //!
 //! What makes this discriminate is that the two roots hold different
 //! items: `alpha` carries `alpha-book.epub` and `alpha-paper.pdf`,
@@ -68,7 +66,7 @@ async fn a_listing_names_the_library_its_rows_came_from() {
     let beta = sandbox.data_root("beta-root");
     seed(&alpha, "alpha");
     seed(&beta, "beta");
-    // `alpha` is the registry default; the daemon comes up under `beta`.
+    // `alpha` is the registry default; both libraries are served.
     sandbox.write_registry_entries(
         Some("alpha"),
         &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
@@ -80,7 +78,7 @@ async fn a_listing_names_the_library_its_rows_came_from() {
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "beta", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&lock_path, Duration::from_secs(20))
@@ -95,8 +93,8 @@ async fn a_listing_names_the_library_its_rows_came_from() {
     );
     assert!(
         unnamed.ends_with("library: alpha"),
-        "the name under the rows must be the library they came from, not the \
-         primary the daemon came up under:\n{unnamed}",
+        "the name under the rows must be the library they came from, not \
+         another served library:\n{unnamed}",
     );
 
     // A named one reaches the library it named, and says that.

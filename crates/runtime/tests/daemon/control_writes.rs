@@ -47,8 +47,11 @@ async fn ingest_submit_broadcasts_queue_tick_to_subscribers() -> Result<()> {
         assert_eq!(resp["result"]["subscribed"], Value::Bool(true), "{resp}");
         // Drain the snapshot bundle so the queue.tick awaited below is
         // the submit broadcast, not the pre-submit snapshot.
-        for _ in 0..7 {
-            let _ = recv(&mut obs_reader).await?;
+        loop {
+            let frame = recv(&mut obs_reader).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut wr_reader, mut wr_w) = connect(&sock).await?;

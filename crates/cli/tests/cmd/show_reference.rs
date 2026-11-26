@@ -73,7 +73,7 @@ async fn serve_alpha_and_beta() -> (Sandbox, DaemonProcess) {
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&lock_path, Duration::from_secs(20))

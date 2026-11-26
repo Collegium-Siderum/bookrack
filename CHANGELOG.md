@@ -17,8 +17,8 @@ release workflow extracts the matching section verbatim from this file.
   command again on the entry with neither flag, and every other registry
   write, keeps the entry's value. `libraries list` shows a
   `mount_at_start` column, and `--json` carries the field on every
-  entry. The daemon does not read it yet: it still mounts every
-  registered library at start.
+  entry. A daemon started with no library named mounts the entries
+  whose `mount_at_start` is on.
 - **`bookrack setup` installs the native components this build
   manages.** `bookrack setup pdfium` and `bookrack setup reranker`
   download, verify, and place the pinned PDFium library and the pinned
@@ -150,6 +150,35 @@ release workflow extracts the matching section verbatim from this file.
   it serves one model at a time. `library.unmount` replies once the
   library's hold on its backend is given back. `bookrack doctor`,
   answered by a daemon, reports the server serving the library's model.
+- **A daemon starts with the libraries marked to mount, or with
+  none.** `bookrack run` with no library named mounts every registry
+  entry whose `mount_at_start` is on, and `bookrack --library <name>
+  run` mounts that library alone; each registered library a start
+  leaves out is listed as not mounted, reading `this start mounted only
+  "<name>"` or `mount_at_start is off for "<name>"` with `bookrack
+  libraries mount <name>` as its hint, and a queued job against it is
+  failed with that reason. No library stops a start any more: a start
+  whose every library fails, or whose registry lists none, comes up
+  serving none, each failed library on the record with its reason and
+  the mount, and when nothing is registered the line after the ready
+  line says how to add a library. Two starts are refused instead, in
+  three parts at exit `2`: one whose registry file cannot be read, and
+  one naming a library the registry does not carry — both exited `1`
+  with a bare error chain. With no registry file, `bookrack run` offers
+  the setup wizard only on a terminal, then starts whatever the answer;
+  off a terminal it used to exit `1`. Any library unmounts now, the one
+  the daemon was started with and the last one included, which leaves
+  the daemon serving none. A queued job that names no library, written
+  by a build before jobs carried one, is failed at start with `this job
+  names no library; submit it again with --library <name>` instead of
+  being routed to the registry default.
+- **`bookrack status` reports the libraries a daemon serves, not one
+  library.** The card lists every served library under
+  `library.served`, a single one included, the registry default
+  marked, beside the libraries it does not serve; a daemon serving none
+  shows `(none)`, with `libraries register` and `libraries mount` in
+  the hint. A daemon too old to report the served set gets a card
+  without the `library` section and a hint naming both versions.
 - **`bookrack doctor` and `config effective` report on the process
   when no library is named.** With no `--library` and no registry
   default, `doctor` used to fail on
@@ -700,6 +729,19 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Removed
 
+- **The library a daemon came up under.** `daemon.status` loses
+  `library` and `data_dir`, and its `served` rows lose `primary`: a
+  daemon is not identified by a library it serves, and which daemon
+  answers is its identity fields. `bookrack status --json` loses
+  `library.name`, `library.data_dir`, `library.chunks`,
+  `library.books_ready`, `library.disk`, and `library.unreadable`;
+  `bookrack libraries info --name <name>` reports one library's counts
+  and stores. `library.info` loses `resolution_source`. The
+  `events.subscribe` snapshot bundle loses `library.changed`, which
+  stays an event: the mounted set arrives as `library.list`. A queue
+  file an earlier build kept under a library's root as
+  `.bookrack-queue.json` is no longer moved into the daemon state
+  directory (`docs/UPGRADE.md`, *A queue file under a library's root*).
 - **Selecting a library by its path.** The global `--data-dir` flag is
   gone: given before or after a subcommand it is an unknown argument
   (exit `2`). `bookrack init --data-dir` and `bookrack libraries fork

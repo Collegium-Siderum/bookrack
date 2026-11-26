@@ -77,14 +77,15 @@ fn papers_with_one_intake(root: &Path, file_present: bool) {
     }
 }
 
-/// Spawn `bookrack run` serving `primary` and wait for its lock.
-async fn spawn_daemon(sandbox: &Sandbox, primary: &str) -> DaemonProcess {
+/// Spawn `bookrack run`, which mounts every registered library, and
+/// wait for its lock.
+async fn spawn_daemon(sandbox: &Sandbox) -> DaemonProcess {
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(sandbox)
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", primary, "run"]);
+    daemon_cmd.arg("run");
     DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))
@@ -140,7 +141,7 @@ async fn verify_exits_one_on_a_missing_intake_file_and_zero_on_a_whole_library()
             ("torn-papers", torn_papers.as_path()),
         ],
     );
-    let daemon = spawn_daemon(&sandbox, "torn").await;
+    let daemon = spawn_daemon(&sandbox).await;
 
     // The control: a library whose stores read back and whose files
     // are on disk, on both sides.
@@ -239,7 +240,7 @@ async fn verify_judges_a_root_holding_only_a_reference_store() {
             ("reference-behind", behind.as_path()),
         ],
     );
-    let daemon = spawn_daemon(&sandbox, "reference").await;
+    let daemon = spawn_daemon(&sandbox).await;
 
     // The control: the store this build reads, and nothing else.
     let (code, stdout, stderr) = run_verify(&sandbox, &["--library", "reference", "verify"]).await;

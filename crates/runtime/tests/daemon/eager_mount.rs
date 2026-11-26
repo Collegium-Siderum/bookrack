@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Eager multi-mount bring-up: a daemon whose primary root is selected
-//! through the registry mounts every registered library, routes
+//! Eager multi-mount bring-up: a daemon started with no library named
+//! mounts every registered library whose `mount_at_start` is on, routes
 //! registry lookups to each of them, and reports the full set through
-//! the control-plane `library.list` method.
+//! the control-plane `library.list` method and `daemon.status`.
 //!
 //! The embedder probe daemon bring-up performs — once per mounted
 //! library here — is answered by `bookrack_test_support::EmbedStub`,
@@ -11,7 +11,6 @@
 
 #![cfg(unix)]
 
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use bookrack_runtime::{DaemonRuntime, RuntimeOpts};
@@ -39,11 +38,11 @@ fn world() -> &'static Sandbox {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn registry_selection_mounts_every_registered_library() -> Result<()> {
+async fn a_start_named_with_no_library_mounts_every_registered_library() -> Result<()> {
     world();
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
 
     let runtime = DaemonRuntime::start(opts).await?;
@@ -82,69 +81,14 @@ async fn registry_selection_mounts_every_registered_library() -> Result<()> {
     join_with_deadline(runtime, repl_handle, driver).await
 }
 
-/// `daemon.status` reports the library the daemon came up under, not the
-/// registry's default entry. The two coincide in every single-library
-/// bring-up; naming a non-default primary is what makes the identity
-/// fields' source observable.
+/// `daemon.status` reports the whole served set, each library with its
+/// own root, and marks the registry default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn status_identity_reports_the_primary_not_the_registry_default() -> Result<()> {
+async fn status_reports_every_served_library_marking_the_default() -> Result<()> {
     world();
     let runtime_root = tempfile::tempdir()?;
 
-    // `alpha` is the registry default; come up under `beta`.
-    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
-    opts.runtime_dir = Some(runtime_root.path().to_path_buf());
-
-    let runtime = DaemonRuntime::start(opts).await?;
-    assert_eq!(
-        runtime.registry.get(None)?.name(),
-        "alpha",
-        "the fixture's default pointer has to differ from the primary \
-         for this test to discriminate"
-    );
-
-    let sock = runtime.control_sock.path.clone();
-    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
-
-    let driver = tokio::spawn(async move {
-        let (mut reader, mut w) = connect(&sock).await?;
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":1,"method":"daemon.status"}"#,
-        )
-        .await?;
-        let resp = recv(&mut reader).await?;
-        assert_eq!(resp["result"]["library"], "beta", "{resp}");
-        let data_dir = resp["result"]["data_dir"]
-            .as_str()
-            .ok_or_else(|| eyre!("status carries no data_dir: {resp}"))?;
-        assert!(
-            data_dir.ends_with("beta-root"),
-            "status reports the root of a library other than the primary: {resp}"
-        );
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"daemon.shutdown"}"#,
-        )
-        .await?;
-        let _ = recv(&mut reader).await?;
-        Ok::<(), eyre::Report>(())
-    });
-    join_with_deadline(runtime, repl_handle, driver).await
-}
-
-/// `daemon.status` reports the whole served set, and marks the default
-/// and the primary separately.
-///
-/// The fixture comes up under `beta` while the registry's default is
-/// `alpha`, so the two marks land on different rows — a bring-up under
-/// the default would satisfy a handler that reported one bit twice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn status_reports_every_served_library_marking_default_and_primary() -> Result<()> {
-    world();
-    let runtime_root = tempfile::tempdir()?;
-
-    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
 
     let runtime = DaemonRuntime::start(opts).await?;
@@ -179,16 +123,6 @@ async fn status_reports_every_served_library_marking_default_and_primary() -> Re
             ["alpha"],
             "exactly the registry default carries `default`: {resp}"
         );
-        let primaries: Vec<&str> = served
-            .iter()
-            .filter(|e| e["primary"] == true)
-            .filter_map(|e| e["name"].as_str())
-            .collect();
-        assert_eq!(
-            primaries,
-            ["beta"],
-            "exactly the bring-up selection carries `primary`: {resp}"
-        );
 
         // Each row's root is its own, so a client can tell which library
         // an unnamed call would reach without asking a second method.
@@ -221,17 +155,14 @@ async fn status_reports_every_served_library_marking_default_and_primary() -> Re
 async fn every_served_root_is_locked_while_the_daemon_runs() -> Result<()> {
     use bookrack_session::{RootLock, is_root_lock_conflict};
 
-    world();
+    let sandbox = world();
     let runtime_root = tempfile::tempdir()?;
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
 
-    let alpha_root = PathBuf::from(runtime.cfg.data_dir());
-    let beta_root = alpha_root
-        .parent()
-        .expect("shared parent")
-        .join("beta-root");
+    let alpha_root = sandbox.data_root("alpha-root");
+    let beta_root = sandbox.data_root("beta-root");
     for root in [&alpha_root, &beta_root] {
         let err = match RootLock::acquire(root, std::process::id(), "test") {
             Ok(_) => panic!(

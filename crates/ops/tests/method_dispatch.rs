@@ -72,7 +72,6 @@ impl HostContext for Host {
         Ok(LibraryInfoContext {
             data_dir: cfg.data_dir().display().to_string(),
             library_name: Some("alpha".to_owned()),
-            resolution_source: "explicit".to_owned(),
             ollama_url: "http://127.0.0.1:9".to_owned(),
             embed_model_configured: "test-model".to_owned(),
             mcp_addr: "disabled".to_owned(),
@@ -132,8 +131,7 @@ impl Fixture {
             [Arc::clone(&handle)],
             Some("alpha".to_owned()),
             Arc::clone(&announced) as Arc<dyn ChangeSink>,
-        )
-        .expect("a one-library registry");
+        );
         Fixture {
             _tmp: tmp,
             root,

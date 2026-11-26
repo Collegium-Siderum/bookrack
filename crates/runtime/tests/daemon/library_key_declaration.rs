@@ -135,7 +135,7 @@ async fn a_routed_method_honours_the_key_the_registry_declares() -> Result<()> {
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     let sock = runtime.control_sock.path.clone();

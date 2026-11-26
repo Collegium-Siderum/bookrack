@@ -203,8 +203,7 @@ pub(super) async fn queue_worker_enabled(client: &ControlClient) -> Result<bool>
 ///
 /// A named invocation already knows: the selection is what routed the
 /// call. An unnamed one has to ask the daemon, because the library it
-/// reaches is the registry default among the served set, which is not
-/// necessarily the one the daemon came up under.
+/// reaches is the registry default among the served set.
 pub(super) async fn answering_library(client: &ControlClient) -> Option<String> {
     let selected = library_param::selected();
     if selected.is_some() {

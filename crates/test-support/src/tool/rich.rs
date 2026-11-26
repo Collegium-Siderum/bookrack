@@ -3,9 +3,9 @@
 //! The `rich` preset: a sandbox whose libraries are in every state a
 //! command meets, built by the binary under test itself.
 //!
-//! Five libraries: `alpha` is the default, with two books, a paper, a
-//! failed job, an index and a reference book; `beta` is the one the
-//! daemon serves first, with two books and an index; `gamma` has a
+//! Five libraries, every one marked to mount at start: `alpha` is the
+//! default, with two books, a paper, a failed job, an index and a
+//! reference book; `beta` has two books and an index; `gamma` has a
 //! book, no index, and a job left pending behind a paused queue; `delta`
 //! has lost its identity manifest and `epsilon` its root, so neither
 //! can be mounted. Every input is generated here, ASCII and the same
@@ -492,8 +492,8 @@ pub struct ShapeFinding {
 /// Each reading of the shape check, by source, parsed.
 pub type Readings = BTreeMap<String, Value>;
 
-/// The reads the shape check makes while the daemon serves `beta`, by
-/// source name.
+/// The reads the shape check makes while the daemon runs, by source
+/// name.
 fn daemon_reads() -> Vec<(String, Vec<String>)> {
     let mut reads = vec![
         ("status".to_string(), vec!["status", "--json"]),
@@ -562,12 +562,24 @@ pub fn check_shape(readings: &Readings) -> Vec<ShapeFinding> {
     let served: Vec<String> = vec!["alpha".into(), "beta".into(), "gamma".into()];
 
     if let Some(status) = readings.get("status") {
-        let library = &status["library"];
+        let daemon = &status["daemon"];
+        let missing: Vec<&str> = [
+            "version",
+            "instance_id",
+            "runtime_dir",
+            "pid",
+            "uptime",
+            "control",
+        ]
+        .into_iter()
+        .filter(|field| daemon[*field].is_null())
+        .collect();
         expect(
-            "status.primary",
-            library["name"] == "beta",
-            format!("library.name is {}", library["name"]),
+            "status.identity",
+            missing.is_empty(),
+            format!("daemon carries no {missing:?}"),
         );
+        let library = &status["library"];
         let got = names(&library["served"], "name");
         expect(
             "status.served",
@@ -1394,7 +1406,7 @@ impl Session {
 
     async fn rich_daemon_start(&mut self, call: &mut Call, n: &mut u32) -> ToolResult<()> {
         *n += 1;
-        let start = DaemonStart::library("beta");
+        let start = DaemonStart::default();
         let args = start.args();
         let shown_args: Vec<String> = args
             .iter()
@@ -1459,7 +1471,7 @@ impl Session {
     }
 
     /// Check the shape of `golden/` as the binary reads it: restore,
-    /// serve `beta`, read, stop, read the reference books, restore
+    /// start the daemon, read, stop, read the reference books, restore
     /// again. The daemon is stopped and the tree restored on every path.
     /// `on_read` runs before each read with its source's name.
     pub(crate) async fn shape_inner(
@@ -1473,7 +1485,7 @@ impl Session {
         }
         let mut readings = Readings::new();
         let mut findings = Vec::new();
-        let start = DaemonStart::library("beta");
+        let start = DaemonStart::default();
         let args = start.args();
         let shown_args: Vec<String> = args
             .iter()
@@ -1621,8 +1633,8 @@ impl Session {
         Ok(())
     }
 
-    /// The reads of the acceptance check while the daemon serves
-    /// `beta`, in order, each announced to `on_read` first.
+    /// The reads of the acceptance check while the daemon runs, in
+    /// order, each announced to `on_read` first.
     async fn accept_daemon_reads(
         &self,
         call: &mut Call,
@@ -1808,7 +1820,7 @@ impl Session {
 
     /// Check `golden/` against its inputs, and against the preset's
     /// shape when `shape` is set, in one stub and one daemon cycle:
-    /// restore, make sure of the stub, serve `beta`, read, stop, read
+    /// restore, make sure of the stub, start the daemon, read, stop, read
     /// what needs no daemon, restore again, judge. The daemon is stopped
     /// and the tree restored on every path. `on_read` runs before each
     /// read with its name.
@@ -1825,7 +1837,7 @@ impl Session {
         let mut shape_readings = Readings::new();
         let mut findings = Vec::new();
         let mut readings = GoldenReadings::default();
-        let start = DaemonStart::library("beta");
+        let start = DaemonStart::default();
         let args = start.args();
         let shown_args: Vec<String> = args
             .iter()
@@ -1994,10 +2006,7 @@ mod tests {
     /// Readings in the shapes the binary under test gives, trimmed to
     /// the fields the check reads, for a preset that reached its state.
     fn frozen() -> Readings {
-        let served = |name: &str, default: bool, primary: bool| {
-            json!({ "name": name, "data_dir": format!("/h/roots/{name}"),
-                    "default": default, "primary": primary })
-        };
+        let served = |name: &str, default: bool| json!({ "name": name, "data_dir": format!("/h/roots/{name}"), "default": default });
         let reason = |summary: &str| {
             json!({ "data_dir": "/h/roots/x", "reason": { "summary": summary,
                     "detail": "d", "hint": "h", "retryable": false } })
@@ -2029,12 +2038,17 @@ mod tests {
         let mut readings = Readings::new();
         readings.insert(
             "status".into(),
-            json!({ "library": {
-                "name": "beta",
-                "served": [served("alpha", true, false), served("beta", false, true),
-                           served("gamma", false, false)],
-                "unmounted": { "delta": reason("no manifest"), "epsilon": reason("no root") },
-            } }),
+            json!({
+                "daemon": {
+                    "version": "0.0.0", "instance_id": "i", "runtime_dir": "/h/run",
+                    "pid": 1, "uptime": "1s", "control": "/h/run/control.sock",
+                },
+                "library": {
+                    "served": [served("alpha", true), served("beta", false),
+                               served("gamma", false)],
+                    "unmounted": { "delta": reason("no manifest"), "epsilon": reason("no root") },
+                },
+            }),
         );
         readings.insert(
             "libraries".into(),
@@ -2081,8 +2095,8 @@ mod tests {
     fn each_key_finds_only_its_own_field() {
         type Change = fn(&mut Readings);
         let cases: Vec<(&str, Change)> = vec![
-            ("status.primary", |r| {
-                r.get_mut("status").unwrap()["library"]["name"] = json!("alpha")
+            ("status.identity", |r| {
+                r.get_mut("status").unwrap()["daemon"]["instance_id"] = Value::Null
             }),
             ("status.served", |r| {
                 r.get_mut("status").unwrap()["library"]["served"]

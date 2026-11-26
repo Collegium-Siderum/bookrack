@@ -109,10 +109,8 @@ pub struct SessionInfoResult {
     pub ollama_url: String,
 }
 
-/// One mounted library in a [`SessionInfoResult`]. The control plane's
-/// `status.served` rows carry the same three fields plus a `primary`
-/// bit, which an MCP client has no use for: it reaches a library by
-/// name or through the default.
+/// One mounted library in a [`SessionInfoResult`], with the same three
+/// fields the control plane's `status.served` rows carry.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionLibrary {
     /// The library's registered short name.

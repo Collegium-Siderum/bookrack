@@ -55,7 +55,7 @@ async fn the_ready_line_is_unchanged_and_skipped_libraries_follow_it() {
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&lock_path, Duration::from_secs(20))

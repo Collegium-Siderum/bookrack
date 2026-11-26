@@ -37,7 +37,7 @@ async fn daemon(sandbox: &Sandbox, extra: &[(&str, &str)]) -> DaemonProcess {
         spawn = spawn.extra_env(name, value);
     }
     let mut cmd = Command::from(spawn.build());
-    cmd.args(["--library", "alpha", "run"]);
+    cmd.arg("run");
     DaemonProcess::spawn(cmd)
         .expect("spawn bookrack run")
         .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))

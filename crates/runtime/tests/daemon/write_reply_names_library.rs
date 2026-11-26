@@ -5,10 +5,9 @@
 //!
 //! The name is the one the call resolved to: the explicit `library`
 //! parameter, or the registry's default pointer at the moment of the
-//! call. Two libraries: `alpha` is the registry default and the daemon
-//! is brought up under `beta`, so the primary and the default differ —
-//! which is what makes the source of an unnamed call's answer
-//! observable. The embedder probe daemon bring-up performs is answered
+//! call. Two libraries, both served: `alpha` is the registry default
+//! and `beta` is not, which is what makes the source of an unnamed
+//! call's answer observable. The embedder probe daemon bring-up performs is answered
 //! by `bookrack_test_support::EmbedStub`, so no Ollama daemon is
 //! required.
 
@@ -48,18 +47,18 @@ fn world() -> &'static Roots {
     })
 }
 
-/// Bring the daemon up under `beta` while the registry default is
-/// `alpha`.
-async fn start_under_beta(runtime_root: &Path) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
+/// Bring the daemon up serving `alpha`, the registry default, and
+/// `beta` beside it.
+async fn start_beside_beta(runtime_root: &Path) -> Result<DaemonRuntime> {
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     assert_eq!(
         runtime.registry.get(None)?.name(),
         "alpha",
-        "the fixture's default pointer has to differ from the primary \
-         for this test to discriminate"
+        "the fixture's default pointer has to name one of the two served \
+         libraries for this test to discriminate"
     );
     Ok(runtime)
 }
@@ -97,7 +96,7 @@ async fn ok_result(
 async fn an_unnamed_write_lands_on_the_registry_default_and_says_so() -> Result<()> {
     world();
     let runtime_root = tempfile::tempdir()?;
-    let runtime = start_under_beta(runtime_root.path()).await?;
+    let runtime = start_beside_beta(runtime_root.path()).await?;
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
 
@@ -105,12 +104,11 @@ async fn an_unnamed_write_lands_on_the_registry_default_and_says_so() -> Result<
         let (mut reader, mut w) = connect(&sock).await?;
         let mut id = 0u64;
 
-        // Control: the daemon itself reports the primary and the
-        // default on different rows, so a wrong answer below is the
-        // reply's doing and not the fixture's.
+        // Control: the daemon itself marks `alpha` as the default among
+        // two served rows, so a wrong answer below is the reply's doing
+        // and not the fixture's.
         id += 1;
         let status = ok_result(&mut reader, &mut w, id, "daemon.status", Value::Null).await?;
-        assert_eq!(status["library"], "beta", "{status}");
         let served = status["served"]
             .as_array()
             .with_context(|| format!("status carries no served rows: {status}"))?;
@@ -192,7 +190,7 @@ async fn an_unnamed_write_lands_on_the_registry_default_and_says_so() -> Result<
 async fn a_metadata_write_carries_the_library_and_its_audit_row() -> Result<()> {
     let roots = world();
     let runtime_root = tempfile::tempdir()?;
-    let runtime = start_under_beta(runtime_root.path()).await?;
+    let runtime = start_beside_beta(runtime_root.path()).await?;
     let book = Catalog::open_for_write_unbacked(&roots.alpha.join("catalog.db"))?
         .register_intake(
             ItemKind::Book,

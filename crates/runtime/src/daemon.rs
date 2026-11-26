@@ -3,17 +3,20 @@
 //! Daemon-side process runtime behind `bookrack run`, and the
 //! in-process hosts the tests build.
 //!
-//! [`DaemonRuntime::start`] performs the fixed eleven-step bring-up:
-//! resolve the runtime directory, acquire the session [`TtyLock`],
-//! decide the mount set and acquire each candidate root's
-//! [`RootLock`], initialise observability, preflight each candidate's
-//! embed backend, take each candidate's reranker slot, build one warm handle per
-//! candidate ([`build_library_handle`]: embedding clients, catalog
-//! preflight, query [`Library`] opens, the [`Ops`] wrap), assemble
-//! the [`LibraryRegistry`] with the libraries that failed any of
-//! those steps recorded beside it, install the platform signal
-//! aggregator, load the persistent ingest queue state, and — in the
-//! `bookrack run` profile — spawn the queue worker.
+//! [`DaemonRuntime::start`] brings the daemon up in two layers. The
+//! process layer is the daemon's own, and any of it failing refuses the
+//! start: the runtime directory, the session [`TtyLock`], the log, the
+//! control socket, the MCP listener, the queue document, and the
+//! library registry. The mount layer then decides which registered
+//! libraries this start mounts and mounts each on its own: its root
+//! lock ([`RootLock`]), its embed backend, its reranker slot, its warm
+//! handle ([`build_library_handle`]: embedding clients, catalog
+//! preflight, query [`Library`] opens, the [`Ops`] wrap). A library
+//! that fails a step is recorded beside the [`LibraryRegistry`] with
+//! its reason, and the daemon comes up with the rest, or with none.
+//! Last come the queue rows the mount set leaves unrunnable, the
+//! platform signal aggregator, and — in the `bookrack run` profile —
+//! the queue worker.
 //!
 //! Callers wire the MCP listener and any REPL surface as separate
 //! [`tokio::task::JoinHandle`]s and hand them to
@@ -31,7 +34,7 @@ use chrono::{DateTime, Utc};
 use bookrack_catalog::Catalog;
 use bookrack_config::{
     Config, ConfigNotice, ConsoleDefault, DaemonConfig, DaemonFlags, EmbedConfig, EnvSnapshot,
-    LibraryConfig, LibraryEntry, LibrarySelection, ResolutionSource,
+    LibraryConfig, LibraryEntry, LibrarySelection,
 };
 use bookrack_core::DaemonIdentity;
 use bookrack_core::queue::QueueState;
@@ -68,13 +71,15 @@ use crate::control::socket::{
     ControlSocketGuard, ControlSocketPath, bind as bind_control_socket, run_accept_loop,
 };
 use crate::queue;
-use crate::unmounted::{self, MountOccasion, Repair, Skips};
+use crate::unmounted::{self, Repair, Skips, StartRefusal};
 
 /// Caller-facing bring-up options. Public fields keep construction
 /// declarative; helper constructors capture the two stable entry-point
 /// profiles.
 pub struct RuntimeOpts {
-    /// Library selection forwarded to [`Config::resolve`].
+    /// The library the start is named with: `--library x` mounts `x`
+    /// alone, and none mounts every registry entry whose
+    /// `mount_at_start` is on.
     pub selection: LibrarySelection,
     /// Override the runtime directory. Falls back to `BOOKRACK_RUNTIME_DIR`
     /// or the platform default.
@@ -141,11 +146,9 @@ impl RuntimeOpts {
 /// as a single source of truth for the open library registry, the
 /// broadcast shutdown channel, and the on-disk queue state.
 pub struct DaemonRuntime {
-    pub cfg: Arc<Config>,
     /// The process-level configuration this daemon was started with.
     pub daemon_config: Arc<DaemonConfig>,
     pub registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
-    pub info_context: LibraryInfoContext,
     pub log_stream: LogStreamHandle,
     pub queue_state: Arc<Mutex<QueueState>>,
     pub queue_state_path: PathBuf,
@@ -225,11 +228,12 @@ pub struct DaemonRuntime {
 }
 
 impl DaemonRuntime {
-    /// Perform the eleven-step bring-up. Any step failing returns
-    /// before the registry, queue worker, or signal task is left
-    /// orphaned: the flock is released on drop, the broadcast hangs up
-    /// on `shutdown_tx`'s last `Sender` going away, and any task
-    /// already spawned receives the shutdown on its subscribed receiver.
+    /// Bring the daemon up. A process-layer step failing returns before
+    /// the registry, queue worker, or signal task is left orphaned: the
+    /// flock is released on drop, the broadcast hangs up on
+    /// `shutdown_tx`'s last `Sender` going away, and any task already
+    /// spawned receives the shutdown on its subscribed receiver. A
+    /// library failing a mount-layer step fails no start.
     pub async fn start(opts: RuntimeOpts) -> Result<Self> {
         // 0. raise the soft RLIMIT_NOFILE before anything opens a
         //    descriptor; the outcome is logged once the tracing
@@ -272,7 +276,7 @@ impl DaemonRuntime {
         // 3a. The daemon state directory and the log. The state
         //     directory holds process-scoped assets that span
         //     libraries: the log stream and the queue snapshot (step
-        //     11). The subscriber is installed directly after the
+        //     3d). The subscriber is installed directly after the
         //     session lock: every event from here on reaches the log,
         //     and a second instance the lock refuses has written
         //     nothing into the running instance's log directory.
@@ -369,93 +373,110 @@ impl DaemonRuntime {
             tracing::info!(mcp = %mcp_label, "MCP listener bound");
         }
 
-        // 4. Config::resolve
-        //
-        // The authoritative resolve, and the only one whose result is
-        // used. `bookrack run` probes the same call before taking the
-        // lock, to offer the wizard on an unconfigured install, and
-        // throws that result away; resolution happens here, after the
-        // lock, so the configuration the daemon serves is the one that
-        // was in place when it took ownership.
-        // root identity: mount-checked; bring-up judges every library before it opens one
-        let cfg = Config::resolve(&opts.selection).context("resolve configuration")?;
-        let cfg = Arc::new(cfg);
-        // 4b. Decide the mount set. The primary library is selected
-        //     through the registry, so the daemon serves every registered
-        //     library; an entry gone from the registry between the
-        //     resolution and this read keeps the single-library form.
-        //     From here to step 8 each candidate stands or falls on its
-        //     own: a library that fails a step is skipped with its
-        //     reason, its lock is released with it, and the rest go on.
-        //     The set changes at runtime through `library.mount` /
-        //     `library.unmount`.
-        let primary_name = cfg.library().unwrap_or("default").to_string();
-        let (registry_entries, registry_default) = if cfg.library().is_some() {
-            // root identity: mount-checked; the eager loop judges each entry listed here
-            bookrack_config::list_libraries_with_default()
-                .context("read the library registry for eager mounting")?
-                .unwrap_or_default()
-        } else {
-            (Vec::new(), None)
+        // 3d. The queue document, the daemon's own: it lives in the
+        //     state directory and spans libraries, each job naming the
+        //     one it runs against. A document this binary will not read
+        //     refuses the start. Its rows are adjusted to the mount set
+        //     once that is known (step 9).
+        let queue_state_path = daemon_state_dir.join("queue.json");
+        // No eyre context: `QueueLoadError` is self-sufficient in the
+        // log and carries its own three-part wording to the front end.
+        let mut initial_queue_state = queue::load(&queue_state_path)?;
+
+        // 3e. The registry the libraries are mounted from. No file is a
+        //     machine where nothing is registered yet, and the daemon
+        //     serves nothing; a file that cannot be read refuses the
+        //     start, as an unreadable queue document does.
+        let registry_path = bookrack_config::registry_target_path();
+        let listing = match &registry_path {
+            // root identity: mount-checked; step 4 judges each entry it mounts
+            Some(path) => bookrack_config::list_libraries_with_default_at_if_present(path)
+                .map_err(|err| StartRefusal::unreadable_registry(&err))?,
+            None => None,
         };
-        let plan = plan_mounts(
-            &primary_name,
-            &registry_entries,
-            registry_default.as_deref(),
-        );
+        let registry_present = listing.is_some();
+        let (registry_entries, registry_default) = listing.unwrap_or_default();
+
+        // 4. The mount layer: which registered libraries this start
+        //    mounts. A start named with `--library` mounts that library
+        //    alone, and is refused when the registry does not carry it;
+        //    one named with none mounts every entry whose
+        //    `mount_at_start` is on. Every entry left out is recorded
+        //    with why. From here to step 8 each candidate stands or
+        //    falls on its own: one that fails a step is skipped with its
+        //    reason, its lock is released with it, and the rest go on —
+        //    to none, if none is left. The set changes at runtime
+        //    through `library.mount` / `library.unmount`.
         let mut skips = Skips::default();
-        let mut candidates: Vec<Candidate> = Vec::with_capacity(plan.names.len());
-        if plan.eager {
-            for name in &plan.names {
-                let entry = registry_entries.iter().find(|entry| &entry.name == name);
-                let data_dir = entry
-                    .map(|entry| entry.data_dir.clone())
-                    .unwrap_or_default();
-                // root identity: mount-checked; verify_registered_identity below
-                let lib_cfg = match Config::resolve(&LibrarySelection {
-                    library: Some(name.clone()),
-                }) {
-                    Ok(lib_cfg) => lib_cfg,
-                    Err(err) => {
-                        skips.push(
-                            name,
-                            data_dir,
-                            unmounted::resolve_problem(name, &err),
-                            Repair::InPlace,
-                            eyre::Report::new(err)
-                                .wrap_err(format!("resolve configuration for library '{name}'")),
-                        );
-                        continue;
-                    }
-                };
-                // A root that does not carry the identity the entry
-                // cached is skipped before it is locked: an empty mount
-                // point passes the directory check and would otherwise
-                // be served as an empty library. The cause, which a
-                // bring-up with this library alone returns, is worded
-                // for a bring-up left with nothing to serve.
-                if let Some(entry) = entry
-                    && let Err(fault) =
-                        crate::identity_check::verify_registered_identity(entry, lib_cfg.data_dir())
-                {
-                    let reason = fault.problem();
+        let selected: Vec<&LibraryEntry> = match opts.selection.library.as_deref() {
+            Some(selected) => {
+                if !registry_entries.iter().any(|entry| entry.name == selected) {
+                    let available: Vec<String> = registry_entries
+                        .iter()
+                        .map(|entry| entry.name.clone())
+                        .collect();
+                    return Err(StartRefusal::unknown_library(
+                        selected,
+                        registry_path.as_deref().filter(|_| registry_present),
+                        &available,
+                    )
+                    .into());
+                }
+                for entry in registry_entries.iter().filter(|e| e.name != selected) {
+                    skips.leave_out(
+                        &entry.name,
+                        entry.data_dir.clone(),
+                        unmounted::mounted_only(&entry.name, selected),
+                    );
+                }
+                registry_entries
+                    .iter()
+                    .filter(|e| e.name == selected)
+                    .collect()
+            }
+            None => {
+                for entry in registry_entries.iter().filter(|e| !e.mount_at_start) {
+                    skips.leave_out(
+                        &entry.name,
+                        entry.data_dir.clone(),
+                        unmounted::mount_at_start_off(&entry.name),
+                    );
+                }
+                registry_entries
+                    .iter()
+                    .filter(|e| e.mount_at_start)
+                    .collect()
+            }
+        };
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(selected.len());
+        for entry in selected {
+            let name = &entry.name;
+            // root identity: mount-checked; verify_registered_identity below
+            let lib_cfg = match Config::resolve(&LibrarySelection {
+                library: Some(name.clone()),
+            }) {
+                Ok(lib_cfg) => lib_cfg,
+                Err(err) => {
                     skips.push(
                         name,
-                        lib_cfg.data_dir(),
-                        reason.clone(),
+                        entry.data_dir.clone(),
+                        unmounted::resolve_problem(name, &err),
                         Repair::InPlace,
-                        crate::backend_probe::PreflightRefusal {
-                            library: name.clone(),
-                            problem: MountOccasion::Refusing.close(name, reason, Repair::InPlace),
-                        }
-                        .into(),
                     );
                     continue;
                 }
-                candidates.push(Candidate::new(name, Arc::new(lib_cfg)));
+            };
+            // A root that does not carry the identity the entry cached
+            // is skipped before it is locked: an empty mount point
+            // passes the directory check and would otherwise be served
+            // as an empty library.
+            if let Err(fault) =
+                crate::identity_check::verify_registered_identity(entry, lib_cfg.data_dir())
+            {
+                skips.push(name, lib_cfg.data_dir(), fault.problem(), Repair::InPlace);
+                continue;
             }
-        } else {
-            candidates.push(Candidate::new(&primary_name, Arc::clone(&cfg)));
+            candidates.push(Candidate::new(name, Arc::new(lib_cfg)));
         }
 
         // 4c. One library per root. The default claims its root first,
@@ -463,7 +484,7 @@ impl DaemonRuntime {
         //     claimed root is skipped with a reason naming both.
         let mut roots_seen: HashMap<PathBuf, String> = HashMap::new();
         let mut claim_order: Vec<usize> = (0..candidates.len()).collect();
-        if let Some(default) = plan.default_name.as_deref()
+        if let Some(default) = registry_default.as_deref()
             && let Some(position) = candidates
                 .iter()
                 .position(|candidate| candidate.name == default)
@@ -483,12 +504,6 @@ impl DaemonRuntime {
                     root,
                     crate::mount::duplicate_root_problem(&previous, root),
                     Repair::InPlace,
-                    eyre::eyre!(
-                        "registry entries '{previous}' and '{}' point at the same data root {}; \
-                         fix the registry before starting the daemon",
-                        candidate.name,
-                        root.display(),
-                    ),
                 );
                 duplicates.push(index);
             }
@@ -519,16 +534,11 @@ impl DaemonRuntime {
                     kept.push(candidate);
                 }
                 Err(err) if is_root_lock_conflict(&err) => {
-                    let problem = crate::mount::root_locked_problem(&err);
                     skips.push(
                         &candidate.name,
                         candidate.cfg.data_dir(),
-                        problem,
+                        crate::mount::root_locked_problem(&err),
                         Repair::InPlace,
-                        err.wrap_err(format!(
-                            "lock the data root of library '{}'",
-                            candidate.name
-                        )),
                     );
                 }
                 Err(err) => {
@@ -544,27 +554,21 @@ impl DaemonRuntime {
         }
         let candidates = kept;
 
-        // 5. The primary's embed model, for the status card's snapshot
-        //    alone: each handle resolves its own configuration in step
-        //    6, and a primary whose profile does not resolve is skipped
-        //    in 5a like any other candidate rather than refused here.
-        let embed_model = crate::profile::effective_embed_model(&cfg).unwrap_or_default();
-
-        // 5a. Every candidate's embed configuration and backend, before
-        //     anything expensive starts. Step 6 opens each library, and
-        //     opening one probes `/api/embed` unconditionally — so a
-        //     backend that cannot serve would fail the library anyway,
-        //     just later and with the failure buried under a wrapper
-        //     chain. Judging here costs nothing extra and puts one
-        //     readable sentence and one command on the record; every
-        //     candidate sharing an unusable backend is skipped, not
-        //     only the first.
+        // 5. Every candidate's embed configuration and backend, before
+        //    anything expensive starts. Step 6 opens each library, and
+        //    opening one probes `/api/embed` unconditionally — so a
+        //    backend that cannot serve would fail the library anyway,
+        //    just later and with the failure buried under a wrapper
+        //    chain. Judging here costs nothing extra and puts one
+        //    readable sentence and one command on the record; every
+        //    candidate sharing an unusable backend is skipped, not only
+        //    the first.
         //
-        //     Ahead of 5b on purpose: taking a reranker slot may spawn a
-        //     supervised llama-server and hold it to readiness, which
-        //     is the most expensive step in the sequence. Paying for
-        //     it before a bring-up that is certain to fail is waste
-        //     the operator waits through.
+        //    Ahead of 5b on purpose: taking a reranker slot may spawn a
+        //    supervised llama-server and hold it to readiness, which is
+        //    the most expensive step in the sequence. Paying for it for
+        //    a library that is certain to fail is waste the operator
+        //    waits through.
         let mut kept = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             match crate::profile::effective_embed_model(&candidate.cfg) {
@@ -579,7 +583,6 @@ impl DaemonRuntime {
                         candidate.cfg.data_dir(),
                         crate::control::error_map::report_problem(&err),
                         Repair::InPlace,
-                        err,
                     );
                 }
             }
@@ -602,20 +605,8 @@ impl DaemonRuntime {
                     candidate.cfg.data_dir(),
                     problem.clone(),
                     Repair::InPlace,
-                    crate::backend_probe::PreflightRefusal {
-                        library: candidate.name.clone(),
-                        problem: problem.clone(),
-                    }
-                    .into(),
                 ),
             }
-        }
-        // Nothing left to serve, and nothing expensive paid for yet:
-        // the one cause when there was one library, every library's
-        // reason when there were several. Zero-library bring-up is a
-        // later step.
-        if candidates.is_empty() {
-            return Err(skips.into_refusal());
         }
 
         // Event stream and daemon-state flag come up before the
@@ -651,17 +642,8 @@ impl DaemonRuntime {
                 Err(problem) => skips.push(
                     &candidate.name,
                     candidate.cfg.data_dir(),
-                    problem.clone(),
+                    problem,
                     Repair::InPlace,
-                    crate::backend_probe::PreflightRefusal {
-                        library: candidate.name.clone(),
-                        problem: MountOccasion::Refusing.close(
-                            &candidate.name,
-                            problem,
-                            Repair::InPlace,
-                        ),
-                    }
-                    .into(),
                 ),
             }
         }
@@ -696,29 +678,11 @@ impl DaemonRuntime {
                         rerank_slots.release(acquired.lease).await;
                     }
                     let err = err.wrap_err(format!("bring up library '{name}'"));
-                    // The reason names the library only by the name
-                    // the registry carries it under: a root selected by
-                    // path is served under a placeholder name that may
-                    // be another library's.
                     let (reason, repair) =
                         crate::control::error_map::skip_reason(lib_cfg.library(), &err);
-                    // A reason whose hint replaces the library is the
-                    // whole of what a bring-up with this library alone
-                    // reports; any other keeps its cause chain.
-                    let cause = match repair {
-                        Repair::InPlace => err,
-                        Repair::Replacement => crate::backend_probe::PreflightRefusal {
-                            library: name.clone(),
-                            problem: MountOccasion::Refusing.close(&name, reason.clone(), repair),
-                        }
-                        .into(),
-                    };
-                    skips.push(&name, lib_cfg.data_dir(), reason, repair, cause);
+                    skips.push(&name, lib_cfg.data_dir(), reason, repair);
                 }
             }
-        }
-        if mounts.is_empty() {
-            return Err(skips.into_refusal());
         }
         let served = mounts.len();
         // Every write session reports on the event stream: an exclusive
@@ -728,75 +692,49 @@ impl DaemonRuntime {
         // leaves it.
         let registry = LibraryRegistry::from_mounts_with_sink(
             mounts,
-            plan.default_name.clone(),
+            registry_default.clone(),
             Arc::new(DaemonChangeSink::new(event_stream.clone())),
-            bookrack_config::registry_target_path(),
-        )
-        .context("assemble the library registry")?;
+            registry_path.clone(),
+        );
         for skip in skips.iter() {
             registry
                 .record_unmounted(skip.library.clone())
                 .context("record a library bring-up did not mount")?;
-            tracing::warn!(
-                library = %skip.library.name(),
-                root = %skip.library.data_dir().display(),
-                reason = %skip.library.reason().summary,
-                hint = skip.library.reason().data.hint.as_deref().unwrap_or(""),
-                "library not mounted at bring-up",
-            );
+            let library = skip.library.name();
+            let root = skip.library.data_dir().display();
+            let reason = &skip.library.reason().summary;
+            if skip.left_out {
+                tracing::info!(
+                    library = %library,
+                    root = %root,
+                    reason = %reason,
+                    "library left out of this start",
+                );
+            } else {
+                tracing::warn!(
+                    library = %library,
+                    root = %root,
+                    reason = %reason,
+                    hint = skip.library.reason().data.hint.as_deref().unwrap_or(""),
+                    "library not mounted at bring-up",
+                );
+            }
         }
-        // Single-value snapshot consumed by the `status` card and the
-        // `library.changed` snapshot; it is not a routing fallback.
-        // Per-library status surfaces are a later milestone.
-        let library_name = primary_name.clone();
         tracing::info!(
             libraries = served,
             unmounted = skips.iter().count(),
-            default = ?plan.default_name,
+            default = ?registry_default,
             "library registry warmed up",
         );
 
-        // 9. LibraryInfoContext
-        let info_context =
-            library_info_context(&cfg, &daemon_config.ollama_url, &embed_model, &mcp_label);
-
-        // 10. broadcast::channel; signal_task::spawn
-        let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(8);
-        let signal_triggered = Arc::new(AtomicBool::new(false));
-        let signal_handle = tokio::spawn(signal_task(
-            shutdown_tx.clone(),
-            Arc::clone(&signal_triggered),
-            event_stream.clone(),
-        ));
-
-        // 11. queue state load + (opt) worker spawn. The snapshot lives
-        //     in the daemon state directory, not under any library's
-        //     data root: the queue spans libraries (each job carries its
-        //     target `library`), so its document belongs to the daemon
-        //     process. A snapshot written by a binary that kept it
-        //     under the data root is moved over once.
-        let queue_state_path = daemon_state_dir.join("queue.json");
-        migrate_queue_snapshot(
-            &cfg.data_dir().join(".bookrack-queue.json"),
-            &queue_state_path,
-        )
-        .context("migrate the queue snapshot into the daemon state directory")?;
-        // No eyre context: `QueueLoadError` is self-sufficient in the
-        // log and carries its own three-part wording to the front end.
-        let mut initial_queue_state = queue::load(&queue_state_path)?;
-        // 11a. A row written before `library` was filled is pinned to
-        //      the library the old unnamed route sent it to — the
-        //      registry's default entry, else the bring-up library —
-        //      and a row against a library bring-up skipped is failed
-        //      with the reason. Both are redone at every start, so a
-        //      save that fails is logged and the daemon comes up on the
-        //      adjusted in-memory state.
-        let pin_target = registry_entries
-            .iter()
-            .find(|entry| entry.is_default)
-            .map(|entry| entry.name.clone())
-            .unwrap_or_else(|| primary_name.clone());
-        let mut adjusted = queue::pin_unnamed_jobs(&mut initial_queue_state, &pin_target);
+        // 9. The queue rows this mount set leaves unrunnable. A row that
+        //    names no library predates the field and is failed with the
+        //    sentence saying to submit it again; a row against a library
+        //    this start did not mount is failed with that library's
+        //    reason. Both are redone at every start, so a save that
+        //    fails is logged and the daemon comes up on the adjusted
+        //    in-memory state.
+        let mut adjusted = queue::fail_unnamed_jobs(&mut initial_queue_state);
         for (library, problem) in skips.queue_failures() {
             let failure = queue::JobFailure {
                 message: unmounted::queue_failure_message(library),
@@ -815,12 +753,19 @@ impl DaemonRuntime {
                 "queue document could not be saved after bring-up adjusted its rows",
             );
         }
+
+        // 10. broadcast::channel; signal_task::spawn
+        let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(8);
+        let signal_triggered = Arc::new(AtomicBool::new(false));
+        let signal_handle = tokio::spawn(signal_task(
+            shutdown_tx.clone(),
+            Arc::clone(&signal_triggered),
+            event_stream.clone(),
+        ));
+
+        // 11. The queue worker, in the `bookrack run` profile.
         let queue_paused = Arc::new(AtomicBool::new(initial_queue_state.paused));
         let queue_state = Arc::new(Mutex::new(initial_queue_state));
-        let selection_for_doctor = LibrarySelection {
-            library: opts.selection.library.clone(),
-        };
-
         let queue_worker = if opts.spawn_queue_worker {
             let registry = Arc::clone(&registry);
             let state = Arc::clone(&queue_state);
@@ -842,9 +787,9 @@ impl DaemonRuntime {
                         tokio::task::spawn_blocking(move || {
                             let runtime = tokio::runtime::Handle::current();
                             // A submit pins the job to a registry name
-                            // at enqueue time, and bring-up pins every
-                            // row that predates the field, so a row
-                            // reaching here unnamed cannot be routed.
+                            // at enqueue time, and bring-up fails every
+                            // pending row that predates the field; a row
+                            // retried after that still names none.
                             let library = job.library.clone();
                             let job_kind = job.kind;
                             let queue::JobOp::Ingest(queue::IngestJob {
@@ -856,8 +801,7 @@ impl DaemonRuntime {
                             runtime.block_on(async move {
                                 if library.is_empty() {
                                     return Err(queue::JobError::Book(queue::JobFailure::text(
-                                        "this job names no library, so it cannot be routed; \
-                                         retry it after a restart, which pins such rows",
+                                        queue::UNNAMED_JOB_FAILURE,
                                     )));
                                 }
                                 let handle = registry.get(Some(&library)).map_err(|e| {
@@ -1026,7 +970,7 @@ impl DaemonRuntime {
         };
         let method_ctx = MethodContext {
             registry: Arc::clone(&registry),
-            info_context: info_context.clone(),
+            mcp_addr: mcp_label.clone(),
             queue_state: Arc::clone(&queue_state),
             queue_state_path: queue_state_path.clone(),
             event_stream: event_stream.clone(),
@@ -1041,8 +985,6 @@ impl DaemonRuntime {
                     .map(|mounted| mounted.into_iter().map(|library| library.name).collect())
                     .unwrap_or_default(),
             )),
-            selection: selection_for_doctor,
-            library_name: library_name.clone(),
             mcp_tools,
             queue_worker_enabled: opts.spawn_queue_worker,
             rerank_slots: Some(Arc::clone(&rerank_slots)),
@@ -1087,10 +1029,8 @@ impl DaemonRuntime {
         let mounted_set = crate::mount::MountedSet::new(Arc::clone(&registry));
 
         Ok(Self {
-            cfg,
             daemon_config,
             registry,
-            info_context,
             log_stream,
             queue_state,
             queue_state_path,
@@ -1210,46 +1150,6 @@ async fn join_session_task(name: &'static str, handle: JoinHandle<Result<()>>) {
             "{name} did not exit within {}s; abandoning",
             SESSION_TASK_JOIN_TIMEOUT.as_secs()
         ),
-    }
-}
-
-/// The mount set decided at bring-up.
-struct MountPlan {
-    /// Libraries to mount, in registry order for the eager form.
-    names: Vec<String>,
-    /// The registry's `default` pointer as declared; `None` when it
-    /// declares none, and for a root the registry does not know.
-    default_name: Option<String>,
-    /// Whether each name resolves through the registry (`true`) or
-    /// the set is the single primary selection (`false`).
-    eager: bool,
-}
-
-/// Decide which libraries the daemon serves. `primary_name` is the
-/// bring-up selection's resolved name; when it matches a registry
-/// entry the daemon mounts every entry, otherwise it serves the
-/// primary root alone (an entry the registry no longer lists by the
-/// time it is read). The default pointer is
-/// `registry_default` as the registry declares it — a pointer naming
-/// no entry is carried as such, not inferred from the entries or the
-/// bring-up selection — and `None` for the single-root form.
-fn plan_mounts(
-    primary_name: &str,
-    entries: &[LibraryEntry],
-    registry_default: Option<&str>,
-) -> MountPlan {
-    if entries.iter().any(|e| e.name == primary_name) {
-        MountPlan {
-            names: entries.iter().map(|e| e.name.clone()).collect(),
-            default_name: registry_default.map(str::to_string),
-            eager: true,
-        }
-    } else {
-        MountPlan {
-            names: vec![primary_name.to_string()],
-            default_name: None,
-            eager: false,
-        }
     }
 }
 
@@ -1457,35 +1357,6 @@ pub(crate) async fn build_library_handle(
     ))
 }
 
-/// Move a queue snapshot left under a library's data root by an older
-/// binary into the daemon state directory. A no-op when the target
-/// already exists (the migration ran before) or no legacy document is
-/// present. `rename` is tried first; a cross-device rename failure
-/// falls back to copy + remove. The job schema is unchanged by the
-/// move — each job already carries its target `library`.
-fn migrate_queue_snapshot(legacy: &std::path::Path, target: &std::path::Path) -> Result<()> {
-    if target.exists() || !legacy.exists() {
-        return Ok(());
-    }
-    if std::fs::rename(legacy, target).is_err() {
-        std::fs::copy(legacy, target).with_context(|| {
-            format!(
-                "copy queue snapshot {} to {}",
-                legacy.display(),
-                target.display()
-            )
-        })?;
-        std::fs::remove_file(legacy)
-            .with_context(|| format!("remove migrated queue snapshot {}", legacy.display()))?;
-    }
-    tracing::info!(
-        from = %legacy.display(),
-        to = %target.display(),
-        "queue snapshot migrated into the daemon state directory",
-    );
-    Ok(())
-}
-
 /// Build the [`IngestParams`] template the queue worker reuses for
 /// every job.
 fn build_queue_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> IngestParams {
@@ -1536,7 +1407,7 @@ fn build_glean_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> GleanPa
 }
 
 /// The static half of a library's status card: where it lives, what it
-/// is called, how it was resolved, and what it embeds with.
+/// is called, and what it embeds with.
 ///
 /// Derived from one library's [`Config`], so a caller holding a handle
 /// builds the card's identity from that library rather than from a
@@ -1553,7 +1424,6 @@ pub fn library_info_context(
     LibraryInfoContext {
         data_dir: cfg.data_dir().display().to_string(),
         library_name: cfg.library().map(str::to_string),
-        resolution_source: resolution_source_label(cfg.source()).to_string(),
         ollama_url: ollama_url.to_string(),
         embed_model_configured: embed_model.to_string(),
         mcp_addr: mcp_addr.to_string(),
@@ -1577,17 +1447,6 @@ pub fn library_info_context_for(
 ) -> Result<LibraryInfoContext> {
     let model = crate::profile::effective_embed_model(cfg)?;
     Ok(library_info_context(cfg, ollama_url, &model, mcp_addr))
-}
-
-/// Map [`ResolutionSource`] onto the operator-visible label woven into
-/// `session.info` and the daemon's startup banner.
-pub fn resolution_source_label(source: ResolutionSource) -> &'static str {
-    match source {
-        ResolutionSource::LibraryFlag => "--library flag",
-        ResolutionSource::RegistryDefault => "registry default",
-        ResolutionSource::DefaultRegistryDefault => "default registry default",
-        ResolutionSource::Explicit => "explicit",
-    }
 }
 
 /// Aggregate the platform's shutdown signals onto the shared broadcast.
@@ -1637,66 +1496,6 @@ mod tests {
         (Config::new(dir.path().to_path_buf()), dir)
     }
 
-    fn entry(name: &str, root: &Path, is_default: bool) -> LibraryEntry {
-        LibraryEntry {
-            name: name.to_string(),
-            data_dir: root.to_path_buf(),
-            is_default,
-            kind: bookrack_config::LibraryKind::Prod,
-            description: None,
-            index_profile: None,
-            created_at: None,
-            uuid: None,
-            mount_at_start: true,
-        }
-    }
-
-    #[test]
-    fn plan_mounts_registered_primary_mounts_every_entry() {
-        let root = Path::new("root");
-        let entries = [entry("a", root, true), entry("b", root, false)];
-        let plan = plan_mounts("b", &entries, Some("a"));
-        assert!(plan.eager);
-        assert_eq!(plan.names, ["a", "b"]);
-        // The default pointer starts at the registry's default entry,
-        // not at the bring-up selection.
-        assert_eq!(plan.default_name.as_deref(), Some("a"));
-    }
-
-    #[test]
-    fn plan_mounts_unregistered_primary_keeps_the_single_library_form() {
-        let root = Path::new("root");
-        let entries = [entry("a", root, true)];
-        let plan = plan_mounts("default", &entries, Some("a"));
-        assert!(!plan.eager);
-        assert_eq!(plan.names, ["default"]);
-        // A root the registry does not know has no pointer: the only
-        // mounted library is the route by the registry's own rule.
-        assert_eq!(plan.default_name, None);
-    }
-
-    #[test]
-    fn plan_mounts_default_is_none_without_a_registry_default() {
-        let root = Path::new("root");
-        let entries = [entry("a", root, false), entry("b", root, false)];
-        let plan = plan_mounts("b", &entries, None);
-        assert!(plan.eager);
-        assert_eq!(plan.default_name, None);
-    }
-
-    /// The pointer is the registry's `default` as written. A pointer
-    /// naming no entry is still a declared default: it is carried as
-    /// such, so the registry refuses an unnamed call instead of
-    /// inferring a default from the entries or the bring-up selection.
-    #[test]
-    fn plan_mounts_keeps_a_dangling_default() {
-        let root = Path::new("root");
-        let entries = [entry("beta", root, false)];
-        let plan = plan_mounts("beta", &entries, Some("ghost"));
-        assert!(plan.eager);
-        assert_eq!(plan.default_name.as_deref(), Some("ghost"));
-    }
-
     #[test]
     fn claim_unique_root_rejects_two_entries_on_one_root() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1716,47 +1515,6 @@ mod tests {
         let mut seen = HashMap::new();
         assert_eq!(claim_unique_root(&mut seen, dir_a.path(), "a"), None);
         assert_eq!(claim_unique_root(&mut seen, dir_b.path(), "b"), None);
-    }
-
-    #[test]
-    fn migrate_queue_snapshot_moves_a_legacy_document_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let legacy = dir.path().join(".bookrack-queue.json");
-        let target = dir.path().join("state").join("queue.json");
-        std::fs::create_dir_all(target.parent().unwrap()).expect("create state dir");
-        std::fs::write(&legacy, b"{\"jobs\":[]}").expect("write legacy");
-
-        migrate_queue_snapshot(&legacy, &target).expect("migrate");
-        assert!(!legacy.exists(), "legacy document must be moved away");
-        assert_eq!(
-            std::fs::read(&target).expect("read target"),
-            b"{\"jobs\":[]}"
-        );
-    }
-
-    #[test]
-    fn migrate_queue_snapshot_never_clobbers_an_existing_target() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let legacy = dir.path().join(".bookrack-queue.json");
-        let target = dir.path().join("queue.json");
-        std::fs::write(&legacy, b"legacy").expect("write legacy");
-        std::fs::write(&target, b"current").expect("write target");
-
-        migrate_queue_snapshot(&legacy, &target).expect("migrate");
-        assert_eq!(std::fs::read(&target).expect("read target"), b"current");
-        assert!(
-            legacy.exists(),
-            "a superseded legacy document is left in place"
-        );
-    }
-
-    #[test]
-    fn migrate_queue_snapshot_is_a_no_op_with_no_legacy_document() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let legacy = dir.path().join(".bookrack-queue.json");
-        let target = dir.path().join("queue.json");
-        migrate_queue_snapshot(&legacy, &target).expect("migrate");
-        assert!(!target.exists());
     }
 
     #[test]

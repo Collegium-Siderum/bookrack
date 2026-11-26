@@ -17,9 +17,6 @@ pub struct LibraryInfo {
     pub data_dir: String,
     /// Registry name of the open library, when one was selected.
     pub library_name: Option<String>,
-    /// How the library was selected (`--library` flag, registry
-    /// default, ...).
-    pub resolution_source: String,
     /// Ollama HTTP endpoint the daemon will reach for embeddings.
     pub ollama_url: String,
     /// Model tag the daemon is configured to embed with.

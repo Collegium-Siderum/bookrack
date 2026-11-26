@@ -9,7 +9,7 @@
 //! not serve — is refused with `-32010` on the control socket, the
 //! mounted names in the detail and `--library` in the hint. A default
 //! naming no registered library counts as declared, so it refuses
-//! rather than falling back to the library the daemon came up under.
+//! rather than falling back to some mounted library.
 //!
 //! The registry env is pinned to a per-binary tempdir, so the test
 //! never touches the user's real registry file. The embedder probe
@@ -68,7 +68,7 @@ async fn two_libraries_without_a_registry_default_refuse_an_unnamed_call() -> Re
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     assert_eq!(
@@ -141,7 +141,7 @@ async fn a_dangling_default_refuses_unnamed_reads_and_submits() -> Result<()> {
     let book = fixture_dir.path().join("synthetic-ledger.txt");
     std::fs::write(&book, "Chapter One\n\nA synthetic ledger.\n")?;
 
-    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
@@ -188,7 +188,7 @@ async fn a_dangling_default_refuses_unnamed_reads_and_submits() -> Result<()> {
             );
         }
 
-        // The library the daemon came up under is reachable by name.
+        // A mounted library is reachable by name.
         let resp = call(
             &mut reader,
             &mut w,

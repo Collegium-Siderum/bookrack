@@ -897,6 +897,14 @@ pub fn list_libraries_at_if_present(path: &Path) -> Result<Option<Vec<LibraryEnt
     Ok(read_registry_at(path)?.map(|registry| library_entries(&registry)))
 }
 
+/// [`list_libraries_at_if_present`] plus the registry's `default`
+/// pointer as declared, both from one read of the file.
+pub fn list_libraries_with_default_at_if_present(
+    path: &Path,
+) -> Result<Option<RegistryListing>, ConfigError> {
+    Ok(read_registry_at(path)?.map(|registry| libraries_with_default(&registry)))
+}
+
 /// Project a parsed [`Registry`] into a sorted entry list. Pure so the
 /// projection can be tested without touching the filesystem.
 fn library_entries(registry: &Registry) -> Vec<LibraryEntry> {
@@ -6193,6 +6201,41 @@ mod tests {
         std::fs::write(&path, "libraries = [[[").expect("write");
         assert!(matches!(
             list_libraries_at_if_present(&path),
+            Err(ConfigError::RegistryMalformed { .. })
+        ));
+    }
+
+    /// The listing with the pointer reads the same three states, and
+    /// carries the `default` as the file declares it, one that names no
+    /// entry included.
+    #[test]
+    fn listing_a_registry_with_its_default_if_present_keeps_the_pointer_as_written() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("registry.toml");
+        assert!(
+            list_libraries_with_default_at_if_present(&path)
+                .expect("a missing file is not an error")
+                .is_none()
+        );
+
+        let root = tmp.path().display().to_string().replace('\\', "\\\\");
+        std::fs::write(
+            &path,
+            format!("default = \"ghost\"\n\n[libraries.lib]\ndata_dir = \"{root}\"\n"),
+        )
+        .expect("write");
+        let (entries, default) = list_libraries_with_default_at_if_present(&path)
+            .expect("read")
+            .expect("present");
+        assert_eq!(default.as_deref(), Some("ghost"));
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["lib"]
+        );
+
+        std::fs::write(&path, "libraries = [[[").expect("write");
+        assert!(matches!(
+            list_libraries_with_default_at_if_present(&path),
             Err(ConfigError::RegistryMalformed { .. })
         ));
     }

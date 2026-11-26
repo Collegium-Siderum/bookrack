@@ -19,28 +19,22 @@
 //! - flock held but the lock cannot be read, or names a control socket
 //!   its daemon does not bind →
 //!   [`BookrackCliError::SessionLockUnreadable`], exit 1;
-//! - healthy → one connection, two sequential RPCs (`status`,
-//!   `library.info`), full card, exit 0. A daemon whose `status`
-//!   carries no identity is asked `daemon.version` as well.
+//! - healthy → one connection, one `status` RPC, full card, exit 0. A
+//!   daemon whose `status` carries no identity is asked
+//!   `daemon.version` as well.
 //!
-//! Identity rows (`library.name`, `library.data_dir`) come from the
-//! `status` RPC, never from the lock file's `data_dir=` /
-//! `library_name=` lines; the lock only feeds the liveness probe and
-//! the pid / endpoint rows.
-//!
-//! The count rows are about the library those identity rows name: the
-//! `library.info` call carries that name rather than going out unnamed.
-//! See [`library_info_params`] for why an unnamed call answers about a
-//! different library than `status` reports.
+//! The card is about the daemon: which one is answering, the libraries
+//! it serves and the ones it does not, and its queue. No library is its
+//! subject, so it reports no library's counts; `libraries info --name`
+//! does, one library at a time. The lock only feeds the liveness probe
+//! and the pid / endpoint rows.
 
 use std::path::{Path, PathBuf};
 
 use bookrack_cli::error::BookrackCliError;
 use bookrack_cli::render::ctx;
-use bookrack_cli::render::human::bytes_human;
 use bookrack_cli::render::table::{KvTable, flatten_into_kv};
 use bookrack_cli::render::time::uptime_from_iso;
-use bookrack_runtime::control::methods::library_key_for;
 use bookrack_runtime::control::{HealthProbe, SessionLockState, classify_session_lock};
 use bookrack_session::LockInfo;
 use eyre::{Context, Result};
@@ -98,78 +92,21 @@ async fn full_card(runtime_dir: Option<&Path>, lock_path: &Path, info: &LockInfo
     } else {
         helpers::dispatch(&client, "daemon.version", Value::Null).await?
     };
-    // A primary bring-up skipped is named by `status` but served by no
-    // row: asking for it would be refused, so the card carries no
-    // counts rather than no card.
-    let library = match library_info_target(&status) {
-        Some(params) => helpers::dispatch(&client, "library.info", params).await?,
-        None => json!({}),
-    };
-    let card = compose_card(lock_path, info, &identity, &status, &library);
+    let card = compose_card(lock_path, info, &identity, &status);
     let hint = card_hint(&card);
     emit_card(&card, &hint)
-}
-
-/// Parameters for the card's `library.info` call: the library `status`
-/// named, under the key that method declares — or `None` when the call
-/// is not to be made, because the library `status` names is served by
-/// no row: bring-up skipped it, and asking for it would be refused.
-///
-/// `status` reports the primary — the library the daemon came up under.
-/// An unnamed `library.info` is routed by the registry's own rule, so
-/// naming the library is what keeps the card's counts about the library
-/// its identity rows name.
-///
-/// A root selected by path has no registry name, and `library` is null
-/// for it; the daemon serves it under a key of its own, carried by the
-/// `served` row marked `primary`, and the card asks for it by that key.
-/// Only a `status` with neither — an older daemon — sends the call
-/// unnamed.
-///
-/// The key is read off the runtime's method registry rather than spelled
-/// out here, so a card built by this client cannot disagree with the
-/// handler about how the selection is named.
-fn library_info_target(status: &Value) -> Option<Value> {
-    let named = status.get("library").and_then(Value::as_str);
-    let Some(name) = named.or_else(|| primary_served_name(status)) else {
-        return Some(Value::Null);
-    };
-    if let Some(rows) = status.get("served").and_then(Value::as_array)
-        && !rows
-            .iter()
-            .any(|row| row["name"] == Value::String(name.to_string()))
-    {
-        return None;
-    }
-    let Some(key) = library_key_for("library.info") else {
-        return Some(Value::Null);
-    };
-    let mut params = serde_json::Map::new();
-    params.insert(key.to_string(), Value::String(name.to_string()));
-    Some(Value::Object(params))
-}
-
-/// The name of the `served` row marked `primary`, when `status` carries
-/// the rows.
-fn primary_served_name(status: &Value) -> Option<&str> {
-    status
-        .get("served")?
-        .as_array()?
-        .iter()
-        .find(|row| row["primary"] == Value::Bool(true))?["name"]
-        .as_str()
 }
 
 /// Assemble the full card from the lock snapshot and the daemon's RPC
 /// responses. Endpoint rows (`lock`, `pid`, `mcp`, `control`) come from
 /// the lock; everything else comes from the daemon.
-fn compose_card(
-    lock_path: &Path,
-    info: &LockInfo,
-    identity: &Value,
-    status: &Value,
-    library: &Value,
-) -> Value {
+///
+/// The `library` section holds the served set, the unserved one when
+/// there is one, and where an unnamed call lands. A daemon whose
+/// `status` carries no `served` predates the set, and its card has no
+/// such section: the libraries it serves are not something the card can
+/// say.
+fn compose_card(lock_path: &Path, info: &LockInfo, identity: &Value, status: &Value) -> Value {
     let mut card = json!({
         "daemon": {
             "version": identity.get("version").cloned().unwrap_or(Value::Null),
@@ -186,34 +123,21 @@ fn compose_card(
             "control": info.control_sock.as_deref().map(|p| p.display().to_string()),
             "fds": status.get("fds").cloned().unwrap_or(Value::Null),
         },
-        "library": {
-            "name": status.get("library").cloned().unwrap_or(Value::Null),
-            "data_dir": status.get("data_dir").cloned().unwrap_or(Value::Null),
-            "chunks": library.get("current_chunks").cloned().unwrap_or(Value::Null),
-            "books_ready": library.get("ready_book_count").cloned().unwrap_or(Value::Null),
-            "disk": disk_total(library).map(bytes_human),
-        },
         "queue": {
             "pending": status.get("queue_pending").cloned().unwrap_or(Value::Null),
             "running": status.get("queue_running").cloned().unwrap_or(Value::Null),
             "worker": worker_label(status.get("queue_worker_enabled")),
         },
     });
-    // Absent on a healthy library: a heading that is always there, and
-    // almost always empty, is one the eye learns to skip.
-    if let Some(unreadable) = unreadable_stores(library) {
-        card["library"]["unreadable"] = unreadable;
+    let Some(served) = status.get("served") else {
+        return card;
+    };
+    card["library"] = json!({ "served": served });
+    if let Some(reached) = unnamed_calls_reach(served) {
+        card["library"]["default_library"] = Value::String(reached.to_string());
     }
-    // Same rule for the served set: a single-library daemon would get a
-    // list of one, which says nothing the rows above have not.
-    if let Some(served) = plural_served(status) {
-        if let Some(reached) = unnamed_calls_reach(&served, status) {
-            card["library"]["default_library"] = Value::String(reached);
-        }
-        card["library"]["served"] = served;
-    }
-    // And for the libraries the daemon does not serve: a section only
-    // when there is one, each with its root and reason.
+    // The libraries the daemon does not serve: a section only when
+    // there is one, each with its root and reason.
     if let Some(unmounted) = unmounted_libraries(status) {
         card["library"]["unmounted"] = unmounted;
     }
@@ -241,35 +165,17 @@ fn unmounted_libraries(status: &Value) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-/// The `served` set when this daemon holds more than one library, else
-/// `None`.
-fn plural_served(status: &Value) -> Option<Value> {
-    let served = status.get("served")?.as_array()?;
-    (served.len() > 1).then(|| Value::Array(served.clone()))
-}
-
-/// The library a call naming none would reach, when that is **not** the
-/// library this card is about; `None` when the two agree.
-///
-/// The card reports the primary. An unnamed call resolves to the
-/// registry default instead, so on a daemon started under a non-default
-/// library the operator is reading one library's card while their next
-/// unqualified write lands on another. That is worth a row of its own —
-/// the `default` mark inside `served` states the same fact, but only to
-/// a reader who already knows to look for the difference.
-fn unnamed_calls_reach(served: &Value, status: &Value) -> Option<String> {
-    let primary = status.get("library").and_then(Value::as_str);
-    let default = default_served(served)?;
-    (Some(default) != primary).then(|| default.to_string())
+/// The library a call naming none reaches: the served row the registry
+/// marks default, `None` when no served row carries the mark.
+fn unnamed_calls_reach(served: &Value) -> Option<&str> {
+    default_served(served)
 }
 
 /// The name of the served row the registry marks default — the library
 /// a call naming none resolves to.
 ///
 /// Read off the daemon's own served set rather than inferred from
-/// anything the client knows: `status` reports the primary, which is a
-/// different library whenever the daemon came up under one that is not
-/// the registry default.
+/// anything the client knows.
 pub(super) fn default_served(served: &Value) -> Option<&str> {
     served
         .as_array()?
@@ -278,24 +184,17 @@ pub(super) fn default_served(served: &Value) -> Option<&str> {
         .as_str()
 }
 
-/// The footer a full card ends on. A store that could not be read is
-/// the one finding the card states without explaining, so it sends the
-/// reader to the per-store schema check rather than to the environment
-/// sweep `doctor` performs.
-///
-/// `verify` takes a library selection, so the hint names the library
-/// the card is about: on a multi-library daemon the bare command would
-/// check the registry default, which is not the library whose store the
-/// card just reported as unreadable. `doctor` takes no selection, so
-/// that hint stays bare.
+/// The footer a full card ends on: the one next step the card's
+/// findings call for, else the health checks.
 fn card_hint(card: &Value) -> String {
-    if card["library"].get("unreadable").is_some() {
-        let verify = match card["library"]["name"].as_str() {
-            Some(name) => format!("bookrack --library {name} verify"),
-            None => "bookrack verify".to_string(),
-        };
+    // A daemon that predates the served set has a card that cannot say
+    // what it serves; the difference in versions is why.
+    if card.get("library").is_none() {
+        let running = card["daemon"]["version"].as_str().unwrap_or("unknown");
         return format!(
-            "a store could not be read -- run '{verify}' for the per-store schema check"
+            "the running daemon is version {running} while this CLI is version {} -- restart \
+             it with 'bookrack quit' and 'bookrack run' to see the libraries it serves",
+            env!("CARGO_PKG_VERSION")
         );
     }
     // A library the daemon does not serve has its own next step: the
@@ -311,6 +210,15 @@ fn card_hint(card: &Value) -> String {
              or says what to repair first",
             names.join(" ")
         );
+    }
+    if card
+        .pointer("/library/served")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return "no library is mounted -- register one with 'bookrack libraries register \
+                <path>', then serve it with 'bookrack libraries mount <name>'"
+            .to_string();
     }
     if card.pointer("/daemon/fds/pressure").and_then(Value::as_str) == Some("high") {
         return "the daemon holds most of its file descriptor limit -- restart it \
@@ -340,38 +248,6 @@ fn fds_cell(fds: &Value) -> Option<String> {
     })
 }
 
-/// Every store `library.info` reports a read failure for, keyed by the
-/// store an operator would name. `None` when all of them opened.
-fn unreadable_stores(library: &Value) -> Option<Value> {
-    let mut found = serde_json::Map::new();
-    for (store, pointer) in [
-        ("catalog", "/catalog_error"),
-        ("corpus", "/corpus_error"),
-        ("vectors", "/vectors_error"),
-        ("papers_catalog", "/papers/catalog_error"),
-        ("papers_corpus", "/papers/corpus_error"),
-        ("papers_vectors", "/papers/vectors_error"),
-    ] {
-        if let Some(reason) = library.pointer(pointer).and_then(Value::as_str) {
-            found.insert(store.to_string(), Value::String(reason.to_string()));
-        }
-    }
-    (!found.is_empty()).then_some(Value::Object(found))
-}
-
-/// Sum the `library.info` disk section (catalog, corpus, vector
-/// store), or `None` when no store size was readable.
-fn disk_total(library: &Value) -> Option<u64> {
-    let disk = library.get("disk")?;
-    let mut total = None;
-    for key in ["catalog_db", "corpus_db", "lancedb_dir"] {
-        if let Some(bytes) = disk.get(key).and_then(Value::as_u64) {
-            total = Some(total.unwrap_or(0) + bytes);
-        }
-    }
-    total
-}
-
 fn worker_label(enabled: Option<&Value>) -> Value {
     match enabled.and_then(Value::as_bool) {
         Some(true) => Value::String("enabled".to_string()),
@@ -383,10 +259,8 @@ fn worker_label(enabled: Option<&Value>) -> Value {
 /// Short card for "no daemon": no lock, or a leftover lock nobody
 /// holds. Exit 0 — the question was answered.
 ///
-/// Carries one row the full card has no use for: which library a
-/// `bookrack run` here would serve. On the full card that library is
-/// already the subject of every row; here it is the only thing an
-/// operator can act on.
+/// Carries one row the full card has no use for: the registry's default
+/// library, the one an unqualified command reaches.
 fn not_running_card(lock_path: &Path) -> Result<()> {
     let card = json!({
         "daemon": {
@@ -483,7 +357,8 @@ fn emit_card(card: &Value, hint: &str) -> Result<()> {
 /// The served set: [`flatten_into_kv`] renders an array as a single
 /// line of compact JSON, which for this array is a screenful of quoted
 /// paths on one row. Keying each entry by its library name gives the
-/// table what it renders well — one `library.served.<name>` row each.
+/// table what it renders well — one `library.served.<name>` row each —
+/// and an empty set reads `(none)`.
 ///
 /// The registry row: `null` flattens to an empty cell and the
 /// unreadable state to a nested `registry.default.error` row, neither
@@ -497,7 +372,11 @@ fn for_human(card: &Value) -> Value {
         human["daemon"]["fds"] = Value::String(cell);
     }
     if let Some(served) = card.pointer("/library/served").and_then(Value::as_array) {
-        human["library"]["served"] = Value::Object(served_rows(served));
+        human["library"]["served"] = if served.is_empty() {
+            Value::String("(none)".to_string())
+        } else {
+            Value::Object(served_rows(served))
+        };
     }
     if let Some(unmounted) = card
         .pointer("/library/unmounted")
@@ -533,7 +412,8 @@ fn unmounted_rows(unmounted: &serde_json::Map<String, Value>) -> serde_json::Map
     rows
 }
 
-/// One `<name> -> <root> (<marks>)` entry per served library.
+/// One `<name>: <root>` entry per served library, the root marked
+/// `(default)` on the library an unnamed call reaches.
 fn served_rows(served: &[Value]) -> serde_json::Map<String, Value> {
     let mut rows = serde_json::Map::new();
     for row in served {
@@ -541,17 +421,10 @@ fn served_rows(served: &[Value]) -> serde_json::Map<String, Value> {
             continue;
         };
         let root = row["data_dir"].as_str().unwrap_or("(unknown root)");
-        let mut marks: Vec<&str> = Vec::new();
-        if row["default"] == true {
-            marks.push("default");
-        }
-        if row["primary"] == true {
-            marks.push("primary");
-        }
-        let rendered = if marks.is_empty() {
-            root.to_string()
+        let rendered = if row["default"] == true {
+            format!("{root} (default)")
         } else {
-            format!("{root} ({})", marks.join(", "))
+            root.to_string()
         };
         rows.insert(name.to_string(), Value::String(rendered));
     }
@@ -570,6 +443,15 @@ mod tests {
         }
     }
 
+    fn card(identity: &Value, status: &Value) -> Value {
+        compose_card(
+            Path::new("/run/bookrack.tty.lock"),
+            &lock_info(Some("/run/control.sock")),
+            identity,
+            status,
+        )
+    }
+
     #[test]
     fn compose_card_sections_daemon_library_and_queue() {
         let version = json!({
@@ -583,21 +465,10 @@ mod tests {
             "queue_pending": 1,
             "queue_running": 0,
             "queue_worker_enabled": true,
-            "library": "main",
-            "data_dir": "/data/main",
+            "served": [{ "name": "main", "data_dir": "/data/main", "default": true }],
+            "unmounted": [],
         });
-        let library = json!({
-            "current_chunks": 182430,
-            "ready_book_count": 947,
-            "disk": { "catalog_db": 1024, "corpus_db": 1024, "lancedb_dir": 2048 },
-        });
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(Some("/run/control.sock")),
-            &version,
-            &status,
-            &library,
-        );
+        let card = card(&version, &status);
         assert_eq!(card["daemon"]["version"], "0.1.0");
         assert_eq!(
             card["daemon"]["instance_id"],
@@ -612,89 +483,30 @@ mod tests {
         assert_eq!(card["daemon"]["mcp"], "127.0.0.1:8391");
         assert_eq!(card["daemon"]["control"], "/run/control.sock");
         assert!(card["daemon"]["uptime"].is_string());
-        assert_eq!(card["library"]["name"], "main");
-        assert_eq!(card["library"]["data_dir"], "/data/main");
-        assert_eq!(card["library"]["chunks"], 182430);
-        assert_eq!(card["library"]["books_ready"], 947);
-        assert_eq!(card["library"]["disk"], "4.0 KiB");
+        assert_eq!(card["library"]["served"], status["served"]);
         assert_eq!(card["queue"]["pending"], 1);
         assert_eq!(card["queue"]["running"], 0);
         assert_eq!(card["queue"]["worker"], "enabled");
     }
 
     #[test]
-    fn compose_card_surfaces_a_store_that_cannot_be_read() {
-        // `library.info` reports why each store failed to open. Dropping
-        // those fields left the card showing a null chunk count and no
-        // reason for it -- on the one surface an operator reaches for
-        // when something is wrong.
-        let library = json!({
-            "current_chunks": Value::Null,
-            "catalog_error": "catalog.db: schema version 99 is newer than this binary",
-            "papers": { "corpus_error": "papers_corpus.db: file is not a database" },
-        });
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(Some("/run/control.sock")),
-            &json!({ "version": "0.1.0" }),
-            &json!({ "library": "main", "data_dir": "/data/main" }),
-            &library,
-        );
-        assert_eq!(
-            card["library"]["unreadable"]["catalog"],
-            "catalog.db: schema version 99 is newer than this binary",
-        );
-        assert_eq!(
-            card["library"]["unreadable"]["papers_corpus"],
-            "papers_corpus.db: file is not a database",
-        );
-    }
-
-    #[test]
-    fn compose_card_omits_the_unreadable_section_on_a_healthy_library() {
-        // The section is absent, not empty: a card that always carries
-        // an "unreadable" heading trains the eye to skip it.
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
-            &json!({ "version": "0.1.0" }),
-            &json!({ "library": "main", "data_dir": "/data/main" }),
-            &json!({ "current_chunks": 5, "papers": { "current_chunks": 1 } }),
-        );
-        assert!(card["library"].get("unreadable").is_none(), "{card}");
-    }
-
-    #[test]
     fn the_footer_points_at_the_check_that_answers_what_the_card_shows() {
-        let healthy = json!({ "library": { "name": "main" } });
+        let healthy = json!({
+            "library": { "served": [{ "name": "main", "data_dir": "/data/main" }] },
+        });
         assert!(card_hint(&healthy).contains("doctor"));
-        let broken = json!({ "library": { "unreadable": { "catalog": "boom" } } });
-        assert!(
-            card_hint(&broken).contains("verify"),
-            "{}",
-            card_hint(&broken)
-        );
     }
 
     #[test]
     fn the_card_carries_the_descriptor_object_the_daemon_reported() {
         let fds = json!({ "open": 412, "soft_limit": 8192, "pressure": "normal" });
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
+        let card_now = card(
             &json!({ "version": "0.1.0" }),
-            &json!({ "library": "main", "fds": fds }),
-            &json!({}),
+            &json!({ "served": [], "fds": fds }),
         );
-        assert_eq!(card["daemon"]["fds"], fds);
+        assert_eq!(card_now["daemon"]["fds"], fds);
         // A daemon that predates the field: the row is there and empty.
-        let older = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
-            &json!({ "version": "0.1.0" }),
-            &json!({ "library": "main" }),
-            &json!({}),
-        );
+        let older = card(&json!({ "version": "0.1.0" }), &json!({ "served": [] }));
         assert_eq!(older["daemon"]["fds"], Value::Null);
     }
 
@@ -725,42 +537,23 @@ mod tests {
     fn high_descriptor_pressure_turns_the_hint_to_a_restart() {
         let high = json!({ "open": 7000, "soft_limit": 8192, "pressure": "high" });
         let normal = json!({ "open": 412, "soft_limit": 8192, "pressure": "normal" });
-        let hint = card_hint(&json!({ "daemon": { "fds": high }, "library": {} }));
+        let served = json!([{ "name": "main", "data_dir": "/data/main" }]);
+        let hint =
+            card_hint(&json!({ "daemon": { "fds": high }, "library": { "served": served } }));
         assert!(
             hint.contains("bookrack quit") && hint.contains("bookrack run"),
             "{hint}"
         );
-        let hint = card_hint(&json!({ "daemon": { "fds": normal }, "library": {} }));
+        let hint =
+            card_hint(&json!({ "daemon": { "fds": normal }, "library": { "served": served } }));
         assert!(hint.contains("doctor"), "{hint}");
-        // A store that cannot be read, or a library not mounted, is a
-        // problem a restart does not fix; their hints come first.
+        // A library not mounted is a problem a restart does not fix;
+        // its hint comes first.
         let hint = card_hint(&json!({
             "daemon": { "fds": high },
-            "library": { "unreadable": { "catalog": "boom" } },
-        }));
-        assert!(hint.contains("verify"), "{hint}");
-        let hint = card_hint(&json!({
-            "daemon": { "fds": high },
-            "library": { "unmounted": { "beta": {} } },
+            "library": { "served": served, "unmounted": { "beta": {} } },
         }));
         assert!(hint.contains("libraries mount beta"), "{hint}");
-    }
-
-    #[test]
-    fn compose_card_keeps_a_path_selected_root_null_named() {
-        let version = json!({ "version": "0.1.0" });
-        let status = json!({ "library": Value::Null, "data_dir": "/data/anon" });
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
-            &version,
-            &status,
-            &json!({}),
-        );
-        assert!(card["library"]["name"].is_null());
-        assert_eq!(card["library"]["data_dir"], "/data/anon");
-        assert!(card["daemon"]["control"].is_null());
-        assert!(card["library"]["disk"].is_null());
     }
 
     /// The three states of the short card's registry row, and how each
@@ -811,83 +604,52 @@ mod tests {
         assert_eq!(human["registry"]["default"], "(unreadable: boom)");
     }
 
-    /// A daemon serving one library gets no served list: it would
-    /// repeat the identity rows above it and say nothing more.
-    #[test]
-    fn a_single_library_daemon_gets_no_served_list() {
-        let status = json!({
-            "library": "main",
-            "data_dir": "/data/main",
-            "served": [
-                { "name": "main", "data_dir": "/data/main", "default": true, "primary": true },
-            ],
-        });
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
-            &json!({ "version": "0.1.0" }),
-            &status,
-            &json!({}),
-        );
-        assert!(card["library"].get("served").is_none(), "{card}");
-        assert!(card["library"].get("default_library").is_none(), "{card}");
-    }
-
     /// More than one library: every one is listed, and the row saying
-    /// where an unnamed call lands appears only because the daemon came
-    /// up under a library that is not the default.
+    /// where an unnamed call lands names the default.
     #[test]
     fn a_multi_library_daemon_lists_them_and_names_where_unnamed_calls_land() {
         let status = json!({
-            "library": "beta",
-            "data_dir": "/data/beta",
             "served": [
-                { "name": "alpha", "data_dir": "/data/alpha", "default": true, "primary": false },
-                { "name": "beta", "data_dir": "/data/beta", "default": false, "primary": true },
+                { "name": "alpha", "data_dir": "/data/alpha", "default": true },
+                { "name": "beta", "data_dir": "/data/beta", "default": false },
             ],
         });
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
-            &json!({ "version": "0.1.0" }),
-            &status,
-            &json!({}),
-        );
+        let card = card(&json!({ "version": "0.1.0" }), &status);
         let served = card["library"]["served"]
             .as_array()
             .unwrap_or_else(|| panic!("served list missing: {card}"));
         assert_eq!(served.len(), 2, "{card}");
-        assert_eq!(
-            card["library"]["default_library"], "alpha",
-            "the card is about beta while an unnamed call reaches alpha: {card}",
-        );
+        assert_eq!(card["library"]["default_library"], "alpha", "{card}");
 
-        // The human table gets one row per library, marked; the JSON
-        // twin above keeps the array.
+        // The human table gets one row per library, the default marked;
+        // the JSON twin above keeps the array.
         let human = for_human(&card);
         assert_eq!(
             human["library"]["served"]["alpha"], "/data/alpha (default)",
             "{human}",
         );
-        assert_eq!(
-            human["library"]["served"]["beta"], "/data/beta (primary)",
-            "{human}",
-        );
+        assert_eq!(human["library"]["served"]["beta"], "/data/beta", "{human}");
+    }
+
+    /// A served set with no default row carries no row saying where an
+    /// unnamed call lands.
+    #[test]
+    fn no_default_among_the_served_is_no_default_row() {
+        let status = json!({
+            "served": [{ "name": "beta", "data_dir": "/data/beta", "default": false }],
+        });
+        let card = card(&json!({ "version": "0.1.0" }), &status);
+        assert!(card["library"].get("default_library").is_none(), "{card}");
     }
 
     /// A library the daemon does not serve gets a section with its root
     /// and reason, a human line that reads `<root>: <summary>`, and a
     /// hint naming the mount command without presuming a repair; a
-    /// daemon that serves every registered library, or predates the
-    /// field, gets neither.
+    /// daemon that serves every registered library gets neither.
     #[test]
     fn a_skipped_library_gets_a_section_a_line_and_the_mount_hint() {
         let status = json!({
-            "library": "alpha",
-            "data_dir": "/data/alpha",
-            "served": [
-                { "name": "alpha", "data_dir": "/data/alpha", "default": true, "primary": true },
-            ],
+            "served": [{ "name": "alpha", "data_dir": "/data/alpha", "default": true }],
             "unmounted": [{
                 "name": "beta",
                 "data_dir": "/data/beta",
@@ -898,156 +660,127 @@ mod tests {
                 },
             }],
         });
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
-            &json!({ "version": "0.1.0" }),
-            &status,
-            &json!({}),
+        let card_now = card(&json!({ "version": "0.1.0" }), &status);
+        assert_eq!(
+            card_now["library"]["unmounted"]["beta"]["reason"]["summary"],
+            "cannot read the catalog",
+            "{card_now}"
         );
         assert_eq!(
-            card["library"]["unmounted"]["beta"]["reason"]["summary"], "cannot read the catalog",
-            "{card}"
-        );
-        assert_eq!(
-            card["library"]["unmounted"]["beta"]["data_dir"],
+            card_now["library"]["unmounted"]["beta"]["data_dir"],
             "/data/beta"
         );
-        let human = for_human(&card);
+        let human = for_human(&card_now);
         assert_eq!(
             human["library"]["unmounted"]["beta"], "/data/beta: cannot read the catalog",
             "{human}"
         );
         assert_eq!(
-            card_hint(&card),
+            card_hint(&card_now),
             "a registered library is not mounted -- 'bookrack libraries mount beta' serves it, \
              or says what to repair first"
         );
 
         let mut quiet = status.clone();
         quiet["unmounted"] = json!([]);
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
-            &json!({ "version": "0.1.0" }),
-            &quiet,
-            &json!({}),
-        );
-        assert!(card["library"].get("unmounted").is_none(), "{card}");
-        assert!(card_hint(&card).contains("bookrack doctor"));
+        let card_now = card(&json!({ "version": "0.1.0" }), &quiet);
+        assert!(card_now["library"].get("unmounted").is_none(), "{card_now}");
+        assert!(card_hint(&card_now).contains("bookrack doctor"));
     }
 
-    /// Coming up under the default is the ordinary multi-library case:
-    /// the list is still there, the extra row is not.
+    /// A daemon serving no library with some on the record: the hint
+    /// is the mount, not the registration.
     #[test]
-    fn a_primary_that_is_the_default_needs_no_extra_row() {
+    fn a_daemon_serving_none_with_libraries_on_the_record_points_at_the_mount() {
         let status = json!({
-            "library": "alpha",
-            "data_dir": "/data/alpha",
-            "served": [
-                { "name": "alpha", "data_dir": "/data/alpha", "default": true, "primary": true },
-                { "name": "beta", "data_dir": "/data/beta", "default": false, "primary": false },
-            ],
+            "served": [],
+            "unmounted": [{
+                "name": "beta",
+                "data_dir": "/data/beta",
+                "reason": { "summary": "unmounted by the operator", "retryable": false },
+            }],
         });
-        let card = compose_card(
-            Path::new("/run/bookrack.tty.lock"),
-            &lock_info(None),
-            &json!({ "version": "0.1.0" }),
-            &status,
-            &json!({}),
-        );
-        assert!(card["library"]["served"].is_array(), "{card}");
-        assert!(card["library"].get("default_library").is_none(), "{card}");
-        assert_eq!(
-            for_human(&card)["library"]["served"]["alpha"],
-            "/data/alpha (default, primary)",
+        let card = card(&json!({ "version": "0.1.0" }), &status);
+        assert!(
+            card_hint(&card).contains("'bookrack libraries mount beta'"),
+            "{}",
+            card_hint(&card)
         );
     }
 
-    /// The store-failure footer names the library the card is about:
-    /// `verify` is routed, so the bare command would check whichever
-    /// library the registry defaults to.
+    /// A daemon serving no library: the JSON card carries the empty
+    /// set, the table says so in words, and the hint says how to add a
+    /// library and serve it.
     #[test]
-    fn the_verify_hint_names_the_library_whose_store_failed() {
-        let card = json!({
-            "library": { "name": "beta", "unreadable": { "catalog": "boom" } },
+    fn a_daemon_serving_no_library_gets_the_empty_state() {
+        let status = json!({ "served": [], "unmounted": [] });
+        let card = card(&json!({ "version": "0.1.0" }), &status);
+        assert_eq!(card["library"]["served"], json!([]), "{card}");
+        assert_eq!(for_human(&card)["library"]["served"], "(none)", "{card}");
+        assert_eq!(
+            card_hint(&card),
+            "no library is mounted -- register one with 'bookrack libraries register <path>', \
+             then serve it with 'bookrack libraries mount <name>'"
+        );
+    }
+
+    /// One served library is listed like several: the card names no
+    /// library of its own, so the served set is the only place its name
+    /// and root appear.
+    #[test]
+    fn a_single_library_daemon_lists_it() {
+        let status = json!({
+            "served": [{ "name": "main", "data_dir": "/data/main", "default": true }],
+            "unmounted": [],
         });
+        let card = card(&json!({ "version": "0.1.0" }), &status);
+        assert_eq!(card["library"]["served"], status["served"], "{card}");
+        assert_eq!(
+            for_human(&card)["library"]["served"]["main"],
+            "/data/main (default)",
+            "{card}"
+        );
+    }
+
+    /// The JSON card's library section holds the sets the daemon
+    /// reported and no single library's name, root, or counts.
+    #[test]
+    fn the_json_library_section_holds_only_the_served_and_unmounted_sets() {
+        let status = json!({
+            "served": [
+                { "name": "alpha", "data_dir": "/data/alpha", "default": true },
+                { "name": "beta", "data_dir": "/data/beta", "default": false },
+            ],
+            "unmounted": [{
+                "name": "gamma",
+                "data_dir": "/data/gamma",
+                "reason": { "summary": "unmounted by the operator", "retryable": false },
+            }],
+        });
+        let card = card(&json!({ "version": "0.1.0" }), &status);
+        let mut keys: Vec<&str> = card["library"]
+            .as_object()
+            .map(|section| section.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
+        assert_eq!(keys, ["default_library", "served", "unmounted"], "{card}");
+        assert_eq!(card["library"]["default_library"], "alpha", "{card}");
+    }
+
+    /// A daemon that predates the served set gets the process card
+    /// alone, and the hint says the two versions differ.
+    #[test]
+    fn an_older_daemon_without_served_gets_the_process_card_and_the_version_note() {
+        let card = card(
+            &json!({ "version": "0.10.0" }),
+            &json!({ "state": "idle", "library": "main", "data_dir": "/data/main" }),
+        );
+        assert!(card.get("library").is_none(), "{card}");
+        assert_eq!(card["daemon"]["version"], "0.10.0", "{card}");
         let hint = card_hint(&card);
-        assert!(hint.contains("--library beta verify"), "{hint}");
-
-        // A path-selected root has no name to pass, and such a daemon
-        // serves that root alone.
-        let anonymous = json!({
-            "library": { "name": Value::Null, "unreadable": { "catalog": "boom" } },
-        });
-        let hint = card_hint(&anonymous);
-        assert!(hint.contains("'bookrack verify'"), "{hint}");
-    }
-
-    /// The name travels under the key the handler declares, not under a
-    /// spelling this module chose: `library.info` selects with `name`
-    /// where every other routed method uses `library`.
-    #[test]
-    fn library_info_is_asked_about_the_library_status_named() {
-        let params = library_info_target(&json!({ "library": "beta" }));
-        assert_eq!(params, Some(json!({ "name": "beta" })));
-    }
-
-    /// A path-selected root reports a null name, and a `status` without
-    /// served rows gives no key to ask under. Sending `{"name": null}`
-    /// would be a selection the daemon has to reject, so the call goes
-    /// out unnamed.
-    #[test]
-    fn a_path_selected_root_is_asked_without_a_name() {
-        assert_eq!(
-            library_info_target(&json!({ "library": Value::Null })),
-            Some(Value::Null)
+        assert!(
+            hint.contains("version 0.10.0") && hint.contains(env!("CARGO_PKG_VERSION")),
+            "{hint}"
         );
-        assert_eq!(library_info_target(&json!({})), Some(Value::Null));
-    }
-
-    #[test]
-    fn disk_total_sums_only_readable_stores() {
-        assert_eq!(
-            disk_total(&json!({ "disk": { "catalog_db": 10, "lancedb_dir": 5 } })),
-            Some(15)
-        );
-        assert_eq!(disk_total(&json!({ "disk": {} })), None);
-        assert_eq!(disk_total(&json!({})), None);
-    }
-
-    /// A root selected by path has no registry name, but the daemon
-    /// serves it under a key and marks that row `primary`; the card
-    /// asks for it by that key, so its counts cannot land on a library
-    /// mounted beside it.
-    #[test]
-    fn a_path_selected_root_is_asked_for_under_the_name_its_served_row_carries() {
-        let status = json!({
-            "library": Value::Null,
-            "data_dir": "/data/anon",
-            "served": [
-                { "name": "default", "data_dir": "/data/anon", "default": false, "primary": true },
-                { "name": "beta", "data_dir": "/data/beta", "default": false, "primary": false },
-            ],
-        });
-        assert_eq!(
-            library_info_target(&status),
-            Some(json!({ "name": "default" }))
-        );
-    }
-
-    /// The library `status` names was skipped at bring-up: no served
-    /// row carries it, so the card asks for no counts instead of being
-    /// refused.
-    #[test]
-    fn a_skipped_primary_is_not_asked_for() {
-        let status = json!({
-            "library": "beta",
-            "data_dir": "/data/beta",
-            "served": [
-                { "name": "alpha", "data_dir": "/data/alpha", "default": true, "primary": false },
-            ],
-        });
-        assert_eq!(library_info_target(&status), None);
     }
 }

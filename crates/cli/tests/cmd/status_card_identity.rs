@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `bookrack status` names one library, and the rows under that name
-//! are about the library it named.
+//! `bookrack status` reports the libraries a daemon serves and names no
+//! one of them as its own; a library's counts are read by naming it.
 //!
-//! The full card is built from two calls: `status` reports the primary
-//! — the library the daemon came up under — while `library.info`
-//! projects the counts. An unnamed `library.info` answers for the
-//! registry's default pointer, so a daemon started under a library that
-//! is not the default makes the two calls land on different libraries,
-//! and the card carries one library's name above another's counts.
-//!
-//! What makes this test discriminate is the count difference: `alpha`
-//! holds one ready book and `beta` none. Give both roots the same
-//! counts and the assertion passes against the defect.
+//! The card lists every served library with its own root and carries no
+//! library's counts: a card about the daemon cannot say whose counts
+//! they would be. `libraries info --name` answers for the library it
+//! names. What makes the count half discriminate is the difference:
+//! `alpha` holds one ready book and `beta` none, so a reply that answered
+//! for the registry default whatever was named fails here.
 //!
 //! The embedder probe on the daemon's startup path is answered by
 //! [`EmbedStub`], so no Ollama daemon is required.
@@ -26,8 +22,24 @@ use bookrack_test_support::{DaemonProcess, EmbedStub, Sandbox, bookrack_cmd};
 use serde_json::Value;
 use tokio::process::Command;
 
+async fn json_of(sandbox: &Sandbox, args: &[&str]) -> Value {
+    let output = Command::from(bookrack_cmd!(sandbox).build())
+        .args(args)
+        .output()
+        .await
+        .expect("run bookrack");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{args:?}: status={:?} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{args:?} is not JSON ({e}): {stdout}"))
+}
+
 #[tokio::test]
-async fn the_card_counts_the_library_it_names() {
+async fn the_card_lists_the_served_libraries_and_counts_come_from_the_one_named() {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
@@ -42,7 +54,7 @@ async fn the_card_counts_the_library_it_names() {
     drop(
         Catalog::open_for_write_unbacked(&beta.join("catalog.db")).expect("open the beta catalog"),
     );
-    // `alpha` is the registry default; the daemon comes up under `beta`.
+    // `alpha` is the registry default.
     sandbox.write_registry_entries(
         Some("alpha"),
         &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
@@ -54,46 +66,49 @@ async fn the_card_counts_the_library_it_names() {
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "beta", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&lock_path, Duration::from_secs(20))
         .await
         .expect("bookrack run did not become ready");
 
-    let output = Command::from(bookrack_cmd!(&sandbox).build())
-        .args(["--json", "status"])
-        .output()
-        .await
-        .expect("run bookrack status");
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(
-        output.status.success(),
-        "a healthy daemon must produce a card: status={:?} stderr={stderr}",
-        output.status,
+    let card = json_of(&sandbox, &["--json", "status"]).await;
+    let library = card["library"]
+        .as_object()
+        .unwrap_or_else(|| panic!("the card has no library section: {card}"));
+    for single in ["name", "data_dir", "chunks", "books_ready", "disk"] {
+        assert!(
+            !library.contains_key(single),
+            "the card carries one library's `{single}`: {card}"
+        );
+    }
+    let served = card["library"]["served"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the card lists no served set: {card}"));
+    let rows: Vec<(&str, &str)> = served
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().unwrap_or_default(),
+                row["data_dir"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let (alpha_root, beta_root) = (alpha.display().to_string(), beta.display().to_string());
+    assert_eq!(
+        rows,
+        [("alpha", alpha_root.as_str()), ("beta", beta_root.as_str())],
+        "each served library with its own root: {card}"
     );
-    let card: Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("card is not JSON ({e}): {stdout}"));
 
-    // The identity rows: these have always been the primary's, and they
-    // are the control the count assertion is read against.
-    assert_eq!(
-        card["library"]["name"], "beta",
-        "the card names the library the daemon came up under: {card}",
-    );
-    assert_eq!(
-        card["library"]["data_dir"],
-        beta.display().to_string(),
-        "and its root: {card}",
-    );
-    // The count row, which the defect took from `alpha` — the registry
-    // default — while the rows above said `beta`.
-    assert_eq!(
-        card["library"]["books_ready"], 0,
-        "counts must come from the library the card names, not from the \
-         registry default: {card}",
-    );
+    for (name, ready) in [("alpha", 1), ("beta", 0)] {
+        let info = json_of(&sandbox, &["--json", "libraries", "info", "--name", name]).await;
+        assert_eq!(
+            info["ready_book_count"], ready,
+            "the counts are the named library's, not the registry default's: {info}"
+        );
+    }
 
     daemon
         .stop(Duration::from_secs(5))

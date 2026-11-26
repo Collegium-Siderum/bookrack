@@ -59,7 +59,7 @@ async fn the_named_library_reaches_doctor_and_diagnose_through_the_daemon() -> R
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     let shutdown_tx = runtime.shutdown_tx.clone();
@@ -100,8 +100,8 @@ async fn the_named_library_reaches_doctor_and_diagnose_through_the_daemon() -> R
     assert_eq!(
         data_root_value(&report)?,
         beta_str,
-        "doctor must report the library the flag named, not the one the daemon \
-         was brought up under; stderr={stderr}"
+        "doctor must report the library the flag named, not the registry \
+         default; stderr={stderr}"
     );
 
     let diagnose = &outputs[1];

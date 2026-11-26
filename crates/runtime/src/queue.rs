@@ -309,28 +309,17 @@ pub fn crash_recovery_reset(state: &mut QueueState) {
     }
 }
 
-/// Give every job that names no library the name `target`, and return
-/// how many were changed. A row with an empty `library` predates the
-/// field; the worker refuses such a row, so bring-up pins it to the
-/// library the row would have been routed to when it was written.
-/// Only rows that can still run are pinned — pending, running, and
-/// the retryable terminals — since a retry does not fill the name in;
-/// a finished row keeps its history. Nothing but `library` changes.
-pub fn pin_unnamed_jobs(state: &mut QueueState, target: &str) -> usize {
-    let mut pinned = 0;
-    for job in state.jobs.iter_mut() {
-        if !job.library.is_empty() {
-            continue;
-        }
-        let runnable = matches!(job.state, JobState::Pending | JobState::Running)
-            || RETRYABLE_STATES.contains(&job.state);
-        if !runnable {
-            continue;
-        }
-        job.library = target.to_string();
-        pinned += 1;
-    }
-    pinned
+/// What a job that names no library is failed with: it cannot be
+/// routed, and resubmitting it names one.
+pub const UNNAMED_JOB_FAILURE: &str =
+    "this job names no library; submit it again with --library <name>";
+
+/// Fail every pending or running job that names no library with
+/// [`UNNAMED_JOB_FAILURE`], and return how many were failed. A row with
+/// an empty `library` predates the field; bring-up fails it rather than
+/// guessing a library, and a finished row keeps its history.
+pub fn fail_unnamed_jobs(state: &mut QueueState) -> usize {
+    fail_jobs_against(state, "", &JobFailure::text(UNNAMED_JOB_FAILURE))
 }
 
 /// Fail every pending or running job against `library` with `failure`,
@@ -1109,56 +1098,34 @@ mod tests {
         }
     }
 
-    /// Every runnable state is pinned, the two finished states are
-    /// not, and a pinned row changes in nothing but its library.
+    /// The live rows that name no library fail with the sentence, a
+    /// finished one keeps its history, and a named row is left alone.
     #[test]
-    fn pin_unnamed_jobs_pins_runnable_rows_and_leaves_finished_ones() {
-        let runnable = [
-            JobState::Pending,
-            JobState::Running,
-            JobState::Failed,
-            JobState::NeedsOcr,
-            JobState::Cancelled,
-        ];
-        for state in runnable {
-            let mut unnamed = sample_job();
-            unnamed.library = String::new();
-            unnamed.state = state;
-            unnamed.finished_at = Some(unnamed.queued_at);
-            let before = unnamed.clone();
-            let mut queue = QueueState {
-                jobs: vec![unnamed],
-                ..QueueState::default()
-            };
-            assert_eq!(pin_unnamed_jobs(&mut queue, "alpha"), 1, "{state:?}");
-            let after = &queue.jobs[0];
-            assert_eq!(after.library, "alpha", "{state:?}");
-            let mut expected = before.clone();
-            expected.library = "alpha".to_string();
-            assert_eq!(*after, expected, "{state:?}: only `library` may change");
-        }
-        for state in [JobState::Done, JobState::SkippedDuplicate] {
-            let mut finished = sample_job();
-            finished.library = String::new();
-            finished.state = state;
-            let mut queue = QueueState {
-                jobs: vec![finished],
-                ..QueueState::default()
-            };
-            assert_eq!(pin_unnamed_jobs(&mut queue, "alpha"), 0, "{state:?}");
-            assert_eq!(
-                queue.jobs[0].library, "",
-                "{state:?}: a finished row keeps its history"
-            );
-        }
-        // A row that already names a library is never moved.
+    fn fail_unnamed_jobs_fails_the_live_unnamed_rows_only() {
+        let mut pending = sample_job();
+        pending.id = "u1".to_string();
+        pending.library = String::new();
+        let mut running = sample_job();
+        running.id = "u2".to_string();
+        running.library = String::new();
+        running.state = JobState::Running;
+        let mut done = sample_job();
+        done.id = "u3".to_string();
+        done.library = String::new();
+        done.state = JobState::Done;
         let named = sample_job();
         let mut queue = QueueState {
-            jobs: vec![named.clone()],
+            jobs: vec![pending, running, done.clone(), named.clone()],
             ..QueueState::default()
         };
-        assert_eq!(pin_unnamed_jobs(&mut queue, "alpha"), 0);
-        assert_eq!(queue.jobs[0], named);
+        assert_eq!(fail_unnamed_jobs(&mut queue), 2);
+        for job in &queue.jobs[..2] {
+            assert_eq!(job.state, JobState::Failed, "{job:?}");
+            assert_eq!(job.library, "", "the row is routed nowhere: {job:?}");
+            assert_eq!(job.error.as_deref(), Some(UNNAMED_JOB_FAILURE), "{job:?}");
+        }
+        assert_eq!(queue.jobs[2], done);
+        assert_eq!(queue.jobs[3], named);
     }
 
     /// Only the pending and running rows of the named library fail;

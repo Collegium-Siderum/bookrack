@@ -66,7 +66,7 @@ const ID_PAPER: &str = "01890000-0000-7000-8000-000000000003";
 fn rule_row(id: &str, kind: &str, rule: &std::path::Path) -> Value {
     json!({
         "id": id,
-        "library": "",
+        "library": crate::common::LIBRARY,
         "kind": kind,
         "priority": "normal",
         "op": {

@@ -26,11 +26,10 @@
 //! file of a root that is otherwise present.
 //!
 //! The check returns an [`IdentityFault`], not a finished message. Its
-//! reason names the repair and no retry: a daemon closes the same
-//! fault once for a mount it goes on serving and once for a bring-up
-//! that refuses, and only the caller knows which
-//! ([`crate::unmounted::MountOccasion`]). An offline write is closed
-//! here, by [`OfflineWriteRefusal`], with running the command again.
+//! reason names the repair and no retry: a daemon closes it with the
+//! mount ([`crate::unmounted::close_with_mount`]), and an offline write
+//! is closed here, by [`OfflineWriteRefusal`], with running the command
+//! again.
 
 use std::path::{Path, PathBuf};
 

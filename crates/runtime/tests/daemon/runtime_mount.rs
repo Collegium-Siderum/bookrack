@@ -54,7 +54,7 @@ fn register_beta(sandbox: &Sandbox, alpha: &Path, beta: &Path) {
 }
 
 async fn start(runtime_root: &Path) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     DaemonRuntime::start(opts).await
 }
@@ -305,7 +305,7 @@ async fn unmount_refuses_a_library_with_queued_work() -> Result<()> {
         Some("alpha"),
         &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
     );
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
@@ -372,44 +372,18 @@ async fn unmount_refuses_a_library_with_queued_work() -> Result<()> {
     join_with_deadline(runtime, repl_handle, driver).await
 }
 
-/// The two libraries a daemon cannot stop serving without contradicting
-/// what it reports: the one an unnamed call resolves to, and the one it
-/// is identified by. The fixture comes up under `beta` while the
-/// registry's default is `alpha`, so the two refusals land on different
-/// libraries and neither can stand in for the other.
-/// The refusal that names the bring-up selection, on `resp`.
-fn assert_refused_as_primary(resp: &Value) {
-    let message = resp["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("came up under"),
-        "the primary's refusal has to say it is the bring-up selection: {resp}"
-    );
-    let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
-    assert!(
-        hint.contains("bookrack quit"),
-        "the primary's refusal points at restarting the daemon: {resp}"
-    );
-}
-
-/// The registry default is not protected from unmounting: once it is
+/// The registry default unmounts like any other library; once it is
 /// gone, an unnamed call is refused rather than routed to whatever is
-/// left. The library the daemon came up under still is protected.
+/// left. The last library unmounts too, and the daemon serves none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
+async fn unmount_takes_the_default_and_then_the_last_library() -> Result<()> {
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
     sandbox.write_registry_entries(
         Some("alpha"),
         &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
     );
-    let mut opts = RuntimeOpts::headless(Some("beta".to_string()));
-    opts.runtime_dir = Some(runtime_root.path().to_path_buf());
-    let runtime = DaemonRuntime::start(opts).await?;
-    assert_eq!(
-        runtime.registry.get(None)?.name(),
-        "alpha",
-        "the default has to differ from the primary for this test to discriminate",
-    );
+    let runtime = start(runtime_root.path()).await?;
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
@@ -418,14 +392,7 @@ async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
         let (mut reader, mut w) = connect(&sock).await?;
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":1,"method":"library.unmount","params":{"name":"beta"}}"#,
-        )
-        .await?;
-        assert_refused_as_primary(&recv(&mut reader).await?);
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"library.unmount","params":{"name":"alpha"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"library.unmount","params":{"name":"alpha"}}"#,
         )
         .await?;
         let resp = recv(&mut reader).await?;
@@ -439,7 +406,7 @@ async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
         // is refused instead of landing on the one library left.
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":3,"method":"library.info"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"library.info"}"#,
         )
         .await?;
         let resp = recv(&mut reader).await?;
@@ -453,18 +420,23 @@ async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
 
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":4,"method":"library.unmount","params":{"name":"beta"}}"#,
-        )
-        .await?;
-        assert_refused_as_primary(&recv(&mut reader).await?);
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":5,"method":"library.list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"library.unmount","params":{"name":"beta"}}"#,
         )
         .await?;
         let resp = recv(&mut reader).await?;
-        assert_eq!(library_names(&resp)?, ["beta"], "{resp}");
+        assert_eq!(
+            resp["result"]["ok"],
+            Value::Bool(true),
+            "the last mounted library unmounts: {resp}"
+        );
+
+        send(
+            &mut w,
+            r#"{"jsonrpc":"2.0","id":4,"method":"library.list"}"#,
+        )
+        .await?;
+        let resp = recv(&mut reader).await?;
+        assert!(library_names(&resp)?.is_empty(), "{resp}");
 
         send(
             &mut w,

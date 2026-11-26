@@ -225,8 +225,7 @@ mod tests {
             [Arc::clone(&handle)],
             Some("alpha".into()),
             Arc::clone(&sink) as Arc<dyn ChangeSink>,
-        )
-        .expect("registry");
+        );
         Fixture {
             _tmp: tmp,
             cfg,

@@ -78,7 +78,7 @@ async fn the_two_diagnostics_act_on_the_library_named_or_defaulted() -> Result<(
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     let sock = runtime.control_sock.path.clone();
@@ -99,8 +99,8 @@ async fn the_two_diagnostics_act_on_the_library_named_or_defaulted() -> Result<(
             );
         }
 
-        // Named: the report and the bundle are beta's, on a daemon
-        // brought up under alpha.
+        // Named: the report and the bundle are beta's, though alpha is
+        // the registry default.
         let resp = call(
             &mut w,
             &mut reader,
@@ -140,7 +140,7 @@ async fn the_two_diagnostics_act_on_the_library_named_or_defaulted() -> Result<(
         assert_eq!(data_root_value(&resp["result"])?, alpha_str, "{resp}");
 
         // ...and follows the pointer once it moves, rather than staying
-        // on the library the daemon was brought up under.
+        // on the library it pointed at when the daemon started.
         let resp = call(
             &mut w,
             &mut reader,

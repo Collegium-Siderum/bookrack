@@ -63,7 +63,7 @@ use super::plan_registry::PlanLookupError;
 use crate::cmd::input_error::CmdInputError;
 use crate::cmd::state_error::CmdStateError;
 use crate::mount::MountRefusal;
-use crate::unmounted::{MountOccasion, Repair};
+use crate::unmounted::{Repair, close_with_mount};
 
 /// Map a handler's `eyre::Report` onto a JSON-RPC error envelope.
 ///
@@ -317,7 +317,7 @@ pub(crate) fn mount_record_reason(name: &str, e: &MountRefusal) -> Option<Proble
 /// with, each hint closed with the mount command.
 fn mount_refusal(name: &str, e: &MountRefusal) -> (i32, Problem) {
     refusal_problem(e, Some(name), |problem, repair| {
-        MountOccasion::Serving.close(name, problem, repair)
+        close_with_mount(name, problem, repair)
     })
 }
 

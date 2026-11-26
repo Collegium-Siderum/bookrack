@@ -52,12 +52,14 @@ itself. A command that routes through a running daemon does not: the
 daemon already serves its libraries, and what travels with the call is
 the library's name.
 
-`--library <name>` travels as itself. A daemon mounts every registered
-library it could bring up, so any served one is reachable; a name the
-registry does not hold is refused by the daemon as caller input, and
-one it does not serve — skipped at bring-up, unmounted, or refused by a
-mount — is refused with the recorded reason and the `libraries mount`
-command that brings it in.
+`--library <name>` travels as itself. A daemon started with no library
+named mounts every registered library whose `mount_at_start` is on, so
+any served one is reachable; a name the registry does not hold is
+refused by the daemon as caller input, and one it does not serve — left
+out of the start, skipped at bring-up, unmounted, or refused by a mount
+— is refused with the recorded reason and the `libraries mount` command
+that brings it in. `bookrack --library <name> run` mounts that library
+alone.
 
 ## The library registry
 
@@ -110,27 +112,28 @@ bookrack libraries config <name> [KEY=VALUE]   # read or edit config.toml
 bookrack libraries fork <name> --data-dir <p>  # clone into a sibling library
 ```
 
-`add` and `register` write an identity manifest to a root that lacks
-one (previewed and confirmed first, unless `--yes`); `--new-uuid`
-re-mints the identity so a copied root registers as a distinct library.
-When the registry records no `default`, the entry they write becomes
-it, and the command says so. `--no-mount-at-start` records
-`mount_at_start = false` on the entry; `--mount-at-start` removes it
-again, since an entry without the key reads as `true`. Running `add`
-or `register` on an entry with neither flag, and every other registry
-write, leaves the key as it is, and `libraries list` shows it as a
-column. A daemon does not read it yet: it mounts every registered
-library at start. `remove` never deletes data unless
-`--purge` is given, which is gated on a detect verdict and a typed
-confirmation. `scan --register` brings every confirmed root it finds
-into the registry — turning `scan --volumes --register` into a
-one-command rebuild after a reinstall. It records entries only: the
-`default` pointer is left for `libraries default`, as it is by every
-write that merely refreshes an entry (`index-profile apply`,
-`libraries config`). On a running daemon the pointer routes an unnamed
-call only while the library it names is mounted; with no pointer, the
-only mounted library takes the call, and with several the call is
-refused until one is named.
+`add` and `register` write an identity manifest to a root that lacks one
+(previewed and confirmed first, unless `--yes`); `--new-uuid` re-mints
+the identity so a copied root registers as a distinct library. When the
+registry records no `default`, the entry they write becomes it, and the
+command says so. `--no-mount-at-start` records `mount_at_start = false`
+on the entry; `--mount-at-start` removes it again, since an entry
+without the key reads as `true`. Running `add` or `register` on an entry
+with neither flag, and every other registry write, leaves the key as it
+is, and `libraries list` shows it as a column. A daemon started with no
+library named mounts the entries whose `mount_at_start` is on and lists
+the rest as not mounted, with `bookrack libraries mount <name>` as the
+way in; `bookrack --library <name> run` mounts that one entry whatever
+its key says. `remove` never deletes data unless `--purge` is given,
+which is gated on a detect verdict and a typed confirmation. `scan
+--register` brings every confirmed root it finds into the registry —
+turning `scan --volumes --register` into a one-command rebuild after a
+reinstall. It records entries only: the `default` pointer is left for
+`libraries default`, as it is by every write that merely refreshes an
+entry (`index-profile apply`, `libraries config`). On a running daemon
+the pointer routes an unnamed call only while the library it names is
+mounted; with no pointer, the only mounted library takes the call, and
+with several the call is refused until one is named.
 
 ## Per-library settings: `config.toml`
 

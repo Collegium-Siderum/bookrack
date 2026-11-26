@@ -246,16 +246,17 @@ async fn a_self_reported_error_is_not_rendered_twice() {
 /// The three-part rendering only applies to failures the CLI
 /// classified. An unclassified one is, by construction, a suspected
 /// bug: collapsing it to a one-line summary would take away the cause
-/// chain that makes it reportable.
+/// chain that makes it reportable. An offline command resolving a root
+/// that is a file is one such failure.
 #[tokio::test]
 async fn an_unclassified_error_still_prints_the_full_cause_chain() {
     let sandbox = registered_at_a_file();
 
     let output = Command::from(bookrack_cmd!(&sandbox).build())
-        .args(["--library", "broken", "run"])
+        .args(["--library", "broken", "runs", "list"])
         .output()
         .await
-        .expect("run bookrack run");
+        .expect("run bookrack runs list");
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(

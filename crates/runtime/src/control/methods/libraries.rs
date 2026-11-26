@@ -40,8 +40,8 @@ pub struct LibraryForkParams {
     /// The library being forked — the source of the clone. Absent
     /// means the registry's current default. `library.fork` is the one
     /// method that legitimately holds two libraries at once, so the
-    /// source is named explicitly rather than inherited from whichever
-    /// library the daemon came up under.
+    /// source is named explicitly rather than inherited from the
+    /// daemon.
     #[serde(default)]
     library: Option<String>,
 }
@@ -220,10 +220,9 @@ pub async fn mount(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
 
 /// Stop serving a library and let go of its data root.
 ///
-/// Refuses the library the daemon came up under, the last mounted
-/// library, and a library with queued work; see
-/// [`crate::mount::Mounter::unmount`] for why each of the three would
-/// otherwise leave the daemon describing something it no longer serves.
+/// Refuses a library with queued work; see
+/// [`crate::mount::Mounter::unmount`] for why. The last mounted library
+/// unmounts too, leaving the daemon serving none.
 ///
 /// The root lock is released when the last caller holding the library's
 /// handle is done with it, which may be after this call returns: an
@@ -242,9 +241,6 @@ async fn unmount_library(
     before_remove: impl FnOnce() + Send + 'static,
 ) -> Result<Value, RpcError> {
     let mounter = require_mounter("library.unmount", ctx)?;
-    // The in-memory key, so a root selected by path is protected under
-    // the name the registry serves it as.
-    let primary = Some(ctx.library_name.clone());
     let queue_state = std::sync::Arc::clone(&ctx.queue_state);
     let target = name.clone();
     run_host_write(ctx, &name, async move |_session| {
@@ -261,7 +257,6 @@ async fn unmount_library(
                 )
             })?;
             let facts = crate::mount::UnmountFacts {
-                primary: primary.as_deref(),
                 queued_jobs: queued_against(&queue, &target),
             };
             before_remove();
@@ -348,7 +343,7 @@ mod tests {
     /// same however long the window is.
     const RACE_WINDOW: Duration = Duration::from_millis(200);
 
-    /// `alpha`, the library the daemon came up under, and `beta`, both
+    /// `alpha` and `beta`, both
     /// mounted, with a mounter bound to the same registry.
     fn two_library_context(alpha: &Path, beta: &Path) -> MethodContext {
         let mut ctx = test_method_context(alpha, Some("alpha"));

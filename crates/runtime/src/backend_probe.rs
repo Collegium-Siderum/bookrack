@@ -110,7 +110,7 @@ impl EmbedBackendState {
     }
 }
 
-/// Bring-up's refusal to start against an unusable embed backend.
+/// A mount refused because its library's embed backend cannot serve.
 ///
 /// Carries the rendered [`Problem`] rather than a flat string so the
 /// CLI can hand it to the same three-part reporter every other
@@ -125,8 +125,8 @@ pub struct PreflightRefusal {
     pub problem: Problem,
 }
 
-/// Check every distinct `(base_url, model)` pair the mount plan will
-/// use, and refuse on the first unusable one.
+/// Check every distinct `(base_url, model)` pair the mounts will use,
+/// and refuse on the first unusable one.
 ///
 /// Per mount, not once for the primary library: each mount resolves
 /// its own effective embed configuration, so a registry with several
@@ -193,7 +193,7 @@ impl Explain for EmbedBackendState {
             // Present tense, and the same repair fragment `doctor`
             // puts in its table cell.
             EmbedBackendState::ModelMissing { model, available } => Problem::new(format!(
-                "cannot start: the model {model:?} is not available on the Ollama daemon"
+                "cannot mount: the model {model:?} is not available on the Ollama daemon"
             ))
             .detail(if available.is_empty() {
                 "The daemon holds no models at all.".to_string()
@@ -215,7 +215,7 @@ impl Explain for EmbedBackendState {
                 .retryable(true),
 
             EmbedBackendState::ProbeFailed { reason } => {
-                Problem::new("cannot start: the embed endpoint did not answer as Ollama")
+                Problem::new("cannot mount: the embed endpoint did not answer as Ollama")
                     .detail(format!("{reason}."))
                     .hint(
                         "Check that BOOKRACK_OLLAMA_URL names an Ollama daemon and not \

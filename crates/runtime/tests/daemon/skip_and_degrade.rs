@@ -7,9 +7,7 @@
 //! with its reason, its data-root lock is released, its queued jobs are
 //! failed with the reason, and a call naming it is refused with the
 //! reason and the mount command. The daemon stays up on the libraries
-//! that did come up. Only when no candidate is left does bring-up
-//! refuse: with the one cause it had, or naming every library when it
-//! had several.
+//! that did come up, and on none when none did.
 //!
 //! Each test seeds its own registry; the registry env is pinned to a
 //! per-binary tempdir, so none touches the user's registry file. The
@@ -23,10 +21,8 @@ use std::path::{Path, PathBuf};
 
 use bookrack_catalog::{Catalog, SCHEMA_VERSION};
 use bookrack_config::{LibraryKind, ManifestIdentitySeed, set_manifest_index_profile};
-use bookrack_core::Explain;
 use bookrack_core::queue::{JobState, QueueState};
 use bookrack_ops::registry::RegistryError;
-use bookrack_runtime::unmounted::NoServableLibrary;
 use bookrack_runtime::{DaemonRuntime, RuntimeOpts};
 use bookrack_session::RootLock;
 use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
@@ -123,8 +119,10 @@ fn repair_catalog(root: &Path) {
         .expect("restore user_version");
 }
 
-async fn start(library: &str, runtime_root: &Path, worker: bool) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(Some(library.to_string()));
+/// A headless start named with no library: every registered entry is a
+/// candidate.
+async fn start(runtime_root: &Path, worker: bool) -> Result<DaemonRuntime> {
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = worker;
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     DaemonRuntime::start(opts).await
@@ -237,7 +235,7 @@ async fn a_library_whose_catalog_this_build_cannot_read_is_skipped() -> Result<(
     break_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     assert!(
         runtime.registry.get(Some("alpha")).is_ok(),
         "alpha is served"
@@ -295,7 +293,7 @@ async fn a_reference_store_behind_this_build_is_migrated_at_bring_up() -> Result
     fixtures::create_at_version(&store, TARGET_VERSION - 1);
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     assert!(
         runtime.registry.get(Some("alpha")).is_ok(),
         "alpha is served"
@@ -334,7 +332,7 @@ async fn a_library_whose_reference_store_is_newer_than_this_build_is_skipped() -
         .expect("advance user_version");
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     assert!(
         runtime.registry.get(Some("alpha")).is_ok(),
         "alpha is served"
@@ -401,7 +399,7 @@ async fn a_library_whose_root_another_process_holds_is_skipped() -> Result<()> {
     let _held = hold_root(&beta);
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     assert!(runtime.registry.get(Some("alpha")).is_ok());
     let record = skip_record(&runtime, "beta")?;
     assert!(
@@ -412,11 +410,11 @@ async fn a_library_whose_root_another_process_holds_is_skipped() -> Result<()> {
     stop(runtime).await
 }
 
-/// The library the daemon is started under is skipped before any
+/// A library whose profile does not resolve is skipped before any
 /// handle is built; the daemon comes up on the other one and the
 /// skipped root's lock, which this process had taken, is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_skipped_primary_leaves_the_daemon_up() -> Result<()> {
+async fn a_library_skipped_for_its_profile_leaves_the_daemon_up() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
@@ -427,8 +425,7 @@ async fn a_skipped_primary_leaves_the_daemon_up() -> Result<()> {
     declare_profile(&beta, "beta", "ghost");
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("beta", runtime_root.path(), false).await?;
-    assert_eq!(runtime.cfg.library(), Some("beta"));
+    let runtime = start(runtime_root.path(), false).await?;
     assert_eq!(runtime.registry.get(None)?.name(), "alpha");
     let record = skip_record(&runtime, "beta")?;
     assert!(
@@ -451,7 +448,7 @@ async fn a_missing_root_on_another_library_is_skipped() -> Result<()> {
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     assert!(runtime.registry.get(Some("alpha")).is_ok());
     let record = skip_record(&runtime, "beta")?;
     assert_eq!(record.data_dir(), beta.as_path());
@@ -481,7 +478,7 @@ async fn a_duplicate_root_keeps_the_default() -> Result<()> {
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("zeta", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     assert_eq!(runtime.registry.get(None)?.name(), "zeta");
     let record = skip_record(&runtime, "alpha")?;
     let detail = record.reason().data.detail.as_deref().unwrap_or("");
@@ -514,7 +511,7 @@ async fn libraries_sharing_a_bad_embed_backend_are_all_named() -> Result<()> {
     declare_profile(&gamma, "gamma", "offmodel");
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     assert!(runtime.registry.get(Some("alpha")).is_ok());
     for name in ["beta", "gamma"] {
         let record = skip_record(&runtime, name)?;
@@ -544,7 +541,7 @@ async fn an_unnamed_submit_is_refused_when_the_default_was_skipped() -> Result<(
     std::fs::write(&book, "Chapter One\n\nA synthetic ledger.\n")?;
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("beta", runtime_root.path(), true).await?;
+    let runtime = start(runtime_root.path(), true).await?;
     skip_record(&runtime, "alpha")?;
     let queue_state = std::sync::Arc::clone(&runtime.queue_state);
     let queue_state_path = runtime.queue_state_path.clone();
@@ -602,10 +599,11 @@ async fn an_unnamed_submit_is_refused_when_the_default_was_skipped() -> Result<(
     join_with_deadline(runtime, repl_handle, driver).await
 }
 
-/// Rows that name no library are pinned to the registry default, and
-/// nothing else about them changes; a finished row keeps its history.
+/// Rows that name no library are not routed to any library: a live one
+/// is failed with the sentence saying to submit it again, a finished one
+/// keeps its history, and the file agrees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pinning_an_unnamed_job_changes_only_its_library() -> Result<()> {
+async fn unnamed_jobs_are_failed_rather_than_pinned() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
@@ -625,112 +623,42 @@ async fn pinning_an_unnamed_job_changes_only_its_library() -> Result<()> {
     seed_queue(rows)?;
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("beta", runtime_root.path(), true).await?;
+    let runtime = start(runtime_root.path(), true).await?;
     {
         let state = runtime
             .queue_state
             .lock()
             .map_err(|_| eyre!("queue lock poisoned"))?;
-        for (seeded, expected_library) in seeded.iter().zip(["alpha", "alpha", ""]) {
-            let pinned = job(&state, &seeded.id);
-            assert_eq!(pinned.library, expected_library, "{}", seeded.id);
-            let mut expected = seeded.clone();
-            expected.library = expected_library.to_string();
+        let pending = job(&state, &seeded[0].id);
+        assert_eq!(pending.state, JobState::Failed, "{pending:?}");
+        assert_eq!(
+            pending.error.as_deref(),
+            Some(bookrack_runtime::queue::UNNAMED_JOB_FAILURE),
+            "{pending:?}"
+        );
+        for finished in &seeded[1..] {
             assert_eq!(
-                *pinned, expected,
-                "{}: only `library` may change",
-                seeded.id
+                job(&state, &finished.id),
+                finished,
+                "a finished row keeps its history"
             );
         }
+        assert!(
+            state.jobs.iter().all(|j| j.library.is_empty()),
+            "no row is routed to a library"
+        );
     }
-    // On disk too.
-    let text = std::fs::read_to_string(queue_path()?)?;
-    let on_disk: QueueState = serde_json::from_str(&text)?;
-    assert_eq!(job(&on_disk, &seeded[0].id).library, "alpha");
+    let on_disk: QueueState = serde_json::from_str(&std::fs::read_to_string(queue_path()?)?)?;
+    assert_eq!(job(&on_disk, &seeded[0].id).state, JobState::Failed);
     assert_eq!(job(&on_disk, &seeded[2].id).library, "");
-
-    // The retry of a pinned failed row carries the name along.
-    let sock = runtime.control_sock.path.clone();
-    let failed_id = seeded[1].id.clone();
-    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
-    let driver = tokio::spawn(async move {
-        let (mut reader, mut w) = connect(&sock).await?;
-        let resp = call(
-            &mut reader,
-            &mut w,
-            1,
-            "queue.retry",
-            json!({ "job_id": failed_id }),
-        )
-        .await?;
-        assert!(resp["error"].is_null(), "{resp}");
-        let listing = call(&mut reader, &mut w, 2, "queue.list", Value::Null).await?;
-        let row = listing["result"]["jobs"]
-            .as_array()
-            .and_then(|jobs| {
-                jobs.iter()
-                    .find(|j| j["id"] == Value::String(failed_id.clone()))
-            })
-            .with_context(|| format!("retried row not listed: {listing}"))?;
-        assert_eq!(row["state"], "pending", "{row}");
-        assert_eq!(row["library"], "alpha", "{row}");
-        let _ = call(&mut reader, &mut w, 99, "daemon.shutdown", Value::Null).await?;
-        Ok::<(), eyre::Report>(())
-    });
-    join_with_deadline(runtime, repl_handle, driver).await
-}
-
-/// With no registry default, an unnamed row is pinned to the library
-/// the daemon came up under even when that library was skipped: it then
-/// fails with the skip, rather than moving to the one healthy library.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unnamed_jobs_pinned_to_a_skipped_primary_fail_rather_than_move() -> Result<()> {
-    let sandbox = world();
-    let alpha = sandbox.data_root("alpha-root");
-    let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        None,
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
-    declare_profile(&beta, "beta", "ghost");
-    let id = "0d000000-0000-7000-8000-000000000004";
-    seed_queue(vec![unnamed_row(id, "", "pending")])?;
-    let runtime_root = tempfile::tempdir()?;
-
-    let runtime = start("beta", runtime_root.path(), true).await?;
-    skip_record(&runtime, "beta")?;
-    {
-        let state = runtime
-            .queue_state
-            .lock()
-            .map_err(|_| eyre!("queue lock poisoned"))?;
-        let row = job(&state, id);
-        assert_eq!(
-            row.library, "beta",
-            "the row stays with the bring-up library"
-        );
-        assert_eq!(row.state, JobState::Failed);
-        assert!(
-            row.problem
-                .as_ref()
-                .and_then(|problem| problem.data.hint.as_deref())
-                .unwrap_or("")
-                .contains("`bookrack libraries mount beta`"),
-            "{:?}",
-            row.problem
-        );
-        assert!(
-            state.jobs.iter().all(|j| j.library != "alpha"),
-            "no row moves to the healthy library"
-        );
-    }
     stop(runtime).await
 }
 
-/// Both libraries fail: the refusal names each, and each reason closes
-/// with starting the daemon again rather than with a mount.
+/// Both libraries fail: the daemon comes up serving none, each library
+/// on the record with its reason closed by its mount, and neither root
+/// held by this process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_library_coming_up_refuses_naming_each() -> Result<()> {
+async fn no_library_coming_up_leaves_the_daemon_serving_none() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
@@ -739,89 +667,23 @@ async fn no_library_coming_up_refuses_naming_each() -> Result<()> {
         &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
     );
     break_catalog(&alpha);
-    let _held = hold_root(&beta);
+    let held = hold_root(&beta);
     let runtime_root = tempfile::tempdir()?;
 
-    let err = match start("alpha", runtime_root.path(), false).await {
-        Ok(runtime) => {
-            stop(runtime).await?;
-            panic!("bring-up with no servable library must refuse");
-        }
-        Err(err) => err,
-    };
-    let refusal = err
-        .downcast_ref::<NoServableLibrary>()
-        .unwrap_or_else(|| panic!("two skips must refuse as NoServableLibrary: {err:#}"));
-    let names: Vec<&str> = refusal.libraries.iter().map(|l| l.name()).collect();
-    assert_eq!(names, ["alpha", "beta"]);
-    // A store this build cannot serve and a root another process holds
-    // each close with starting the daemon again: no daemon is left to
-    // take a mount.
-    for library in &refusal.libraries {
-        let hint = library.reason().data.hint.as_deref().unwrap_or_default();
+    let runtime = start(runtime_root.path(), false).await?;
+    assert!(runtime.registry.is_empty(), "no library is served");
+    for name in ["alpha", "beta"] {
+        let record = skip_record(&runtime, name)?;
+        let hint = record.reason().data.hint.as_deref().unwrap_or_default();
         assert!(
-            hint.ends_with("start the daemon again."),
-            "{}'s reason in a refused bring-up must say to start again: {hint}",
-            library.name()
+            hint.ends_with(&format!(" Then run `bookrack libraries mount {name}`.")),
+            "{name}'s reason closes with its mount: {hint}"
         );
     }
-    let merged = refusal.explain().data.hint.unwrap_or_default();
-    assert!(
-        !merged.contains("mount"),
-        "a refused bring-up has no daemon to mount through: {merged}"
-    );
-    // Nothing of this process holds either root now.
+    // Nothing of this process holds the root it could lock.
     drop(hold_root(&alpha));
-    Ok(())
-}
-
-/// A refused bring-up tells a library whose root is missing to start
-/// the daemon again once the volume is back: no daemon is left to take
-/// a `libraries mount`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_root_in_a_refused_bring_up_says_to_start_again() -> Result<()> {
-    let sandbox = world();
-    let alpha = sandbox.data_root("alpha-root");
-    let beta = sandbox.path().join("roots").join("beta-missing");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
-    let _held = hold_root(&alpha);
-    let runtime_root = tempfile::tempdir()?;
-
-    let err = match start("alpha", runtime_root.path(), false).await {
-        Ok(runtime) => {
-            stop(runtime).await?;
-            panic!("bring-up with no servable library must refuse");
-        }
-        Err(err) => err,
-    };
-    let refusal = err
-        .downcast_ref::<NoServableLibrary>()
-        .unwrap_or_else(|| panic!("two skips must refuse as NoServableLibrary: {err:#}"));
-    let beta_reason = refusal
-        .libraries
-        .iter()
-        .find(|library| library.name() == "beta")
-        .map(|library| library.reason().clone())
-        .unwrap_or_else(|| panic!("the refusal names beta: {err:#}"));
-    assert!(
-        beta_reason.summary.contains("not an existing directory"),
-        "{beta_reason:?}"
-    );
-    let hint = beta_reason.data.hint.as_deref().unwrap_or_default();
-    assert!(hint.starts_with("Reconnect the volume"), "{hint}");
-    assert!(
-        hint.ends_with(" Then start the daemon again."),
-        "beta's reason in a refused bring-up must say to start again: {hint}"
-    );
-    let merged = refusal.explain().data.hint.unwrap_or_default();
-    assert!(
-        !merged.contains("libraries mount beta"),
-        "a refused bring-up has no daemon to mount through: {merged}"
-    );
-    Ok(())
+    drop(held);
+    stop(runtime).await
 }
 
 /// Queued work against a skipped library is failed at bring-up with the
@@ -847,7 +709,7 @@ async fn jobs_against_a_skipped_library_fail_at_bring_up() -> Result<()> {
     ])?;
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), true).await?;
+    let runtime = start(runtime_root.path(), true).await?;
     {
         let state = runtime
             .queue_state
@@ -910,7 +772,7 @@ async fn a_retry_keeps_the_bring_up_failure_on_a_skipped_librarys_row() -> Resul
     ])?;
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), true).await?;
+    let runtime = start(runtime_root.path(), true).await?;
     let failed_at_bring_up = {
         let state = runtime
             .queue_state
@@ -991,7 +853,7 @@ async fn a_named_call_to_a_skipped_library_says_why_and_a_repair_clears_it() -> 
     break_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     let registry = std::sync::Arc::clone(&runtime.registry);
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
@@ -1071,7 +933,7 @@ async fn a_failing_default_leaves_each_library_its_own_reranker() -> Result<()> 
     let _held = hold_root(&alpha);
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("beta", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     assert!(runtime.registry.get(Some("beta")).is_ok());
     skip_record(&runtime, "alpha")?;
     let record = skip_record(&runtime, "gamma")?;
@@ -1113,7 +975,7 @@ async fn a_runtime_mount_of_a_still_broken_library_refuses_with_the_skips_wordin
     break_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     let beta_skip = skip_record(&runtime, "beta")?;
     let gamma_skip = skip_record(&runtime, "gamma")?;
     let beta_hint = beta_skip.reason().data.hint.clone().unwrap_or_default();
@@ -1216,7 +1078,7 @@ async fn a_held_root_says_mount_once_on_the_record_the_mount_and_a_read() -> Res
     let held = hold_root(&beta);
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     let record = skip_record(&runtime, "beta")?;
     let hint = record.reason().data.hint.clone().unwrap_or_default();
     assert_eq!(
@@ -1322,7 +1184,7 @@ async fn a_catalog_holding_retired_labels_is_skipped_with_the_removal_and_no_mou
     retire_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), false).await?;
+    let runtime = start(runtime_root.path(), false).await?;
     let record = skip_record(&runtime, "beta")?;
     let reason = record.reason().clone();
     assert!(
@@ -1385,10 +1247,10 @@ async fn a_catalog_holding_retired_labels_is_skipped_with_the_removal_and_no_mou
     join_with_deadline(runtime, repl_handle, driver).await
 }
 
-/// Every library holds retired labels: the refusal names each with the
-/// removal of that library, and none is told to start the daemon again.
+/// Every library holds retired labels: the daemon serves none, and each
+/// record names the removal of its library and no retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_bring_up_follows_retired_labels_with_no_restart() -> Result<()> {
+async fn libraries_holding_retired_labels_leave_the_daemon_serving_none() -> Result<()> {
     let sandbox = world();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
@@ -1400,47 +1262,14 @@ async fn a_refused_bring_up_follows_retired_labels_with_no_restart() -> Result<(
     retire_catalog(&beta);
     let runtime_root = tempfile::tempdir()?;
 
-    let err = match start("alpha", runtime_root.path(), false).await {
-        Ok(runtime) => {
-            stop(runtime).await?;
-            panic!("bring-up with no servable library must refuse");
-        }
-        Err(err) => err,
-    };
-    let refusal = err
-        .downcast_ref::<NoServableLibrary>()
-        .unwrap_or_else(|| panic!("two skips must refuse as NoServableLibrary: {err:#}"));
-    for library in &refusal.libraries {
-        let hint = library.reason().data.hint.as_deref().unwrap_or_default();
-        assert_names_the_removal_and_no_retry(hint, library.name());
+    let runtime = start(runtime_root.path(), false).await?;
+    assert!(runtime.registry.is_empty(), "no library is served");
+    for name in ["alpha", "beta"] {
+        let record = skip_record(&runtime, name)?;
+        let hint = record.reason().data.hint.as_deref().unwrap_or_default();
+        assert_names_the_removal_and_no_retry(hint, name);
     }
-    Ok(())
-}
-
-/// The one registered library holds retired labels: bring-up refuses
-/// with a reason that names it, not with the bare cause chain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lone_library_holding_retired_labels_refuses_naming_it() -> Result<()> {
-    let sandbox = world();
-    let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(Some("beta"), &[("beta", beta.as_path())]);
-    retire_catalog(&beta);
-    let runtime_root = tempfile::tempdir()?;
-
-    let err = match start("beta", runtime_root.path(), false).await {
-        Ok(runtime) => {
-            stop(runtime).await?;
-            panic!("bring-up with no servable library must refuse");
-        }
-        Err(err) => err,
-    };
-    let refusal = err
-        .downcast_ref::<bookrack_runtime::backend_probe::PreflightRefusal>()
-        .unwrap_or_else(|| panic!("the refusal carries a worded reason: {err:#}"));
-    assert_eq!(refusal.library, "beta");
-    let hint = refusal.problem.data.hint.as_deref().unwrap_or_default();
-    assert_names_the_removal_and_no_retry(hint, "beta");
-    Ok(())
+    stop(runtime).await
 }
 
 /// Queued work against a library skipped for retired labels is failed
@@ -1460,7 +1289,7 @@ async fn jobs_against_a_library_holding_retired_labels_are_told_no_retry() -> Re
     seed_queue(vec![unnamed_row(beta_pending, "beta", "pending")])?;
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = start("alpha", runtime_root.path(), true).await?;
+    let runtime = start(runtime_root.path(), true).await?;
     {
         let state = runtime
             .queue_state

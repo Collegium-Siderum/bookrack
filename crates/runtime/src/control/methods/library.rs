@@ -49,7 +49,7 @@ pub(super) async fn dispatch(
 ) -> Result<Value, RpcError> {
     let host = ProcessHost {
         ollama_url: &ctx.daemon_config.ollama_url,
-        mcp_addr: &ctx.info_context.mcp_addr,
+        mcp_addr: &ctx.mcp_addr,
     };
     let caller = Caller::control_plane();
     let dispatch_ctx = DispatchContext {

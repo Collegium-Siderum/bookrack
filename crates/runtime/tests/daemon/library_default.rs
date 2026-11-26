@@ -44,7 +44,7 @@ async fn set_default_flips_the_registry_and_the_in_memory_pointer() -> Result<()
     let sandbox = world();
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
 
@@ -66,10 +66,13 @@ async fn set_default_flips_the_registry_and_the_in_memory_pointer() -> Result<()
         .await?;
         let resp = recv(&mut obs_reader).await?;
         assert_eq!(resp["result"]["subscribed"], Value::Bool(true), "{resp}");
-        // Drain the snapshot bundle so the awaited event below is the
-        // mutation broadcast, not the pre-mutation snapshot.
-        for _ in 0..7 {
-            let _ = recv(&mut obs_reader).await?;
+        // Drain the snapshot bundle, whose last channel is `daemon.version`,
+        // so only live broadcasts remain.
+        loop {
+            let frame = recv(&mut obs_reader).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut reader, mut w) = connect(&sock).await?;

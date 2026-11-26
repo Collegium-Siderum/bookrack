@@ -50,6 +50,7 @@ const CALLS: &[(&str, &str)] = &[
     ("", "list_libraries_with_default"),
     ("", "list_libraries_at"),
     ("", "list_libraries_at_if_present"),
+    ("", "list_libraries_with_default_at_if_present"),
 ];
 
 /// The text a call is matched by: `<qualifier>::<function>(`, or a bare

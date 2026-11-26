@@ -158,9 +158,13 @@ async fn every_settled_job_announces_its_library_and_a_pending_cancel_does_not()
         .await?;
         let resp = recv(&mut obs).await?;
         assert_eq!(resp["result"]["subscribed"], Value::Bool(true), "{resp}");
-        // Drain the snapshot bundle so only live broadcasts remain.
-        for _ in 0..7 {
-            let _ = recv(&mut obs).await?;
+        // Drain the snapshot bundle, whose last channel is `daemon.version`,
+        // so only live broadcasts remain.
+        loop {
+            let frame = recv(&mut obs).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut r, mut w) = connect(&sock).await?;

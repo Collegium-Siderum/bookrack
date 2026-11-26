@@ -84,6 +84,31 @@ daemon on the registry's libraries instead of that root: name the
 library with `--library <name>` on its command line, then unset the
 variable.
 
+### Which libraries a start mounts
+
+From 0.15.0 `bookrack run` with no library named mounts every
+registered library whose `mount_at_start` is on — every entry, until
+`bookrack libraries add <name> <path> --no-mount-at-start` turns one off
+— and `bookrack --library <name> run` mounts that library alone, where
+an earlier build mounted every registered library either way. A
+launcher that passes `--library` to `run` and expects the rest to be
+served drops the flag. A start no longer fails because a library
+cannot come up: the daemon serves the rest, or none, and `bookrack
+status` names each library it does not serve with the reason.
+
+### A queue file under a library's root
+
+Builds before 0.10.0 kept the ingest queue as `.bookrack-queue.json`
+under the served library's data root, and later builds moved it into
+the daemon state directory when the daemon started. From 0.15.0 nothing
+moves it: the daemon reads `queue.json` in its state directory alone. A
+root that still holds `.bookrack-queue.json` beside a state directory
+holding no `queue.json` has its file moved there by hand, renamed
+`queue.json`, before the daemon starts — `bookrack doctor` names the
+directory in its `daemon state` row — or deleted to start with an empty
+queue. A job in such a file that names no library is failed when the
+daemon starts; submit it again with `--library <name>`.
+
 ## Compatibility model in one paragraph
 
 Each on-disk store records the build parameters of the data it holds:

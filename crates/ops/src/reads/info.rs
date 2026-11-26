@@ -32,8 +32,6 @@ pub struct LibraryInfoContext {
     pub data_dir: String,
     /// Registry name of the open library, when one was selected.
     pub library_name: Option<String>,
-    /// How the data-dir was resolved.
-    pub resolution_source: String,
     /// Ollama HTTP endpoint the daemon will reach.
     pub ollama_url: String,
     /// Model tag the daemon is configured to embed with.
@@ -102,7 +100,6 @@ pub async fn show_library_info<E: Embedder>(
         Ok(LibraryInfo {
             data_dir: ctx.data_dir,
             library_name: ctx.library_name,
-            resolution_source: ctx.resolution_source,
             ollama_url: ctx.ollama_url,
             embed_model_configured: ctx.embed_model_configured,
             corpus_schema_version_expected: bookrack_corpus::SCHEMA_VERSION,

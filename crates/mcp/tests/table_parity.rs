@@ -150,8 +150,7 @@ impl Fixture {
         let registry = LibraryRegistry::from_handles(
             [LibraryHandle::new(LIBRARY, Arc::clone(&cfg), ops)],
             Some(LIBRARY.into()),
-        )
-        .expect("one-library registry");
+        );
 
         let queue_state = Arc::new(Mutex::new(QueueState::default()));
         queue_state

@@ -1,82 +1,93 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Registered libraries a daemon does not serve, and why.
+//! Registered libraries a daemon does not serve, and why; and the two
+//! starts a daemon refuses.
 //!
 //! A library is recorded as an [`UnmountedLibrary`] with its reason when
-//! bring-up skips it, when an operator unmounts it, and when a runtime
-//! mount of it fails. For bring-up's skips the causes travel beside the
-//! records, so a bring-up that ends with nothing to serve can refuse
-//! with the one cause it had, or name every library when it had
-//! several. The wording here reaches operators through `status`, queue
-//! rows, and `bookrack run`'s refusal, so it is built from `format!`
-//! and `String::from` alone: nothing in this file flattens an error
-//! chain into a bare string.
+//! a start leaves it out or fails to mount it, when an operator unmounts
+//! it, and when a runtime mount of it fails. No library fails a start: a
+//! daemon whose every library failed comes up serving none, each one on
+//! the record with its reason. A start is refused only when it cannot be
+//! honoured at all — the registry it mounts from cannot be read, or
+//! `--library` names a library that registry does not carry
+//! ([`StartRefusal`]). The wording here reaches operators through
+//! `status`, queue rows, and `bookrack run`'s refusal, so it is built
+//! from `format!` and `String::from` alone, and an error reaches it
+//! flattened by `error_chain`.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bookrack_config::ConfigError;
-use bookrack_core::{Explain, Problem};
+use bookrack_core::{Explain, Problem, error_chain};
 use bookrack_ops::registry::UnmountedLibrary;
 
-/// Bring-up found no library it could serve, and had more than one to
-/// try: the refusal names each one with its reason.
+/// A start the daemon refuses before it mounts anything: the registry
+/// it mounts from cannot be read, or `--library` names a library the
+/// registry does not carry.
 #[derive(Debug)]
-pub struct NoServableLibrary {
-    /// Every library bring-up skipped, sorted by name.
-    pub libraries: Vec<UnmountedLibrary>,
+pub struct StartRefusal {
+    /// The three-part diagnostic for the refusal.
+    pub problem: Problem,
 }
 
-impl fmt::Display for NoServableLibrary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "no registered library could be mounted: ")?;
-        for (i, library) in self.libraries.iter().enumerate() {
-            if i > 0 {
-                write!(f, "; ")?;
-            }
-            write!(f, "{} ({})", library.name(), library.reason().summary)?;
+impl StartRefusal {
+    /// The registry at `path` is there but could not be read or parsed.
+    /// The detail is the error's own chain, which names the file: a
+    /// parser's report may run over several lines, and is kept whole.
+    pub(crate) fn unreadable_registry(err: &ConfigError) -> StartRefusal {
+        StartRefusal {
+            problem: Problem::new("cannot start: the library registry cannot be read")
+                .detail(String::from(error_chain(err).trim_end()))
+                .hint(String::from(
+                    "Fix the file, or point BOOKRACK_REGISTRY at another registry.",
+                )),
         }
-        Ok(())
+    }
+
+    /// `--library name` names no entry of the registry, which lists
+    /// `available` — or does not exist, when `registry` is `None`.
+    pub(crate) fn unknown_library(
+        name: &str,
+        registry: Option<&Path>,
+        available: &[String],
+    ) -> StartRefusal {
+        let detail = match (registry, available.is_empty()) {
+            (Some(path), false) => format!(
+                "The registry at '{}' carries {}.",
+                path.display(),
+                available.join(", ")
+            ),
+            (Some(path), true) => {
+                format!("The registry at '{}' carries no library.", path.display())
+            }
+            (None, _) => String::from("No registry exists to carry it."),
+        };
+        StartRefusal {
+            problem: Problem::new(format!(
+                "cannot start: no library named {name:?} in the registry"
+            ))
+            .detail(detail)
+            .hint(String::from(
+                "Register the library with `bookrack libraries register <path>`, or start \
+                 the daemon without --library to mount every library whose mount_at_start \
+                 is on.",
+            )),
+        }
     }
 }
 
-impl std::error::Error for NoServableLibrary {}
+impl fmt::Display for StartRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.problem.summary)
+    }
+}
 
-impl Explain for NoServableLibrary {
+impl std::error::Error for StartRefusal {}
+
+impl Explain for StartRefusal {
     fn explain(&self) -> Problem {
-        let detail = self
-            .libraries
-            .iter()
-            .map(|library| {
-                format!(
-                    "Library {:?} at '{}': {}.",
-                    library.name(),
-                    library.data_dir().display(),
-                    library.reason().summary
-                )
-            })
-            .collect::<Vec<String>>()
-            .join(" ");
-        let mut hints: Vec<&str> = Vec::new();
-        for library in &self.libraries {
-            if let Some(hint) = library.reason().data.hint.as_deref()
-                && !hints.contains(&hint)
-            {
-                hints.push(hint);
-            }
-        }
-        let retryable = !self.libraries.is_empty()
-            && self
-                .libraries
-                .iter()
-                .all(|library| library.reason().data.retryable);
-        let mut problem = Problem::new("cannot start: no registered library could be mounted")
-            .detail(detail)
-            .retryable(retryable);
-        if !hints.is_empty() {
-            problem = problem.hint(hints.join(" "));
-        }
-        problem
+        self.problem.clone()
     }
 }
 
@@ -84,91 +95,73 @@ impl Explain for NoServableLibrary {
 /// a retry to follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Repair {
-    /// The hint repairs the library where it is: mounting it, or
-    /// starting the daemon again, is the step after.
+    /// The hint repairs the library where it is: mounting it is the
+    /// step after.
     InPlace,
     /// The hint replaces the library: once it is followed there is
     /// nothing of this library left to mount or to retry against.
     Replacement,
 }
 
-/// Whether the daemon a reason is worded for is serving, so a hint can
-/// close with the retry that fits: a running daemon mounts the repaired
-/// library through `libraries mount`, and a bring-up that refused is
-/// started again.
+/// `reason` with the mount as the last sentence of its hint: the retry
+/// a serving daemon offers once the repair is made. A reason without a
+/// hint is returned as it was: it names no repair for a retry to follow.
+/// So is one whose hint is a [`Repair::Replacement`].
 ///
 /// The reasons themselves name the repair and no retry; the retry is
-/// added once, by [`MountOccasion::close`], where the occasion is known:
-/// [`Skips::push`] for bring-up, and the control plane's mapping of a
-/// runtime mount refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MountOccasion {
-    /// The daemon is up: a skip it records, or a runtime
-    /// `library.mount`.
-    Serving,
-    /// Bring-up refused, so there is no daemon to mount through.
-    Refusing,
-}
-
-impl MountOccasion {
-    /// `reason` with the retry this occasion calls for as the last
-    /// sentence of its hint. A reason without a hint is returned as it
-    /// was: it names no repair for a retry to follow. So is one whose
-    /// hint is a [`Repair::Replacement`].
-    pub(crate) fn close(self, name: &str, mut reason: Problem, repair: Repair) -> Problem {
-        if repair == Repair::Replacement {
-            return reason;
-        }
-        if let Some(hint) = reason.data.hint.take() {
-            let retry = match self {
-                MountOccasion::Serving => format!("Then run `bookrack libraries mount {name}`."),
-                MountOccasion::Refusing => String::from("Then start the daemon again."),
-            };
-            reason.data.hint = Some(format!("{hint} {retry}"));
-        }
-        reason
+/// added once, here, by [`Skips::push`] for a start and by the control
+/// plane's mapping of a runtime mount refusal.
+pub(crate) fn close_with_mount(name: &str, mut reason: Problem, repair: Repair) -> Problem {
+    if repair == Repair::Replacement {
+        return reason;
     }
+    if let Some(hint) = reason.data.hint.take() {
+        reason.data.hint = Some(format!(
+            "{hint} Then run `bookrack libraries mount {name}`."
+        ));
+    }
+    reason
 }
 
-/// One library bring-up skipped: the record the registry keeps, the
-/// reason a refused bring-up gives for it, what kind of repair its
-/// hint names, and the error that caused it, kept whole so a bring-up
-/// with nothing else to report can return it as it was.
+/// One registered library a start did not mount: the record the
+/// registry keeps, what kind of repair its hint names, and whether the
+/// start left it out on purpose rather than failing to mount it.
 pub(crate) struct Skip {
     pub(crate) library: UnmountedLibrary,
-    /// The reason [`NoServableLibrary`] names the library with.
-    pub(crate) refusal: Problem,
     pub(crate) repair: Repair,
-    pub(crate) cause: eyre::Report,
+    pub(crate) left_out: bool,
 }
 
-/// The libraries one bring-up skipped, in the order it skipped them.
+/// The libraries one start did not mount, in the order it met them.
 #[derive(Default)]
 pub(crate) struct Skips(Vec<Skip>);
 
 impl Skips {
-    /// Record that bring-up skipped `name`, registered at `data_dir`,
-    /// for `reason`, whose hint names a repair of kind `repair` and no
-    /// retry. The record a serving daemon keeps closes the hint with
-    /// the mount; the reason a refused bring-up gives closes it with
-    /// starting the daemon again.
+    /// Record that the start failed to mount `name`, registered at
+    /// `data_dir`, for `reason`, whose hint names a repair of kind
+    /// `repair` and no retry; the record closes the hint with the mount.
     pub(crate) fn push(
         &mut self,
         name: &str,
         data_dir: impl Into<PathBuf>,
         reason: Problem,
         repair: Repair,
-        cause: eyre::Report,
     ) {
         self.0.push(Skip {
-            library: UnmountedLibrary::new(
-                name,
-                data_dir,
-                MountOccasion::Serving.close(name, reason.clone(), repair),
-            ),
-            refusal: MountOccasion::Refusing.close(name, reason, repair),
+            library: UnmountedLibrary::new(name, data_dir, close_with_mount(name, reason, repair)),
             repair,
-            cause,
+            left_out: false,
+        });
+    }
+
+    /// Record that the start left `name`, registered at `data_dir`, out
+    /// for `reason`, which already names the mount: there is nothing to
+    /// repair first.
+    pub(crate) fn leave_out(&mut self, name: &str, data_dir: impl Into<PathBuf>, reason: Problem) {
+        self.0.push(Skip {
+            library: UnmountedLibrary::new(name, data_dir, reason),
+            repair: Repair::InPlace,
+            left_out: true,
         });
     }
 
@@ -186,35 +179,29 @@ impl Skips {
             )
         })
     }
+}
 
-    /// The error bring-up fails with when it has nothing to serve. A
-    /// single skip returns its cause unchanged, so a lock conflict or a
-    /// preflight refusal is read by the front end exactly as a
-    /// one-library daemon always reported it; several skips become a
-    /// [`NoServableLibrary`] naming each with its refusal wording,
-    /// sorted by name as the registry lists them rather than in the
-    /// order the steps found them.
-    pub(crate) fn into_refusal(self) -> eyre::Report {
-        let mut skips = self.0;
-        if skips.len() == 1 {
-            return skips.remove(0).cause;
-        }
-        let mut libraries: Vec<UnmountedLibrary> = skips
-            .into_iter()
-            .map(|skip| {
-                UnmountedLibrary::new(skip.library.name(), skip.library.data_dir(), skip.refusal)
-            })
-            .collect();
-        libraries.sort_by(|a, b| a.name().cmp(b.name()));
-        NoServableLibrary { libraries }.into()
-    }
+/// The hint of a library there is nothing to repair before mounting.
+fn mount_hint(name: &str) -> String {
+    format!("Run `bookrack libraries mount {name}`.")
 }
 
 /// The reason a library an operator unmounted is not served: nothing
 /// to repair, so the hint is the mount alone.
 pub(crate) fn unmounted_by_operator(name: &str) -> Problem {
-    Problem::new("unmounted by the operator")
-        .hint(format!("Run `bookrack libraries mount {name}`."))
+    Problem::new("unmounted by the operator").hint(mount_hint(name))
+}
+
+/// The reason a registered library is not served by a start named with
+/// `--library selected`, which mounts that library alone.
+pub(crate) fn mounted_only(name: &str, selected: &str) -> Problem {
+    Problem::new(format!("this start mounted only {selected:?}")).hint(mount_hint(name))
+}
+
+/// The reason a registered library whose `mount_at_start` is off is not
+/// served by a start named with no library.
+pub(crate) fn mount_at_start_off(name: &str) -> Problem {
+    Problem::new(format!("mount_at_start is off for {name:?}")).hint(mount_hint(name))
 }
 
 /// The reason a library whose registry entry does not resolve is not
@@ -280,175 +267,80 @@ mod tests {
         UnmountedLibrary::new(name, format!("/disk/library/{name}"), problem)
     }
 
-    /// Several skips name every library, carry each hint once, and
-    /// are retryable only when every skip is.
+    /// A failed library's record closes its hint with the mount; a
+    /// reason without a hint is left without one, and a library left out
+    /// keeps its reason as given.
     #[test]
-    fn no_servable_library_names_each_and_merges_hints() {
-        let refusal = NoServableLibrary {
-            libraries: vec![
-                skipped("alpha", "root locked", Some("Stop the other daemon."), true),
-                skipped("beta", "schema too new", Some("Upgrade bookrack."), false),
-                skipped(
-                    "gamma",
-                    "root locked too",
-                    Some("Stop the other daemon."),
-                    true,
-                ),
-            ],
-        };
-        let problem = refusal.explain();
-        assert_eq!(
-            problem.summary,
-            "cannot start: no registered library could be mounted"
-        );
-        let detail = problem.data.detail.expect("detail");
-        for name in ["alpha", "beta", "gamma"] {
-            assert!(detail.contains(&format!("{name:?}")), "{detail}");
-        }
-        assert!(detail.contains("/disk/library/beta"), "{detail}");
-        let hint = problem.data.hint.expect("hint");
-        assert_eq!(hint.matches("Stop the other daemon.").count(), 1, "{hint}");
-        assert!(hint.contains("Upgrade bookrack."), "{hint}");
-        assert!(!problem.data.retryable, "beta's skip is not retryable");
-
-        let text = format!("{refusal}");
-        assert!(
-            text.starts_with("no registered library could be mounted: "),
-            "{text}"
-        );
-        assert!(text.contains("alpha (root locked)"), "{text}");
-        assert!(text.contains("beta (schema too new)"), "{text}");
-    }
-
-    /// One skip is reported as its cause, so a front end that
-    /// downcasts the cause still finds it; two become the refusal.
-    #[test]
-    fn a_single_skip_keeps_its_cause_and_several_become_a_refusal() {
-        let mut one = Skips::default();
-        one.push(
-            "alpha",
-            "/disk/library/alpha",
-            Problem::new("root locked"),
-            Repair::InPlace,
-            eyre::eyre!("lock the data root of library 'alpha'"),
-        );
-        let err = one.into_refusal();
-        assert!(err.downcast_ref::<NoServableLibrary>().is_none());
-        assert!(format!("{err}").contains("lock the data root"), "{err}");
-
-        let mut two = Skips::default();
-        two.push(
-            "alpha",
-            "/disk/library/alpha",
-            Problem::new("root locked"),
-            Repair::InPlace,
-            eyre::eyre!("first cause"),
-        );
-        two.push(
-            "beta",
-            "/disk/library/beta",
-            Problem::new("schema too new"),
-            Repair::InPlace,
-            eyre::eyre!("second cause"),
-        );
-        let err = two.into_refusal();
-        let refusal = err
-            .downcast_ref::<NoServableLibrary>()
-            .expect("several skips refuse as one");
-        assert_eq!(refusal.libraries.len(), 2);
-        assert_eq!(refusal.libraries[1].name(), "beta");
-    }
-
-    /// A skip's record closes its hint with the mount a serving daemon
-    /// takes, and a refused bring-up names the library by the same
-    /// reason closed with starting the daemon again. A reason without a
-    /// hint is left without one on both sides.
-    #[test]
-    fn a_skip_is_closed_once_for_the_record_and_once_for_the_refusal() {
+    fn a_failure_is_closed_with_the_mount_and_a_library_left_out_is_not() {
         let mut skips = Skips::default();
         skips.push(
             "alpha",
             "/disk/library/alpha",
             Problem::new("no manifest").hint("Reconnect it."),
             Repair::InPlace,
-            eyre::eyre!("first cause"),
         );
         skips.push(
             "beta",
             "/disk/library/beta",
             Problem::new("beta failed: disk on fire"),
             Repair::InPlace,
-            eyre::eyre!("second cause"),
         );
-        let records: Vec<Option<String>> = skips
+        skips.leave_out("gamma", "/disk/library/gamma", mount_at_start_off("gamma"));
+        let records: Vec<(Option<String>, bool)> = skips
             .iter()
-            .map(|skip| &skip.library)
-            .map(|library| library.reason().data.hint.clone())
+            .map(|skip| (skip.library.reason().data.hint.clone(), skip.left_out))
             .collect();
         assert_eq!(
             records,
             [
-                Some(String::from(
-                    "Reconnect it. Then run `bookrack libraries mount alpha`."
-                )),
-                None,
+                (
+                    Some(String::from(
+                        "Reconnect it. Then run `bookrack libraries mount alpha`."
+                    )),
+                    false
+                ),
+                (None, false),
+                (
+                    Some(String::from("Run `bookrack libraries mount gamma`.")),
+                    true
+                ),
             ]
         );
-
-        let err = skips.into_refusal();
-        let refusal = err
-            .downcast_ref::<NoServableLibrary>()
-            .expect("several skips refuse as one");
-        let alpha = &refusal.libraries[0];
-        assert_eq!(alpha.name(), "alpha");
-        assert_eq!(
-            alpha.data_dir(),
-            std::path::Path::new("/disk/library/alpha")
-        );
-        assert_eq!(
-            alpha.reason().data.hint.as_deref(),
-            Some("Reconnect it. Then start the daemon again.")
-        );
-        assert_eq!(refusal.libraries[1].reason().data.hint, None);
-        let merged = refusal.explain().data.hint.unwrap_or_default();
-        assert!(!merged.contains("mount"), "{merged}");
+        let alpha = &skips.iter().next().expect("alpha's record").library;
+        assert_eq!(alpha.data_dir(), Path::new("/disk/library/alpha"));
     }
 
-    /// The retry is the hint's last sentence, worded for the occasion;
-    /// the rest of the reason is left as it was.
+    /// The retry is the hint's last sentence; the rest of the reason is
+    /// left as it was.
     #[test]
-    fn closing_appends_the_occasions_retry_to_a_hint_and_leaves_none_alone() {
+    fn closing_appends_the_mount_to_a_hint_and_leaves_none_alone() {
         let reason = Problem::new("cannot lock the root")
             .detail("Held by pid 7.")
             .hint("Stop the other daemon.")
             .retryable(true);
-        let serving = MountOccasion::Serving.close("beta", reason.clone(), Repair::InPlace);
-        assert_eq!(serving.summary, reason.summary);
-        assert_eq!(serving.data.detail, reason.data.detail);
-        assert!(serving.data.retryable);
+        let closed = close_with_mount("beta", reason.clone(), Repair::InPlace);
+        assert_eq!(closed.summary, reason.summary);
+        assert_eq!(closed.data.detail, reason.data.detail);
+        assert!(closed.data.retryable);
         assert_eq!(
-            serving.data.hint.as_deref(),
+            closed.data.hint.as_deref(),
             Some("Stop the other daemon. Then run `bookrack libraries mount beta`.")
-        );
-        let refusing = MountOccasion::Refusing.close("beta", reason.clone(), Repair::InPlace);
-        assert_eq!(
-            refusing.data.hint.as_deref(),
-            Some("Stop the other daemon. Then start the daemon again.")
         );
 
         let bare = Problem::new("beta failed: disk on fire");
-        for occasion in [MountOccasion::Serving, MountOccasion::Refusing] {
-            assert_eq!(occasion.close("beta", bare.clone(), Repair::InPlace), bare);
-            assert_eq!(
-                occasion.close("beta", reason.clone(), Repair::Replacement),
-                reason,
-                "a hint that replaces the library is followed by no retry"
-            );
-        }
+        assert_eq!(
+            close_with_mount("beta", bare.clone(), Repair::InPlace),
+            bare
+        );
+        assert_eq!(
+            close_with_mount("beta", reason.clone(), Repair::Replacement),
+            reason,
+            "a hint that replaces the library is followed by no retry"
+        );
     }
 
     /// A skip whose hint replaces the library keeps that hint as it is
-    /// on the record, in the refusal, and on a queued job.
+    /// on the record and on a queued job.
     #[test]
     fn a_replacement_is_followed_by_no_retry_anywhere() {
         let hint = "Remove the library.";
@@ -458,14 +350,12 @@ mod tests {
             "/disk/library/alpha",
             Problem::new("holds retired rows").hint(hint),
             Repair::Replacement,
-            eyre::eyre!("first cause"),
         );
         skips.push(
             "beta",
             "/disk/library/beta",
             Problem::new("root locked").hint("Stop the other daemon."),
             Repair::InPlace,
-            eyre::eyre!("second cause"),
         );
         let on_jobs: Vec<Option<String>> = skips
             .queue_failures()
@@ -484,18 +374,125 @@ mod tests {
             .next()
             .expect("alpha's record");
         assert_eq!(record.reason().data.hint.as_deref(), Some(hint));
-        let err = skips.into_refusal();
-        let refusal = err
-            .downcast_ref::<NoServableLibrary>()
-            .expect("several skips refuse as one");
+    }
+
+    /// A library a start left out is named in its reason by why, and its
+    /// hint, on the record and on a queued job, is the mount.
+    #[test]
+    fn a_library_left_out_reads_why_and_points_at_the_mount() {
         assert_eq!(
-            refusal.libraries[0].reason().data.hint.as_deref(),
-            Some(hint)
+            mounted_only("alpha", "beta").summary,
+            "this start mounted only \"beta\""
+        );
+        assert_eq!(
+            mount_at_start_off("alpha").summary,
+            "mount_at_start is off for \"alpha\""
+        );
+        let mut skips = Skips::default();
+        skips.leave_out(
+            "alpha",
+            "/disk/library/alpha",
+            mounted_only("alpha", "beta"),
+        );
+        let (record, problem) = skips.queue_failures().next().expect("alpha's row");
+        assert_eq!(
+            record.reason().data.hint.as_deref(),
+            Some("Run `bookrack libraries mount alpha`.")
+        );
+        assert_eq!(
+            problem.data.hint.as_deref(),
+            Some(
+                "Run `bookrack libraries mount alpha`. Once it is mounted, run `bookrack queue retry`."
+            )
+        );
+    }
+
+    /// The two refusals state what cannot be done, name the file and
+    /// what it carries, and say what to do.
+    #[test]
+    fn a_start_refusal_names_the_registry_and_the_way_on() {
+        let path = Path::new("/disk/config/registry.toml");
+        let unknown = StartRefusal::unknown_library(
+            "ghost",
+            Some(path),
+            &[String::from("alpha"), String::from("beta")],
+        )
+        .explain();
+        assert_eq!(
+            unknown.summary,
+            "cannot start: no library named \"ghost\" in the registry"
+        );
+        assert_eq!(
+            unknown.data.detail.as_deref(),
+            Some("The registry at '/disk/config/registry.toml' carries alpha, beta.")
+        );
+        assert!(
+            unknown
+                .data
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("bookrack libraries register")),
+            "{unknown:?}"
+        );
+        assert!(!unknown.data.retryable);
+        let nowhere = StartRefusal::unknown_library("ghost", None, &[]).explain();
+        assert_eq!(
+            nowhere.data.detail.as_deref(),
+            Some("No registry exists to carry it.")
+        );
+
+        let err = ConfigError::RegistryUnreadable {
+            path: path.to_path_buf(),
+            source: std::io::Error::other("permission denied"),
+        };
+        let unreadable = StartRefusal::unreadable_registry(&err).explain();
+        assert_eq!(
+            unreadable.summary,
+            "cannot start: the library registry cannot be read"
+        );
+        let detail = unreadable.data.detail.expect("detail");
+        assert!(detail.contains("/disk/config/registry.toml"), "{detail}");
+        assert!(detail.contains("permission denied"), "{detail}");
+        assert!(
+            unreadable
+                .data
+                .hint
+                .is_some_and(|hint| hint.contains("BOOKRACK_REGISTRY"))
+        );
+    }
+
+    /// A registry that does not parse is named once, and the parser's
+    /// own report — several lines for a TOML error — ends the detail
+    /// as it was written, with nothing appended after it.
+    #[test]
+    fn an_unparsable_registry_is_named_once_and_its_report_kept_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("registry.toml");
+        std::fs::write(&path, "[libraries\nthis is not TOML\n").expect("write the registry");
+        let err = bookrack_config::list_libraries_with_default_at_if_present(&path)
+            .expect_err("the fixture does not parse");
+        let ConfigError::RegistryMalformed { source, .. } = &err else {
+            panic!("a parse failure is RegistryMalformed: {err:?}");
+        };
+        let report = source.to_string(); // error-boundary-check: allow
+        let detail = StartRefusal::unreadable_registry(&err)
+            .explain()
+            .data
+            .detail
+            .expect("detail");
+        assert_eq!(
+            detail.matches(&format!("{}", path.display())).count(),
+            1,
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with(report.trim_end()),
+            "the parser's report ends the detail: {detail:?}"
         );
     }
 
     /// A missing root names the volume and the two registry commands,
-    /// and leaves the retry to the occasion.
+    /// and leaves the retry to the caller.
     #[test]
     fn a_missing_root_hints_at_reconnecting_and_registering() {
         let err = ConfigError::DataDirNotFound(std::path::PathBuf::from("/disk/external/beta"));

@@ -24,11 +24,11 @@ use bookrack_cli_grammar::{
     PapersAction, QueueAction, RemoveArgs, RpcAction, SearchArgs, StampsAction,
     WriteMetadataAction, WriteVectorsAction,
 };
-use bookrack_config::{Config, ConfigError, LibrarySelection};
+use bookrack_config::{ConfigError, LibrarySelection};
 use bookrack_runtime::cmd::audit_profile::AuditProfileAction;
 use bookrack_runtime::cmd::index_profile::IndexProfileAction;
 use bookrack_runtime::cmd::libraries::CopyMode;
-use eyre::{Context, Result};
+use eyre::Result;
 
 /// Trailing block shown by `bookrack --help`. Names the environment
 /// variables that select the library and the embed backend, opens with
@@ -653,9 +653,9 @@ pub(crate) enum LibrariesAction {
     /// Unmount a library, releasing its data root.
     ///
     /// The daemon stops serving the library and lets go of its root
-    /// lock, so an offline command can touch that root. Refused for the
-    /// library the daemon came up under, for the last mounted library,
-    /// and for a library with queued work. The registry default can be
+    /// lock, so an offline command can touch that root. Refused for a
+    /// library with queued work; the last mounted library unmounts too,
+    /// leaving the daemon serving none. The registry default can be
     /// unmounted; a command naming no library is then refused until one
     /// is named or the default is mounted again.
     #[command(after_long_help = bookrack_cli_grammar::examples![
@@ -999,43 +999,6 @@ fn natural_name_hint(typed: &str) -> Option<String> {
     Some(suggestions.join(" or "))
 }
 
-/// Handle an unconfigured-install case when the operator typed
-/// `bookrack run`. On an interactive TTY, offer to launch the setup
-/// wizard inline; on a non-TTY, point at `bookrack init` and propagate
-/// the resolver error so the exit code is non-zero.
-async fn offer_init_or_exit(err: ConfigError) -> Result<()> {
-    use std::io::{BufRead, IsTerminal, Write};
-    if !std::io::stdin().is_terminal() {
-        eprintln!("No library configured.");
-        eprintln!("Run `bookrack init` from an interactive terminal first.");
-        return Err(eyre::Report::new(err));
-    }
-    eprintln!("No library configured.");
-    print!("Launch the setup wizard now? [Y/n]: ");
-    std::io::stdout().flush().context("flush stdout")?;
-    let mut buf = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut buf)
-        .context("read line")?;
-    let answer = buf.trim();
-    if !(answer.is_empty()
-        || answer.eq_ignore_ascii_case("y")
-        || answer.eq_ignore_ascii_case("yes"))
-    {
-        eprintln!("Aborted. Run `bookrack init` to configure, then `bookrack run`.");
-        return Err(eyre::Report::new(err));
-    }
-    init::run(init::Args {
-        data_dir: None,
-        non_interactive: false,
-        force: false,
-        no_smoke: false,
-    })
-    .await
-    .context("setup wizard")
-}
-
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     // First, before anything reads a variable: every later read then
@@ -1261,28 +1224,6 @@ async fn run() -> Result<()> {
     } = &cli.command
     {
         let selection = cli.selection();
-        // Probe the resolver before acquiring the session lock. On an
-        // unconfigured install, the operator gets the wizard inline
-        // instead of an opaque "no library configured" bail -- the
-        // platform launchers count on `bookrack run` to be a
-        // self-contained first-run flow.
-        //
-        // The probe **discards its result**: the daemon resolves again
-        // once it owns the lock, and that one is the configuration it
-        // serves. Only the failure is read here, and only to decide
-        // whether to offer the wizard. Handing this result down instead
-        // would move the resolve ahead of the lock it is supposed to
-        // follow, and would put a `Config` in the runtime's options for
-        // no behaviour that differs.
-        // root identity: read-only; a probe whose result is discarded, the daemon resolves again
-        if let Err(err) = Config::resolve(&selection) {
-            match err {
-                ConfigError::MissingDataDir | ConfigError::DataDirNotFound(_) => {
-                    offer_init_or_exit(err).await?;
-                }
-                other => return Err(eyre::Report::new(other).wrap_err("resolve configuration")),
-            }
-        }
         return run::run_daemon(run::RunOpts {
             selection,
             mcp_addr: *mcp_addr,
@@ -1647,6 +1588,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use bookrack_cli_grammar::help_gate;
+    use bookrack_config::Config;
 
     use super::*;
     use clap::Parser;

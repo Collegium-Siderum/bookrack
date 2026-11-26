@@ -55,9 +55,8 @@ pub enum RegistryError {
         available: Vec<String>,
     },
 
-    /// Build was attempted from an empty handle iterator: the registry
-    /// must carry at least one library to be usable.
-    #[error("the library registry is empty")]
+    /// A call naming no library reached a registry that mounts none.
+    #[error("no library is mounted")]
     Empty,
 
     /// A mount was attempted under a name the registry already carries.
@@ -126,8 +125,10 @@ impl Explain for RegistryError {
                     problem.hint(format!("Use one of: {}.", available.join(", ")))
                 }
             }
-            Self::Empty => Problem::new(self.to_string())
-                .hint("Register a library with `bookrack libraries register`."),
+            Self::Empty => Problem::new(self.to_string()).hint(
+                "Mount a registered library with `bookrack libraries mount <name>`, or \
+                 register one with `bookrack libraries register <path>`.",
+            ),
             Self::AlreadyMounted { .. } => Problem::new(self.to_string())
                 .hint("It is already being served, so there is nothing to mount."),
             // The summary states the fact; which libraries are mounted
@@ -772,8 +773,8 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// registry's `default` pointer as declared, `None` when it declares
     /// none. The pointer need not name a handle: a default the mounted
     /// set lacks is kept, and [`get`] refuses the unnamed call for as
-    /// long as that is so. Returns [`RegistryError::Empty`] if the
-    /// iterator yields no handle.
+    /// long as that is so. An iterator that yields no handle builds a
+    /// registry that serves none, which a mount adds to.
     ///
     /// [`get`]: LibraryRegistry::get
     ///
@@ -782,7 +783,7 @@ impl<E: Embedder> LibraryRegistry<E> {
     pub fn from_handles(
         handles: impl IntoIterator<Item = Arc<LibraryHandle<E>>>,
         default: Option<String>,
-    ) -> Result<Arc<LibraryRegistry<E>>> {
+    ) -> Arc<LibraryRegistry<E>> {
         Self::from_handles_with_sink(handles, default, Arc::new(NoopChangeSink))
     }
 
@@ -791,7 +792,7 @@ impl<E: Embedder> LibraryRegistry<E> {
         handles: impl IntoIterator<Item = Arc<LibraryHandle<E>>>,
         default: Option<String>,
         sink: Arc<dyn ChangeSink>,
-    ) -> Result<Arc<LibraryRegistry<E>>> {
+    ) -> Arc<LibraryRegistry<E>> {
         Self::from_mounts_with_sink(
             handles.into_iter().map(Mounted::unleased),
             default,
@@ -812,15 +813,12 @@ impl<E: Embedder> LibraryRegistry<E> {
         default: Option<String>,
         sink: Arc<dyn ChangeSink>,
         registry_path: Option<PathBuf>,
-    ) -> Result<Arc<LibraryRegistry<E>>> {
+    ) -> Arc<LibraryRegistry<E>> {
         let mut mounted: HashMap<String, Mounted<E>> = HashMap::new();
         for entry in mounts {
             mounted.insert(entry.handle.name().to_string(), entry);
         }
-        if mounted.is_empty() {
-            return Err(RegistryError::Empty);
-        }
-        Ok(Arc::new(LibraryRegistry {
+        Arc::new(LibraryRegistry {
             sets: RwLock::new(Sets {
                 mounted,
                 unmounted: BTreeMap::new(),
@@ -829,7 +827,7 @@ impl<E: Embedder> LibraryRegistry<E> {
             write_guard: Arc::new(AsyncMutex::new(())),
             sink,
             registry_path,
-        }))
+        })
     }
 
     /// Build a one-element registry whose default is the wrapped
@@ -1450,8 +1448,7 @@ mod tests {
 
     #[test]
     fn get_named_returns_named_handle() {
-        let reg =
-            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into()));
         assert_eq!(reg.get(Some("b")).unwrap().name(), "b");
         assert_eq!(reg.get(None).unwrap().name(), "a");
     }
@@ -1459,8 +1456,7 @@ mod tests {
     #[test]
     fn get_unknown_lists_available_sorted() {
         let reg =
-            LibraryRegistry::from_handles([handle("paper"), handle("books")], Some("paper".into()))
-                .unwrap();
+            LibraryRegistry::from_handles([handle("paper"), handle("books")], Some("paper".into()));
         match reg.get(Some("missing")) {
             Err(RegistryError::LibraryUnknown { name, available }) => {
                 assert_eq!(name, "missing");
@@ -1473,8 +1469,7 @@ mod tests {
 
     #[test]
     fn set_default_moves_pointer_and_get_none_follows() {
-        let reg =
-            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into()));
         reg.set_default("b").unwrap();
         assert_eq!(reg.default_name().unwrap().as_deref(), Some("b"));
         assert_eq!(reg.get(None).unwrap().name(), "b");
@@ -1482,8 +1477,7 @@ mod tests {
 
     #[test]
     fn set_default_unknown_rejects_without_mutation() {
-        let reg =
-            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("a".into()));
         assert!(matches!(
             reg.set_default("zzz"),
             Err(RegistryError::LibraryUnknown { .. })
@@ -1491,13 +1485,17 @@ mod tests {
         assert_eq!(reg.default_name().unwrap().as_deref(), Some("a"));
     }
 
+    /// No handle is a registry serving none: it lists nothing, an
+    /// unnamed call has nowhere to go, and a mount adds the first one.
     #[test]
-    fn from_handles_rejects_empty() {
+    fn from_handles_accepts_an_empty_set() {
         let empty: [std::sync::Arc<LibraryHandle<FakeEmbedder>>; 0] = [];
-        assert!(matches!(
-            LibraryRegistry::from_handles(empty, Some("anything".into())),
-            Err(RegistryError::Empty)
-        ));
+        let reg = LibraryRegistry::from_handles(empty, None);
+        assert!(reg.list().unwrap().is_empty());
+        assert!(reg.is_empty());
+        assert!(matches!(reg.get(None), Err(RegistryError::Empty)));
+        reg.mount(handle("a")).unwrap();
+        assert_eq!(reg.get(Some("a")).unwrap().name(), "a");
     }
 
     fn expect_unnamed_ambiguous<T>(result: super::Result<T>) -> (Vec<String>, Option<String>) {
@@ -1512,8 +1510,7 @@ mod tests {
     /// error: the registry comes up and refuses the unnamed call.
     #[test]
     fn from_handles_keeps_an_unmounted_default() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("ghost".into()))
-            .expect("an unmounted default is kept, not refused");
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("ghost".into()));
         let (mounted, default) = expect_unnamed_ambiguous(reg.get(None));
         assert_eq!(mounted, vec!["a".to_string()]);
         assert_eq!(default.as_deref(), Some("ghost"));
@@ -1524,8 +1521,7 @@ mod tests {
         let reg = LibraryRegistry::from_handles(
             [handle("a"), handle("b"), handle("c")],
             Some("a".into()),
-        )
-        .unwrap();
+        );
         reg.unmount("a").unwrap();
         let (mounted, default) = expect_unnamed_ambiguous(reg.get(None));
         assert_eq!(mounted, vec!["b".to_string(), "c".to_string()]);
@@ -1534,14 +1530,14 @@ mod tests {
 
     #[test]
     fn get_none_routes_the_only_library_when_no_default_is_declared() {
-        let reg = LibraryRegistry::from_handles([handle("only")], None).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("only")], None);
         assert_eq!(reg.get(None).unwrap().name(), "only");
         assert_eq!(reg.default_name().unwrap(), None);
     }
 
     #[test]
     fn get_none_refuses_two_libraries_without_a_default() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], None).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], None);
         let (mounted, default) = expect_unnamed_ambiguous(reg.get(None));
         assert_eq!(mounted, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(default, None);
@@ -1554,20 +1550,18 @@ mod tests {
     /// route.
     #[test]
     fn list_marks_the_unnamed_route_without_failing() {
-        let two_no_default =
-            LibraryRegistry::from_handles([handle("a"), handle("b")], None).unwrap();
+        let two_no_default = LibraryRegistry::from_handles([handle("a"), handle("b")], None);
         let rows = two_no_default.list().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| !row.is_default), "{rows:?}");
 
         let default_not_mounted =
-            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("ghost".into()))
-                .unwrap();
+            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("ghost".into()));
         let rows = default_not_mounted.list().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| !row.is_default), "{rows:?}");
 
-        let one_no_default = LibraryRegistry::from_handles([handle("a")], None).unwrap();
+        let one_no_default = LibraryRegistry::from_handles([handle("a")], None);
         let rows = one_no_default.list().unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].is_default, "{rows:?}");
@@ -1700,7 +1694,7 @@ mod tests {
 
     #[test]
     fn mount_adds_a_name_to_the_listing() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
         reg.mount(handle("b")).unwrap();
         let names: Vec<String> = reg.list().unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
@@ -1711,7 +1705,7 @@ mod tests {
     #[test]
     fn unmount_removes_it_and_drops_the_guard() {
         let (b, flag) = guarded_handle("b");
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
         reg.mount(b).unwrap();
         assert!(
             !released(&flag),
@@ -1741,7 +1735,7 @@ mod tests {
     #[test]
     fn unmount_keeps_the_guard_alive_while_a_handle_clone_lives() {
         let (b, flag) = guarded_handle("b");
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
         reg.mount(b).unwrap();
 
         let in_flight = reg.get(Some("b")).unwrap();
@@ -1760,7 +1754,7 @@ mod tests {
 
     #[test]
     fn mount_refuses_a_name_already_mounted() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
         match reg.mount(handle("a")) {
             Err(RegistryError::AlreadyMounted { name }) => assert_eq!(name, "a"),
             Err(other) => panic!("expected AlreadyMounted, got {other:?}"),
@@ -1771,7 +1765,7 @@ mod tests {
 
     #[test]
     fn unmount_refuses_a_name_that_is_not_mounted() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
         match reg.unmount("ghost") {
             Err(RegistryError::LibraryUnknown { name, available }) => {
                 assert_eq!(name, "ghost");
@@ -1787,8 +1781,7 @@ mod tests {
         let reg = LibraryRegistry::from_handles(
             [handle("paper"), handle("books"), handle("journals")],
             Some("books".into()),
-        )
-        .unwrap();
+        );
         let summaries = reg.list().unwrap();
         assert_eq!(summaries.len(), 3);
         assert_eq!(summaries[0].name, "books");
@@ -1836,7 +1829,7 @@ mod tests {
     /// reason, listed as unmounted, and both end when it is mounted.
     #[test]
     fn a_recorded_unmounted_library_is_refused_with_its_reason_until_mounted() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
         reg.record_unmounted(super::UnmountedLibrary::new(
             "b",
             "/disk/library/b",
@@ -1896,7 +1889,7 @@ mod tests {
 
     #[test]
     fn recording_a_mounted_name_as_unmounted_is_refused() {
-        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a")], Some("a".into()));
         let err = reg
             .record_unmounted(super::UnmountedLibrary::new(
                 "a",
@@ -1912,8 +1905,7 @@ mod tests {
     /// unnamed route as the listing does.
     #[test]
     fn snapshot_reads_both_tables_at_once() {
-        let reg =
-            LibraryRegistry::from_handles([handle("a"), handle("b")], Some("b".into())).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], Some("b".into()));
         reg.record_unmounted(super::UnmountedLibrary::new(
             "c",
             "/disk/library/c",
@@ -1945,8 +1937,7 @@ mod tests {
             None,
             std::sync::Arc::new(crate::write_session::NoopChangeSink),
             Some(path.to_path_buf()),
-        )
-        .unwrap();
+        );
         for name in recorded {
             reg.record_unmounted(super::UnmountedLibrary::new(
                 *name,
@@ -2033,7 +2024,7 @@ mod tests {
             "a readable file prunes again"
         );
 
-        let unbound = LibraryRegistry::from_handles([handle("a")], None).unwrap();
+        let unbound = LibraryRegistry::from_handles([handle("a")], None);
         unbound
             .record_unmounted(super::UnmountedLibrary::new(
                 "b",
@@ -2048,7 +2039,7 @@ mod tests {
     /// other in one step, recorded at the root the handle was open on.
     #[test]
     fn unmount_and_record_moves_the_library_to_the_record() {
-        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], None).unwrap();
+        let reg = LibraryRegistry::from_handles([handle("a"), handle("b")], None);
         let entry = reg
             .unmount_and_record(
                 "b",

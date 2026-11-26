@@ -285,15 +285,15 @@ the machine uses it.
 - **A managed, daemon-free registry** — `libraries` verbs register,
   detect, scan, and configure data roots with no daemon running; each
   root self-describes with an identity manifest.
-- **Many libraries, one daemon** — started through the registry, the
-  daemon mounts every registered library it can bring up: each answers
-  reads, and queue jobs route to their target library by name. A
-  library that cannot come up is skipped with its reason rather than
-  stopping the daemon. The set changes while it runs — `libraries
-  mount` and `libraries unmount` add and release a library without a
-  restart.
+- **Many libraries, one daemon** — the daemon mounts every registered
+  library marked to mount at start, or the one `--library` names: each
+  answers reads, and queue jobs route to their target library by name.
+  A library that cannot come up is skipped with its reason rather than
+  stopping the daemon, which comes up serving none when none does. The
+  set changes while it runs — `libraries mount` and `libraries unmount`
+  add and release a library without a restart.
 - **One-screen status** — `bookrack status` answers "is a daemon
-  running, which library does it serve, is it busy" in a single
+  running, which libraries does it serve, is it busy" in a single
   no-argument call, and through the exit code alone under `--quiet`.
 - **Scans and plain text, through a rule file** — an image-only scan
   lands on a durable worklist instead of failing. Run any OCR engine,

@@ -15,12 +15,13 @@ control plane see [control-plane.md](control-plane.md).
 streamable-HTTP at `127.0.0.1:8765/mcp` and a local control socket
 where the one-shot write subcommands arrive.
 
-When its root is selected through the registry (`--library`, or the
-registry's `default`), the daemon mounts **every** registered library
-it can bring up: each one answers reads, and queue jobs route to their
-target library by name. A library that cannot come up — its root
-missing or on a volume that is not connected, its lock held by another
-process, its stores unreadable by this build, its embed backend
+Started with no library named, the daemon mounts **every** registered
+library whose `mount_at_start` is on — every entry, until `libraries add
+--no-mount-at-start` turns one off — and `bookrack --library <name> run`
+mounts that library alone. Each one answers reads, and queue jobs route
+to their target library by name. A library that cannot come up — its
+root missing or on a volume that is not connected, its lock held by
+another process, its stores unreadable by this build, its embed backend
 unusable, or the reranker backend its index profile declares not to be
 had — does not stop the daemon: it is skipped with the reason, its
 queued jobs are marked failed with that reason, and a command naming it
@@ -28,22 +29,23 @@ is refused with the reason and `bookrack libraries mount <name>`, which
 brings it in once it is repaired. A library whose catalog holds rows of
 the removed OCR intake path is the exception: nothing repairs it in
 place, and its reason names `bookrack libraries remove <name> --purge`
-instead. One failure still stops the daemon:
-the library it was started under cannot be resolved (for example, its
-data root is missing). When no library
-comes up at all, the daemon refuses: with that library's own error when
-there was one to try, naming each library with its reason when there
-were several. The set is not fixed at bring-up:
+instead. A library the start left out — another one was named, or its
+`mount_at_start` is off — is listed the same way, with the mount as its
+next step. No library stops the daemon: when none comes up, it serves
+none, and `bookrack status` says so. Two starts are refused instead,
+each in three parts at exit 2: one whose registry file cannot be read,
+and one naming a library the registry does not carry. With no registry
+file at all, `bookrack run` on a terminal offers the setup wizard first;
+off a terminal it comes up serving none, and the line after the ready
+line says how to add a library. The set is not fixed at bring-up:
 `bookrack libraries mount <name>` adds a registered library to it and
 `bookrack libraries unmount <name>` takes one back out, both without a
-restart. `libraries unmount` refuses the library
-the daemon came up under — what `bookrack status` reports the daemon
-as — the last mounted library, and a library with queue jobs still to
-run. The registry default can be taken out; every unqualified command
-is then refused, naming the mounted libraries and `--library`, until
-it is mounted again. `bookrack libraries fork` mounts the clone it
-creates, so a forked
-library is served on the same command.
+restart. `libraries unmount` refuses only a library with queue jobs
+still to run; the last mounted library unmounts too, leaving the daemon
+serving none. The registry default can be taken out; every unqualified
+command is then refused, naming the mounted libraries and `--library`,
+until it is mounted again. `bookrack libraries fork` mounts the clone it
+creates, so a forked library is served on the same command.
 
 A library whose index profile declares a reranker takes its backend
 when it is mounted, and a library that declares none takes nothing.
@@ -61,9 +63,7 @@ daemon and always shows every registered library. When a daemon does
 answer, a `served` column marks the ones it holds — `yes` — and the
 ones it tried and could not bring up — `skipped`, with each one's
 reason and next step listed under the table (`--json` carries the
-reason as `unmounted` on the entry). The two differ from the registry
-whenever the daemon came up on a root the registry does not name, since
-such a daemon serves that root alone. With no daemon the column is
+reason as `unmounted` on the entry). With no daemon the column is
 absent rather than empty: nobody was asked, which is not the same
 answer as nobody serving them. `bookrack status` reports the same sets
 from the other side, with each library's root, which one an unqualified
@@ -79,16 +79,14 @@ data-root lock, `<data_root>/.bookrack.lock`, admits one writer per
 library: a second daemon — even from a different
 `BOOKRACK_RUNTIME_DIR` — skips a library whose root is already held,
 lists it as not mounted with the holder in the reason, and serves the
-rest; it fails to start only when no library is left for it to serve.
+rest, or none.
 Offline commands that would destroy data take it too, so `bookrack
 libraries remove --purge` refuses a root a daemon is serving rather
 than deleting it underneath. An eager daemon holds the lock on the
 root of every registered library it serves, so a purge of a served
 root always meets a held lock — a library skipped at bring-up holds
 none: give that root back with `bookrack libraries unmount <name>`
-first, or —
-for the library the daemon came up under and the last mounted library,
-which unmounting refuses — `bookrack quit`. The root is released once
+first, or stop the daemon with `bookrack quit`. The root is released once
 any call still using that library finishes, so a purge racing a long
 read may need a second attempt. Read-only commands take neither.
 
@@ -483,42 +481,46 @@ describes them. A single-sided search is recorded as usual.
 bookrack status
 ```
 
-One no-argument call answers "is a daemon running, which library does
-it serve, is it busy". With a live daemon it renders a single card in
-three sections — `daemon.*` (version, pid, uptime, state, MCP and
+One no-argument call answers "is a daemon running, which libraries
+does it serve, is it busy". With a live daemon it renders a single card
+in three sections — `daemon.*` (version, pid, uptime, state, MCP and
 control endpoints, open file descriptors against the limit), `library.*`
-(name, data root, chunk and ready-book
-counts, disk usage), `queue.*` (pending, running, worker) — and a hint
-pointing at `bookrack doctor` for the health probes the card
-deliberately skips (embedder and reranker reachability involve network
-round-trips; status stays fast). The identity rows come from the
-daemon over RPC, so they name what is actually served, not what a lock
-file once recorded. When the daemon does not serve a registered
-library — bring-up skipped it, an operator unmounted it, or a mount of
-it was refused — the card carries a `library.unmounted` section, one
-line per such library with its root and the reason, and the hint names
-the `libraries mount` command, which serves the library or answers with
-what to repair first. A library removed from the registry while the
-daemon runs drops out of the section. When the skipped library is the
-one the daemon was started under, the card keeps its identity rows and
-shows no counts for it. When the open descriptors reach 75% of the limit, the
-`daemon.fds` row says so and the hint asks for a restart (see *Long
-ingestions*).
+(each served library with its root, the registry default marked, and
+the library an unqualified command reaches), `queue.*` (pending,
+running, worker) — and a hint pointing at `bookrack doctor` for the
+health probes the card deliberately skips (embedder and reranker
+reachability involve network round-trips; status stays fast). The rows
+come from the daemon over RPC, so they name what is actually served,
+not what a lock file once recorded. The card is about the daemon, not
+about any one library: `bookrack libraries info --name <name>` reports
+one library's chunk and book counts, disk use, and stores. A daemon
+serving no library shows `library.served` as `(none)`, and the hint
+says how to register a library and mount it. When the daemon does not
+serve a registered library — the start left it out or could not bring
+it up, an operator unmounted it, or a mount of it was refused — the
+card carries a `library.unmounted` section, one line per such library
+with its root and the reason, and the hint names the `libraries mount`
+command, which serves the library or answers with what to repair first.
+A library removed from the registry while the daemon runs drops out of
+the section. A daemon too old to report the served set gets a card
+without the `library` section, and a hint naming both versions. When
+the open descriptors reach 75% of the limit, the `daemon.fds` row says
+so and the hint asks for a restart (see *Long ingestions*).
 
 The short card answers one thing the full card has no use for: the
-`registry.default` row names the library a `bookrack run` here would
-serve. It reads `(none)` when no registry is set or none of its entries
-is the default, and `(unreadable: …)` when the registry file exists but
-could not be read — reported in the row rather than as a failure, since
-the card's own question was answered. `--json` carries the same three
-states as a name, `null`, and `{"error": "…"}`.
+`registry.default` row names the registry's default library, the one an
+unqualified command reaches. It reads `(none)` when no registry is set
+or none of its entries is the default, and `(unreadable: …)` when the
+registry file exists but could not be read — reported in the row rather
+than as a failure, since the card's own question was answered. `--json`
+carries the same three states as a name, `null`, and `{"error": "…"}`.
 
 The card distinguishes four verdicts:
 
 | Verdict | How it is decided | Output | Exit |
 | --- | --- | --- | --- |
 | running | session lock held, control plane answers the probe | full card | 0 |
-| not running | no lock, or a leftover lock nobody holds | short card pointing at `bookrack run`, with the library a restart would serve | 0 |
+| not running | no lock, or a leftover lock nobody holds | short card pointing at `bookrack run`, with the registry's default library | 0 |
 | stale | lock held, the daemon it records does not answer the probe | error naming the recorded pid, with the steps to find the holder | 3 |
 | unprobeable | lock held but records no control socket | short card with the recorded pid | 0 |
 
@@ -548,9 +550,7 @@ Other exits follow the standard buckets in
 [control-plane.md](control-plane.md): 2 when an explicit selection
 cannot be routed — `--library` naming a library the registry does not
 hold — or when the daemon exits in the race between the probe
-and the connect; RPC failures map to 1 / 2 / 4 as everywhere else. A
-selection the registry can name is routed to the daemon, which serves
-every registered library, so it no longer disagrees with anything.
+and the connect; RPC failures map to 1 / 2 / 4 as everywhere else.
 
 `--json` prints the same card as one JSON object
 (`{ "daemon": …, "library": …, "queue": … }`); the short cards are

@@ -29,13 +29,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 #[cfg(test)]
 use bookrack_config::Config;
-use bookrack_config::LibrarySelection;
 use bookrack_core::DaemonIdentity;
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::stream::LogStreamHandle;
 use bookrack_ops::methods::{Access, LIBRARY_METHODS, MethodSpec, Selection, library_method};
-use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSet, Region, SessionRunError, WriteSession};
 use bookrack_ops::{Caller, OpsError};
@@ -124,7 +122,10 @@ pub type DaemonRegistry = LibraryRegistry<OllamaEmbedClient>;
 #[derive(Clone)]
 pub struct MethodContext {
     pub registry: Arc<DaemonRegistry>,
-    pub info_context: LibraryInfoContext,
+    /// The address the MCP listener bound, or `disabled`: a library's
+    /// status card and `doctor.gather` report it beside the library's
+    /// own facts.
+    pub mcp_addr: String,
     pub queue_state: Arc<Mutex<QueueState>>,
     pub queue_state_path: PathBuf,
     pub event_stream: EventStreamHandle,
@@ -136,17 +137,6 @@ pub struct MethodContext {
     /// What that configuration resolved to, row by row, as taken at
     /// start; `daemon.config` reports it.
     pub config_snapshot: Arc<crate::config_snapshot::ProcessSnapshot>,
-    pub selection: LibrarySelection,
-    /// Name of the primary (bring-up-selected) library. A single-value
-    /// snapshot consumed by the `status` card and the `library.changed`
-    /// snapshot a subscriber receives on connect; per-library status
-    /// surfaces are a later milestone. It is not a routing fallback:
-    /// a call that names no library resolves through
-    /// [`select_library`], whose rule never consults this field.
-    /// A `library.changed` published *by a write* names the library
-    /// that write touched instead — [`run_write`] takes it from the
-    /// handler's own handle.
-    pub library_name: String,
     /// Cached MCP tool list, populated by the daemon at startup from
     /// `bookrack_mcp::list_tools()`. Empty in entry points that do
     /// not bring up the MCP listener.
@@ -759,8 +749,8 @@ pub(crate) fn require_yes(method: &str, yes: bool, exempt: bool) -> Result<(), R
 
 /// Build a [`MethodContext`] over a catalog-only ops handle rooted at
 /// `dir`, so no embedder probe runs. `library_name` is the registry name
-/// of the served library, `None` for a path-selected root. Shared by the
-/// handler test modules so they all drive the same shape of context.
+/// of the served library, `default` when `None`. Shared by the handler
+/// test modules so they all drive the same shape of context.
 #[cfg(test)]
 pub(crate) fn test_method_context(
     dir: &std::path::Path,
@@ -778,16 +768,8 @@ pub(crate) fn test_method_context(
             [handle],
             Some(name.to_string()),
             Arc::new(host_session::DaemonChangeSink::new(event_stream.clone())),
-        )
-        .expect("a one-library registry"),
-        info_context: LibraryInfoContext {
-            data_dir: dir.display().to_string(),
-            library_name: library_name.map(str::to_string),
-            resolution_source: "explicit".to_string(),
-            ollama_url: "http://127.0.0.1:11434".to_string(),
-            embed_model_configured: "test-model".to_string(),
-            mcp_addr: String::new(),
-        },
+        ),
+        mcp_addr: String::new(),
         queue_state: Arc::new(Mutex::new(QueueState::default())),
         queue_state_path: dir.join("queue.json"),
         event_stream,
@@ -808,8 +790,6 @@ pub(crate) fn test_method_context(
             },
         )),
         config_snapshot: Arc::default(),
-        selection: LibrarySelection::default(),
-        library_name: library_name.unwrap_or("default").to_string(),
         mcp_tools: Arc::new(Vec::new()),
         queue_worker_enabled: false,
         rerank_slots: None,
