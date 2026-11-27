@@ -3,8 +3,8 @@
 //! `discover()` reads the session lock to find the daemon's socket
 //! address; `connect()` opens a stream against it; `ControlClient`
 //! multiplexes JSON-RPC requests and `event` notifications over the
-//! single connection. The repl client and (Phase 4) the one-shot
-//! subcommand clients share this layer.
+//! single connection. The one-shot subcommand clients and the setup
+//! wizard share this layer.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

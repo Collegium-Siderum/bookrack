@@ -10,7 +10,8 @@
 //! wires together the session lock, the library registry, the broadcast
 //! channels, and the queue worker into one shutdown-coordinated
 //! lifecycle. The CLI layer keeps argument parsing, TTY rendering, and
-//! REPL dispatch; everything from the daemon edge down lives here.
+//! the control-plane client calls; everything from the daemon edge down
+//! lives here.
 
 pub mod backend_probe;
 pub mod cmd;

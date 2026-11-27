@@ -29,7 +29,7 @@ pub use tracing_appender::non_blocking::WorkerGuard;
 /// in-process log stream handle.
 ///
 /// The subscriber carries three filtered layers driven by independent
-/// `EnvFilter` directives so the foreground REPL, the persisted
+/// `EnvFilter` directives so the attached terminal, the persisted
 /// operational log, and live subscribers can run at different
 /// verbosities:
 ///

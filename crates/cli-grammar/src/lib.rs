@@ -519,8 +519,8 @@ pub enum RetrievalAction {
     },
 }
 
-/// Metadata-side write commands. Lives in the grammar crate so the
-/// binary and the REPL client parse them alike; each becomes a call to
+/// Metadata-side write commands, parsed in the grammar crate; each
+/// becomes a call to
 /// the daemon's `metadata.*` method of the same name.
 // Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]

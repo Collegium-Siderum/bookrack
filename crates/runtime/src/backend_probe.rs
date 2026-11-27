@@ -128,11 +128,9 @@ pub struct PreflightRefusal {
 /// Check every distinct `(base_url, model)` pair the mounts will use,
 /// and refuse on the first unusable one.
 ///
-/// Per mount, not once for the primary library: each mount resolves
-/// its own effective embed configuration, so a registry with several
-/// entries can legitimately point at different models or different
-/// Ollama hosts. Checking only the primary would pass and then let
-/// bring-up fail on library six anyway.
+/// Per mount: each mount resolves its own effective embed
+/// configuration, so a registry with several entries can legitimately
+/// point at different models or different Ollama hosts.
 pub async fn preflight_embed_backends(
     mounts: &[(String, std::sync::Arc<bookrack_config::Config>)],
     daemon: &bookrack_config::DaemonConfig,

@@ -18,10 +18,11 @@
 //! platform signal aggregator, and — in the `bookrack run` profile —
 //! the queue worker.
 //!
-//! Callers wire the MCP listener and any REPL surface as separate
-//! [`tokio::task::JoinHandle`]s and hand them to
-//! [`DaemonRuntime::run_until_shutdown`], which joins each one through
-//! the shared `broadcast::Sender<()>`.
+//! Callers spawn the MCP listener and a foreground task of their own
+//! and hand both [`tokio::task::JoinHandle`]s to
+//! [`DaemonRuntime::run_until_shutdown`], which waits on the shared
+//! `broadcast::Sender<()>` and then drains them with the control
+//! accept loop and the queue worker the runtime holds.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -111,7 +112,7 @@ pub struct RuntimeOpts {
 }
 
 impl RuntimeOpts {
-    /// Preset with no REPL, no queue worker and no MCP listener, the
+    /// Preset with no queue worker and no MCP listener, the
     /// console layer mirroring the file directive, resolved from the
     /// process environment. For in-process hosts and tests.
     pub fn headless(library: Option<String>) -> Self {
@@ -143,7 +144,7 @@ impl RuntimeOpts {
 }
 
 /// Shared daemon state. `bookrack run` builds one and hands it to the
-/// MCP listener, the REPL, and the queue worker
+/// MCP listener, the control plane, and the queue worker
 /// as a single source of truth for the open library registry, the
 /// broadcast shutdown channel, and the on-disk queue state.
 pub struct DaemonRuntime {

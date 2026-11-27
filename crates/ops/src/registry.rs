@@ -2,10 +2,10 @@
 
 //! Library registry — the in-process scheduler entry point.
 //!
-//! A [`LibraryRegistry`] holds one [`LibraryHandle`] per configured
-//! library and a single mutable pointer to the default. Every caller —
-//! the interactive REPL, the MCP server, future tray UI clients —
-//! routes through this type to obtain an [`Ops`] handle; no caller opens
+//! A [`LibraryRegistry`] holds one [`LibraryHandle`] per mounted
+//! library, keyed by name, beside a record for each registered library
+//! it does not serve. Every caller — the control-plane dispatchers, the
+//! MCP server, the queue worker — routes through this type to obtain an [`Ops`] handle; no caller opens
 //! an [`Ops`] (or the databases behind it) on its own.
 //!
 //! Routing in this phase is one method deep: [`get`] returns the
@@ -340,7 +340,7 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
     /// the library's stored paths, then forwards to
     /// [`crate::pipeline::book::ingest_book_with_progress`] with the library's
     /// warm embedder, passing `on_embed_batch` through. The caller —
-    /// currently the `bookrack run` REPL's queue worker — never opens a
+    /// currently the daemon's queue worker — never opens a
     /// database on its own.
     ///
     /// The session rebinds the book-side vector store before it ends.

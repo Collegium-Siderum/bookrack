@@ -1506,8 +1506,8 @@ pub const DEFAULT_LOG: &str = "info,lance=warn,lance_namespace_impls=warn,lance_
      lance_index=error,datafusion=warn,rusqlite_migration=warn";
 
 /// Default console-layer filter when [`LOG_CONSOLE_ENV`] is unset. The
-/// stderr layer is silenced down to errors by default so the foreground
-/// REPL stays clear of daemon-internal telemetry; the file layer keeps
+/// stderr layer is silenced down to errors by default so the attached
+/// terminal stays clear of daemon-internal telemetry; the file layer keeps
 /// recording at [`DEFAULT_LOG`] verbosity for after-the-fact inspection.
 /// Override with `BOOKRACK_LOG_CONSOLE=debug` (or any `EnvFilter`
 /// directive) when you want full verbosity on screen for one run.
@@ -2035,7 +2035,7 @@ impl McpConfig {
 /// [`directive`](Self::directive) governs the structured JSON file layer
 /// (the persistent operational log), while
 /// [`console_level`](Self::console_level) governs the human-readable
-/// stderr layer (the foreground REPL or attached terminal). Splitting
+/// stderr layer (the attached terminal). Splitting
 /// them lets a daemon run silently on screen while still recording at
 /// full verbosity on disk.
 #[derive(Debug, Clone)]
@@ -2045,8 +2045,8 @@ pub struct LogConfig {
     /// [`LOG_ENV`].
     pub directive: String,
     /// Filter directive for the stderr console layer's `EnvFilter`.
-    /// Defaults to [`DEFAULT_LOG_CONSOLE`] (`error`) so REPL sessions
-    /// stay free of daemon-internal telemetry; overridden by
+    /// Defaults to [`DEFAULT_LOG_CONSOLE`] (`error`) so a foreground
+    /// daemon's terminal stays free of daemon-internal telemetry; overridden by
     /// [`LOG_CONSOLE_ENV`].
     pub console_level: String,
 }

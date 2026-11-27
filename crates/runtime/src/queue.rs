@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Persistent state file for the `bookrack run` REPL's ingest queue,
-//! plus the single-puller worker that drains it.
+//! Persistent state file for the daemon's ingest queue, plus the
+//! single-puller worker that drains it.
 //!
 //! The queue lives in a single JSON document in the daemon state
 //! directory — it spans libraries, so it belongs to the daemon process
@@ -11,8 +11,8 @@
 //! a later binary wrote. The worker is one async task that polls the
 //! file under a shared `Mutex`, pulls the next pending job, runs an
 //! injected per-job `runner` future, and writes the outcome back. The
-//! REPL command dispatcher reuses the same primitives to add / cancel
-//! / pause from the foreground.
+//! control-plane handlers reuse the same primitives to enqueue, cancel,
+//! fail, and retry jobs.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};

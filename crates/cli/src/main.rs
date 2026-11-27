@@ -1294,7 +1294,7 @@ async fn run() -> Result<()> {
 
     // `rpc` is the escape hatch onto an already-running daemon. It must
     // NOT open a database — the "no DB handle outside the scheduler"
-    // invariant is what gives the daemon-REPL session its single-writer
+    // invariant is what gives the daemon its single-writer
     // guarantee — so it dispatches before Config::resolve as well.
     if let Command::Rpc { action } = &cli.command {
         return cmd::cli_client::rpc::run(action, None).await;

@@ -7,9 +7,8 @@
 //! queue document, or both, and emits a single
 //! [`crate::control::events::Event::QueueTick`] so connected clients
 //! observe the new state without polling. The handlers reuse the same
-//! [`crate::queue::cancel_all_pending`] primitive that the in-process
-//! REPL `queue clear` once called directly, keeping the trim semantics
-//! in one place: only `Pending` rows are turned into `Cancelled`; rows
+//! [`crate::queue::cancel_all_pending`] primitive, keeping the trim
+//! semantics in one place: only `Pending` rows are turned into `Cancelled`; rows
 //! already `Running`, `Done`, `Failed`, or `Cancelled` are left alone.
 //! `queue.retry` goes through [`mutate_jobs_and_persist`], the same
 //! persist-or-roll-back path `ingest.cancel` takes.

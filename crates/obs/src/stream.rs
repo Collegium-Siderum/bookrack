@@ -10,14 +10,15 @@
 //!
 //! * an `Arc<Mutex<VecDeque<LogEvent>>>` ring buffer — bounded, FIFO —
 //!   that [`LogStreamHandle::tail`] reads from for a one-shot "last N
-//!   events" snapshot (`session.logs_tail`, REPL `:logs tail`);
+//!   events" snapshot (`session.logs_tail`, `logs.tail`);
 //! * a `tokio::sync::broadcast::Sender<LogEvent>` that
 //!   [`LogStreamHandle::subscribe`] hands out receivers from for live
 //!   streaming consumers (`/session/logs` SSE endpoint, future GUI side
 //!   panel).
 //!
 //! The handle is cheap to clone and `Send + Sync`, so every consumer
-//! (MCP server state, the REPL, the SSE handler) just keeps a copy.
+//! (MCP server state, the control plane, the SSE handler) just keeps a
+//! copy.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -32,7 +33,7 @@ use tracing_subscriber::layer::Context;
 
 /// Default capacity of the broadcast channel handed out by
 /// [`LogStreamHandle::default`]. Sized for handful-of-subscribers
-/// scenarios (REPL builtin, SSE clients) where every consumer keeps
+/// scenarios (`bookrack logs --follow`, SSE clients) where every consumer keeps
 /// up; lagging subscribers get a `Lagged` error and resume from the
 /// next event rather than blocking the producer.
 // setting: logs.broadcast_capacity
