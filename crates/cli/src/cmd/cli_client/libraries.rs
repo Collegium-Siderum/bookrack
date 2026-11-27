@@ -3,11 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
+use bookrack_cli::error::BookrackCliError;
+use bookrack_cli::libraries_local::Registered;
 use bookrack_cli::library_param::{PreparedCall, prepare};
 use bookrack_cli::render::confirm::{ConfirmMode, Confirmation, confirm_destructive};
 use bookrack_cli::render::ctx;
 use bookrack_cli::render::table::{KvTable, flatten_into_kv};
-use bookrack_runtime::cmd::libraries::CopyMode;
+use bookrack_runtime::cmd::libraries::{CopyMode, DaemonLibraries};
 use eyre::{Context, Result};
 use serde_json::{Value, json};
 
@@ -47,6 +49,69 @@ where
         "libraries fork",
         "re-run with --yes to fork without a prompt",
     )?)
+}
+
+/// What follows a `libraries add` or `register` that registered a
+/// library: with `mount`, ask the running daemon to serve it, or say
+/// when it will be served when none is running; without, name the
+/// mount when a running daemon does not serve it.
+///
+/// `daemon` is the best-effort view taken before the registration. A
+/// mount asked for decides on the daemon itself rather than on that
+/// view: a daemon found but not reachable is an error, not "no daemon".
+pub async fn after_registration(
+    registered: Option<Registered>,
+    mount: bool,
+    daemon: Option<&DaemonLibraries>,
+    runtime_dir: Option<&Path>,
+) -> Result<()> {
+    let Some(Registered {
+        name,
+        mount_at_start,
+    }) = registered
+    else {
+        return Ok(());
+    };
+    let speak = !ctx().is_json() && !ctx().is_quiet();
+    if !mount {
+        if speak && daemon.is_some_and(|daemon| !daemon.serves(&name)) {
+            println!("  a running daemon serves it after 'bookrack libraries mount {name}'");
+        }
+        return Ok(());
+    }
+    let client = match helpers::connect(runtime_dir).await {
+        Ok(client) => client,
+        Err(err)
+            if matches!(
+                err.downcast_ref::<BookrackCliError>(),
+                Some(BookrackCliError::DaemonNotRunning)
+            ) =>
+        {
+            if speak && mount_at_start {
+                println!("  the daemon is not running; the library mounts at the next start");
+            } else if speak {
+                println!(
+                    "  the daemon is not running, and mount_at_start is off for it: mount it \
+                     with 'bookrack libraries mount {name}' once one runs"
+                );
+            }
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    let status = helpers::daemon_status(&client).await?;
+    if helpers::daemon_libraries_from(&status).is_some_and(|served| served.serves(&name)) {
+        if speak {
+            println!("  the running daemon serves it already");
+        }
+        return Ok(());
+    }
+    let call = prepare("library.mount", json!({ "name": name }))?;
+    helpers::dispatch(&client, call).await?;
+    if speak {
+        println!("  the running daemon serves it now");
+    }
+    Ok(())
 }
 
 pub async fn run(action: LibrariesAction, runtime_dir: Option<PathBuf>) -> Result<()> {

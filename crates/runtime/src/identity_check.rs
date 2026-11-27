@@ -201,8 +201,8 @@ fn missing_manifest_problem(verb: &str, name: &str, root: &Path, cached: &str) -
         root.display()
     ))
     .hint(format!(
-        "Reconnect the volume that holds it, or register the library at its new location with \
-         `bookrack libraries add {name} <path>`."
+        "Reconnect the volume that holds it, or point the library at its new location with \
+         `bookrack libraries add {name} <path> --repoint`."
     ))
 }
 
@@ -292,7 +292,7 @@ mod tests {
         let hint = hint(&refusal.problem);
         assert!(hint.starts_with("Reconnect the volume"), "{hint}");
         assert!(
-            hint.ends_with("`bookrack libraries add alpha <path>`."),
+            hint.ends_with("`bookrack libraries add alpha <path> --repoint`."),
             "{hint}"
         );
     }

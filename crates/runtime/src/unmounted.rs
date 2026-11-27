@@ -218,8 +218,8 @@ pub(crate) fn resolve_problem(name: &str, err: &ConfigError) -> Problem {
             root.display()
         ))
         .hint(format!(
-            "Reconnect the volume that holds it, or register the library at its new \
-             location with `bookrack libraries add {name} <path>`."
+            "Reconnect the volume that holds it, or point the library at its new location \
+             with `bookrack libraries add {name} <path> --repoint`."
         )),
         other => Problem::from_error_chain(other),
     }
@@ -508,7 +508,7 @@ mod tests {
         let hint = problem.data.hint.expect("hint");
         assert!(hint.contains("Reconnect the volume"), "{hint}");
         assert!(
-            hint.ends_with("`bookrack libraries add beta <path>`."),
+            hint.ends_with("`bookrack libraries add beta <path> --repoint`."),
             "{hint}"
         );
         assert!(!hint.contains("libraries mount"), "{hint}");

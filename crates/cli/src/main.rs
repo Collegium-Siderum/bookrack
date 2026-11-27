@@ -19,6 +19,7 @@ mod util;
 
 use std::path::PathBuf;
 
+use bookrack_cli::libraries_local::{AddRequest, AddVerb};
 use bookrack_cli_grammar::{
     CorpusAction, DistillAction, DryrunArgs, FindArgs, IngestArgs, ListArgs, LogsArgs,
     PapersAction, QueueAction, RemoveArgs, RpcAction, SearchArgs, StampsAction,
@@ -745,11 +746,16 @@ pub(crate) enum LibrariesAction {
     ///
     /// Resolves locally with no daemon. Writes an identity manifest to
     /// the root when it has none (previewed and confirmed first, unless
-    /// `--yes`), then records the registry entry.
+    /// `--yes`), then records the registry entry. Run again on the
+    /// entry's own root, it updates the entry; a name the registry
+    /// gives to another root is refused, and `--repoint` moves that
+    /// entry here when this root carries its identity.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "libraries add demo /path/to/library",
         "libraries add demo /path/to/library --yes",
         "libraries add demo /path/to/library --no-mount-at-start",
+        "libraries add demo /path/to/library --mount",
+        "libraries add demo /path/to/moved/library --repoint",
     ])]
     Add {
         /// Registry name to record the root under. Wins over the
@@ -767,6 +773,17 @@ pub(crate) enum LibrariesAction {
         /// copied data root registers as a distinct library.
         #[arg(long)]
         new_uuid: bool,
+        /// Move the registered entry NAME to this root: the library
+        /// moved. The root's manifest must record the uuid the entry
+        /// caches; only the entry's data root changes, with
+        /// `mount_at_start` when a flag names it. Refused for a library
+        /// a running daemon serves.
+        #[arg(long, conflicts_with_all = ["new_uuid", "kind", "description"])]
+        repoint: bool,
+        /// Ask a running daemon to mount the library once it is
+        /// registered. With no daemon running, says when it is served.
+        #[arg(long)]
+        mount: bool,
         /// Leave the library out of the set a daemon mounts when it
         /// starts; `libraries mount` brings it in. Recorded on the entry.
         #[arg(long, conflicts_with = "mount_at_start")]
@@ -1356,24 +1373,48 @@ async fn run() -> Result<()> {
                     register,
                     kind.map(Into::into),
                 ),
+                // `add`, `register`, and `remove` write the registry
+                // offline. What a running daemon serves is asked first,
+                // best-effort: it gates a move of a served library and
+                // decides the lines said about the daemon afterwards.
                 LibrariesAction::Add {
                     name,
                     path,
                     kind,
                     description,
                     new_uuid,
+                    repoint,
+                    mount,
                     no_mount_at_start,
                     mount_at_start,
                     yes,
-                } => bookrack_cli::libraries_local::add(
-                    Some(name),
-                    path,
-                    kind.map(Into::into),
-                    description,
-                    new_uuid,
-                    mount_at_start_choice(mount_at_start, no_mount_at_start),
-                    yes,
-                ),
+                } => {
+                    let daemon = cmd::cli_client::helpers::daemon_library_view(None).await;
+                    let registered = bookrack_cli::libraries_local::add(
+                        AddRequest {
+                            verb: AddVerb::Add,
+                            key: Some(name),
+                            path,
+                            kind: kind.map(Into::into),
+                            description,
+                            new_uuid,
+                            repoint,
+                            mount_at_start: mount_at_start_choice(
+                                mount_at_start,
+                                no_mount_at_start,
+                            ),
+                            yes,
+                        },
+                        daemon.as_ref(),
+                    )?;
+                    cmd::cli_client::libraries::after_registration(
+                        registered,
+                        mount,
+                        daemon.as_ref(),
+                        None,
+                    )
+                    .await
+                }
                 LibrariesAction::Register {
                     path,
                     name,
@@ -1383,17 +1424,40 @@ async fn run() -> Result<()> {
                     no_mount_at_start,
                     mount_at_start,
                     yes,
-                } => bookrack_cli::libraries_local::add(
-                    name,
-                    path,
-                    kind.map(Into::into),
-                    description,
-                    new_uuid,
-                    mount_at_start_choice(mount_at_start, no_mount_at_start),
-                    yes,
-                ),
+                } => {
+                    let daemon = cmd::cli_client::helpers::daemon_library_view(None).await;
+                    let registered = bookrack_cli::libraries_local::add(
+                        AddRequest {
+                            verb: AddVerb::Register,
+                            key: name,
+                            path,
+                            kind: kind.map(Into::into),
+                            description,
+                            new_uuid,
+                            repoint: false,
+                            mount_at_start: mount_at_start_choice(
+                                mount_at_start,
+                                no_mount_at_start,
+                            ),
+                            yes,
+                        },
+                        daemon.as_ref(),
+                    )?;
+                    cmd::cli_client::libraries::after_registration(
+                        registered,
+                        false,
+                        daemon.as_ref(),
+                        None,
+                    )
+                    .await
+                }
                 LibrariesAction::Remove { name, purge, yes } => {
-                    bookrack_cli::libraries_local::remove(name, purge, yes)
+                    let daemon = if purge {
+                        None
+                    } else {
+                        cmd::cli_client::helpers::daemon_library_view(None).await
+                    };
+                    bookrack_cli::libraries_local::remove(name, purge, yes, daemon.as_ref())
                 }
                 LibrariesAction::Config { name, sets, unset } => {
                     bookrack_cli::libraries_local::config(name, sets, unset)

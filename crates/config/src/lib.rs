@@ -2626,14 +2626,21 @@ impl LibraryEntryFields {
                 }
             }
         }
-        match self.mount_at_start {
-            None => {}
-            Some(true) => {
-                table.remove("mount_at_start");
-            }
-            Some(false) => {
-                table.insert("mount_at_start".to_string(), toml::Value::Boolean(false));
-            }
+        write_mount_at_start(table, self.mount_at_start);
+    }
+}
+
+/// Write an entry's `mount_at_start` as [`LibraryEntryFields`] takes
+/// it: `None` leaves the key as it is, `Some(true)` removes it, and
+/// `Some(false)` records `false`.
+fn write_mount_at_start(table: &mut toml::Table, mount_at_start: Option<bool>) {
+    match mount_at_start {
+        None => {}
+        Some(true) => {
+            table.remove("mount_at_start");
+        }
+        Some(false) => {
+            table.insert("mount_at_start".to_string(), toml::Value::Boolean(false));
         }
     }
 }
@@ -2674,6 +2681,10 @@ pub enum LibraryOpError {
     /// Reading the manifest-write confirmation response failed.
     #[error("failed to read confirmation: {0}")]
     Confirm(#[source] std::io::Error),
+    /// [`repoint_registered_library`] found the entry and the new root
+    /// not to be one library.
+    #[error(transparent)]
+    Repoint(#[from] RepointRefusal),
     /// A registry read or write failed.
     #[error(transparent)]
     Registry(#[from] ConfigError),
@@ -2681,6 +2692,89 @@ pub enum LibraryOpError {
     /// reason other than a read-only volume.
     #[error(transparent)]
     Manifest(#[from] ManifestError),
+}
+
+/// Why [`repoint_registered_library`] refuses to move an entry: the
+/// condition that does not hold, so the operator can tell a root that
+/// is another library from an entry with nothing to compare.
+#[derive(Debug, thiserror::Error)]
+pub enum RepointRefusal {
+    /// The registry has no entry under the name.
+    #[error("cannot repoint library {name:?}: the registry has no such entry")]
+    UnknownLibrary {
+        /// The name given.
+        name: String,
+        /// The root it was to point at.
+        root: PathBuf,
+        /// The names the registry does carry, sorted.
+        available: Vec<String>,
+    },
+    /// The entry caches no uuid, so there is nothing to match the new
+    /// root's manifest against.
+    #[error("cannot repoint library {name:?}: its entry caches no uuid")]
+    NoCachedUuid {
+        /// The entry's name.
+        name: String,
+        /// The root it was to point at.
+        root: PathBuf,
+    },
+    /// The new root carries no identity manifest.
+    #[error(
+        "cannot repoint library {name:?}: {} carries no identity manifest",
+        .root.display()
+    )]
+    NoManifest {
+        /// The entry's name.
+        name: String,
+        /// The root it was to point at.
+        root: PathBuf,
+    },
+    /// The new root's identity manifest cannot be read.
+    #[error(
+        "cannot repoint library {name:?}: the identity manifest at {} cannot be read",
+        .root.display()
+    )]
+    UnreadableManifest {
+        /// The entry's name.
+        name: String,
+        /// The root it was to point at.
+        root: PathBuf,
+        /// The manifest read failure, formatted.
+        reason: String,
+    },
+    /// The new root's manifest records a uuid other than the one the
+    /// entry caches.
+    #[error(
+        "cannot repoint library {name:?}: the manifest at {} records another uuid",
+        .root.display()
+    )]
+    UuidDiffers {
+        /// The entry's name.
+        name: String,
+        /// The root it was to point at.
+        root: PathBuf,
+        /// The uuid the entry caches.
+        cached: String,
+        /// The uuid the manifest records.
+        found: String,
+        /// The name the manifest records.
+        found_name: String,
+    },
+}
+
+/// What [`repoint_registered_library`] did, for the CLI to render.
+#[derive(Debug)]
+pub struct RepointReport {
+    /// The entry's name.
+    pub name: String,
+    /// The data root the entry recorded before the move.
+    pub previous: PathBuf,
+    /// The data root it records now.
+    pub data_dir: PathBuf,
+    /// The uuid the entry caches and the root's manifest records.
+    pub uuid: String,
+    /// The entry's `mount_at_start` after the move.
+    pub mount_at_start: bool,
 }
 
 /// Options for [`add_library`] beyond the entry fields.
@@ -2704,8 +2798,10 @@ pub enum AddOutcome {
     Registered(AddReport),
     /// The manifest-write confirmation was declined; nothing was written.
     Aborted,
-    /// A key derived from the manifest or directory name already belongs
-    /// to a different library. The operator must pick an explicit alias.
+    /// The key, given or derived, already names an entry at another
+    /// root, and the two are not shown to be one library: the uuids
+    /// differ, either side has none, or the root's is about to be
+    /// re-minted. The operator picks another name.
     KeyTaken {
         /// The contested key.
         key: String,
@@ -2713,8 +2809,9 @@ pub enum AddOutcome {
         existing_path: PathBuf,
     },
     /// The target root's identity uuid already belongs to a registered
-    /// library. The operator chooses between repointing the existing
-    /// entry (a move) and re-minting the uuid (a copy, `--new-uuid`).
+    /// library — under another name, or under this key at another root.
+    /// The operator chooses between repointing the existing entry (a
+    /// move) and re-minting the uuid (a copy, `--new-uuid`).
     UuidClash {
         /// The shared uuid.
         uuid: String,
@@ -2740,6 +2837,8 @@ pub struct AddReport {
     /// True when the manifest write was skipped because the root is
     /// read-only, so the entry carries no uuid cache.
     pub read_only_degraded: bool,
+    /// The entry's `mount_at_start` after the write.
+    pub mount_at_start: bool,
 }
 
 /// Register a data root under the registry at `registry_path`, writing an
@@ -2749,19 +2848,28 @@ pub struct AddReport {
 /// --name <alias>`); `None` derives the key from the root's manifest
 /// birth name, or its directory basename when there is no manifest.
 ///
-/// The operation stops without writing when it needs an operator
-/// decision: a derived key that already names a different library
-/// ([`AddOutcome::KeyTaken`]), or a manifest uuid already registered
-/// under another name ([`AddOutcome::UuidClash`]). When the root has no
-/// manifest, `confirm_manifest` is called with the manifest that would
-/// be written; returning `Ok(false)` yields [`AddOutcome::Aborted`]. A
-/// manifest write that fails because the root is read-only degrades to a
-/// uuid-less registration rather than an error, so a snapshot or optical
-/// volume can still be registered.
+/// Roots are compared by [`same_root`]. A key that already names an
+/// entry at this root is that library, registered again in place: the
+/// entry keeps the root spelling it records, and its fields are
+/// refreshed. A key that names an entry at another root is never
+/// rewritten in place, whether it was given or derived: the root
+/// carrying the uuid the entry caches is [`AddOutcome::UuidClash`],
+/// unless `--new-uuid` is about to re-mint it, and every other case —
+/// another uuid, or no uuid on either side to compare — is
+/// [`AddOutcome::KeyTaken`]. Both are answered before a manifest is
+/// written or re-minted. A manifest uuid registered under another name
+/// is [`AddOutcome::UuidClash`] too. When the root has no manifest,
+/// `confirm_manifest` is called with the manifest that would be
+/// written; returning `Ok(false)` yields [`AddOutcome::Aborted`]. A
+/// manifest write that fails because the root is read-only degrades to
+/// a uuid-less registration rather than an error, so a snapshot or
+/// optical volume can still be registered.
 ///
 /// A key that breaks [`LIBRARY_NAME_RULE`], given or derived, is
 /// refused with [`LibraryOpError::InvalidName`] before anything is
-/// written.
+/// written, unless it already names an entry at this root: such an
+/// entry, written by an earlier build, is updated in place rather than
+/// stranded.
 ///
 /// A relative `data_dir` is joined to the working directory before
 /// anything is detected, compared, or written, so the entry records the
@@ -2796,27 +2904,45 @@ where
 
     let explicit_key = key.is_some();
     let key = resolve_add_key(key, existing.as_ref(), data_dir);
-    validate_library_name(&key).map_err(|reason| LibraryOpError::InvalidName {
-        name: key.clone(),
-        reason,
-        derived: !explicit_key,
-    })?;
     let registry = load_registry_at(registry_path)?;
     let entries = library_entries(&registry);
+    let same_key = entries.iter().find(|e| e.name == key);
+    // The entry this key already records at this root, if any: the
+    // library registered again in place.
+    let own_entry = same_key.filter(|e| same_root(&e.data_dir, data_dir));
 
-    // A derived key that already names a root at a different path is a
-    // collision the operator must break with an explicit alias. An
-    // explicit key always wins — it overwrites its own entry by design.
-    if !explicit_key
-        && let Some(other) = entries
-            .iter()
-            .find(|e| e.name == key && e.data_dir != *data_dir)
-    {
+    if own_entry.is_none() {
+        validate_library_name(&key).map_err(|reason| LibraryOpError::InvalidName {
+            name: key.clone(),
+            reason,
+            derived: !explicit_key,
+        })?;
+    }
+
+    // The key names an entry at another root. The same identity there
+    // is the library copied or moved; anything else is another library
+    // holding the name. Either way the entry is not rewritten, and the
+    // root is left untouched.
+    if let Some(other) = same_key.filter(|_| own_entry.is_none()) {
+        let one_identity = match (other.uuid.as_deref(), existing.as_ref()) {
+            (Some(cached), Some(manifest)) => cached == manifest.uuid,
+            _ => false,
+        };
+        if one_identity && !opts.new_uuid {
+            return Ok(AddOutcome::UuidClash {
+                uuid: other.uuid.clone().unwrap_or_default(),
+                existing_key: key,
+                existing_path: other.data_dir.clone(),
+            });
+        }
         return Ok(AddOutcome::KeyTaken {
             key,
             existing_path: other.data_dir.clone(),
         });
     }
+    // A root registered again in place keeps the spelling its entry
+    // records, so another path to the same directory does not churn it.
+    let data_dir = own_entry.map_or(data_dir, |entry| entry.data_dir.as_path());
 
     // Entry kind and description: an explicit flag wins over the manifest.
     let kind = kind
@@ -2887,6 +3013,9 @@ where
         uuid,
         wrote_manifest,
         read_only_degraded,
+        mount_at_start: opts
+            .mount_at_start
+            .unwrap_or(own_entry.is_none_or(|entry| entry.mount_at_start)),
     }))
 }
 
@@ -2933,15 +3062,102 @@ pub fn regenerate_manifest_uuid(data_dir: &Path) -> Result<LibraryManifest, Mani
     Ok(manifest)
 }
 
-/// Point an existing registry entry at a new data root, leaving its other
-/// metadata untouched. The move branch of a uuid clash: a library that
-/// reappeared at a new path keeps its single entry, which follows it,
-/// rather than gaining a duplicate.
+/// Move the entry `name` to `new_root` when the two are one library:
+/// the entry exists, caches a uuid, and the root's identity manifest
+/// records that uuid. The move branch of a uuid clash, and `libraries
+/// add --repoint`: a library that reappeared at a new path keeps its
+/// single entry, which follows it, rather than gaining a duplicate.
+///
+/// Only `data_dir` is rewritten, and `mount_at_start` as
+/// [`LibraryEntryFields`] takes it; every other field and every key
+/// this build does not know stay. A relative `new_root` is joined to
+/// the working directory first. Each condition that does not hold is
+/// its own [`RepointRefusal`], judged before anything is written; the
+/// name is not held to [`LIBRARY_NAME_RULE`], since it is one the
+/// registry already carries.
+pub fn repoint_registered_library(
+    registry_path: &Path,
+    name: &str,
+    new_root: &Path,
+    mount_at_start: Option<bool>,
+) -> Result<RepointReport, LibraryOpError> {
+    let root = std::path::absolute(new_root).map_err(|e| {
+        LibraryOpError::BadTarget(format!("cannot resolve {}: {e}", new_root.display()))
+    })?;
+    let verdict = detect_library(&root).map_err(|e| LibraryOpError::BadTarget(e.to_string()))?;
+    let registry = load_registry_at(registry_path)?;
+    let entries = library_entries(&registry);
+    let Some(entry) = entries.iter().find(|e| e.name == name) else {
+        return Err(RepointRefusal::UnknownLibrary {
+            name: name.to_string(),
+            root,
+            available: entries.iter().map(|e| e.name.clone()).collect(),
+        }
+        .into());
+    };
+    let Some(cached) = entry.uuid.clone() else {
+        return Err(RepointRefusal::NoCachedUuid {
+            name: name.to_string(),
+            root,
+        }
+        .into());
+    };
+    let manifest = match verdict {
+        DetectVerdict::Confirmed(manifest) => manifest,
+        DetectVerdict::Probable { .. } | DetectVerdict::NotALibrary { .. } => {
+            return Err(RepointRefusal::NoManifest {
+                name: name.to_string(),
+                root,
+            }
+            .into());
+        }
+        DetectVerdict::Unreadable { reason } => {
+            return Err(RepointRefusal::UnreadableManifest {
+                name: name.to_string(),
+                root,
+                reason,
+            }
+            .into());
+        }
+    };
+    if manifest.uuid != cached {
+        return Err(RepointRefusal::UuidDiffers {
+            name: name.to_string(),
+            root,
+            cached,
+            found: manifest.uuid,
+            found_name: manifest.name,
+        }
+        .into());
+    }
+    repoint_library(registry_path, name, &root, mount_at_start)?;
+    Ok(RepointReport {
+        name: name.to_string(),
+        previous: entry.data_dir.clone(),
+        data_dir: root,
+        uuid: cached,
+        mount_at_start: mount_at_start.unwrap_or(entry.mount_at_start),
+    })
+}
+
+/// Point an existing registry entry at a new data root, writing
+/// `mount_at_start` as [`LibraryEntryFields`] takes it and leaving its
+/// other metadata untouched. Judges nothing about the root: a caller
+/// moving an entry an operator named goes through
+/// [`repoint_registered_library`]. Refuses a relative root with
+/// [`ConfigError::RelativeDataRoot`] before the file is touched.
 pub fn repoint_library(
     registry_path: &Path,
     name: &str,
     new_data_dir: &Path,
+    mount_at_start: Option<bool>,
 ) -> Result<(), ConfigError> {
+    if !new_data_dir.is_absolute() {
+        return Err(ConfigError::RelativeDataRoot {
+            name: name.to_string(),
+            data_dir: new_data_dir.to_path_buf(),
+        });
+    }
     update_registry_table(registry_path, |doc| {
         if !registry_has_library(doc, name) {
             return Err(ConfigError::UnknownLibrary {
@@ -2959,6 +3175,7 @@ pub fn repoint_library(
             "data_dir".to_string(),
             toml::Value::String(new_data_dir.display().to_string()),
         );
+        write_mount_at_start(entry, mount_at_start);
         Ok(())
     })
 }
@@ -5773,38 +5990,236 @@ mod tests {
         }
     }
 
+    /// `add_library` with every default, the manifest confirmation
+    /// answered yes.
+    fn add_at(
+        registry: &Path,
+        key: Option<&str>,
+        root: &Path,
+        opts: AddOptions,
+    ) -> Result<AddOutcome, LibraryOpError> {
+        add_library(registry, key, root, None, None, opts, |_m| Ok(true))
+    }
+
     #[test]
-    fn add_library_with_an_explicit_key_overwrites_rather_than_conflicts() {
+    fn add_library_refuses_an_explicit_key_another_root_holds() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let registry = tmp.path().join("registry.toml");
         let first = tmp.path().join("first");
         let second = tmp.path().join("second");
         std::fs::create_dir_all(&first).expect("first");
         std::fs::create_dir_all(&second).expect("second");
-        add_library(
+        add_at(&registry, Some("lib"), &first, AddOptions::default()).expect("first");
+        let before = std::fs::read_to_string(&registry).expect("read");
+
+        let outcome =
+            add_at(&registry, Some("lib"), &second, AddOptions::default()).expect("second");
+
+        match outcome {
+            AddOutcome::KeyTaken { key, existing_path } => {
+                assert_eq!(key, "lib");
+                assert_eq!(existing_path, first);
+            }
+            other => panic!("expected KeyTaken, got {other:?}"),
+        }
+        assert!(
+            load_manifest(&second).expect("load").is_none(),
+            "a manifest was written to a root the add refused"
+        );
+        assert_eq!(std::fs::read_to_string(&registry).expect("read"), before);
+    }
+
+    /// A name another root holds is a uuid clash only when the entry's
+    /// cached uuid and the new root's manifest agree; an absent uuid on
+    /// either side, or two that differ, is a name clash. Nothing is
+    /// written either way.
+    #[test]
+    fn add_library_reports_a_name_clash_unless_both_sides_carry_one_uuid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("first");
+        std::fs::create_dir_all(&first).expect("first");
+        let cached = "uuid = \"00000000-0000-7000-8000-000000000001\"\n";
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).expect("other");
+        write_manifest(&other, &new_manifest("lib", LibraryKind::Prod, None)).expect("manifest");
+        let bare = tmp.path().join("bare");
+        std::fs::create_dir_all(&bare).expect("bare");
+
+        for (case, extra, root) in [
+            ("cached uuid, no manifest", cached, &bare),
+            ("no cached uuid, a manifest", "", &other),
+            ("two uuids that differ", cached, &other),
+        ] {
+            let registry = registry_with_entry(tmp.path(), &first, extra);
+            let before = std::fs::read_to_string(&registry).expect("read");
+            let manifest_before = std::fs::read(other.join(MANIFEST_FILENAME)).expect("read");
+
+            let outcome = add_at(&registry, Some("lib"), root, AddOptions::default()).expect("add");
+
+            assert!(
+                matches!(&outcome, AddOutcome::KeyTaken { key, .. } if key == "lib"),
+                "{case}: expected KeyTaken, got {outcome:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&registry).expect("read"),
+                before,
+                "{case}"
+            );
+            assert!(load_manifest(&bare).expect("load").is_none(), "{case}");
+            assert_eq!(
+                std::fs::read(other.join(MANIFEST_FILENAME)).expect("read"),
+                manifest_before,
+                "{case}"
+            );
+        }
+    }
+
+    /// A root carrying the identity an entry caches, at another path,
+    /// under the entry's own name — given or derived — is the library
+    /// copied or moved: a uuid clash naming that entry.
+    #[test]
+    fn add_library_reports_a_uuid_clash_for_the_name_a_copy_carries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = tmp.path().join("registry.toml");
+        let orig = tmp.path().join("orig");
+        std::fs::create_dir_all(&orig).expect("orig");
+        let manifest = new_manifest("orig", LibraryKind::Prod, None);
+        write_manifest(&orig, &manifest).expect("manifest");
+        add_at(&registry, Some("orig"), &orig, AddOptions::default()).expect("register orig");
+        let copy = tmp.path().join("copy");
+        std::fs::create_dir_all(&copy).expect("copy");
+        write_manifest(&copy, &manifest).expect("copy manifest");
+        let before = std::fs::read_to_string(&registry).expect("read");
+
+        for key in [Some("orig"), None] {
+            let outcome = add_at(&registry, key, &copy, AddOptions::default()).expect("add copy");
+            match outcome {
+                AddOutcome::UuidClash {
+                    uuid,
+                    existing_key,
+                    existing_path,
+                } => {
+                    assert_eq!(uuid, manifest.uuid, "{key:?}");
+                    assert_eq!(existing_key, "orig", "{key:?}");
+                    assert_eq!(existing_path, orig, "{key:?}");
+                }
+                other => panic!("{key:?}: expected UuidClash, got {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&registry).expect("read"), before);
+        }
+    }
+
+    /// `--new-uuid` under a name another root holds is a name clash,
+    /// answered before the root's manifest is re-minted.
+    #[test]
+    fn add_library_new_uuid_refuses_a_taken_name_before_reminting() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = tmp.path().join("registry.toml");
+        let orig = tmp.path().join("orig");
+        std::fs::create_dir_all(&orig).expect("orig");
+        let manifest = new_manifest("orig", LibraryKind::Prod, None);
+        write_manifest(&orig, &manifest).expect("manifest");
+        add_at(&registry, Some("orig"), &orig, AddOptions::default()).expect("register orig");
+        let copy = tmp.path().join("copy");
+        std::fs::create_dir_all(&copy).expect("copy");
+        write_manifest(&copy, &manifest).expect("copy manifest");
+        let manifest_before = std::fs::read(copy.join(MANIFEST_FILENAME)).expect("read");
+
+        let outcome = add_at(
             &registry,
-            Some("lib"),
-            &first,
-            None,
-            None,
-            AddOptions::default(),
-            |_m| Ok(true),
+            Some("orig"),
+            &copy,
+            AddOptions {
+                new_uuid: true,
+                ..AddOptions::default()
+            },
         )
-        .expect("first");
-        let outcome = add_library(
-            &registry,
-            Some("lib"),
-            &second,
-            None,
-            None,
-            AddOptions::default(),
-            |_m| Ok(true),
-        )
-        .expect("second");
-        assert!(matches!(outcome, AddOutcome::Registered(_)));
+        .expect("add copy");
+
+        assert!(
+            matches!(&outcome, AddOutcome::KeyTaken { key, .. } if key == "orig"),
+            "expected KeyTaken, got {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(copy.join(MANIFEST_FILENAME)).expect("read"),
+            manifest_before,
+            "the manifest was re-minted before the name was judged"
+        );
+    }
+
+    /// A second spelling of a registered root — a symlink to it — is
+    /// that library, registered again in place: the entry keeps the
+    /// spelling it records.
+    #[cfg(unix)]
+    #[test]
+    fn add_library_counts_another_spelling_of_a_registered_root_as_that_library() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = tmp.path().join("registry.toml");
+        let root = tmp.path().join("lib");
+        std::fs::create_dir_all(&root).expect("root");
+        add_at(&registry, None, &root, AddOptions::default()).expect("register");
+        let link = tmp.path().join("lib-link");
+        std::os::unix::fs::symlink(&root, &link).expect("link");
+
+        let outcome = add_at(&registry, None, &link, AddOptions::default()).expect("again");
+
+        assert!(
+            matches!(&outcome, AddOutcome::Registered(report) if report.key == "lib"),
+            "expected Registered, got {outcome:?}"
+        );
         let parsed =
             parse_registry(&std::fs::read_to_string(&registry).expect("read")).expect("reg");
-        assert_eq!(parsed.libraries["lib"].data_dir(), second);
+        assert_eq!(parsed.libraries["lib"].data_dir(), root);
+    }
+
+    /// An entry whose name breaks the rule — one an earlier build wrote
+    /// — is updated by an add at its own root; the same name at another
+    /// root is still refused by the rule.
+    #[test]
+    fn add_library_updates_an_entry_named_outside_the_rule_at_its_own_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = tmp.path().join("registry.toml");
+        let root = tmp.path().join("shelf");
+        std::fs::create_dir_all(&root).expect("root");
+        let manifest = new_manifest("my lib", LibraryKind::Prod, None);
+        write_manifest(&root, &manifest).expect("manifest");
+        std::fs::write(
+            &registry,
+            format!(
+                "[libraries.\"my lib\"]\ndata_dir = {:?}\nuuid = {:?}\n",
+                root.display().to_string(),
+                manifest.uuid
+            ),
+        )
+        .expect("seed registry");
+
+        let outcome = add_at(
+            &registry,
+            Some("my lib"),
+            &root,
+            AddOptions {
+                mount_at_start: Some(false),
+                ..AddOptions::default()
+            },
+        )
+        .expect("re-add");
+
+        assert!(
+            matches!(&outcome, AddOutcome::Registered(_)),
+            "expected Registered, got {outcome:?}"
+        );
+        let parsed =
+            parse_registry(&std::fs::read_to_string(&registry).expect("read")).expect("reg");
+        assert!(!parsed.libraries["my lib"].mount_at_start());
+
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        let err = add_at(&registry, Some("my lib"), &elsewhere, AddOptions::default())
+            .expect_err("the rule holds at another root");
+        assert!(
+            matches!(err, LibraryOpError::InvalidName { .. }),
+            "expected InvalidName, got {err:?}"
+        );
     }
 
     #[test]
@@ -6167,7 +6582,7 @@ mod tests {
     }
 
     #[test]
-    fn re_adding_a_name_at_another_root_drops_the_old_identity_and_keeps_unknown_keys() {
+    fn re_adding_a_name_at_another_root_leaves_the_entry_as_it_was() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let first = tmp.path().join("first");
         let second = tmp.path().join("second");
@@ -6179,7 +6594,8 @@ mod tests {
             "uuid = \"00000000-0000-7000-8000-000000000001\"\ndescription = \"old root\"\n\
              retention = \"keep\"\n",
         );
-        add_library(
+        let before = std::fs::read_to_string(&registry).expect("read");
+        let outcome = add_library(
             &registry,
             Some("lib"),
             &second,
@@ -6189,17 +6605,11 @@ mod tests {
             |_m| Ok(true),
         )
         .expect("re-add");
-        let text = std::fs::read_to_string(&registry).expect("read");
-        assert!(text.contains("second"), "{text}");
         assert!(
-            !text.contains("00000000-0000-7000-8000-000000000001"),
-            "the old root's uuid stayed on the entry: {text}"
+            matches!(&outcome, AddOutcome::KeyTaken { .. }),
+            "expected KeyTaken, got {outcome:?}"
         );
-        assert!(!text.contains("old root"), "{text}");
-        assert!(
-            text.contains("retention = \"keep\""),
-            "the rewrite dropped a key it does not know: {text}"
-        );
+        assert_eq!(std::fs::read_to_string(&registry).expect("read"), before);
     }
 
     #[test]
@@ -6258,15 +6668,119 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("registry.toml");
         std::fs::write(&path, "[libraries]\nalpha = \"/roots/alpha\"\n").expect("seed");
-        repoint_library(&path, "alpha", Path::new("/roots/moved")).expect("repoint");
+        repoint_library(&path, "alpha", Path::new("/roots/moved"), None).expect("repoint");
         let parsed = parse_registry(&std::fs::read_to_string(&path).expect("read")).expect("reg");
         assert_eq!(
             parsed.libraries["alpha"].data_dir(),
             Path::new("/roots/moved")
         );
         assert!(matches!(
-            repoint_library(&path, "ghost", Path::new("/x")),
+            repoint_library(&path, "ghost", Path::new("/x"), None),
             Err(ConfigError::UnknownLibrary { .. })
+        ));
+    }
+
+    #[test]
+    fn repoint_library_refuses_a_relative_root_and_leaves_the_file_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("registry.toml");
+        std::fs::write(&path, "[libraries]\nalpha = \"/roots/alpha\"\n").expect("seed");
+        let err = repoint_library(&path, "alpha", Path::new("moved"), None)
+            .expect_err("a relative root must be refused");
+        assert!(
+            matches!(err, ConfigError::RelativeDataRoot { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "[libraries]\nalpha = \"/roots/alpha\"\n"
+        );
+    }
+
+    /// A registry with `lib` at `first`, caching `uuid`, plus an unknown
+    /// key on the entry, and a root `second` carrying a manifest that
+    /// records `manifest_uuid`.
+    fn repoint_world(tmp: &Path, manifest_uuid: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let first = tmp.join("first");
+        let second = tmp.join("second");
+        std::fs::create_dir_all(&first).expect("first");
+        std::fs::create_dir_all(&second).expect("second");
+        let mut manifest = new_manifest("lib", LibraryKind::Prod, None);
+        manifest.uuid = manifest_uuid.to_string();
+        write_manifest(&second, &manifest).expect("manifest");
+        let registry = registry_with_entry(
+            tmp,
+            &first,
+            "uuid = \"00000000-0000-7000-8000-000000000001\"\ndescription = \"kept\"\n\
+             retention = \"keep\"\n",
+        );
+        (registry, first, second)
+    }
+
+    #[test]
+    fn repoint_registered_library_moves_only_the_root_and_keeps_unknown_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (registry, first, second) =
+            repoint_world(tmp.path(), "00000000-0000-7000-8000-000000000001");
+
+        let report = repoint_registered_library(&registry, "lib", &second, Some(false))
+            .expect("one library at two paths");
+
+        assert_eq!(report.previous, first);
+        assert_eq!(report.data_dir, second);
+        let text = std::fs::read_to_string(&registry).expect("read");
+        let parsed = parse_registry(&text).expect("reg");
+        let entry = &parsed.libraries["lib"];
+        assert_eq!(entry.data_dir(), second);
+        assert_eq!(entry.uuid(), Some("00000000-0000-7000-8000-000000000001"));
+        assert_eq!(entry.description(), Some("kept"));
+        assert!(!entry.mount_at_start());
+        assert!(
+            text.contains("retention = \"keep\""),
+            "the move dropped a key it does not know: {text}"
+        );
+    }
+
+    #[test]
+    fn repoint_registered_library_refuses_each_condition_that_does_not_hold() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (registry, _first, second) =
+            repoint_world(tmp.path(), "00000000-0000-7000-8000-000000000002");
+        let before = std::fs::read_to_string(&registry).expect("read");
+        let bare = tmp.path().join("bare");
+        std::fs::create_dir_all(&bare).expect("bare");
+
+        let refusal =
+            |name: &str, root: &Path| match repoint_registered_library(&registry, name, root, None)
+            {
+                Err(LibraryOpError::Repoint(refusal)) => refusal,
+                other => panic!(
+                    "{name} -> {}: expected a refusal, got {other:?}",
+                    root.display()
+                ),
+            };
+        assert!(matches!(
+            refusal("lib", &second),
+            RepointRefusal::UuidDiffers { found_name, .. } if found_name == "lib"
+        ));
+        assert!(matches!(
+            refusal("lib", &bare),
+            RepointRefusal::NoManifest { .. }
+        ));
+        assert!(matches!(
+            refusal("ghost", &second),
+            RepointRefusal::UnknownLibrary { available, .. } if available == ["lib"]
+        ));
+        assert_eq!(std::fs::read_to_string(&registry).expect("read"), before);
+
+        let uncached = registry_with_entry(tmp.path(), &bare, "");
+        assert!(matches!(
+            repoint_registered_library(&uncached, "lib", &second, None),
+            Err(LibraryOpError::Repoint(RepointRefusal::NoCachedUuid { .. }))
+        ));
+        assert!(matches!(
+            repoint_registered_library(&uncached, "lib", &tmp.path().join("absent"), None),
+            Err(LibraryOpError::BadTarget(_))
         ));
     }
 }

@@ -129,7 +129,7 @@ pub async fn daemon_config_view(
 /// The listing's view of a `daemon.status` reply: `None` when the reply
 /// carries no served rows, since the served column cannot then be
 /// filled.
-fn daemon_libraries_from(status: &Value) -> Option<DaemonLibraries> {
+pub(super) fn daemon_libraries_from(status: &Value) -> Option<DaemonLibraries> {
     let served = status
         .get("served")?
         .as_array()?

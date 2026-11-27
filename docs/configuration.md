@@ -87,8 +87,9 @@ An entry that caches a `uuid` is served only from a root whose manifest
 carries that uuid. A root with no manifest — which is what an empty
 mount point looks like while its volume is not connected — is refused
 at bring-up and by `libraries mount`, with the hint to reconnect the
-volume first or, if the library really moved, to register it where it
-now is; a manifest recording another uuid is refused naming both. A
+volume first or, if the library really moved, to point its entry where
+it now is with `libraries add <name> <path> --repoint`; a manifest
+recording another uuid is refused naming both. A
 refused root is left as it was found. An entry with no cached uuid (a
 read-only root registered without a manifest) is served as before, and
 `doctor` reports the gap.
@@ -106,6 +107,7 @@ works during a fresh install or a recovery:
 bookrack libraries list                       # every entry
 bookrack libraries info --name <name>          # per-library status card
 bookrack libraries add <name> <path>           # register a root under a name
+bookrack libraries add <name> <path> --repoint # move an entry to a new root
 bookrack libraries register <path>             # name taken from the manifest
 bookrack libraries remove <name> [--purge]     # forget an entry (data kept)
 bookrack libraries detect <path>               # is this path a data root?
@@ -121,8 +123,24 @@ plane's `library.create` refuse any other name, whether it was given or
 taken from the root's manifest or directory, before anything is
 written, and `scan --register` skips such a root with a warning;
 `register --name <alias>` gives it a name that keeps to the rule. An
-entry an earlier build wrote under another name still reads, and is
-named as written.
+entry an earlier build wrote under another name still reads, is named
+as written, and is updated by `add` or `register` at its own root.
+
+`add` and `register` compare roots as the daemon does, through symlinks
+and mount aliases: run on a registered root, by whatever path, they
+update its entry in place, and the entry keeps the path it records. A
+name the registry gives to another root is never rewritten, whether it
+was given or derived. A root carrying the uuid that entry caches is the
+library moved or copied, and the refusal offers both ways on: `add
+<name> <path> --repoint` points the entry at the new root and changes
+nothing else (`--mount-at-start` and `--no-mount-at-start` aside), and
+`--new-uuid` under another name registers the copy as a library of its
+own. Any other root — another uuid, or none on either side to compare —
+is refused as a name clash before a manifest is written or re-minted. A
+root the registry already records under another name is refused as
+already registered. `--repoint` is refused for a library a running
+daemon serves: unmount it first. `add --mount` asks a running daemon to
+mount the library once it is registered.
 
 `add` and `register` write an identity manifest to a root that lacks one
 (previewed and confirmed first, unless `--yes`); `--new-uuid` re-mints

@@ -41,6 +41,24 @@ release workflow extracts the matching section verbatim from this file.
   next steps start from the first ingest instead of `bookrack run`. The
   close of a library beside the binary registered by the wizard reads
   the same way.
+- **`libraries add --repoint` moves a registered library to a new
+  root.** `bookrack libraries add <name> <path> --repoint` points the
+  entry `<name>` at `<path>` when the root's identity manifest records
+  the uuid the entry caches. Only the entry's data root changes, with
+  `mount_at_start` when `--mount-at-start` or `--no-mount-at-start`
+  names it; every other field, and every key this build does not know,
+  stays. A name the registry does not carry, an entry that caches no
+  uuid, a root with no manifest, and one recording another uuid are each
+  refused with exit `2` and the condition that does not hold, and so is
+  a library a running daemon serves, with `libraries unmount` in the
+  hint. Answering `move` to a uuid clash moves the entry the same way.
+- **`libraries add --mount` asks a running daemon to serve what it
+  registered.** With a daemon running, the library is mounted once the
+  entry is written, and the command says `the running daemon serves it
+  now`; with none, it says when the library is served — at the next
+  start, or through `libraries mount` when `mount_at_start` is off. A
+  mount the daemon refuses leaves the library registered and exits with
+  the daemon's refusal.
 - **A registry entry carries `mount_at_start`.** `bookrack libraries
   add` and `libraries register` take `--no-mount-at-start`, which writes
   `mount_at_start = false` on the entry, and `--mount-at-start`, which
@@ -217,7 +235,40 @@ release workflow extracts the matching section verbatim from this file.
   wizard's registration of a library beside the binary refuses one with
   `libraries register --name` in the hint. `libraries fork` used to
   refuse only a blank name. An entry an earlier build wrote under such
-  a name still reads.
+  a name still reads, and `libraries add` or `register` run at its own
+  root updates it.
+- **`libraries add` no longer rewrites an entry that names another root
+  — breaking.** A name the registry gives to another root is refused
+  whether it is given (`add <name>`, `register --name`) or derived from
+  the root, where only a derived name used to be. A root carrying the
+  uuid the entry caches is a uuid clash, offered as a move (`libraries
+  add <name> <path> --repoint`) or a copy registered under another name
+  with `--new-uuid`; any other root — another uuid, or none on either
+  side to compare — is refused with exit `2` and `the name "<name>"
+  already registers another library`, before a manifest is written. A
+  script that moved a library with `libraries add <name> <new path>`
+  adds `--repoint` (`docs/UPGRADE.md`, *A moved library is
+  repointed*). `--new-uuid` under a taken name is refused before
+  the root's manifest is re-minted. The commands a uuid clash prints
+  take the form of the verb that was run, and run as printed; a root
+  the registry already records under another name is refused as
+  already registered, with no offer to re-mint its identity.
+- **A registered root reached by another path is the library registered
+  there.** `libraries add` and `register` compare roots as the daemon
+  does, through symlinks and mount aliases: another spelling of a
+  registered root updates that entry in place and keeps the path it
+  records, where a derived name used to be refused as taken.
+- **What `libraries add`, `register`, and `remove` say about a running
+  daemon follows what it serves.** `add` and `register` name `libraries
+  mount` only when a running daemon does not serve the library, and
+  `remove` says a daemon keeps serving it only when one does; with no
+  daemon running, neither says anything about one.
+- **A hint that points a moved library at its new root gives
+  `--repoint`.** The reasons for a library whose root is not a
+  directory or carries no manifest, the wizard's refusal of a library
+  beside the binary whose identity is registered, and `doctor`'s note
+  on a root inside the application bundle name `libraries add <name>
+  <path> --repoint`.
 - **`bookrack init` refuses a root it cannot create a library at
   before it probes anything.** A root carrying an identity manifest,
   readable or not, or the catalog of either side (`catalog.db`,

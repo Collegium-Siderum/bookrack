@@ -30,11 +30,9 @@ directory, and an MCP client holds a URL — so none of them move.
    The release notes name any row of the matrix below that applies.
 5. Delete the old directory. The one thing that does live beside a
    binary is a portable layout, `bookrack-data/` next to it: move the
-   directory beside the new binary first, then update the registry
-   entry `init` wrote for it, which still names the old path —
-   `bookrack libraries remove <name>` forgets the entry without touching
-   data, and `bookrack libraries register <new path>` records the new
-   one under the name in its manifest.
+   directory beside the new binary first, then point the registry
+   entry `init` wrote for it, which still names the old path, at the new
+   one with `bookrack libraries add <name> <new path> --repoint`.
 
 ### A moved PDFium build
 
@@ -140,6 +138,18 @@ it drops the call. The control plane no longer serves
 `daemon.status`, `library.list`, the MCP `session.info` tool,
 `bookrack status`, and `libraries list`; a client that read the default
 from one of them names the library it wants instead.
+
+### A moved library is repointed
+
+From 0.15.0 `bookrack libraries add <name> <path>` no longer rewrites
+an entry that records another root. A library that moved — its root
+copied or remounted at a new path, carrying the manifest it had — is
+pointed at the new path with `bookrack libraries add <name> <path>
+--repoint`, which checks that the root's manifest records the uuid the
+entry caches and changes nothing but the path. A script that moved an
+entry by running `add` on the new path adds `--repoint`; one that
+registered a copy under the original's name registers it under another
+name with `--new-uuid`.
 
 ### A queue file under a library's root
 

@@ -11,13 +11,16 @@ use std::path::{Path, PathBuf};
 use bookrack_config::{
     AddOptions, AddOutcome, AddReport, ConfigError, ConfigNotice, DetectError, DetectVerdict,
     LIBRARY_NAME_RULE, LibraryEntryFields, LibraryKind, LibraryManifest, LibraryOpError,
-    ManifestIdentitySeed, ROOT_CONFIG_NAME, RootConfigSetError, ScanOutcome, Signal, add_library,
-    detect_library, find_library, load_root_config, mounted_volumes, parse_root_config,
-    read_root_config_text, registry_target_path, remove_library, render_manifest_toml,
-    repoint_library, scan_for_libraries, set_manifest_index_profile, set_root_config_values,
+    MANIFEST_FILENAME, ManifestIdentitySeed, ROOT_CONFIG_NAME, RepointRefusal, RepointReport,
+    RootConfigSetError, ScanOutcome, Signal, add_library, detect_library, find_library,
+    load_root_config, mounted_volumes, parse_root_config, read_root_config_text,
+    registry_target_path, remove_library, render_manifest_toml, repoint_registered_library,
+    same_root, scan_for_libraries, set_manifest_index_profile, set_root_config_values,
     upsert_library_entry,
 };
+use bookrack_core::shell::quote_arg;
 use bookrack_core::{Explain, Problem};
+use bookrack_runtime::cmd::libraries::DaemonLibraries;
 use bookrack_runtime::identity_check::{OfflineWriteRefusal, refuse_offline_write_to};
 use bookrack_session::{RootLock, is_root_lock_conflict};
 use eyre::{Context, Report, Result};
@@ -191,21 +194,86 @@ fn scan_register(outcome: &ScanOutcome, kind: Option<LibraryKind>) -> Result<()>
     Ok(())
 }
 
+/// Which registry verb an [`add`] runs as. The commands a refusal
+/// names take that verb's form: `add` names a library positionally,
+/// `register` with `--name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddVerb {
+    /// `libraries add <name> <path>`.
+    Add,
+    /// `libraries register <path> [--name <alias>]`.
+    Register,
+}
+
+impl AddVerb {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Register => "register",
+        }
+    }
+}
+
+/// One `libraries add` or `libraries register` invocation.
+#[derive(Debug)]
+pub struct AddRequest {
+    /// The verb it runs as.
+    pub verb: AddVerb,
+    /// `add`'s name, or `register --name`; `None` derives it from the
+    /// root's manifest or directory name.
+    pub key: Option<String>,
+    /// The data root, as typed.
+    pub path: PathBuf,
+    /// `--kind`.
+    pub kind: Option<LibraryKind>,
+    /// `--description`.
+    pub description: Option<String>,
+    /// `--new-uuid`.
+    pub new_uuid: bool,
+    /// `add --repoint`: move the entry `key` to `path` rather than
+    /// register a new one.
+    pub repoint: bool,
+    /// The entry's `mount_at_start` to record, `None` to keep what it
+    /// records.
+    pub mount_at_start: Option<bool>,
+    /// `--yes`.
+    pub yes: bool,
+}
+
+/// What an [`add`] left registered, for the daemon step that follows
+/// it.
+#[derive(Debug)]
+pub struct Registered {
+    /// The entry's name.
+    pub name: String,
+    /// Whether a daemon started with no library named mounts it.
+    pub mount_at_start: bool,
+}
+
 /// `libraries add <name> <path>` and `libraries register <path>`: register
 /// an existing data root, writing an identity manifest first when the
-/// root has none. `key` is `Some` for `add` (and `register --name`),
-/// `None` for a bare `register` (the name is derived). `mount_at_start`
-/// is the entry's value to record, `None` to keep what it records.
-pub fn add(
-    key: Option<String>,
-    path: PathBuf,
-    kind: Option<LibraryKind>,
-    description: Option<String>,
-    new_uuid: bool,
-    mount_at_start: Option<bool>,
-    yes: bool,
-) -> Result<()> {
+/// root has none; with `add --repoint`, move the entry `<name>` to the
+/// root instead. Returns what was registered, or `None` when the
+/// operator declined.
+///
+/// `daemon` is what a running daemon said it serves, or `None` when no
+/// daemon answered: a move of a library it serves is refused, since
+/// the daemon keeps holding the root the entry recorded.
+pub fn add(request: AddRequest, daemon: Option<&DaemonLibraries>) -> Result<Option<Registered>> {
     let registry_path = registry_path()?;
+    let path = std::path::absolute(&request.path).map_err(|e| {
+        Report::new(BookrackCliError::LocalUserError {
+            message: format!("cannot resolve {}: {e}", request.path.display()),
+        })
+    })?;
+    if request.repoint {
+        let name = request
+            .key
+            .as_deref()
+            .expect("clap gives --repoint only with add's name");
+        return repoint(&registry_path, name, &path, request.mount_at_start, daemon).map(Some);
+    }
+    let yes = request.yes;
     let confirm = |manifest: &LibraryManifest| -> std::io::Result<bool> {
         if !yes {
             eprintln!(
@@ -223,13 +291,13 @@ pub fn add(
     };
     let outcome = add_library(
         &registry_path,
-        key.as_deref(),
+        request.key.as_deref(),
         &path,
-        kind,
-        description,
+        request.kind.clone(),
+        request.description.clone(),
         AddOptions {
-            new_uuid,
-            mount_at_start,
+            new_uuid: request.new_uuid,
+            mount_at_start: request.mount_at_start,
         },
         confirm,
     )
@@ -238,21 +306,17 @@ pub fn add(
     match outcome {
         AddOutcome::Registered(report) => {
             render_add_report(&report);
-            Ok(())
+            Ok(Some(Registered {
+                name: report.key,
+                mount_at_start: report.mount_at_start,
+            }))
         }
         AddOutcome::Aborted => {
             eprintln!("aborted; no changes written");
-            Ok(())
+            Ok(None)
         }
         AddOutcome::KeyTaken { key, existing_path } => {
-            Err(Report::new(BookrackCliError::LocalUserError {
-                message: format!(
-                    "name '{key}' already registers {}; choose an alias with \
-                     'bookrack libraries register {} --name <alias>'",
-                    existing_path.display(),
-                    path.display()
-                ),
-            }))
+            Err(key_taken(&request, &path, &key, &existing_path))
         }
         AddOutcome::UuidClash {
             uuid,
@@ -260,12 +324,70 @@ pub fn add(
             existing_path,
         } => resolve_uuid_clash(
             &registry_path,
+            &request,
             &path,
-            &uuid,
-            &existing_key,
-            &existing_path,
-            yes,
+            &UuidClash {
+                uuid,
+                existing_key,
+                existing_path,
+            },
+            daemon,
         ),
+    }
+}
+
+/// A root whose uuid the registry already caches, as
+/// [`AddOutcome::UuidClash`] reports it.
+struct UuidClash {
+    uuid: String,
+    existing_key: String,
+    existing_path: PathBuf,
+}
+
+/// The refusal for a name the registry gives to another root: the
+/// command that registers the root under another name, in the form of
+/// the verb that was run.
+fn key_taken(request: &AddRequest, path: &Path, key: &str, existing_path: &Path) -> Report {
+    let path = quote_arg(&path.to_string_lossy()).into_owned();
+    let new_uuid = if request.new_uuid { " --new-uuid" } else { "" };
+    let command = match request.verb {
+        AddVerb::Add => format!("bookrack libraries add <another-name> {path}{new_uuid}"),
+        AddVerb::Register => {
+            format!("bookrack libraries register {path} --name <alias>{new_uuid}")
+        }
+    };
+    Report::new(BookrackCliError::InputRefused {
+        problem: Problem::new(format!(
+            "the name {key:?} already registers another library"
+        ))
+        .detail(format!(
+            "The registry records {key:?} at {}.",
+            existing_path.display()
+        ))
+        .hint(format!("Register it under another name with `{command}`.")),
+    })
+}
+
+/// The command that registers `path` as a copy with an identity of its
+/// own, in the form of the verb that was run. A name the clash already
+/// holds is left for the operator to pick.
+fn copy_command(request: &AddRequest, path: &str, existing_key: &str) -> String {
+    let free_key = request.key.as_deref().filter(|key| *key != existing_key);
+    match (request.verb, free_key) {
+        (AddVerb::Add, Some(key)) => {
+            format!(
+                "bookrack libraries add {} {path} --new-uuid",
+                quote_arg(key)
+            )
+        }
+        (AddVerb::Add, None) => format!("bookrack libraries add <another-name> {path} --new-uuid"),
+        (AddVerb::Register, Some(key)) => format!(
+            "bookrack libraries register {path} --new-uuid --name {}",
+            quote_arg(key)
+        ),
+        (AddVerb::Register, None) => {
+            format!("bookrack libraries register {path} --new-uuid --name <alias>")
+        }
     }
 }
 
@@ -273,21 +395,54 @@ pub fn add(
 /// path. `--yes` is no answer here — the two resolutions are not more
 /// and less cautious versions of one action, they register different
 /// things — so the operator is always asked, and a stdin that carries
-/// no answer names both commands instead of picking one.
+/// no answer names both commands instead of picking one. A move runs as
+/// `add <name> <path> --repoint` does.
+///
+/// A root the clashing entry already records is not a move or a copy
+/// but one library under a second name, and is refused: re-minting its
+/// uuid would take the identity the entry caches away from it.
 fn resolve_uuid_clash(
     registry_path: &Path,
+    request: &AddRequest,
     path: &Path,
-    uuid: &str,
-    existing_key: &str,
-    existing_path: &Path,
-    _yes: bool,
-) -> Result<()> {
+    clash: &UuidClash,
+    daemon: Option<&DaemonLibraries>,
+) -> Result<Option<Registered>> {
+    let UuidClash {
+        uuid,
+        existing_key,
+        existing_path,
+    } = clash;
+    let shown = quote_arg(&path.to_string_lossy()).into_owned();
+    if same_root(existing_path, path) {
+        return Err(Report::new(BookrackCliError::InputRefused {
+            problem: Problem::new(format!(
+                "{} is already registered as {existing_key:?}",
+                path.display()
+            ))
+            .detail(format!(
+                "Its manifest records uuid {uuid}, which the registry caches for \
+                 {existing_key:?} there."
+            ))
+            .hint(format!(
+                "Name it with `--library {}`; to register it under another name, run \
+                 `bookrack libraries remove {}` first.",
+                quote_arg(existing_key),
+                quote_arg(existing_key)
+            )),
+        }));
+    }
+    let move_command = format!(
+        "bookrack libraries add {} {shown} --repoint",
+        quote_arg(existing_key)
+    );
+    let copy_command = copy_command(request, &shown, existing_key);
     eprintln!(
-        "uuid {uuid} is already registered as '{existing_key}' at {}.",
+        "uuid {uuid} is already registered as {existing_key:?} at {}.",
         existing_path.display()
     );
-    eprintln!("  move: point '{existing_key}' at {}", path.display());
-    eprintln!("  copy: re-run with --new-uuid to register a new identity");
+    eprintln!("  move: {move_command}");
+    eprintln!("  copy: {copy_command}");
     let move_it = confirm_destructive(
         "Enter 'move' to repoint the existing entry, anything else to abort:",
         ConfirmMode::Hard { token: "move" },
@@ -295,34 +450,74 @@ fn resolve_uuid_clash(
     )
     .map_err(|e| eyre::eyre!("read clash resolution: {e}"))?
     .agreed_or_refuse(
-        &format!("libraries add: uuid {uuid} is already registered as '{existing_key}'"),
         &format!(
-            "to move it (same library, new path): bookrack libraries add {existing_key} {}; \
-             to register a copy (new identity): re-run with --new-uuid",
-            path.display()
+            "libraries {}: uuid {uuid} is already registered as {existing_key:?}",
+            request.verb.as_str()
+        ),
+        &format!(
+            "to move it (same library, new path): {move_command}; to register a copy (new \
+             identity): {copy_command}"
         ),
     )?;
     if move_it {
-        repoint_library(registry_path, existing_key, path).map_err(config_error)?;
-        if !ctx().is_quiet() {
-            println!("moved '{existing_key}' -> {}", path.display());
-        }
-        Ok(())
+        repoint(
+            registry_path,
+            existing_key,
+            path,
+            request.mount_at_start,
+            daemon,
+        )
+        .map(Some)
     } else {
         Err(Report::new(BookrackCliError::LocalUserError {
-            message: format!(
-                "not registered; to register a copy re-run: \
-                 bookrack libraries register {} --new-uuid",
-                path.display()
-            ),
+            message: format!("not registered; to register a copy: {copy_command}"),
         }))
     }
 }
 
+/// Move the entry `name` to `path`, as `add --repoint` and the move
+/// branch of a uuid clash both do. A library the running daemon serves
+/// is refused before anything is judged or written.
+fn repoint(
+    registry_path: &Path,
+    name: &str,
+    path: &Path,
+    mount_at_start: Option<bool>,
+    daemon: Option<&DaemonLibraries>,
+) -> Result<Registered> {
+    if daemon.is_some_and(|daemon| daemon.serves(name)) {
+        let name_arg = quote_arg(name);
+        return Err(Report::new(BookrackCliError::InputRefused {
+            problem: Problem::new(format!(
+                "cannot repoint library {name:?}: the running daemon serves it"
+            ))
+            .detail("The daemon holds the root the entry records until the library is unmounted.")
+            .hint(format!(
+                "Run `bookrack libraries unmount {name_arg}`, then `bookrack libraries add \
+                 {name_arg} {} --repoint`.",
+                quote_arg(&path.to_string_lossy())
+            )),
+        }));
+    }
+    let report =
+        repoint_registered_library(registry_path, name, path, mount_at_start).map_err(op_error)?;
+    render_repoint_report(&report);
+    Ok(Registered {
+        name: report.name,
+        mount_at_start: report.mount_at_start,
+    })
+}
+
 /// `libraries remove <name> [--purge]`: forget a registry entry, and with
 /// `--purge` delete its data root behind a detect gate and a typed
-/// confirmation.
-pub fn remove(name: String, purge: bool, yes: bool) -> Result<()> {
+/// confirmation. `daemon` is what a running daemon said it serves, or
+/// `None` when no daemon answered.
+pub fn remove(
+    name: String,
+    purge: bool,
+    yes: bool,
+    daemon: Option<&DaemonLibraries>,
+) -> Result<()> {
     let registry_path = registry_path()?;
 
     if purge {
@@ -397,10 +592,13 @@ pub fn remove(name: String, purge: bool, yes: bool) -> Result<()> {
             "removed '{name}'; data at {} kept",
             report.data_dir.display()
         );
-        // The entry is gone from the file; the library may still be
-        // open, holding its root, in a daemon that read the file
-        // earlier.
-        println!("  a running daemon keeps serving it until 'bookrack libraries unmount {name}'");
+        // The entry is gone from the file; a daemon that mounted the
+        // library earlier still holds its root.
+        if daemon.is_some_and(|daemon| daemon.serves(&name)) {
+            println!(
+                "  a running daemon keeps serving it until 'bookrack libraries unmount {name}'"
+            );
+        }
     }
     Ok(())
 }
@@ -762,13 +960,27 @@ fn render_add_report(report: &AddReport) {
         report.key,
         report.data_dir.display()
     );
-    // Registering is an offline write, so a running daemon has not
-    // heard about it. Which of the two — an entry the daemon serves on
-    // sight, or one it picks up when told — is a decision this line
-    // does not take: it names the command either way.
+}
+
+fn render_repoint_report(report: &RepointReport) {
+    if ctx().is_json() {
+        let value = serde_json::json!({
+            "key": report.name,
+            "data_dir": report.data_dir.display().to_string(),
+            "previous": report.previous.display().to_string(),
+            "uuid": report.uuid,
+        });
+        println!("{value}");
+        return;
+    }
+    if ctx().is_quiet() {
+        return;
+    }
     println!(
-        "  a running daemon serves it after 'bookrack libraries mount {}'",
-        report.key
+        "moved '{}' -> {} (uuid {})",
+        report.name,
+        report.data_dir.display(),
+        short_uuid(&report.uuid)
     );
 }
 
@@ -823,6 +1035,9 @@ fn op_error(err: LibraryOpError) -> Report {
                 problem: Problem::new(err.to_string()).detail(detail).hint(hint),
             })
         }
+        LibraryOpError::Repoint(refusal) => Report::new(BookrackCliError::InputRefused {
+            problem: repoint_problem(refusal),
+        }),
         LibraryOpError::BadTarget(_)
         | LibraryOpError::UnreadableTarget { .. }
         | LibraryOpError::Registry(ConfigError::UnknownLibrary { .. }) => {
@@ -837,6 +1052,73 @@ fn op_error(err: LibraryOpError) -> Report {
 /// Map a bare [`ConfigError`] the same way: an unknown-library fault is
 /// operator input (user-error exit), everything else is generic.
 /// An identity refusal as the three-part operator error it is.
+/// The three-part form of a [`RepointRefusal`]: the summary names the
+/// condition that does not hold, the detail what each side records,
+/// the hint the command that fits what the root turns out to be.
+fn repoint_problem(refusal: &RepointRefusal) -> Problem {
+    let problem = Problem::new(refusal.to_string());
+    match refusal {
+        RepointRefusal::UnknownLibrary {
+            name,
+            root,
+            available,
+        } => {
+            let detail = if available.is_empty() {
+                "The registry carries no library.".to_string()
+            } else {
+                format!("The registry carries: {}.", available.join(", "))
+            };
+            problem.detail(detail).hint(format!(
+                "Register the root as a new library with `bookrack libraries add {} {}`.",
+                quote_arg(name),
+                quote_arg(&root.to_string_lossy())
+            ))
+        }
+        RepointRefusal::NoCachedUuid { name, root } => problem
+            .detail(format!(
+                "Without a cached uuid, nothing ties {name:?} to the manifest at {}.",
+                root.display()
+            ))
+            .hint(format!(
+                "If {} is {name:?}, run `bookrack libraries remove {name_arg}` and then \
+                 `bookrack libraries add {name_arg} {root_arg}`.",
+                root.display(),
+                name_arg = quote_arg(name),
+                root_arg = quote_arg(&root.to_string_lossy()),
+            )),
+        RepointRefusal::NoManifest { name, .. } => problem
+            .detail(format!(
+                "A library's data root carries {MANIFEST_FILENAME}, which records the uuid \
+                 the registry caches for {name:?}."
+            ))
+            .hint(format!(
+                "Point {name:?} at the directory that holds its {MANIFEST_FILENAME}."
+            )),
+        RepointRefusal::UnreadableManifest { name, reason, .. } => {
+            problem.detail(format!("{reason}.")).hint(format!(
+                "Repair the manifest, or point {name:?} at the directory that holds its own."
+            ))
+        }
+        RepointRefusal::UuidDiffers {
+            name,
+            root,
+            cached,
+            found,
+            found_name,
+        } => problem
+            .detail(format!(
+                "The registry caches uuid {cached} for {name:?}; the manifest at {} records \
+                 uuid {found} under the name {found_name:?}.",
+                root.display()
+            ))
+            .hint(format!(
+                "That root holds another library: register it under a name of its own with \
+                 `bookrack libraries add <another-name> {}`.",
+                quote_arg(&root.to_string_lossy())
+            )),
+    }
+}
+
 fn root_identity_refused(refusal: OfflineWriteRefusal) -> Report {
     Report::new(BookrackCliError::RootIdentityRefused {
         problem: refusal.explain(),

@@ -30,6 +30,7 @@ mod init_name;
 mod init_refusal;
 mod isolation;
 mod knob_inventory_gate;
+mod libraries_identity;
 mod libraries_list_served;
 mod libraries_mount_at_start;
 mod library_required;

@@ -337,7 +337,13 @@ async fn an_identity_registered_under_another_name_refuses_the_registration() {
         .data
         .hint
         .unwrap_or_default();
-    assert!(hint.contains("libraries add original"), "{hint}");
+    assert!(
+        hint.contains(&format!(
+            "bookrack libraries add original {} --repoint",
+            copy.display()
+        )),
+        "{hint}"
+    );
     assert!(hint.contains("--new-uuid"), "{hint}");
     assert_eq!(
         std::fs::read_to_string(sandbox.registry_path()).expect("read the registry"),

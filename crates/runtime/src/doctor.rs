@@ -545,7 +545,7 @@ fn data_root_status(source: &str, bundle: Option<&Path>) -> Status {
                 "the data root sits inside the application bundle {}; upgrading \
                  replaces the whole bundle, and every book, index, and log under \
                  it goes with it -- move the root outside the bundle, then point \
-                 the library at it with `bookrack libraries add <name> <path>`",
+                 the library at it with `bookrack libraries add <name> <path> --repoint`",
                 bundle.display(),
             ),
         },
@@ -3959,7 +3959,7 @@ mod tests {
             "missing the bundle: {note}"
         );
         assert!(
-            note.contains("bookrack libraries add"),
+            note.contains("bookrack libraries add <name> <path> --repoint"),
             "missing the way out: {note}"
         );
     }

@@ -185,7 +185,7 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
                 "name", "kind", "mount_at_start", "served"
             );
             for entry in entries {
-                let served = if daemon.served.contains(&entry.name) {
+                let served = if daemon.serves(&entry.name) {
                     "yes"
                 } else if daemon.skipped(&entry.name).is_some() {
                     "skipped"
@@ -261,10 +261,7 @@ pub fn libraries_list_json(entries: Option<&[LibraryEntry]>, daemon: Option<&Dae
         out.push_str(&format!("\"mount_at_start\":{}", entry.mount_at_start));
         if let Some(daemon) = daemon {
             out.push(',');
-            out.push_str(&format!(
-                "\"served\":{}",
-                daemon.served.contains(&entry.name)
-            ));
+            out.push_str(&format!("\"served\":{}", daemon.serves(&entry.name)));
             if let Some(reason) = daemon.skipped(&entry.name)
                 && let Ok(reason) = serde_json::to_string(reason)
             {

@@ -35,6 +35,11 @@ pub struct DaemonLibraries {
 }
 
 impl DaemonLibraries {
+    /// Whether the daemon serves `name`.
+    pub fn serves(&self, name: &str) -> bool {
+        self.served.iter().any(|served| served == name)
+    }
+
     /// The reason `name` is not served, when the daemon recorded one.
     pub fn skipped(&self, name: &str) -> Option<&Problem> {
         self.unmounted

@@ -312,8 +312,9 @@ impl Explain for WizardError {
                 ))
                 .hint(format!(
                     "If the library moved, point the entry at it with `bookrack libraries add \
-                     {name} {root}`; if this is a copy, register it with an identity of its \
-                     own with `bookrack libraries register {root} --new-uuid --name <alias>`.",
+                     {name} {root} --repoint`; if this is a copy, register it with an identity \
+                     of its own with `bookrack libraries register {root} --new-uuid --name \
+                     <alias>`.",
                     root = root.display()
                 )),
             Self::PortableNameInvalid { root, .. } => Problem::new(self.to_string())
