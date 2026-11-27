@@ -15,8 +15,12 @@ one-shot subcommands, `bookrack list` / `find` / `search` across both
 pipelines and `bookrack show <kind>:<id>` for a single item,
 `bookrack rpc` for ad-hoc control-plane RPCs, and MCP. Books and
 academic papers live in two parallel stores under one data root and
-share the same MCP surface. Schema migrations and metadata workflows
-are still being hardened for production use.
+share the same MCP surface. One daemon serves any number of registered
+libraries and mounts, when it starts, those whose registry entry has
+`mount_at_start` on; a library is selected only by its name —
+`--library <name>` on the CLI, `library` on a control-plane or MCP
+call — and every call that acts on one names it. Schema migrations
+and metadata workflows are still being hardened for production use.
 
 ## Install
 
@@ -147,8 +151,8 @@ are still being hardened for production use.
    walks a directory and forwards every supported file it finds:
 
    ```sh
-   ./bookrack glean /path/to/paper.pdf
-   ./bookrack glean --recursive /path/to/papers-dir/
+   ./bookrack glean --library mylib /path/to/paper.pdf
+   ./bookrack glean --library mylib --recursive /path/to/papers-dir/
    ```
 
    Papers live in a second cluster (catalog, corpus, vector store,

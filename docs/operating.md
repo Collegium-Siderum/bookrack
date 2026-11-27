@@ -49,6 +49,13 @@ the library (`library.create`), so it is served before the wizard
 closes and the closing screen starts from the first ingest; with no
 daemon running, the library mounts at the next start.
 
+A command that acts on a library names it with `--library <name>`,
+before or after the subcommand, and one that names none is refused
+with exit `2` before anything is sent; the examples below write it as
+`--library <name>`. Commands about the daemon itself — `status`,
+`queue`, `logs`, `quit` — name none, and `doctor` reports on the
+library it is given or, given none, on the process alone.
+
 A library whose index profile declares a reranker takes its backend
 when it is mounted, and a library that declares none takes nothing.
 Libraries declaring the same model share one backend, each reranked to
@@ -61,15 +68,18 @@ is started, and each library checks that the operator's server answers
 when it mounts.
 
 `bookrack libraries list` reads the registry file, so it works with no
-daemon and always shows every registered library. When a daemon does
-answer, a `served` column marks the ones it holds — `yes` — and the
-ones it tried and could not bring up — `skipped`, with each one's
+daemon and always shows every registered library, with a
+`mount_at_start` column saying whether a daemon mounts it when it
+starts. When a daemon does answer, a `served` column marks the ones it
+holds — `yes` — and the ones it keeps a reason for not serving —
+`skipped`, whether the start left it out or could not bring it up, an
+operator unmounted it, or a mount of it was refused — with each one's
 reason and next step listed under the table (`--json` carries the
 reason as `unmounted` on the entry). With no daemon the column is
 absent rather than empty: nobody was asked, which is not the same
 answer as nobody serving them. `bookrack status` reports the same sets
-from the other side, with each library's root and the skipped
-libraries with their reasons. The
+from the other side, with each library's root and the libraries it
+does not serve with their reasons. The
 `bookrack run` ready output names what was skipped on the lines after
 the ready line.
 
@@ -84,11 +94,11 @@ lists it as not mounted with the holder in the reason, and serves the
 rest, or none.
 Offline commands that would destroy data take it too, so `bookrack
 libraries remove --purge` refuses a root a daemon is serving rather
-than deleting it underneath. An eager daemon holds the lock on the
-root of every registered library it serves, so a purge of a served
-root always meets a held lock — a library skipped at bring-up holds
-none: give that root back with `bookrack libraries unmount <name>`
-first, or stop the daemon with `bookrack quit`. The root is released once
+than deleting it underneath. A daemon holds the lock on the root of
+every library it serves and of no other, so a purge of a served root
+always meets a held lock: give that root back with `bookrack
+libraries unmount <name>` first, or stop the daemon with `bookrack
+quit`. The root is released once
 any call still using that library finishes, so a purge racing a long
 read may need a second attempt. Read-only commands take neither.
 
@@ -145,9 +155,9 @@ a second cluster under the same data root. `bookrack ingest --rule
 [Ingesting text through a rule file](#ingesting-text-through-a-rule-file).
 
 ```sh
-bookrack ingest /path/to/book.epub
-bookrack ingest --recursive /path/to/books-dir/
-bookrack glean --recursive /path/to/papers-dir/
+bookrack --library <name> ingest /path/to/book.epub
+bookrack --library <name> ingest --recursive /path/to/books-dir/
+bookrack --library <name> glean --recursive /path/to/papers-dir/
 ```
 
 The command exits `5` when an awaited batch had any `Failed` or
@@ -268,10 +278,10 @@ describe its output in a rule file (next section), and bring the text
 in with `--source` naming the scan.
 
 ```sh
-bookrack find --scope book --awaiting-text
+bookrack --library <name> find --scope book --awaiting-text
 # ...run an OCR engine over each listed source...
 bookrack ingest --rule <rule.toml> --dry-run
-bookrack ingest --rule <rule.toml> --source <scan.pdf>
+bookrack --library <name> ingest --rule <rule.toml> --source <scan.pdf>
 ```
 
 `--source` takes the scan PDF itself, at any path that holds the same
@@ -403,10 +413,10 @@ papers` reads the paper catalog, and the unprefixed write commands —
 An id can also be written with the pipeline in front of it:
 
 ```sh
-bookrack papers show paper:101
-bookrack papers metadata set paper:101 --field title --value "..."
-bookrack metadata set book:12 --field title --value "..."
-bookrack remove book:12
+bookrack --library <name> papers show paper:101
+bookrack --library <name> papers metadata set paper:101 --field title --value "..."
+bookrack --library <name> metadata set book:12 --field title --value "..."
+bookrack --library <name> remove book:12
 ```
 
 Both forms mean the same thing, and every command that takes an intake
@@ -423,7 +433,7 @@ $ bookrack papers show book:12
 error: invalid value 'book:12' for '<INTAKE_ID>': "book:12" names the
 book catalog, and this command reads the paper catalog. Pass it as
 `paper:12`, drop the prefix, or read the item you named with `bookrack
-show book:12`.
+show book:12 --library <name>`.
 ```
 
 Refusing it is the point: the number is a valid paper id too, so
@@ -436,9 +446,9 @@ A typed id needs no namespace to resolve it, so there is a verb that
 takes one directly:
 
 ```sh
-bookrack show book:12
-bookrack show paper:101
-bookrack show 'reference:names/Ashgrove, Wren'
+bookrack --library <name> show book:12
+bookrack --library <name> show paper:101
+bookrack --library <name> show 'reference:names/Ashgrove, Wren'
 ```
 
 `bookrack show paper:101` and `bookrack papers show 101` are the same
@@ -471,9 +481,9 @@ form and `bookrack distill list`, which lists the reference books.
 Three verbs read across the pipelines rather than within one:
 
 ```sh
-bookrack list
-bookrack find --title "Sample Title"
-bookrack search "a sample phrase"
+bookrack --library <name> list
+bookrack --library <name> find --title "Sample Title"
+bookrack --library <name> search "a sample phrase"
 ```
 
 Each takes `--scope`, one of `book`, `paper`, or `all`; `all` is the
@@ -497,6 +507,8 @@ reaches the other side is refused before anything is sent:
 ```console
 $ bookrack find --year 2020 --scope all
 bookrack: --year filters the paper side only
+  The paper catalog carries this column and the other one has no equivalent, so the filter has nothing to match on the side this scope also reaches.
+  hint: Pass --scope paper to filter on it.
 ```
 
 `--status` is shared but its vocabulary is not: each catalog enforces
@@ -587,10 +599,11 @@ output, where an unreachable control plane surfaces as
 `daemon.control: null`.
 
 Other exits follow the standard buckets in
-[control-plane.md](control-plane.md): 2 when an explicit selection
-cannot be routed — `--library` naming a library the registry does not
-hold — or when the daemon exits in the race between the probe
-and the connect; RPC failures map to 1 / 2 / 4 as everywhere else.
+[control-plane.md](control-plane.md): 2 when the invocation carries
+`--library` — the card is about the daemon and takes no library, so
+any name is refused — or when the daemon exits in the race between
+the probe and the connect; RPC failures map to 1 / 2 / 4 as everywhere
+else.
 
 `--json` prints the same card as one JSON object
 (`{ "daemon": …, "library": …, "queue": … }`); the short cards are
@@ -612,9 +625,9 @@ library's referenced index profile is coherent with its built index
 stamps.
 
 The data root, everything under it, the embed model, and the reranker
-rows are about one library: the one the command selects. With no
-library named and nothing selecting one, the report leaves those rows
-out and covers the process and the registry alone. The Ollama row then
+rows are about one library: the one `--library` names. With no
+library named, the report leaves those rows out and covers the
+process and the registry alone. The Ollama row then
 says only whether the address answers, and one that does not is a
 `WARN`, since nothing embeds until a library is served. Such a report
 exits `0` unless a process row fails.

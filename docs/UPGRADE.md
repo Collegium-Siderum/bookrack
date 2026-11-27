@@ -729,7 +729,7 @@ shows as `extracted` in the `status` column of `bookrack list`, and
 source again, from the path the book was ingested from:
 
 ```sh
-bookrack ingest <path>
+bookrack --library <name> ingest <path>
 ```
 
 The source is already registered and not yet embedded, so the run
