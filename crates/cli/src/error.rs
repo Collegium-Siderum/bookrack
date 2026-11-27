@@ -274,9 +274,10 @@ pub enum BookrackCliError {
     QueueWaitRefused { problem: Problem },
 
     /// A command that writes to a library from the CLI process, with no
-    /// daemon in between, refused the library's data root: the registry
-    /// caches a uuid for it, and the root carries no identity manifest
-    /// or one recording another uuid. Judged before anything in the
+    /// daemon in between, refused the library's data root: it carries
+    /// neither an identity manifest nor library data, holds library data
+    /// whose manifest is gone, or carries a manifest recording another
+    /// uuid than the registry caches. Judged before anything in the
     /// root is read or written. Operator input, not a bug: exit 2, and
     /// the reporter draws the three parts.
     #[error("{}", .problem.summary)]

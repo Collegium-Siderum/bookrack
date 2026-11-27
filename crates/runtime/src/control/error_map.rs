@@ -478,7 +478,9 @@ fn from_cmd_input(e: &CmdInputError) -> RpcError {
 /// read against that claim before it ships.
 fn from_cmd_state(e: &CmdStateError) -> RpcError {
     let code = match e {
-        CmdStateError::VectorTableMissing { .. } => STATE_UNUSABLE,
+        CmdStateError::VectorTableMissing { .. } | CmdStateError::ProfileReferenceLost { .. } => {
+            STATE_UNUSABLE
+        }
     };
     rpc_from_problem(code, e.explain())
 }

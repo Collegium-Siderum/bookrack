@@ -58,6 +58,7 @@ use eyre::{Context, Result};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
+use crate::cmd::state_error::CmdStateError;
 use crate::control::events::{
     DEFAULT_EVENT_CHANNEL_CAPACITY, DaemonState, DaemonStateFlag, DegradedCause, Event,
     EventStreamHandle, Stage,
@@ -476,15 +477,16 @@ impl DaemonRuntime {
                     continue;
                 }
             };
-            // A root that does not carry the identity the entry cached
-            // is skipped before it is locked: an empty mount point
-            // passes the directory check and would otherwise be served
-            // as an empty library.
-            if let Err(fault) =
-                crate::identity_check::verify_registered_identity(entry, lib_cfg.data_dir())
-            {
-                skips.push(name, lib_cfg.data_dir(), fault.problem(), Repair::InPlace);
-                continue;
+            // A root that is not the library the entry registers is
+            // skipped before it is locked: an empty mount point passes
+            // the directory check and would otherwise be served as an
+            // empty library.
+            match crate::identity_check::verify_registered_identity(entry, lib_cfg.data_dir()) {
+                Ok(check) => check.log_if_unverified(name, lib_cfg.data_dir()),
+                Err(fault) => {
+                    skips.push(name, lib_cfg.data_dir(), fault.problem(), Repair::InPlace);
+                    continue;
+                }
             }
             candidates.push(Candidate::new(name, Arc::new(lib_cfg)));
         }
@@ -1200,6 +1202,58 @@ impl Candidate {
 /// (`Ops::with_library`) — read, ingest, and glean paths all work,
 /// unlike an `Ops::catalog_only` handle, whose pipeline entry points
 /// report an error.
+/// `err`, a failure to open one side of the library `cfg` serves, as
+/// the refusal it reads as: a stamp mismatch on a library that has lost
+/// the reference to the profile its vectors were built under is that
+/// loss ([`crate::profile::lost_profile_reference`]), worded with the
+/// profiles that match the vectors and the stamps it found in the
+/// detail; anything else is `err` as it is, including a stamp mismatch
+/// whose stores cannot be read back.
+///
+/// Judged only on this failure path: telling an empty vector table
+/// from one that holds rows opens both stores again, which a library
+/// that opens has no need for. The width is probed again, and the
+/// embed client answers that from its cache.
+async fn judge_open_failure(
+    err: bookrack_query::QueryError,
+    cfg: &Config,
+    embed_cfg: &bookrack_config::EmbedConfig,
+    name: &str,
+) -> eyre::Report {
+    let is_stamp_mismatch = matches!(
+        &err,
+        bookrack_query::QueryError::Corpus(bookrack_corpus::CorpusError::IndexStampMismatch { .. })
+    );
+    if !is_stamp_mismatch || crate::profile::names_a_profile(cfg) {
+        return err.into();
+    }
+    let probed = match OllamaEmbedClient::new(
+        &embed_cfg.ollama_url,
+        &embed_cfg.model,
+        embed_cfg.request_timeout,
+        embed_cfg.max_retries,
+        embed_cfg.backoff_base,
+    ) {
+        Ok(embedder) => bookrack_query::probe_dimension(&embedder).await.ok(),
+        Err(_) => None,
+    };
+    let Some(probed) = probed.and_then(|dim| u32::try_from(dim).ok()) else {
+        return err.into();
+    };
+    let Ok(facts) = bookrack_ops::reads::info::read_root_facts(cfg).await else {
+        return err.into();
+    };
+    match crate::profile::lost_profile_reference(cfg, &facts, probed) {
+        Some(built) => eyre::Report::new(CmdStateError::ProfileReferenceLost {
+            library: name.to_string(),
+            built,
+            expected: (embed_cfg.model.clone(), probed),
+            candidates: crate::profile::profiles_matching(&facts),
+        }),
+        None => err.into(),
+    }
+}
+
 pub(crate) async fn build_library_handle(
     cfg_arc: Arc<Config>,
     daemon: &DaemonConfig,
@@ -1281,7 +1335,7 @@ pub(crate) async fn build_library_handle(
     // the first glean into an empty data dir lights up the read path
     // the same way the book side does.
     let search_cfg = LibraryConfig::resolve(cfg.root_config(), profile_model.as_deref()).search;
-    let library = Library::open(
+    let library = match Library::open(
         cfg.corpus_db(),
         cfg.catalog_db(),
         &cfg.lancedb_dir(),
@@ -1290,7 +1344,14 @@ pub(crate) async fn build_library_handle(
         search_cfg.top_k,
     )
     .await
-    .context("open query library")?;
+    {
+        Ok(library) => library,
+        Err(err) => {
+            return Err(judge_open_failure(err, cfg, &embed_cfg, name)
+                .await
+                .wrap_err("open query library"));
+        }
+    };
     let papers_embedder = OllamaEmbedClient::new(
         &embed_cfg.ollama_url,
         &embed_cfg.model,
@@ -1299,7 +1360,7 @@ pub(crate) async fn build_library_handle(
         embed_cfg.backoff_base,
     )
     .context("build papers embedding client")?;
-    let papers_library = Library::open(
+    let papers_library = match Library::open(
         cfg.papers_corpus_db(),
         cfg.papers_catalog_db(),
         &cfg.papers_lancedb_dir(),
@@ -1308,8 +1369,14 @@ pub(crate) async fn build_library_handle(
         search_cfg.top_k,
     )
     .await
-    .context("open papers query library")?
-    .with_kind(bookrack_core::ItemKind::Paper);
+    {
+        Ok(library) => library.with_kind(bookrack_core::ItemKind::Paper),
+        Err(err) => {
+            return Err(judge_open_failure(err, cfg, &embed_cfg, name)
+                .await
+                .wrap_err("open papers query library"));
+        }
+    };
     let papers_paths = PapersPaths {
         corpus_db: cfg.papers_corpus_db(),
         catalog_db: cfg.papers_catalog_db(),

@@ -882,6 +882,32 @@ pub(crate) enum LibrariesAction {
         #[arg(long, value_name = "KEY")]
         unset: Vec<String>,
     },
+    /// Write a library's lost identity manifest back from the registry.
+    ///
+    /// For a data root that still holds the library's data and no
+    /// longer carries its manifest. Resolves locally with no daemon,
+    /// under the root's lock; refused for a library a running daemon
+    /// serves. The uuid, kind, description, creation time, and index
+    /// profile come from the registry entry. A uuid it does not cache
+    /// is minted, asked first unless `--yes`; a profile it does not
+    /// cache is matched to the stored vectors.
+    #[command(after_long_help = bookrack_cli_grammar::examples![
+        "libraries reissue demo",
+        "libraries reissue demo --index-profile qwen3-0.6b-default",
+    ])]
+    Reissue {
+        /// Registry name of the library.
+        name: String,
+        /// Index profile to record: the one the stored vectors were
+        /// built under. On a root that carries its manifest, names back
+        /// the profile a manifest naming none lost.
+        #[arg(long, value_name = "NAME")]
+        index_profile: Option<String>,
+        /// Write the manifest under a new identity without a prompt,
+        /// when the registry caches no uuid.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// Split a `KEY=VALUE` argument on its first `=`. Rejects an empty key or
@@ -1461,6 +1487,29 @@ async fn run() -> Result<()> {
                 }
                 LibrariesAction::Config { name, sets, unset } => {
                     bookrack_cli::libraries_local::config(name, sets, unset)
+                }
+                LibrariesAction::Reissue {
+                    name,
+                    index_profile,
+                    yes,
+                } => {
+                    let daemon = cmd::cli_client::helpers::daemon_library_view(None).await;
+                    let reissued = bookrack_cli::libraries_reissue::reissue(
+                        bookrack_cli::libraries_reissue::ReissueRequest {
+                            name,
+                            index_profile,
+                            yes,
+                        },
+                        daemon.as_ref(),
+                    )
+                    .await?;
+                    cmd::cli_client::libraries::after_registration(
+                        reissued,
+                        false,
+                        daemon.as_ref(),
+                        None,
+                    )
+                    .await
                 }
                 other => cmd::cli_client::libraries::run(other, None).await,
             }
@@ -2554,7 +2603,7 @@ mod tests {
         ("bookrack corpus", 1),
         ("bookrack distill", 4),
         ("bookrack index-profile", 6),
-        ("bookrack libraries", 12),
+        ("bookrack libraries", 13),
         ("bookrack metadata", 9),
         ("bookrack papers", 12),
         ("bookrack papers corpus", 1),
@@ -2864,6 +2913,7 @@ mod tests {
         (&["setup"], Reach::Local),
         (&["setup", "pdfium"], Reach::Local),
         (&["libraries", "detect", "/tmp/library"], Reach::Local),
+        (&["libraries", "reissue", "demo"], Reach::Local),
         (&["libraries", "list"], Reach::Routed),
         (&["libraries", "mount", "demo"], Reach::Routed),
         (&["libraries", "unmount", "demo"], Reach::Routed),
@@ -3164,6 +3214,7 @@ mod tests {
         ("libraries config", false),
         ("libraries detect", false),
         ("libraries register", false),
+        ("libraries reissue", false),
         ("libraries remove", false),
         ("libraries scan", false),
         ("retrieval list", true),

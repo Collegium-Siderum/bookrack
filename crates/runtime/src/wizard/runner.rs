@@ -197,9 +197,9 @@ fn portable_layout() -> Option<PortableLayout> {
 /// it.
 ///
 /// The name is derived, not passed: a derived name that already
-/// registers another root is refused rather than repointed, and so is
-/// an identity the registry records under another name. Either refusal
-/// leaves the registry as it was.
+/// registers another root is refused rather than repointed, and so are
+/// a root another entry registers and an identity the registry records
+/// under another name. Every refusal leaves the registry as it was.
 pub(super) async fn register_existing_library(
     root: &Path,
     registry: &Path,
@@ -235,6 +235,13 @@ pub(super) async fn register_existing_library(
                 root: root.to_path_buf(),
                 name: key,
                 existing_root: existing_path,
+            }
+            .into());
+        }
+        AddOutcome::RootRegistered { existing_key, .. } => {
+            return Err(WizardError::PortableRootRegistered {
+                root: root.to_path_buf(),
+                name: existing_key,
             }
             .into());
         }

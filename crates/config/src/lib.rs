@@ -35,8 +35,8 @@ pub mod reranker_model_pin;
 
 pub use daemon_config::{ConsoleDefault, DaemonConfig, DaemonFlags};
 pub use detect::{
-    DetectError, DetectVerdict, ScanOutcome, Signal, detect_library, mounted_volumes,
-    scan_for_libraries,
+    DetectError, DetectVerdict, ScanOutcome, Signal, detect_library, library_data_marker,
+    mounted_volumes, scan_for_libraries,
 };
 pub use env::EnvSnapshot;
 pub use knobs::{
@@ -2808,6 +2808,17 @@ pub enum AddOutcome {
         /// The data root the key already maps to.
         existing_path: PathBuf,
     },
+    /// Another entry already registers the target root: it is that
+    /// library, under the name the entry gives it. Neither a move nor a
+    /// copy applies — re-minting its uuid would leave that entry caching
+    /// an identity the root no longer carries — so the operator names it
+    /// by that name, or removes that entry first.
+    RootRegistered {
+        /// The name of the entry that registers the root.
+        existing_key: String,
+        /// The data root as that entry records it.
+        existing_path: PathBuf,
+    },
     /// The target root's identity uuid already belongs to a registered
     /// library — under another name, or under this key at another root.
     /// The operator chooses between repointing the existing entry (a
@@ -2851,9 +2862,11 @@ pub struct AddReport {
 /// Roots are compared by [`same_root`]. A key that already names an
 /// entry at this root is that library, registered again in place: the
 /// entry keeps the root spelling it records, and its fields are
-/// refreshed. A key that names an entry at another root is never
-/// rewritten in place, whether it was given or derived: the root
-/// carrying the uuid the entry caches is [`AddOutcome::UuidClash`],
+/// refreshed. A root another entry registers is
+/// [`AddOutcome::RootRegistered`], with or without `--new-uuid`, before
+/// any other conflict is judged. A key that names an entry at another
+/// root is never rewritten in place, whether it was given or derived:
+/// the root carrying the uuid the entry caches is [`AddOutcome::UuidClash`],
 /// unless `--new-uuid` is about to re-mint it, and every other case —
 /// another uuid, or no uuid on either side to compare — is
 /// [`AddOutcome::KeyTaken`]. Both are answered before a manifest is
@@ -2917,6 +2930,20 @@ where
             reason,
             derived: !explicit_key,
         })?;
+    }
+
+    // Another entry registers this root: the root is that library, and
+    // a second name for it — or a re-minted uuid — would strand the
+    // identity that entry caches.
+    if own_entry.is_none()
+        && let Some(registered) = entries
+            .iter()
+            .find(|e| e.name != key && same_root(&e.data_dir, data_dir))
+    {
+        return Ok(AddOutcome::RootRegistered {
+            existing_key: registered.name.clone(),
+            existing_path: registered.data_dir.clone(),
+        });
     }
 
     // The key names an entry at another root. The same identity there
@@ -6265,6 +6292,76 @@ mod tests {
                 assert_eq!(existing_path, orig);
             }
             other => panic!("expected UuidClash, got {other:?}"),
+        }
+    }
+
+    /// A root another entry registers is that library under a second
+    /// name, with or without a manifest to compare and with or without
+    /// `--new-uuid`: the outcome names the entry, and neither the
+    /// registry nor the root is written.
+    #[test]
+    fn add_library_reports_a_root_another_entry_registers() {
+        for (with_manifest, new_uuid) in [(true, false), (true, true), (false, false)] {
+            let case = format!("manifest {with_manifest}, --new-uuid {new_uuid}");
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let registry = tmp.path().join("registry.toml");
+            let root = tmp.path().join("shelf");
+            std::fs::create_dir_all(&root).expect("root");
+            if with_manifest {
+                write_manifest(&root, &new_manifest("shelf", LibraryKind::Prod, None))
+                    .expect("manifest");
+            }
+            upsert_library_entry(
+                &registry,
+                "orig",
+                &LibraryEntryFields {
+                    data_dir: root.clone(),
+                    kind: LibraryKind::Prod,
+                    description: None,
+                    index_profile: None,
+                    created_at: None,
+                    uuid: None,
+                    mount_at_start: None,
+                },
+            )
+            .expect("register orig");
+            let registry_before = std::fs::read(&registry).expect("read registry");
+            let manifest_before = std::fs::read(root.join(MANIFEST_FILENAME)).ok();
+
+            let outcome = add_library(
+                &registry,
+                Some("second"),
+                &root,
+                None,
+                None,
+                AddOptions {
+                    new_uuid,
+                    mount_at_start: None,
+                },
+                |_m| panic!("{case}: asked to write a manifest"),
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+            match outcome {
+                AddOutcome::RootRegistered {
+                    existing_key,
+                    existing_path,
+                } => {
+                    assert_eq!(existing_key, "orig", "{case}");
+                    assert_eq!(existing_path, root, "{case}");
+                }
+                other => panic!("{case}: expected RootRegistered, got {other:?}"),
+            }
+            assert_eq!(
+                std::fs::read(&registry).expect("read registry"),
+                registry_before,
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(root.join(MANIFEST_FILENAME)).ok(),
+                manifest_before,
+                "{case}"
+            );
         }
     }
 

@@ -214,7 +214,8 @@ impl Mounter {
         );
         if let Some(entry) = crate::identity_check::registry_entry(name).map_err(unresolvable)? {
             crate::identity_check::verify_registered_identity(&entry, cfg.data_dir())
-                .map_err(|fault| fault.refusal())?;
+                .map_err(|fault| fault.refusal())?
+                .log_if_unverified(name, cfg.data_dir());
         }
 
         self.claim_root(name, &cfg)?;

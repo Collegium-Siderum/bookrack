@@ -225,6 +225,10 @@ pub enum WizardError {
         name: String,
         existing_root: PathBuf,
     },
+    /// The library beside the binary is already registered, under
+    /// another name than its manifest carries.
+    #[error("{} is already registered as \"{name}\"", .root.display())]
+    PortableRootRegistered { root: PathBuf, name: String },
     /// The identity the library beside the binary carries is already
     /// registered, under another name.
     #[error("cannot register {}: its identity is already registered as \"{name}\"", .root.display())]
@@ -297,6 +301,12 @@ impl Explain for WizardError {
                     "Register it under another name with `bookrack libraries register {} \
                      --name <alias>`.",
                     root.display()
+                )),
+            Self::PortableRootRegistered { name, .. } => Problem::new(self.to_string())
+                .detail(format!("The registry records \"{name}\" at this root."))
+                .hint(format!(
+                    "Name it with `--library {name}`; to register it under the name its \
+                     manifest carries, run `bookrack libraries remove {name}` first."
                 )),
             Self::PortableIdentityTaken {
                 root,

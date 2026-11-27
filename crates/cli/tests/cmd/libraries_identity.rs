@@ -353,6 +353,75 @@ fn a_root_registered_under_another_name_is_refused_as_already_registered() {
     );
 }
 
+/// `--new-uuid` does not make a second name for a registered root
+/// legal: re-minting the root's uuid would leave the entry that
+/// already registers it caching an identity the root no longer
+/// carries.
+#[test]
+fn new_uuid_on_a_root_registered_under_another_name_leaves_its_identity_alone() {
+    let world = CopiedRoot::new();
+    let before = read(&world.registry());
+    let manifest_before = std::fs::read(manifest_path(&world.alpha)).expect("read the manifest");
+
+    let out = run(
+        &world.sandbox,
+        &[
+            "libraries",
+            "register",
+            utf8(&world.alpha),
+            "--new-uuid",
+            "--name",
+            "other",
+        ],
+    );
+
+    assert_exit(&out, 2, "a second name for a registered root, re-minted");
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("is already registered as \"alpha\""),
+        "{stderr}"
+    );
+    assert_eq!(read(&world.registry()), before);
+    assert_eq!(
+        std::fs::read(manifest_path(&world.alpha)).expect("read the manifest"),
+        manifest_before,
+        "the refusal re-minted a registered library's identity"
+    );
+}
+
+/// A scan that finds a root already registered under another name says
+/// so, rather than calling it an identity clash.
+#[test]
+fn a_scan_names_a_root_registered_under_another_name_as_registered() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.data_root("shelf");
+    bookrack_config::write_manifest(
+        &root,
+        &bookrack_config::new_manifest("shelf", bookrack_config::LibraryKind::Prod, None),
+    )
+    .expect("write the manifest");
+    sandbox.write_registry_entries(&[("alias", root.as_path())]);
+    let before = read(&sandbox.registry_path());
+    let parent = root.parent().expect("roots/").to_path_buf();
+
+    let out = run(
+        &sandbox,
+        &["libraries", "scan", utf8(&parent), "--register"],
+    );
+
+    assert_exit(&out, 0, "scan --register");
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "{} skipped: already registered as 'alias'",
+            root.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("identity"), "{stderr}");
+    assert_eq!(read(&sandbox.registry_path()), before);
+}
+
 #[test]
 fn repoint_refuses_an_entry_with_no_cached_uuid_and_a_name_not_registered() {
     let world = CopiedRoot::new();

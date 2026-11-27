@@ -153,11 +153,12 @@ pub async fn run(action: LibrariesAction, runtime_dir: Option<PathBuf>) -> Resul
         LibrariesAction::Add { .. }
         | LibrariesAction::Register { .. }
         | LibrariesAction::Remove { .. }
-        | LibrariesAction::Config { .. } => {
-            // `add` / `register` / `remove` / `config` edit the registry
-            // or a root's `config.toml` offline; `main` dispatches them
+        | LibrariesAction::Config { .. }
+        | LibrariesAction::Reissue { .. } => {
+            // `add` / `register` / `remove` / `config` / `reissue` edit
+            // the registry or a root offline; `main` dispatches them
             // before reaching this daemon path.
-            unreachable!("libraries add/register/remove/config are handled offline in main")
+            unreachable!("libraries add/register/remove/config/reissue are handled offline in main")
         }
         LibrariesAction::Mount { name } => {
             let call = prepare("library.mount", json!({ "name": name }))?;

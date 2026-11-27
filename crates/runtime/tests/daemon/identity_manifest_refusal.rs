@@ -464,3 +464,146 @@ fn library_names(resp: &Value) -> Result<Vec<&str>> {
         .ok_or_else(|| eyre!("library.list did not return an array: {resp}"))?;
     Ok(entries.iter().filter_map(|e| e["name"].as_str()).collect())
 }
+
+/// Beside a library that comes up, a root holding a catalog and no
+/// manifest is the library with its manifest gone, not an unconnected
+/// volume: the skip names `libraries reissue`, and reads as the mount
+/// that repairs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_root_holding_library_data_without_its_manifest_is_skipped_as_lost() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
+    let alpha = sandbox.data_root("alpha-served");
+    let beta = sandbox.data_root("beta-lost");
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
+    std::fs::write(beta.join("catalog.db"), b"")?;
+    register(
+        sandbox,
+        "beta",
+        &beta,
+        &new_manifest("beta", LibraryKind::Test, None).uuid,
+    );
+    let runtime_root = tempfile::tempdir()?;
+
+    let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
+    let record = skip_record(&runtime, "beta")?;
+    assert_eq!(
+        record.reason().summary,
+        "cannot serve library \"beta\": its identity manifest is missing",
+        "{:?}",
+        record.reason()
+    );
+    let hint = record.reason().data.hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.starts_with("Rewrite it from the registry with `bookrack libraries reissue beta`."),
+        "the hint names the reissue: {hint}"
+    );
+    assert!(
+        !hint.contains("Reconnect the volume") && !hint.contains("--repoint"),
+        "a lost manifest is neither an unconnected volume nor a move: {hint}"
+    );
+
+    mount_answers_with_the_skip(
+        runtime,
+        "beta",
+        record,
+        &beta,
+        vec!["catalog.db".to_string()],
+    )
+    .await
+}
+
+/// An unconnected volume is told to come back, and nothing else: it is
+/// not a move, and the library's name is quoted as every other reason
+/// quotes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_root_is_told_to_reconnect_its_volume_and_nothing_else() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
+    let alpha = sandbox.data_root("alpha-mount");
+    register(
+        sandbox,
+        "alpha",
+        &alpha,
+        &new_manifest("alpha", LibraryKind::Test, None).uuid,
+    );
+
+    let records = skipped_at_start(&["alpha"]).await?;
+    let problem = records[0].reason();
+
+    assert_eq!(
+        problem.summary,
+        "cannot serve library \"alpha\": its data root carries no identity manifest"
+    );
+    assert_eq!(
+        problem.data.hint.as_deref(),
+        Some("Reconnect the volume that holds it. Then run `bookrack libraries mount alpha`.")
+    );
+    Ok(())
+}
+
+/// An entry caching no uuid over a writable root with no manifest is
+/// judged like any other: an empty root is an unconnected volume, not
+/// an empty library to serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_writable_root_with_no_cached_uuid_is_not_served() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
+    let alpha = sandbox.data_root("alpha-mount");
+    upsert_library_entry(
+        &sandbox.registry_path(),
+        "alpha",
+        &LibraryEntryFields {
+            data_dir: alpha.clone(),
+            kind: LibraryKind::Test,
+            description: None,
+            index_profile: None,
+            created_at: None,
+            uuid: None,
+            mount_at_start: None,
+        },
+    )?;
+
+    let records = skipped_at_start(&["alpha"]).await?;
+
+    assert!(
+        records[0]
+            .reason()
+            .summary
+            .contains("carries no identity manifest"),
+        "{:?}",
+        records[0].reason()
+    );
+    assert_eq!(contents(&alpha), Vec::<String>::new());
+    Ok(())
+}
+
+/// A root the daemon cannot write to, holding library data and no
+/// manifest, is let through the identity check: whatever keeps it from
+/// serving, it is not its identity, and nothing is written to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_only_root_without_its_manifest_passes_the_identity_check() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = process_env(ProcessEnv::daemon());
+    let alpha = sandbox.data_root("alpha-read-only");
+    std::fs::write(alpha.join("catalog.db"), b"")?;
+    register(
+        sandbox,
+        "alpha",
+        &alpha,
+        &new_manifest("alpha", LibraryKind::Test, None).uuid,
+    );
+    std::fs::set_permissions(&alpha, std::fs::Permissions::from_mode(0o555))?;
+
+    let records = skipped_at_start(&["alpha"]).await;
+    let left = contents(&alpha);
+    std::fs::set_permissions(&alpha, std::fs::Permissions::from_mode(0o755))?;
+
+    let records = records?;
+    let problem = records[0].reason();
+    assert!(
+        !problem.summary.contains("identity manifest"),
+        "a read-only root is not refused for its identity: {problem:?}"
+    );
+    assert_eq!(left, ["catalog.db"], "nothing may be written to the root");
+    Ok(())
+}

@@ -139,6 +139,18 @@ pub fn detect_library(path: &Path) -> Result<DetectVerdict, DetectError> {
     }
 }
 
+/// The catalog `path` holds library data in, when it holds any: the
+/// file name of the book catalog, else of the paper catalog. A catalog
+/// is what a library writes on its first intake, so a directory with
+/// neither holds no library's data, whatever else is in it. Read-only,
+/// and an unreadable directory holds none.
+pub fn library_data_marker(path: &Path) -> Option<&'static str> {
+    [Signal::CatalogDb, Signal::PapersCatalogDb]
+        .into_iter()
+        .map(Signal::filename)
+        .find(|name| path.join(name).exists())
+}
+
 /// Collect every heuristic signal present beside `path`, in a fixed
 /// display order. Existence is the signal; the kind (file vs directory)
 /// is not checked beyond what the layout implies.

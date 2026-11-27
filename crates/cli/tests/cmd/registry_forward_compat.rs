@@ -21,6 +21,11 @@ async fn bookrack(sandbox: &Sandbox, args: &[&str]) -> Output {
 async fn clearing_the_cached_profile_removes_only_that_field() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root("lib-root");
+    bookrack_config::write_manifest(
+        &root,
+        &bookrack_config::new_manifest("lib", bookrack_config::LibraryKind::Test, None),
+    )
+    .expect("write the root's manifest");
     // The entry as another build writes it: a kind token this build
     // does not define, a cached profile, and a key it does not know.
     // JSON string escaping is a subset of TOML's, so the encoder quotes

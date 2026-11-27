@@ -33,11 +33,15 @@ struct World {
     beta: PathBuf,
 }
 
-/// Which of the two refusals a staged root earns.
+/// Which of the three refusals a staged root earns.
 #[derive(Debug, Clone, Copy)]
 enum Fault {
-    /// The root carries no manifest.
-    NoManifest,
+    /// The root carries neither a manifest nor library data: a volume
+    /// that is not connected.
+    Disconnected,
+    /// The root holds library data and no manifest: the manifest is
+    /// gone.
+    Lost,
     /// The root's manifest records another uuid.
     AnotherUuid,
 }
@@ -45,13 +49,27 @@ enum Fault {
 impl Fault {
     fn summary(self, library: &str) -> String {
         match self {
-            Fault::NoManifest => format!(
-                "cannot write to library '{library}': its data root carries no identity manifest"
+            Fault::Disconnected => format!(
+                "cannot write to library \"{library}\": its data root carries no identity manifest"
             ),
+            Fault::Lost => {
+                format!("cannot write to library \"{library}\": its identity manifest is missing")
+            }
             Fault::AnotherUuid => format!(
-                "cannot write to library '{library}': the identity manifest at its data root \
+                "cannot write to library \"{library}\": the identity manifest at its data root \
                  records another uuid"
             ),
+        }
+    }
+
+    /// The repair the hint opens with.
+    fn repair(self, library: &str) -> String {
+        match self {
+            Fault::Disconnected => "Reconnect the volume that holds it.".to_string(),
+            Fault::Lost => {
+                format!("Rewrite it from the registry with `bookrack libraries reissue {library}`.")
+            }
+            Fault::AnotherUuid => format!("If this root is \"{library}\""),
         }
     }
 }
@@ -184,6 +202,10 @@ impl World {
             .find_map(|line| line.strip_prefix("  hint: "))
             .unwrap_or_else(|| panic!("no hint line; stderr:\n{stderr}"));
         assert!(
+            hint.starts_with(&fault.repair(library)),
+            "the hint opens with the repair: {hint}"
+        );
+        assert!(
             hint.ends_with(". Then run this command again."),
             "the hint closes with the retry: {hint}"
         );
@@ -226,7 +248,7 @@ fn purge_refuses_an_empty_mount_point_and_leaves_no_lock() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.run(PURGE_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -244,7 +266,7 @@ fn purge_refuses_a_root_whose_manifest_is_gone() {
     world.unidentified_alpha();
     let before = world.snapshot();
     let out = world.run(PURGE_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Lost);
 }
 
 #[test]
@@ -253,7 +275,7 @@ fn purge_refuses_a_missing_root_before_locking() {
     world.missing_alpha();
     let before = world.snapshot();
     let out = world.run(PURGE_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -278,7 +300,7 @@ fn config_edit_refuses_an_empty_mount_point() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.run(EDIT_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -287,7 +309,7 @@ fn config_edit_does_not_create_a_missing_root() {
     world.missing_alpha();
     let before = world.snapshot();
     let out = world.run(EDIT_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -310,7 +332,7 @@ fn config_index_profile_does_not_mint_on_an_empty_mount_point() {
         "alpha",
         "index_profile=qwen3-0.6b-default",
     ]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -354,7 +376,7 @@ fn distill_build_refuses_an_empty_mount_point() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.distill(&["--library", "alpha"], &[]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -389,7 +411,7 @@ fn close_abandoned_runs_refuses_an_empty_mount_point() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.repair("--close-abandoned-runs");
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -449,7 +471,7 @@ fn apply_refuses_to_mint_on_an_empty_mount_point() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.apply(&["--library", "alpha"], &["--yes"]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -478,7 +500,7 @@ fn apply_refuses_a_root_whose_manifest_is_gone() {
     world.unidentified_alpha();
     let before = world.snapshot();
     let out = world.apply(&["--library", "alpha"], &["--yes"]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Lost);
 }
 
 #[test]

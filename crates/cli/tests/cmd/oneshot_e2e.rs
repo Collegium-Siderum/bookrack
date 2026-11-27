@@ -585,8 +585,13 @@ async fn libraries_config_set_index_profile_declares_into_the_manifest() -> Resu
             data_dir.path().display()
         ),
     )?;
-    // A root declared the old way: config.toml only, no manifest. The
-    // second key is an unrelated preference the sweep must not touch.
+    // A root declared the old way: in config.toml, its manifest naming
+    // no profile. The second key is an unrelated preference the sweep
+    // must not touch.
+    bookrack_config::write_manifest(
+        data_dir.path(),
+        &bookrack_config::new_manifest("alpha", bookrack_config::LibraryKind::Test, None),
+    )?;
     std::fs::write(
         data_dir.path().join("config.toml"),
         "index_profile = \"qwen3-0.6b-default\"\n\n[search]\ntop_k = 9\n",
@@ -613,7 +618,7 @@ async fn libraries_config_set_index_profile_declares_into_the_manifest() -> Resu
         String::from_utf8_lossy(&output.stderr),
     );
 
-    // The truth: a manifest minted for the root, carrying the reference.
+    // The truth: the root's manifest, carrying the reference.
     let manifest = std::fs::read_to_string(data_dir.path().join("bookrack-library.toml"))?;
     assert!(
         manifest.contains("index_profile = \"qwen3-0.6b-default\""),
@@ -1676,6 +1681,10 @@ async fn libraries_config_edits_root_config_offline() -> Result<()> {
     let sandbox = Sandbox::new();
     let registry_dir = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;
+    bookrack_config::write_manifest(
+        root.path(),
+        &bookrack_config::new_manifest("prod", bookrack_config::LibraryKind::Test, None),
+    )?;
     let registry_path = registry_dir.path().join("registry.toml");
     std::fs::write(
         &registry_path,
@@ -1799,6 +1808,10 @@ async fn a_root_config_with_a_retired_key_is_reported_until_the_line_goes() -> R
     let sandbox = Sandbox::new();
     let registry_dir = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;
+    bookrack_config::write_manifest(
+        root.path(),
+        &bookrack_config::new_manifest("prod", bookrack_config::LibraryKind::Test, None),
+    )?;
     let registry_path = registry_dir.path().join("registry.toml");
     std::fs::write(
         &registry_path,
@@ -1899,6 +1912,10 @@ async fn a_root_config_with_a_process_level_key_is_reported_and_annotated() -> R
     let sandbox = Sandbox::new();
     let registry_dir = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;
+    bookrack_config::write_manifest(
+        root.path(),
+        &bookrack_config::new_manifest("prod", bookrack_config::LibraryKind::Test, None),
+    )?;
     let registry_path = registry_dir.path().join("registry.toml");
     std::fs::write(
         &registry_path,

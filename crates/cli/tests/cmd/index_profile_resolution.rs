@@ -17,13 +17,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+use bookrack_config::{LibraryKind, new_manifest, write_manifest};
 use bookrack_test_support::{Sandbox, bookrack_cmd};
 
 /// One test's isolated world: a sandbox whose registry the test writes,
 /// and two data roots with stable basenames (`alpha`, `beta`) so an
-/// assertion can name the root it expects. `beta` exists only as a
-/// registry target, reached through the `{beta}` placeholder in the
-/// registry body.
+/// assertion can name the root it expects, each carrying an identity
+/// manifest the hand-written entries cache nothing of. `beta` exists
+/// only as a registry target, reached through the `{beta}` placeholder
+/// in the registry body.
 struct World {
     sandbox: Sandbox,
     registry: PathBuf,
@@ -35,6 +37,10 @@ impl World {
         let sandbox = Sandbox::new();
         let alpha = sandbox.data_root("alpha");
         let beta = sandbox.data_root("beta");
+        for (name, root) in [("alpha", &alpha), ("beta", &beta)] {
+            write_manifest(root, &new_manifest(name, LibraryKind::Test, None))
+                .expect("write the root's manifest");
+        }
         let body = registry_body
             .replace("{alpha}", alpha.to_str().expect("utf-8 path"))
             .replace("{beta}", beta.to_str().expect("utf-8 path"));
@@ -204,7 +210,7 @@ fn apply_refreshes_the_cached_copy_for_a_registered_root() {
 
     let manifest = world
         .manifest_text(&world.alpha)
-        .expect("apply mints a manifest for a root that had none");
+        .expect("alpha carries its manifest");
     assert!(
         manifest.contains("index_profile = \"qwen3-0.6b-default\""),
         "{manifest}",

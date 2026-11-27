@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use bookrack_config::{
     DetectVerdict, LIBRARY_NAME_RULE, LibraryEntry, LibraryEntryFields, LibraryKind,
-    LibraryNameError, MANIFEST_FILENAME, Signal, detect_library, list_libraries_at, new_manifest,
-    same_root, upsert_library_entry, validate_library_name, write_manifest,
+    LibraryNameError, MANIFEST_FILENAME, detect_library, library_data_marker, list_libraries_at,
+    new_manifest, same_root, upsert_library_entry, validate_library_name, write_manifest,
 };
 use bookrack_core::{Explain, Problem};
 use eyre::{Context, Result};
@@ -206,10 +206,9 @@ pub fn judge_root(path: &Path, registered: &[LibraryEntry]) -> Result<(), Create
                     reason,
                 });
             }
-            DetectVerdict::Probable { signals } | DetectVerdict::NotALibrary { signals } => signals
-                .into_iter()
-                .find(|signal| matches!(signal, Signal::CatalogDb | Signal::PapersCatalogDb))
-                .map(Signal::filename),
+            DetectVerdict::Probable { .. } | DetectVerdict::NotALibrary { .. } => {
+                library_data_marker(path)
+            }
         };
         if let Some(marker) = found {
             return Err(CreateRefusal::InUse {

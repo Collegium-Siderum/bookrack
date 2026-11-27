@@ -15,8 +15,7 @@ use bookrack_config::{
     RootConfigSetError, ScanOutcome, Signal, add_library, detect_library, find_library,
     load_root_config, mounted_volumes, parse_root_config, read_root_config_text,
     registry_target_path, remove_library, render_manifest_toml, repoint_registered_library,
-    same_root, scan_for_libraries, set_manifest_index_profile, set_root_config_values,
-    upsert_library_entry,
+    scan_for_libraries, set_manifest_index_profile, set_root_config_values, upsert_library_entry,
 };
 use bookrack_core::shell::quote_arg;
 use bookrack_core::{Explain, Problem};
@@ -151,6 +150,13 @@ fn scan_register(outcome: &ScanOutcome, kind: Option<LibraryKind>) -> Result<()>
                         eprintln!(
                             "warning: {} skipped: name '{key}' already registered; \
                              add it manually under an alias",
+                            path.display()
+                        );
+                    }
+                    Ok(AddOutcome::RootRegistered { existing_key, .. }) => {
+                        clashed += 1;
+                        eprintln!(
+                            "warning: {} skipped: already registered as '{existing_key}'",
                             path.display()
                         );
                     }
@@ -318,6 +324,10 @@ pub fn add(request: AddRequest, daemon: Option<&DaemonLibraries>) -> Result<Opti
         AddOutcome::KeyTaken { key, existing_path } => {
             Err(key_taken(&request, &path, &key, &existing_path))
         }
+        AddOutcome::RootRegistered {
+            existing_key,
+            existing_path,
+        } => Err(root_registered(&path, &existing_key, &existing_path)),
         AddOutcome::UuidClash {
             uuid,
             existing_key,
@@ -368,6 +378,28 @@ fn key_taken(request: &AddRequest, path: &Path, key: &str, existing_path: &Path)
     })
 }
 
+/// The refusal for a root another entry registers: it is that library,
+/// so the refusal names it, and offers neither a move nor a copy —
+/// re-minting its uuid would take the identity that entry caches away
+/// from it.
+fn root_registered(path: &Path, existing_key: &str, existing_path: &Path) -> Report {
+    let name = quote_arg(existing_key);
+    Report::new(BookrackCliError::InputRefused {
+        problem: Problem::new(format!(
+            "{} is already registered as {existing_key:?}",
+            path.display()
+        ))
+        .detail(format!(
+            "The registry records {existing_key:?} at {}.",
+            existing_path.display()
+        ))
+        .hint(format!(
+            "Name it with `--library {name}`; to register it under another name, run \
+             `bookrack libraries remove {name}` first."
+        )),
+    })
+}
+
 /// The command that registers `path` as a copy with an identity of its
 /// own, in the form of the verb that was run. A name the clash already
 /// holds is left for the operator to pick.
@@ -397,10 +429,6 @@ fn copy_command(request: &AddRequest, path: &str, existing_key: &str) -> String 
 /// things — so the operator is always asked, and a stdin that carries
 /// no answer names both commands instead of picking one. A move runs as
 /// `add <name> <path> --repoint` does.
-///
-/// A root the clashing entry already records is not a move or a copy
-/// but one library under a second name, and is refused: re-minting its
-/// uuid would take the identity the entry caches away from it.
 fn resolve_uuid_clash(
     registry_path: &Path,
     request: &AddRequest,
@@ -414,24 +442,6 @@ fn resolve_uuid_clash(
         existing_path,
     } = clash;
     let shown = quote_arg(&path.to_string_lossy()).into_owned();
-    if same_root(existing_path, path) {
-        return Err(Report::new(BookrackCliError::InputRefused {
-            problem: Problem::new(format!(
-                "{} is already registered as {existing_key:?}",
-                path.display()
-            ))
-            .detail(format!(
-                "Its manifest records uuid {uuid}, which the registry caches for \
-                 {existing_key:?} there."
-            ))
-            .hint(format!(
-                "Name it with `--library {}`; to register it under another name, run \
-                 `bookrack libraries remove {}` first.",
-                quote_arg(existing_key),
-                quote_arg(existing_key)
-            )),
-        }));
-    }
     let move_command = format!(
         "bookrack libraries add {} {shown} --repoint",
         quote_arg(existing_key)
@@ -991,7 +1001,7 @@ fn short_uuid(uuid: &str) -> String {
 
 /// Resolve the registry file the offline write verbs edit, the same way
 /// the daemon's fork helper does.
-fn registry_path() -> Result<PathBuf> {
+pub(crate) fn registry_path() -> Result<PathBuf> {
     registry_target_path().ok_or_else(|| {
         eyre::eyre!(
             "no registry location: set BOOKRACK_REGISTRY=<path> or ensure the platform \
@@ -1125,7 +1135,7 @@ fn root_identity_refused(refusal: OfflineWriteRefusal) -> Report {
     })
 }
 
-fn config_error(err: ConfigError) -> Report {
+pub(crate) fn config_error(err: ConfigError) -> Report {
     match &err {
         ConfigError::UnknownLibrary { .. } => Report::new(BookrackCliError::LocalUserError {
             message: err.to_string(),

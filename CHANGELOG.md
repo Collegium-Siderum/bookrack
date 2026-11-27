@@ -59,6 +59,22 @@ release workflow extracts the matching section verbatim from this file.
   start, or through `libraries mount` when `mount_at_start` is off. A
   mount the daemon refuses leaves the library registered and exits with
   the daemon's refusal.
+- **`bookrack libraries reissue <name>` writes a lost identity manifest
+  back.** For a data root that still holds the library's data and no
+  longer carries `bookrack-library.toml`: the manifest is rewritten from
+  the registry entry — the uuid it caches, so the library keeps its
+  identity, with its kind, description, creation time, and index
+  profile — and the entry caches what the manifest now records. An
+  entry that caches no uuid gets a new one, asked first unless `--yes`;
+  a creation time it does not cache is the first intake's; a profile it
+  does not cache is read off the stored vectors, and the command is
+  refused with `--index-profile <name>` in the hint when that does not
+  settle one. On a root that carries its manifest, `--index-profile`
+  names back a profile the manifest lost, when the stored vectors match
+  it; anything else is refused. Runs with no daemon in between, under
+  the root's lock; a library a running daemon serves, a root holding no
+  library data, and a read-only root are refused with exit `2`. See
+  [operating.md](docs/operating.md), *A library whose manifest is gone*.
 - **A registry entry carries `mount_at_start`.** `bookrack libraries
   add` and `libraries register` take `--no-mount-at-start`, which writes
   `mount_at_start = false` on the entry, and `--mount-at-start`, which
@@ -265,10 +281,43 @@ release workflow extracts the matching section verbatim from this file.
   daemon running, neither says anything about one.
 - **A hint that points a moved library at its new root gives
   `--repoint`.** The reasons for a library whose root is not a
-  directory or carries no manifest, the wizard's refusal of a library
-  beside the binary whose identity is registered, and `doctor`'s note
-  on a root inside the application bundle name `libraries add <name>
-  <path> --repoint`.
+  directory, the wizard's refusal of a library beside the binary whose
+  identity is registered, and `doctor`'s note on a root inside the
+  application bundle name `libraries add <name> <path> --repoint`.
+- **A root that has lost its identity manifest is told apart from a
+  volume that is not connected.** A registered root with no manifest is
+  judged by what else it holds. With no library data — no `catalog.db`
+  and no `papers_catalog.db` — it is refused as before, its hint now
+  only to reconnect the volume; holding library data, it is refused as
+  `its identity manifest is missing`, with `bookrack libraries reissue
+  <name>` in the hint. The daemon, `libraries mount`, the commands that
+  write to a library with no daemon, and `doctor`'s registry rows all
+  judge it so. A library's name is double-quoted in all three identity
+  refusals.
+- **An entry's cached uuid no longer decides whether a root with no
+  manifest is checked — breaking.** An entry caching no uuid over a
+  writable root with no manifest used to be served as it was, an empty
+  root as an empty library; it is now judged like any other. A root
+  holding library data and no manifest that the process cannot write —
+  a read-only volume registered without one — passes the identity
+  check whether or not the entry caches a uuid, where a cached uuid used
+  to refuse it, and `doctor --library <name>` reports it with an
+  `identity: unverified` row.
+- **A library that lost its index-profile reference is refused as
+  such.** A library whose manifest and registry entry name no profile,
+  and whose stored vectors were built with another model or width than
+  a library with none embeds at, is refused naming the profiles that
+  match the vectors and `bookrack libraries reissue <name>
+  --index-profile <profile>`, where it used to be refused as a stamp
+  mismatch pointing at a rebuild. A default library behind on a chunk
+  or normalize stamp is a stamp mismatch as before.
+- **A root registered under another name is refused by every registry
+  writer.** `libraries add` and `register` refuse it with or without
+  `--new-uuid`, which used to re-mint the registered library's
+  identity; `libraries scan --register` skips it as `already registered
+  as '<name>'`; and the setup wizard refuses to register a library
+  beside the binary that is registered under another name, naming it,
+  where it used to offer `--repoint` and `--new-uuid`.
 - **`bookrack init` refuses a root it cannot create a library at
   before it probes anything.** A root carrying an identity manifest,
   readable or not, or the catalog of either side (`catalog.db`,

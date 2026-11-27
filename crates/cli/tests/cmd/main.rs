@@ -33,6 +33,7 @@ mod knob_inventory_gate;
 mod libraries_identity;
 mod libraries_list_served;
 mod libraries_mount_at_start;
+mod libraries_reissue;
 mod library_required;
 mod library_routing_e2e;
 mod listing_names_its_library;

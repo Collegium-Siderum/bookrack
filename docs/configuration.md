@@ -83,16 +83,20 @@ either. Editing an entry's `index_profile` by hand therefore accomplishes
 nothing durable: the manifest outranks it, and `doctor` reports the
 difference as drift.
 
-An entry that caches a `uuid` is served only from a root whose manifest
-carries that uuid. A root with no manifest — which is what an empty
-mount point looks like while its volume is not connected — is refused
-at bring-up and by `libraries mount`, with the hint to reconnect the
-volume first or, if the library really moved, to point its entry where
-it now is with `libraries add <name> <path> --repoint`; a manifest
-recording another uuid is refused naming both. A
-refused root is left as it was found. An entry with no cached uuid (a
-read-only root registered without a manifest) is served as before, and
-`doctor` reports the gap.
+A root is served only as the library its entry registers. A manifest
+recording another uuid than the entry caches is refused naming both. A
+root with no manifest is judged by what else it holds, whether or not
+the entry caches a uuid. One with no library data — no `catalog.db` and
+no `papers_catalog.db`, which is what an empty mount point looks like
+while its volume is not connected — is refused at bring-up and by
+`libraries mount`, with the hint to reconnect the volume. One holding
+library data has lost its manifest, and is refused with `libraries
+reissue <name>` in the hint, which writes the manifest back from the
+registry (see [Operating](operating.md#a-library-whose-manifest-is-gone)).
+A refused root is left as it was found. A root holding library data and
+no manifest that this process cannot write — a read-only snapshot or
+optical volume registered without one — is not refused for its
+identity, and `doctor` reports it as unverified.
 
 The commands that write to a library without a daemon — `distill
 build`, `index-profile apply`, `libraries config` with an edit, the
@@ -113,6 +117,7 @@ bookrack libraries remove <name> [--purge]     # forget an entry (data kept)
 bookrack libraries detect <path>               # is this path a data root?
 bookrack libraries scan <parent> | --volumes   # find data roots to register
 bookrack libraries config <name> [KEY=VALUE]   # read or edit config.toml
+bookrack libraries reissue <name>              # write a lost manifest back
 bookrack libraries fork <name> --data-dir <p>  # clone into a sibling library
 ```
 
@@ -138,9 +143,11 @@ nothing else (`--mount-at-start` and `--no-mount-at-start` aside), and
 own. Any other root — another uuid, or none on either side to compare —
 is refused as a name clash before a manifest is written or re-minted. A
 root the registry already records under another name is refused as
-already registered. `--repoint` is refused for a library a running
-daemon serves: unmount it first. `add --mount` asks a running daemon to
-mount the library once it is registered.
+already registered, with or without `--new-uuid`, and its manifest is
+left as it is; `scan --register` skips such a root, and the setup
+wizard refuses to register it again. `--repoint` is refused for a
+library a running daemon serves: unmount it first. `add --mount` asks a
+running daemon to mount the library once it is registered.
 
 `add` and `register` write an identity manifest to a root that lacks one
 (previewed and confirmed first, unless `--yes`); `--new-uuid` re-mints

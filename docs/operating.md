@@ -95,6 +95,45 @@ read may need a second attempt. Read-only commands take neither.
 `bookrack quit` stops a running daemon. `bookrack logs` streams or
 snapshots its log ring (see [Observability](#observability)).
 
+### A library whose manifest is gone
+
+Every data root carries an identity manifest, `bookrack-library.toml`,
+recording the uuid the registry caches for the library. A root that
+carries none is judged by what else it holds:
+
+- **Nothing of a library** — no `catalog.db` and no
+  `papers_catalog.db` — is what the mount point of a volume that is not
+  connected looks like. The library is not served, and the reason says
+  to reconnect the volume.
+- **The library's data, with the manifest gone** — deleted, or left
+  behind by a copy that skipped it. The library is not served, and the
+  reason names `bookrack libraries reissue <name>`, which writes the
+  manifest back from the registry entry: the uuid it caches, so the
+  library keeps its identity, with its kind, description, creation
+  time, and index profile. An entry that caches no uuid gets a new one,
+  asked first unless `--yes`; a creation time it does not cache is the
+  first intake's; a profile it does not cache is read off the stored
+  vectors — none when they were built with the default model, else the
+  one profile defined on this host that matches them, and a refusal
+  naming `--index-profile` when that is not exactly one. Then run
+  `bookrack libraries mount <name>`. `reissue` runs with no daemon in
+  between, under the root's lock, and refuses a library a running
+  daemon serves.
+- **The library's data on a root this process cannot write** — a
+  read-only snapshot or optical volume — is not refused for its
+  identity: no manifest can be put there to check it against.
+  `bookrack doctor --library <name>` shows an `identity: unverified`
+  row for it.
+
+A library whose vectors were built under an index profile that neither
+its manifest nor its registry entry names any more is not served
+either: a library with no profile embeds with the default model, and
+its vectors say otherwise. The reason names the profile that matches
+the vectors, when one does; `bookrack libraries reissue <name>
+--index-profile <profile>` names it back, on a root that carries its
+manifest too, and only when the vectors match it. Changing the profile
+a library runs under is `bookrack index-profile apply`'s.
+
 ## Ingesting
 
 `bookrack ingest <path>` submits one or more files (or a directory

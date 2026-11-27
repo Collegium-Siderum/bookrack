@@ -39,8 +39,8 @@ use std::sync::Arc;
 use bookrack_catalog::Catalog;
 use bookrack_config::{
     Config, ConfigError, ConfigNotice, DEFAULT_EMBED_MODEL, DaemonConfig, DaemonFlags, EnvSnapshot,
-    LibraryEntry, LibrarySelection, ManifestError, ProfileRefDrift, ProfileRefOrigin,
-    ResolutionSource, default_registry_path, effective_profile_reference,
+    LibraryEntry, LibrarySelection, MANIFEST_FILENAME, ManifestError, ProfileRefDrift,
+    ProfileRefOrigin, ResolutionSource, default_registry_path, effective_profile_reference,
     list_libraries_with_notices, load_manifest, locate_pdfium, pdfium_library_filename,
     profile_reference_drift,
 };
@@ -54,6 +54,7 @@ use serde::Serialize;
 use crate::backend_probe::{
     EmbedBackendState, EmbedDaemonState, check_embed_backend, check_embed_daemon,
 };
+use crate::identity_check::BareRoot;
 use crate::library_create::enclosing_app_bundle;
 use crate::mcp_endpoint::McpEndpointState;
 
@@ -261,20 +262,7 @@ pub async fn gather_with(
         Reporter::InProcess { .. } => (None, None),
     };
 
-    let unnamed = matches!(target, LibraryTarget::Unnamed);
-    push_reporter_row(&mut rows, &reporter);
-    let cfg = push_data_root_row(&mut rows, target);
-    push_pdfium_row(&mut rows);
-    push_fd_limit_row(&mut rows, &reporter);
-    push_retired_variables_row(&mut rows, daemon.retired_seen());
-    if let Some(cfg) = &cfg {
-        push_root_config_row(&mut rows, cfg.config_notices(), daemon);
-        push_store_rows(&mut rows, cfg);
-        push_open_runs_row(&mut rows, cfg);
-        push_disk_free_row(&mut rows, cfg);
-    }
-    push_daemon_state_rows(&mut rows, daemon);
-    // One read feeds every registry-backed section, so they can never
+    // One read feeds every registry-backed row, so they can never
     // disagree about what the registry says.
     // root identity: registry
     let listed = list_libraries_with_notices();
@@ -283,6 +271,21 @@ pub async fn gather_with(
         Ok(None) | Err(_) => Vec::new(),
     };
     let registry = probe_registry(listed.map(|loaded| loaded.map(|loaded| loaded.entries)));
+
+    let unnamed = matches!(target, LibraryTarget::Unnamed);
+    push_reporter_row(&mut rows, &reporter);
+    let cfg = push_data_root_row(&mut rows, target);
+    push_pdfium_row(&mut rows);
+    push_fd_limit_row(&mut rows, &reporter);
+    push_retired_variables_row(&mut rows, daemon.retired_seen());
+    if let Some(cfg) = &cfg {
+        push_identity_row(&mut rows, cfg, &registry);
+        push_root_config_row(&mut rows, cfg.config_notices(), daemon);
+        push_store_rows(&mut rows, cfg);
+        push_open_runs_row(&mut rows, cfg);
+        push_disk_free_row(&mut rows, cfg);
+    }
+    push_daemon_state_rows(&mut rows, daemon);
     push_registry_consistency_rows(&mut rows, &registry);
     push_registry_notice_row(&mut rows, &notices);
     push_index_profile_coherence_rows(&mut rows, &registry);
@@ -1301,14 +1304,20 @@ fn registry_entry_issue(entry: &LibraryEntry, probe: &ManifestProbe) -> Option<S
             "'{}' identity manifest at {root} is unreadable (corrupt, or an unmounted volume): {reason}",
             entry.name
         )),
-        ManifestProbe::NoManifest => entry.uuid.as_ref().map(|_| {
-            format!(
-                "'{}' has a cached uuid but {root} carries no manifest, so the daemon refuses to \
-                 serve it; if the root sits on an external volume, reconnect the volume first, \
-                 and re-register only once the manifest is confirmed gone",
+        ManifestProbe::NoManifest => match crate::identity_check::bare_root(&entry.data_dir) {
+            BareRoot::Empty => Some(format!(
+                "'{}' data root {root} carries neither an identity manifest nor library data \
+                 (an unmounted volume?); reconnect the volume that holds it",
                 entry.name
-            )
-        }),
+            )),
+            BareRoot::Lost => Some(format!(
+                "'{}' data root {root} holds library data but its identity manifest is missing; \
+                 `bookrack libraries reissue {}` rewrites it from the registry",
+                entry.name, entry.name
+            )),
+            // Served unverified: the library-level identity row says so.
+            BareRoot::ReadOnly => None,
+        },
         ManifestProbe::Loaded { uuid } => entry
             .uuid
             .as_deref()
@@ -1322,6 +1331,35 @@ fn registry_entry_issue(entry: &LibraryEntry, probe: &ManifestProbe) -> Option<S
                     short(uuid),
                 )
             }),
+    }
+}
+
+/// One warning row when the library `cfg` resolves is served from a
+/// read-only root that carries no identity manifest: nothing checks it
+/// is the library the registry names. No row otherwise — every other
+/// identity fault is a registry row.
+fn push_identity_row(rows: &mut Vec<Row>, cfg: &Config, registry: &RegistryProbe) {
+    let RegistryProbe::Entries(entries) = registry else {
+        return;
+    };
+    let Some(entry) = cfg
+        .library()
+        .and_then(|name| entries.iter().find(|entry| entry.name == name))
+    else {
+        return;
+    };
+    if crate::identity_check::passes_unverified(entry, cfg.data_dir()) {
+        rows.push(Row {
+            label: "identity".to_string(),
+            value: "unverified".to_string(),
+            status: Status::Warn {
+                note: format!(
+                    "the read-only data root carries no {MANIFEST_FILENAME}, so nothing checks \
+                     it is the library the registry names \"{}\"",
+                    entry.name
+                ),
+            },
+        });
     }
 }
 
@@ -2859,23 +2897,42 @@ mod tests {
         assert!(unreadable.contains("unreadable"), "{unreadable}");
     }
 
+    /// With no manifest, what else the root holds decides the note,
+    /// whether or not the entry caches a uuid: an empty root is a volume
+    /// to reconnect, a root holding library data has lost its manifest,
+    /// and a read-only one is left to the library-level identity row.
+    #[cfg(unix)]
     #[test]
-    fn registry_entry_no_manifest_flags_only_a_cached_uuid() {
-        // A legacy bare root with no cached uuid is consistent; one that
-        // caches a uuid but has lost its manifest is not.
-        assert!(registry_entry_issue(&entry("legacy", None), &ManifestProbe::NoManifest).is_none());
-        let note = registry_entry_issue(&entry("cached", Some("u")), &ManifestProbe::NoManifest)
-            .expect("a cached uuid without a manifest is flagged");
-        // Reconnecting an unmounted volume comes before re-registering:
-        // re-registering against an empty mount point mints a new
-        // identity for a root that is not the library.
-        let reconnect = note
-            .find("reconnect")
-            .expect("the note says to reconnect the volume");
-        let reregister = note
-            .find("re-register")
-            .expect("the note says when to re-register");
-        assert!(reconnect < reregister, "{note}");
+    fn registry_entry_no_manifest_is_judged_by_what_the_root_holds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for uuid in [Some("u"), None] {
+            let empty = tempfile::tempdir().expect("tempdir");
+            let mut e = entry("alpha", uuid);
+            e.data_dir = empty.path().to_path_buf();
+            let note = registry_entry_issue(&e, &ManifestProbe::NoManifest)
+                .expect("an empty root is flagged");
+            assert!(note.contains("reconnect the volume"), "{uuid:?}: {note}");
+            assert!(!note.contains("reissue"), "{uuid:?}: {note}");
+
+            let lost = tempfile::tempdir().expect("tempdir");
+            std::fs::write(lost.path().join("catalog.db"), b"").expect("seed a catalog");
+            e.data_dir = lost.path().to_path_buf();
+            let note = registry_entry_issue(&e, &ManifestProbe::NoManifest)
+                .expect("a lost manifest is flagged");
+            assert!(
+                note.contains("`bookrack libraries reissue alpha`"),
+                "{uuid:?}: {note}"
+            );
+            assert!(!note.contains("refuses"), "{uuid:?}: {note}");
+
+            std::fs::set_permissions(lost.path(), std::fs::Permissions::from_mode(0o555))
+                .expect("make the root read-only");
+            let read_only = registry_entry_issue(&e, &ManifestProbe::NoManifest);
+            std::fs::set_permissions(lost.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("make the root writable again");
+            assert!(read_only.is_none(), "{uuid:?}: {read_only:?}");
+        }
     }
 
     #[test]

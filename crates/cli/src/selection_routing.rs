@@ -74,7 +74,8 @@ pub(crate) fn resolves_root_locally(command: &Command) -> bool {
             | LibrariesAction::Add { .. }
             | LibrariesAction::Register { .. }
             | LibrariesAction::Remove { .. }
-            | LibrariesAction::Config { .. } => true,
+            | LibrariesAction::Config { .. }
+            | LibrariesAction::Reissue { .. } => true,
             LibrariesAction::List { .. }
             | LibrariesAction::Info { .. }
             | LibrariesAction::Fork { .. }

@@ -351,6 +351,55 @@ async fn an_identity_registered_under_another_name_refuses_the_registration() {
     );
 }
 
+/// The library beside the binary is already registered, under another
+/// name than its manifest's: it is that library, so the refusal names
+/// it and offers neither a move nor a re-minted identity, and the
+/// registry and the manifest are left as they were.
+#[tokio::test]
+async fn a_root_registered_under_another_name_refuses_the_registration_naming_it() {
+    let sandbox = process_env(ProcessEnv::isolated());
+    let root = sandbox.data_root("portable-library");
+    write_manifest(&root, &new_manifest("stick", LibraryKind::Prod, None)).expect("manifest");
+    let manifest_path = root.join(bookrack_config::MANIFEST_FILENAME);
+    let manifest_before = std::fs::read(&manifest_path).expect("read the manifest");
+    let before = sandbox.write_registry_entries(&[("original", root.as_path())]);
+    let before = std::fs::read_to_string(&before).expect("read the registry");
+    let driver = MockDriver {
+        data_root: root.clone(),
+        register: true,
+        ..Default::default()
+    };
+
+    let err = Wizard::run(&driver, WizardOpts::default())
+        .await
+        .expect_err("a registered root must refuse a second name");
+
+    let refusal = err
+        .downcast_ref::<WizardError>()
+        .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
+    let problem = bookrack_core::Explain::explain(refusal);
+    assert!(
+        problem
+            .summary
+            .contains("is already registered as \"original\""),
+        "{problem:?}"
+    );
+    let hint = problem.data.hint.unwrap_or_default();
+    assert!(hint.contains("--library original"), "{hint}");
+    assert!(
+        !hint.contains("--repoint") && !hint.contains("--new-uuid"),
+        "a registered root is neither moved nor copied: {hint}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.registry_path()).expect("read the registry"),
+        before
+    );
+    assert_eq!(
+        std::fs::read(&manifest_path).expect("read the manifest"),
+        manifest_before
+    );
+}
+
 /// The library is registered, and its manifest named, under the name
 /// the name question settles; the question is offered the data root's
 /// directory name.

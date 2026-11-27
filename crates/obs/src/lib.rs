@@ -139,8 +139,10 @@ where
 }
 
 /// Probe whether `dir` accepts file creation by writing and removing a
-/// short-named sentinel file. Returns `true` on success.
-fn probe_writable(dir: &Path) -> bool {
+/// short-named sentinel file. Returns `true` on success; a read-only
+/// volume, a directory the process may not write to, and one that is
+/// gone all answer `false`.
+pub fn probe_writable(dir: &Path) -> bool {
     let probe = dir.join(".bookrack-writable-probe");
     let opened = std::fs::OpenOptions::new()
         .write(true)

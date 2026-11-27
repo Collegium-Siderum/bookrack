@@ -151,6 +151,21 @@ entry by running `add` on the new path adds `--repoint`; one that
 registered a copy under the original's name registers it under another
 name with `--new-uuid`.
 
+### A root with no manifest
+
+From 0.15.0 a registered root that carries no identity manifest is
+judged by what it holds, whatever its entry caches. An entry with no
+cached uuid over an empty root, which earlier builds served as an empty
+library, is refused as a volume that is not connected; one over a root
+holding library data is refused as a lost manifest, and `bookrack
+libraries reissue <name>` writes the manifest back — under a new uuid,
+asked first, since the entry caches none. A read-only root holding
+library data passes the identity check unverified whether or not its
+entry caches a uuid. A library that runs under an index profile only the registry
+cache named keeps running; one whose reference is gone from both is
+refused until `libraries reissue <name> --index-profile <profile>`
+names it back.
+
 ### A queue file under a library's root
 
 Builds before 0.10.0 kept the ingest queue as `.bookrack-queue.json`
