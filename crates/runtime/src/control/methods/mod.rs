@@ -830,6 +830,34 @@ pub(crate) fn test_method_context(
     dir: &std::path::Path,
     library_name: Option<&str>,
 ) -> MethodContext {
+    build_test_method_context(
+        dir,
+        library_name,
+        |events| Arc::new(host_session::DaemonChangeSink::new(events.clone())),
+        false,
+    )
+}
+
+/// [`test_method_context`] whose registry reports its write sessions to
+/// `sink` instead of the daemon's event stream, on a host that spawned a
+/// queue worker when `queue_worker_enabled`.
+#[cfg(test)]
+pub(crate) fn test_method_context_with(
+    dir: &std::path::Path,
+    library_name: Option<&str>,
+    sink: Arc<dyn bookrack_ops::write_session::ChangeSink>,
+    queue_worker_enabled: bool,
+) -> MethodContext {
+    build_test_method_context(dir, library_name, |_| sink, queue_worker_enabled)
+}
+
+#[cfg(test)]
+fn build_test_method_context(
+    dir: &std::path::Path,
+    library_name: Option<&str>,
+    sink: impl FnOnce(&EventStreamHandle) -> Arc<dyn bookrack_ops::write_session::ChangeSink>,
+    queue_worker_enabled: bool,
+) -> MethodContext {
     use crate::control::events::{DaemonState, DaemonStateFlag};
 
     let name = library_name.unwrap_or("default");
@@ -838,10 +866,7 @@ pub(crate) fn test_method_context(
     let event_stream = EventStreamHandle::new(8, state);
     let (shutdown_tx, _) = broadcast::channel(8);
     MethodContext {
-        registry: LibraryRegistry::from_handles_with_sink(
-            [handle],
-            Arc::new(host_session::DaemonChangeSink::new(event_stream.clone())),
-        ),
+        registry: LibraryRegistry::from_handles_with_sink([handle], sink(&event_stream)),
         mcp_addr: String::new(),
         queue_state: Arc::new(Mutex::new(QueueState::default())),
         queue_state_path: dir.join("queue.json"),
@@ -864,7 +889,7 @@ pub(crate) fn test_method_context(
         )),
         config_snapshot: Arc::default(),
         mcp_tools: Arc::new(Vec::new()),
-        queue_worker_enabled: false,
+        queue_worker_enabled,
         rerank_slots: None,
         control_socket: None,
         queue_paused: Arc::new(AtomicBool::new(false)),
@@ -1058,6 +1083,108 @@ mod tests {
         assert_eq!(err.code, INVALID_PARAMS);
         assert_eq!(err.message, "refused as given");
         assert!(err.data.is_none(), "{err:?}");
+    }
+
+    /// The write sessions a registry opened, in order.
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<bookrack_ops::write_session::WriteIntent>>);
+
+    impl RecordingSink {
+        fn take_started(&self) -> Vec<bookrack_ops::write_session::WriteIntent> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl bookrack_ops::write_session::ChangeSink for RecordingSink {
+        fn exclusive_write_started(&self, intent: &bookrack_ops::write_session::WriteIntent) {
+            self.0.lock().unwrap().push(intent.clone());
+        }
+        fn library_changed(&self, _library: &str) {}
+        fn exclusive_write_ended(&self, _intent: &bookrack_ops::write_session::WriteIntent) {}
+    }
+
+    async fn call(ctx: &MethodContext, method: &str, params: Value) -> DispatchOutcome {
+        let req = Request {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: method.to_string(),
+            params: Some(params),
+        };
+        dispatch(&req, ctx)
+            .await
+            .unwrap_or_else(|e| panic!("{method} must answer: {e:?}"))
+    }
+
+    fn kind_of(method: &str) -> &'static str {
+        HOST_METHODS
+            .iter()
+            .find(|sig| sig.name == method)
+            .unwrap_or_else(|| panic!("{method} is a host method"))
+            .kind
+    }
+
+    /// Each kind of host write does what makes it one: a store write
+    /// opens one write session, a queue verb changes the persistent
+    /// queue without one, and the lifecycle write signals the shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_write_categories_match_declared_write_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let ctx = test_method_context_with(
+            dir.path(),
+            Some("alpha"),
+            Arc::clone(&sink) as Arc<dyn bookrack_ops::write_session::ChangeSink>,
+            true,
+        );
+        bookrack_corpus::Corpus::open_for_write(&dir.path().join("corpus.db"))
+            .expect("corpus")
+            .reconcile_index_stamps(
+                &bookrack_ops::pipeline::common::stamps::current_index_stamps("test-model", 8),
+            )
+            .expect("index stamps");
+        bookrack_vectors::ChunkStore::open_for_write(&dir.path().join("lancedb"), 8)
+            .await
+            .expect("chunk table");
+
+        assert_eq!(kind_of("vectors.drop"), "write");
+        call(
+            &ctx,
+            "vectors.drop",
+            json!({ "library": "alpha", "yes": true }),
+        )
+        .await;
+        let started = sink.take_started();
+        assert_eq!(started.len(), 1, "vectors.drop opened {started:?}");
+
+        let queued = |ctx: &MethodContext| {
+            let state = ctx.queue_state.lock().unwrap();
+            (state.jobs.len(), state.paused)
+        };
+        assert_eq!(kind_of("queue.pause"), "write");
+        call(&ctx, "queue.pause", Value::Null).await;
+        assert_eq!(queued(&ctx), (0, true), "queue.pause pauses the queue");
+        assert!(ctx.queue_paused.load(std::sync::atomic::Ordering::SeqCst));
+        for (method, file) in [("ingest.submit", "book.txt"), ("glean.submit", "paper.pdf")] {
+            assert_eq!(kind_of(method), "write");
+            let path = dir.path().join(file);
+            std::fs::write(&path, b"x").unwrap();
+            let before = queued(&ctx).0;
+            call(&ctx, method, json!({ "library": "alpha", "paths": [path] })).await;
+            assert_eq!(queued(&ctx).0, before + 1, "{method} queues one job");
+        }
+        assert!(
+            sink.take_started().is_empty(),
+            "a queue verb opened a write session"
+        );
+
+        assert_eq!(kind_of("daemon.shutdown"), "write");
+        let mut shutdown = ctx.shutdown_tx.subscribe();
+        assert!(matches!(
+            call(&ctx, "daemon.shutdown", Value::Null).await,
+            DispatchOutcome::Shutdown(_)
+        ));
+        shutdown.try_recv().expect("the shutdown is signalled");
+        assert!(sink.take_started().is_empty());
     }
 
     #[test]
