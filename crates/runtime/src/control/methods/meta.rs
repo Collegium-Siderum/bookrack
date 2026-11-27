@@ -31,6 +31,10 @@ pub struct MethodSignature {
     /// "routed"`. `"library"` everywhere but `library.info`, whose own
     /// `name` parameter predates the shared spelling.
     pub library_key: Option<&'static str>,
+    /// The params keys through which the caller names host paths, and
+    /// whether the method reads or writes at each.
+    #[serde(skip)]
+    pub locations: &'static [bookrack_ops::methods::HostLocation],
 }
 
 /// One row in the `daemon.mcp_tools` response. Populated at daemon
@@ -67,8 +71,37 @@ pub fn mcp_tools_rpc(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{HOST_METHODS, method_signatures};
+    use std::collections::BTreeSet;
+
+    use bookrack_ops::methods::host_path_keys_in_schema;
+
+    use super::super::{HOST_LOCATION_SCHEMAS, HOST_METHODS, method_signatures};
     use super::*;
+
+    /// A host row that declares locations declares exactly the host
+    /// paths its params schema carries, each key once; a row declaring
+    /// none names no params type to read them from.
+    #[test]
+    fn host_location_schemas_match_declared_locations() {
+        let mut located = 0;
+        for (name, locations, schema) in HOST_LOCATION_SCHEMAS {
+            let Some(schema) = schema else {
+                assert!(locations.is_empty(), "{name}: {locations:?}");
+                continue;
+            };
+            let declared: Vec<&str> = locations.iter().map(|at| at.key).collect();
+            let keys: BTreeSet<String> = declared.iter().map(|key| key.to_string()).collect();
+            assert!(!declared.is_empty(), "{name} declares no location");
+            assert_eq!(keys.len(), declared.len(), "{name}: {declared:?}");
+            assert_eq!(
+                host_path_keys_in_schema(&schema()),
+                keys,
+                "{name}: the params carry other host paths than the row declares"
+            );
+            located += 1;
+        }
+        assert!(located > 0, "no host row declares a location");
+    }
 
     /// The `daemon.methods` response lists every row of both tables,
     /// the host's first, under its registered name.

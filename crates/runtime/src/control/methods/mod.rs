@@ -251,7 +251,11 @@ use verify::VerifyParams;
 ///    * `unrouted` — the method answers about the daemon or about
 ///      every library at once, so a selection naming one library
 ///      cannot be honoured and must be refused rather than dropped.
-/// 5. The method `name` and `=> handler` path (omitted for `sidebar`
+/// 5. `locations(<Params>)`, optional — the method takes host paths
+///    the caller names, under the keys the params type's
+///    [`LocatedParams`](bookrack_ops::methods::LocatedParams) impl
+///    declares; a row without it names none.
+/// 6. The method `name` and `=> handler` path (omitted for `sidebar`
 ///    entries).
 ///
 /// The macro emits both the public `HOST_METHODS` const and the
@@ -265,6 +269,7 @@ use verify::VerifyParams;
 macro_rules! methods {
     (
         $( $kind:ident $queue:ident $shape:ident $selection:ident $( ( $params:path ) )?
+           $( locations ( $located:path ) )?
            $name:literal $( => $handler:path )? ),* $(,)?
     ) => {
         pub const HOST_METHODS: &[meta::MethodSignature] = &[
@@ -275,7 +280,26 @@ macro_rules! methods {
                     queue_bound: methods!(@queue $queue),
                     selection: methods!(@selection $selection),
                     library_key: methods!(@key $selection $( ( $params ) )?),
+                    locations: methods!(@locations $( $located )?),
                 },
+            )*
+        ];
+
+        /// Each row's name and declared locations beside the schema of
+        /// the params type that declares them, `None` for a row naming
+        /// no host path.
+        #[cfg(test)]
+        const HOST_LOCATION_SCHEMAS: &[(
+            &str,
+            &[bookrack_ops::methods::HostLocation],
+            Option<bookrack_ops::methods::SchemaFn>,
+        )] = &[
+            $(
+                (
+                    $name,
+                    methods!(@locations $( $located )?),
+                    methods!(@location_schema $( $located )?),
+                ),
             )*
         ];
 
@@ -311,6 +335,16 @@ macro_rules! methods {
     };
     (@key process)  => { None };
     (@key unrouted) => { None };
+
+    (@locations $located:path) => {
+        <$located as bookrack_ops::methods::LocatedParams>::LOCATIONS
+    };
+    (@locations) => { &[] };
+
+    (@location_schema $located:path) => {
+        Some(bookrack_ops::methods::input_schema::<$located> as bookrack_ops::methods::SchemaFn)
+    };
+    (@location_schema) => { None };
 
     (@stmt sync $name:literal => $handler:path; $m:expr, $p:expr, $c:expr) => {
         if $m == $name {
@@ -349,8 +383,10 @@ methods! {
 
     // library admin
     read  no_queue sync    unrouted                   "library.list" => reads::library_list_rpc,
-    write no_queue async   unrouted                   "library.create" => libraries::create,
-    write no_queue async   routed(LibraryForkParams)  "library.fork" => libraries::fork,
+    write no_queue async   unrouted locations(libraries::LibraryCreateParams)
+        "library.create" => libraries::create,
+    write no_queue async   routed(LibraryForkParams) locations(LibraryForkParams)
+        "library.fork" => libraries::fork,
     write no_queue async   unrouted                   "library.mount" => libraries::mount,
     write no_queue async   unrouted                   "library.unmount" => libraries::unmount,
 
@@ -359,9 +395,11 @@ methods! {
     read  no_queue sync    unrouted                   "events.snapshot" => reads::events_snapshot,
 
     // ingest / glean
-    write queue    async   routed(IngestSubmitParams) "ingest.submit" => ingest::submit,
+    write queue    async   routed(IngestSubmitParams) locations(IngestSubmitParams)
+        "ingest.submit" => ingest::submit,
     write queue    async   process                    "ingest.cancel" => ingest::cancel,
-    write queue    async   routed(GleanSubmitParams)  "glean.submit" => glean::submit,
+    write queue    async   routed(GleanSubmitParams) locations(GleanSubmitParams)
+        "glean.submit" => glean::submit,
 
     // book vectors / corpus / stamps
     write queue    async   routed(VectorsRebuildParams) "vectors.rebuild" => vectors::rebuild,
@@ -374,7 +412,8 @@ methods! {
 
     // remove / dryrun (books)
     write queue    async   routed(RemoveParams)       "remove" => remove::run,
-    write queue    async   routed(DryrunParams)       "dryrun" => dryrun::run,
+    write queue    async   routed(DryrunParams) locations(DryrunParams)
+        "dryrun" => dryrun::run,
 
     // paper maintenance triplet
     write queue    async   routed(PapersRemoveParams) "papers.remove" => papers_remove::run,
@@ -390,7 +429,8 @@ methods! {
         "papers.vectors_drop" => papers_vectors::drop_index,
     write queue    async   routed(PaperStampsReconcileParams)
         "papers.stamps_reconcile" => papers_stamps::reconcile,
-    write queue    async   routed(PapersDryrunParams) "papers.dryrun" => papers_dryrun::run,
+    write queue    async   routed(PapersDryrunParams) locations(PapersDryrunParams)
+        "papers.dryrun" => papers_dryrun::run,
 
     // paper metadata curation
     write no_queue async   routed(PapersMetadataReauditParams)
@@ -417,6 +457,7 @@ methods! {
     // verify / diagnose / logs
     read  no_queue async   routed(VerifyParams)       "verify.run" => verify::run_rpc,
     read  no_queue async   routed(diagnose::DiagnoseRunParams)
+        locations(diagnose::DiagnoseRunParams)
         "diagnose.run" => diagnose::run,
     read  no_queue sync    process                    "logs.tail" => logs::tail,
 }
@@ -527,6 +568,7 @@ fn library_signature(spec: &MethodSpec) -> meta::MethodSignature {
         queue_bound: spec.needs_queue,
         selection,
         library_key,
+        locations: spec.locations,
     }
 }
 

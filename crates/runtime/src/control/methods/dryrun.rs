@@ -6,9 +6,8 @@
 
 // Parallel implementation: control-dryrun.
 
-use std::path::PathBuf;
-
 use bookrack_ops::audit_overlay::require_known_profile;
+use bookrack_ops::methods::HostPath;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -17,11 +16,11 @@ use crate::cmd::dryrun;
 use crate::control::error_map::{handler_err, ops_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DryrunParams {
-    path: PathBuf,
+    path: HostPath,
     #[serde(default)]
-    out: Option<PathBuf>,
+    out: Option<HostPath>,
     #[serde(default)]
     no_chunk: bool,
     /// Optional book-side audit profile name. Absent means the
@@ -33,6 +32,11 @@ pub struct DryrunParams {
     /// The library this call acts on.
     library: String,
 }
+
+bookrack_ops::located_params!(DryrunParams {
+    path: read,
+    out: write,
+});
 
 pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: DryrunParams = match params {

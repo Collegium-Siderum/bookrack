@@ -10,8 +10,6 @@
 //! `library.mount` / `library.unmount` — change the set of libraries
 //! the daemon serves.
 
-use std::path::PathBuf;
-
 use bookrack_config::{LibraryKind, registry_target_path};
 use bookrack_core::Problem;
 use serde::Deserialize;
@@ -23,18 +21,21 @@ use super::MethodContext;
 use super::host_session::run_host_write;
 use crate::cmd::libraries::CopyMode;
 use crate::library_create::{CreateSpec, create_library};
+use bookrack_ops::methods::HostPath;
 use bookrack_ops::write_session::ChangeSet;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct LibraryCreateParams {
     /// The name to register the library under.
     pub name: String,
     /// The data root to create it at, as an absolute path.
-    pub root: PathBuf,
+    pub root: HostPath,
     /// The index profile the library is built under.
     #[serde(default)]
     pub index_profile: Option<String>,
 }
+
+bookrack_ops::located_params!(LibraryCreateParams { root: write });
 
 /// Create a library at a new data root, register it, and serve it.
 ///
@@ -63,7 +64,7 @@ pub async fn create(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
     })?;
     let spec = CreateSpec {
         name: parsed.name,
-        root: parsed.root,
+        root: parsed.root.into_path_buf(),
         kind: LibraryKind::Prod,
         index_profile: parsed.index_profile,
     };
@@ -100,10 +101,10 @@ pub async fn create(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
     .await
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct LibraryForkParams {
     pub new_name: String,
-    pub data_dir: PathBuf,
+    pub data_dir: HostPath,
     /// `"hardlink"` (default) or `"copy"`. Mirrors the cli's
     /// `--copy-mode` flag.
     #[serde(default = "default_copy_mode")]
@@ -118,6 +119,8 @@ pub struct LibraryForkParams {
     /// once: the source is named here, the copy by `new_name`.
     library: String,
 }
+
+bookrack_ops::located_params!(LibraryForkParams { data_dir: write });
 
 fn default_copy_mode() -> String {
     "hardlink".to_string()
@@ -157,7 +160,7 @@ pub async fn fork(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, 
         .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
-    let target = parsed.data_dir.clone();
+    let target = parsed.data_dir.clone().into_path_buf();
     let new_name = parsed.new_name.clone();
     // A daemon that cannot mount still forks: the clone is a real
     // library on disk either way, and refusing to make one because

@@ -11,8 +11,7 @@
 
 // Parallel implementation: control-intake.
 
-use std::path::PathBuf;
-
+use bookrack_ops::methods::HostPath;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -22,15 +21,17 @@ use crate::control::events::Event;
 use crate::control::jsonrpc::{INVALID_PARAMS, RpcError};
 use crate::queue;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GleanSubmitParams {
-    paths: Vec<PathBuf>,
+    paths: Vec<HostPath>,
     library: String,
     #[serde(default)]
     priority: Option<PriorityRepr>,
     #[serde(default)]
     force: bool,
 }
+
+bookrack_ops::located_params!(GleanSubmitParams { paths: read });
 
 pub async fn submit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: GleanSubmitParams = match params {
@@ -55,6 +56,11 @@ pub async fn submit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
     for path in &parsed.paths {
         queue::check_extension_supported(path).map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?;
     }
+    let paths: Vec<_> = parsed
+        .paths
+        .into_iter()
+        .map(HostPath::into_path_buf)
+        .collect();
     let (ids, tick) = super::queue_writes::enqueue_against(ctx, &library, |guard| {
         // The paper pipeline reads its audit profile from the daemon's
         // `glean_params_template` (paper_audit_profile). The book-side
@@ -62,7 +68,7 @@ pub async fn submit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
         // jobs, so pass `None` here.
         queue::enqueue_files(
             guard,
-            &parsed.paths,
+            &paths,
             &library,
             bookrack_core::ItemKind::Paper,
             priority,
