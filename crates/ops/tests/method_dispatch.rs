@@ -29,7 +29,9 @@ use bookrack_ops::error_class::ErrorKind;
 use bookrack_ops::methods::dispatch::{
     DispatchContext, DispatchError, HostContext, Reply, dispatch,
 };
-use bookrack_ops::methods::{LIBRARY_METHODS, Selection, Surface, library_method};
+use bookrack_ops::methods::{
+    Access, LIBRARY_METHODS, MethodSpec, RegionKind, Selection, Surface, library_method,
+};
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSink, Region, WriteIntent};
@@ -64,6 +66,13 @@ impl Embedder for Fake {
 struct RecordedSink {
     started: Mutex<Vec<WriteIntent>>,
     announced: Mutex<Vec<String>>,
+}
+
+impl RecordedSink {
+    /// The sessions opened since the last call, oldest first.
+    fn take_started(&self) -> Vec<WriteIntent> {
+        std::mem::take(&mut *self.started.lock().unwrap())
+    }
 }
 
 impl ChangeSink for RecordedSink {
@@ -1027,8 +1036,9 @@ async fn a_metadata_listing_refuses_a_filter_value_outside_the_vocabulary() {
     }
 }
 
-/// Every method of the table, in the order [`every_library_method_runs_against_the_fixture`]
-/// calls them: a write that needs an earlier one's row runs after it.
+/// Every method of the table, in the order
+/// [`every_library_method_honours_its_declared_access_and_region`] calls
+/// them: a write that needs an earlier one's row runs after it.
 const EVERY_METHOD: [&str; 40] = [
     "library.info",
     "library.stats",
@@ -1121,11 +1131,13 @@ fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Valu
 }
 
 /// Every method of the table runs to an answer against the fixture
-/// when its params are valid, and no item read answers `null`: a check
-/// on what a call did is then a check on the method's own body rather
-/// than on a refusal or an early return ahead of it.
+/// when its params are valid, no item read answers `null`, and each
+/// does to the stores what its row declares: a read opens no write
+/// session, and a write opens exactly one, over a region of the kind
+/// its row names. An answer that is not a refusal or an early return
+/// makes this a check on each method's own body.
 #[tokio::test]
-async fn every_library_method_runs_against_the_fixture() {
+async fn every_library_method_honours_its_declared_access_and_region() {
     let fx = Fixture::build().await;
     let targets = fx.seed_targets();
     let listed: BTreeSet<_> = LIBRARY_METHODS.iter().map(|spec| spec.name).collect();
@@ -1148,8 +1160,68 @@ async fn every_library_method_runs_against_the_fixture() {
             .await
             .unwrap_or_else(|e| panic!("{name} must answer: {e:?}"));
         assert_ne!(reply.value, Value::Null, "{name} found what it addresses");
+        let started = fx.sink.take_started();
+        match library_method(name).expect("a table row").access {
+            Access::Read => assert!(
+                started.is_empty(),
+                "{name} is declared a read and opened {started:?}"
+            ),
+            Access::Write { region } => {
+                assert_eq!(started.len(), 1, "{name} opened {started:?}");
+                assert!(
+                    region.matches_region(&started[0].region),
+                    "{name} is declared a write over {region:?} and opened {:?}",
+                    started[0].region
+                );
+            }
+        }
         if name == "metadata.contributor_add" {
             contributor = reply.value["contributor_id"].as_i64();
+        }
+    }
+}
+
+/// A write branch opens its session only over the region its row
+/// declares. Run under a row declaring a read, or a write over the
+/// other region, each write branch fails as a fault and opens no
+/// session.
+#[tokio::test]
+async fn a_write_branch_refuses_a_mismatched_declared_access() {
+    let fx = Fixture::build().await;
+    let targets = fx.seed_targets();
+    for name in ["reference.overlay_set", "metadata.set"] {
+        let row = library_method(name).expect("a table row");
+        let Access::Write { region } = row.access else {
+            panic!("{name} is declared a write");
+        };
+        let other = if region == RegionKind::Curation {
+            RegionKind::Reference
+        } else {
+            RegionKind::Curation
+        };
+        for access in [Access::Read, Access::Write { region: other }] {
+            let spec = MethodSpec { access, ..*row };
+            let ctx = DispatchContext {
+                registry: &fx.registry,
+                caller: &Caller::control_plane(),
+                host: &Host { fail: false },
+            };
+            let params = named(
+                name,
+                Surface::ControlPlane,
+                valid_params(name, &targets, None),
+            );
+            let refused = judged(dispatch(&ctx, &spec, Surface::ControlPlane, Some(params)).await);
+            assert_eq!(
+                refused.kind,
+                ErrorKind::Internal,
+                "{name} under {access:?}: {}",
+                refused.problem.summary
+            );
+            assert!(
+                fx.sink.take_started().is_empty(),
+                "{name} under {access:?} opened a session"
+            );
         }
     }
 }

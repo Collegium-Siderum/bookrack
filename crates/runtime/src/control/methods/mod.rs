@@ -34,7 +34,7 @@ use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::stream::LogStreamHandle;
 use bookrack_ops::methods::dispatch::check_library_named;
-use bookrack_ops::methods::{Access, LIBRARY_METHODS, MethodSpec, Selection, library_method};
+use bookrack_ops::methods::{LIBRARY_METHODS, MethodSpec, Selection, library_method};
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSet, Region, SessionRunError, WriteSession};
 use bookrack_ops::{Caller, OpsError};
@@ -523,11 +523,7 @@ fn library_signature(spec: &MethodSpec) -> meta::MethodSignature {
     };
     meta::MethodSignature {
         name: spec.name,
-        kind: match spec.access {
-            Access::Read => "read",
-            Access::Write { .. } | Access::Bookkeeping => "write",
-            Access::Stream => "stream",
-        },
+        kind: spec.access.as_wire_str(),
         queue_bound: spec.needs_queue,
         selection,
         library_key,

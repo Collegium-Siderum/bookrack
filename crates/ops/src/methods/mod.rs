@@ -4,12 +4,13 @@
 //!
 //! A [`MethodSpec`] declares everything a transport needs to serve a
 //! method without a table of its own: the wire names it answers to on
-//! the control plane and over MCP, what it touches ([`Access`]), how a
-//! library selection reaches it ([`Selection`]), the JSON Schema of its
-//! parameters on each surface, and the shape of its answer
-//! ([`Output`]). [`LIBRARY_METHODS`] lists the methods that act on one
-//! library; the host's own methods — the daemon, the queue, the
-//! session — are listed by the host.
+//! the control plane and over MCP, what it does to the gated stores
+//! ([`Access`]), which caller-named host paths it reads or writes
+//! ([`HostLocation`]), how a library selection reaches it
+//! ([`Selection`]), the JSON Schema of its parameters on each surface,
+//! and the shape of its answer ([`Output`]). [`LIBRARY_METHODS`] lists
+//! the methods that act on one library; the host's own methods — the
+//! daemon, the queue, the session — are listed by the host.
 //!
 //! [`dispatch::dispatch`] runs a method from the table. The body of
 //! every method is written once there, and both transports reach it:
@@ -22,8 +23,12 @@ mod table;
 
 pub use table::LIBRARY_METHODS;
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// A params type that carries a library selection.
@@ -43,41 +48,271 @@ pub trait RoutedParams {
     fn library(&self) -> Option<&str>;
 }
 
-/// What a write may lock, as the table declares it. Each kind names a
+/// What a table-driven library write locks. Each kind names a
 /// [`crate::write_session::Region`] without the item it addresses; the
 /// dispatcher fills that in from the call's params.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionKind {
-    /// The whole library.
-    Library,
-    /// Bringing new items in.
-    Intake,
-    /// One item's derived data.
-    Item,
     /// One item's curated record.
     Curation,
     /// The entries of one reference book.
     Reference,
-    /// The set of served libraries.
-    Host,
 }
 
-/// What a method touches.
+impl RegionKind {
+    /// Whether `region` is a region of this kind.
+    pub const fn matches_region(self, region: &crate::write_session::Region) -> bool {
+        use crate::write_session::Region;
+        matches!(
+            (self, region),
+            (RegionKind::Curation, Region::Curation { .. })
+                | (RegionKind::Reference, Region::Reference { .. })
+        )
+    }
+}
+
+/// The coarse read/write class of an entry on the storage axis, as
+/// `daemon.methods` reports it. Tables whose entries open no library
+/// write session — the MCP session tools — declare it directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessKind {
+    /// Leaves the gated stores and the daemon's persistent state as
+    /// they were. Bookkeeping rows and artifacts may still be written;
+    /// see [`Access::Read`].
+    Read,
+    /// Writes the gated stores, the persistent queue, the served set of
+    /// libraries, or the daemon's lifecycle.
+    Write,
+}
+
+impl AccessKind {
+    /// The token `daemon.methods` reports for this class.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            AccessKind::Read => "read",
+            AccessKind::Write => "write",
+        }
+    }
+}
+
+/// What a library method does to the gated stores: the library's
+/// SQLite databases and vector tables, reached only through their
+/// doors.
+///
+/// This is the method-level axis. It is distinct from
+/// `bookrack_dbkit::Access`, which says how one SQLite file is opened
+/// (read-only, bookkeeping only, or writable): a method declared
+/// [`Access::Read`] still opens the bookkeeping door to record its call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Reads the library's stores. A search still appends its own
-    /// retrieval record.
+    /// Opens no write session and opens the gated stores read-only, so
+    /// it runs beside a write in flight. It may still append
+    /// bookkeeping rows through the bookkeeping door (`mcp_tool_calls`
+    /// on every call, `retrieval_calls` on a search), and write
+    /// artifacts under tool-managed directories or at a path declared
+    /// on the method's host-location axis ([`MethodSpec::locations`]).
+    /// It makes no promise about the host file system: the locations
+    /// do.
     Read,
-    /// Writes through a write session over `region`.
+    /// Writes the gated stores through a write session over `region`.
     Write {
         /// What the session locks.
         region: RegionKind,
     },
-    /// Writes only the library's bookkeeping, through the bookkeeping
-    /// door.
-    Bookkeeping,
-    /// Holds the connection open and streams notifications.
-    Stream,
+}
+
+impl Access {
+    /// The coarse class of this declaration.
+    pub const fn kind(self) -> AccessKind {
+        match self {
+            Access::Read => AccessKind::Read,
+            Access::Write { .. } => AccessKind::Write,
+        }
+    }
+
+    /// The token `daemon.methods` reports for this declaration.
+    pub const fn as_wire_str(self) -> &'static str {
+        self.kind().as_wire_str()
+    }
+}
+
+/// The JSON Schema `format` a [`HostPath`] field carries, by which a
+/// params schema says which of its keys name a host path.
+pub const HOST_PATH_SCHEMA_FORMAT: &str = "host-path";
+
+/// A host file-system path the caller names in a method's params: a
+/// file to read, a directory to walk, a place to write.
+///
+/// A params field that names such a path is a `HostPath`,
+/// `Option<HostPath>`, or `Vec<HostPath>`, never a bare `PathBuf`. Its
+/// JSON Schema carries `format: "host-path"`, and a [`LocatedParams`]
+/// impl declares each such key with the direction the method uses it
+/// in, so a client and the method table can both tell which params are
+/// paths without a list of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HostPath(pub PathBuf);
+
+impl HostPath {
+    /// The path as sent.
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The path as sent, owned.
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl std::ops::Deref for HostPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for HostPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl From<PathBuf> for HostPath {
+    fn from(path: PathBuf) -> Self {
+        HostPath(path)
+    }
+}
+
+impl JsonSchema for HostPath {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("HostPath")
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "format": HOST_PATH_SCHEMA_FORMAT,
+        })
+    }
+}
+
+/// A params field type that carries host paths: [`HostPath`],
+/// `Option<HostPath>`, or `Vec<HostPath>`. [`located_params!`] binds
+/// each declared key to a field of one of these types, so a key naming
+/// any other field does not compile.
+pub trait HostPathField {}
+
+impl HostPathField for HostPath {}
+impl HostPathField for Option<HostPath> {}
+impl HostPathField for Vec<HostPath> {}
+
+/// What a method does at a host path the caller names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocationAccess {
+    /// Reads the file, or walks the directory, at the path.
+    Read,
+    /// Creates or writes a file or directory at the path.
+    Write,
+}
+
+/// One params key through which a caller names host paths: a single
+/// path string, or an array of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct HostLocation {
+    /// The top-level params key.
+    pub key: &'static str,
+    /// What the method does at the paths the key names.
+    pub access: LocationAccess,
+}
+
+/// A params type that carries host paths.
+///
+/// Implemented by [`located_params!`], which declares each key and
+/// binds it to a [`HostPathField`] of the type, as [`RoutedParams`]
+/// binds a selection key to its field. A method row reads its
+/// [`MethodSpec::locations`] from here, so the declaration is written
+/// once, beside the type.
+pub trait LocatedParams: JsonSchema {
+    /// Every host-path key the params carry.
+    const LOCATIONS: &'static [HostLocation];
+
+    /// Names each declared field at its [`HostPathField`] type, so the
+    /// impl compiles only when every key is such a field. Never called.
+    fn assert_location_fields(&self);
+}
+
+/// Implement [`LocatedParams`] for a params type, declaring each
+/// host-path field with `read` or `write`:
+///
+/// ```ignore
+/// located_params!(DryrunParams { path: read, out: write });
+/// ```
+///
+/// Invoked in the module that owns the type, so the fields need not be
+/// public.
+#[macro_export]
+macro_rules! located_params {
+    (@access read) => {
+        $crate::methods::LocationAccess::Read
+    };
+    (@access write) => {
+        $crate::methods::LocationAccess::Write
+    };
+    ($t:ty { $( $field:ident : $access:ident ),+ $(,)? }) => {
+        impl $crate::methods::LocatedParams for $t {
+            const LOCATIONS: &'static [$crate::methods::HostLocation] = &[
+                $(
+                    $crate::methods::HostLocation {
+                        key: stringify!($field),
+                        access: $crate::located_params!(@access $access),
+                    },
+                )+
+            ];
+
+            fn assert_location_fields(&self) {
+                $(
+                    let _: &dyn $crate::methods::HostPathField = &self.$field;
+                )+
+            }
+        }
+    };
+}
+
+/// The top-level keys of the object schema `schema` whose values are
+/// host paths: a property carrying `format: "host-path"` itself, on
+/// its array `items`, or on a branch of its `anyOf` / `oneOf`.
+pub fn host_path_keys_in_schema(schema: &Map<String, Value>) -> BTreeSet<String> {
+    fn names_a_path(value: &Value) -> bool {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        object.get("format").and_then(Value::as_str) == Some(HOST_PATH_SCHEMA_FORMAT)
+            || object.get("items").is_some_and(names_a_path)
+            || ["anyOf", "oneOf"].iter().any(|branches| {
+                object
+                    .get(*branches)
+                    .and_then(Value::as_array)
+                    .is_some_and(|branches| branches.iter().any(names_a_path))
+            })
+    }
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| {
+            properties
+                .iter()
+                .filter(|(_, property)| names_a_path(property))
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// How an explicit library selection reaches a method.
@@ -129,8 +364,11 @@ pub struct MethodSpec {
     /// What the method does, as an MCP client reads it in the tool
     /// list.
     pub summary: &'static str,
-    /// What the method touches.
+    /// What the method does to the gated stores.
     pub access: Access,
+    /// The params keys through which the caller names host paths, and
+    /// what the method does at each. Empty for a method that names none.
+    pub locations: &'static [HostLocation],
     /// How a library selection reaches it.
     pub selection: Selection,
     /// Whether a host without a queue worker refuses it.

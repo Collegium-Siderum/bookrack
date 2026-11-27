@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::params::*;
-use super::{MethodSpec, RoutedParams, Selection, Surface};
+use super::{Access, MethodSpec, RoutedParams, Selection, Surface};
 use crate::dto::writes::{
     AcknowledgeMetadataGapRequest, AddContributorOutcome, AddContributorRequest,
     ApproveMetadataRequest, ClearMetadataFieldRequest, ReauditMetadataRequest, ReauditOutcome,
@@ -528,10 +528,7 @@ where
             let region = Region::Reference {
                 book_slug: request.book_slug.clone(),
             };
-            let session = ctx
-                .registry
-                .begin_write(&handle, region, ctx.caller.clone())
-                .map_err(|busy| ops(OpsError::WriteBusy(busy)))?;
+            let session = begin_declared_write(ctx, spec, &handle, region)?;
             let receipt = session
                 .run_blocking(async move |s| writes::reference::set_overlay(s, &request))
                 .await
@@ -548,7 +545,7 @@ where
         | "metadata.approve"
         | "metadata.reject" => {
             let call = book_write(spec.name, method, surface, params)?;
-            book_metadata_write(ctx, surface, call).await
+            book_metadata_write(ctx, spec, surface, call).await
         }
         // Every row of the table has an arm above; the table's own test
         // drives each row through here.
@@ -561,6 +558,41 @@ where
 #[error("{method} has no body in the method table")]
 struct NoBody {
     method: &'static str,
+}
+
+/// A write body asking for a session its row does not declare.
+#[derive(Debug, thiserror::Error)]
+enum AccessMismatch {
+    /// The row declares a read.
+    #[error("{method} is declared a read but opened a write session")]
+    DeclaredRead { method: &'static str },
+    /// The row declares a write over another kind of region.
+    #[error("{method} opened a write session over a region its row does not declare")]
+    OtherRegion { method: &'static str },
+}
+
+/// Open the write session `spec` declares, over `region`, attributed
+/// to the context's caller.
+///
+/// The row decides what may be locked; the body supplies the item. A
+/// row declaring a read, or a region of another kind than `region`, is
+/// a fault and opens nothing. The session takes the daemon's write
+/// mutex without waiting, so a concurrent write is answered busy.
+fn begin_declared_write<E: Embedder>(
+    ctx: &DispatchContext<'_, E>,
+    spec: &MethodSpec,
+    handle: &Arc<LibraryHandle<E>>,
+    region: Region,
+) -> Result<WriteSession<E>, DispatchError> {
+    let Access::Write { region: declared } = spec.access else {
+        return Err(fault(&AccessMismatch::DeclaredRead { method: spec.name }));
+    };
+    if !declared.matches_region(&region) {
+        return Err(fault(&AccessMismatch::OtherRegion { method: spec.name }));
+    }
+    ctx.registry
+        .begin_write(handle, region, ctx.caller.clone())
+        .map_err(|busy| ops(OpsError::WriteBusy(busy)))
 }
 
 /// A book-side metadata write as both surfaces ask for it: the library
@@ -778,16 +810,17 @@ fn book_write(
     })
 }
 
-/// Run a book-side metadata write in a curation session over the book,
-/// attributed to the context's caller, and answer in `surface`'s shape.
+/// Run a book-side metadata write in the curation session `spec`
+/// declares over the book, attributed to the context's caller, and
+/// answer in `surface`'s shape.
 ///
-/// The session takes the daemon's write mutex without waiting, so a
-/// concurrent write is answered busy; the write runs on a blocking task,
-/// and the library is announced once it returns. A re-audit reads the
-/// overlays inside the session, from the library it writes, so an
-/// edited overlay applies to the next call without a remount.
+/// The write runs on a blocking task, and the library is announced once
+/// it returns. A re-audit reads the overlays inside the session, from
+/// the library it writes, so an edited overlay applies to the next call
+/// without a remount.
 async fn book_metadata_write<E>(
     ctx: &DispatchContext<'_, E>,
+    spec: &MethodSpec,
     surface: Surface,
     call: BookWriteCall,
 ) -> Result<Reply, DispatchError>
@@ -806,10 +839,7 @@ where
         kind: ItemKind::Book,
         intake_id: call.book,
     };
-    let session = ctx
-        .registry
-        .begin_write(&handle, region, ctx.caller.clone())
-        .map_err(|busy| ops(OpsError::WriteBusy(busy)))?;
+    let session = begin_declared_write(ctx, spec, &handle, region)?;
     let library = String::from(handle.name());
     let announced = library.clone();
     let action = call.action;
