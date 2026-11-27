@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use bookrack_config::{
-    Config, LibraryEntryFields, LibraryKind, load_manifest, new_manifest, upsert_library_entry,
-    write_manifest,
+    Config, LIBRARY_NAME_RULE, LibraryEntryFields, LibraryKind, load_manifest, new_manifest,
+    upsert_library_entry, validate_library_name, write_manifest,
 };
 use eyre::{Context, ContextCompat, Result, bail};
 
@@ -223,8 +223,13 @@ fn validate_inputs(
     target: &Path,
     registry_path: &Path,
 ) -> Result<()> {
-    if new_name.trim().is_empty() {
-        return Err(refused("new library name must not be empty", None));
+    if let Err(reason) = validate_library_name(new_name) {
+        return Err(refused(
+            format!("cannot name a library \"{new_name}\": {reason}"),
+            Some(&format!(
+                "Pick another name: a library name is {LIBRARY_NAME_RULE}."
+            )),
+        ));
     }
     // The target arrives over the control socket, where a relative path
     // has no working directory to resolve against; the client resolves
@@ -512,6 +517,45 @@ mod tests {
             ),
             "a missing parent directory is caller input: {err:#}"
         );
+    }
+
+    /// The copy's name keeps to the library-name rule `init` and
+    /// `libraries add` hold names to, and the refusal says which
+    /// character breaks it.
+    #[test]
+    fn a_fork_name_that_breaks_the_rule_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).expect("source");
+        let cfg = Config::new(source);
+        let registry_path = dir.path().join("registry.toml");
+        for (name, summary) in [
+            (
+                "my copy",
+                "cannot name a library \"my copy\": it contains ' '",
+            ),
+            (
+                "-copy",
+                "cannot name a library \"-copy\": it starts with '-'",
+            ),
+            ("", "cannot name a library \"\": the name is empty"),
+        ] {
+            let err = validate_inputs(&cfg, name, &dir.path().join("fresh"), &registry_path)
+                .expect_err("a name that breaks the rule");
+            let Some(CmdInputError::Refused {
+                summary: said,
+                hint,
+            }) = err.root_cause().downcast_ref::<CmdInputError>()
+            else {
+                panic!("{name:?} must reach the caller as caller input: {err:#}");
+            };
+            assert_eq!(said, summary);
+            let hint = hint.as_deref().unwrap_or_default();
+            assert!(
+                hint.contains(bookrack_config::LIBRARY_NAME_RULE),
+                "the hint states the rule: {hint}"
+            );
+        }
     }
 
     #[test]

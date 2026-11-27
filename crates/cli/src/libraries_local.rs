@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 
 use bookrack_config::{
     AddOptions, AddOutcome, AddReport, ConfigError, ConfigNotice, DetectError, DetectVerdict,
-    LibraryEntryFields, LibraryKind, LibraryManifest, LibraryOpError, ManifestIdentitySeed,
-    ROOT_CONFIG_NAME, RootConfigSetError, ScanOutcome, Signal, add_library, detect_library,
-    find_library, load_root_config, mounted_volumes, parse_root_config, read_root_config_text,
-    registry_target_path, remove_library, render_manifest_toml, repoint_library,
-    scan_for_libraries, set_manifest_index_profile, set_root_config_values, upsert_library_entry,
+    LIBRARY_NAME_RULE, LibraryEntryFields, LibraryKind, LibraryManifest, LibraryOpError,
+    ManifestIdentitySeed, ROOT_CONFIG_NAME, RootConfigSetError, ScanOutcome, Signal, add_library,
+    detect_library, find_library, load_root_config, mounted_volumes, parse_root_config,
+    read_root_config_text, registry_target_path, remove_library, render_manifest_toml,
+    repoint_library, scan_for_libraries, set_manifest_index_profile, set_root_config_values,
+    upsert_library_entry,
 };
-use bookrack_core::Explain;
+use bookrack_core::{Explain, Problem};
 use bookrack_runtime::identity_check::{OfflineWriteRefusal, refuse_offline_write_to};
 use bookrack_session::{RootLock, is_root_lock_conflict};
 use eyre::{Context, Report, Result};
@@ -805,6 +806,21 @@ fn op_error(err: LibraryOpError) -> Report {
                 reason,
                 hint: "re-run with --yes to write the identity manifest without a prompt"
                     .to_string(),
+            })
+        }
+        LibraryOpError::InvalidName { derived, .. } => {
+            let rule = format!("A library name is {LIBRARY_NAME_RULE}.");
+            let (detail, hint) = if *derived {
+                (
+                    format!("{rule} The name was taken from the root's manifest or its directory."),
+                    "Give it a name: `bookrack libraries add <name> <path>`, or `bookrack \
+                     libraries register <path> --name <name>`.",
+                )
+            } else {
+                (rule, "Pick another name.")
+            };
+            Report::new(BookrackCliError::InputRefused {
+                problem: Problem::new(err.to_string()).detail(detail).hint(hint),
             })
         }
         LibraryOpError::BadTarget(_)

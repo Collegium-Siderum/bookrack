@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use bookrack_config::{
     LibraryKind, MANIFEST_FILENAME, ROOT_CONFIG_NAME, new_manifest, write_manifest,
 };
+use bookrack_runtime::library_create::CreateRefusal;
 use bookrack_runtime::wizard::{
     DataRootChoice, DataRootHint, FinalizeSummary, LibraryNameHint, MountOutcome, OllamaStep,
     PdfiumChoice, PdfiumInstallOutcome, PdfiumReport, RegisterSummary, SmokeOutcome, Wizard,
@@ -250,6 +251,53 @@ async fn a_name_another_root_holds_refuses_the_registration() {
     assert_eq!(*driver.visited.lock().unwrap(), vec!["data_root"]);
 }
 
+/// The manifest's name breaks the library-name rule: the run is refused
+/// with the alias command as its way out, and nothing is registered.
+#[tokio::test]
+async fn a_manifest_name_that_breaks_the_rule_refuses_the_registration() {
+    let sandbox = process_env(ProcessEnv::isolated());
+    let before = sandbox.write_registry("");
+    let root = sandbox.data_root("portable-library");
+    write_manifest(&root, &new_manifest("my stick", LibraryKind::Prod, None)).expect("manifest");
+    let driver = MockDriver {
+        data_root: root.clone(),
+        register: true,
+        ..Default::default()
+    };
+
+    let err = Wizard::run(&driver, WizardOpts::default())
+        .await
+        .expect_err("a name that breaks the rule must refuse");
+
+    let refusal = err
+        .downcast_ref::<WizardError>()
+        .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
+    assert!(
+        matches!(refusal, WizardError::PortableNameInvalid { name, .. } if name == "my stick"),
+        "{refusal:?}"
+    );
+    let problem = bookrack_core::Explain::explain(refusal);
+    assert!(
+        problem
+            .data
+            .detail
+            .unwrap_or_default()
+            .contains(bookrack_config::LIBRARY_NAME_RULE)
+    );
+    let hint = problem.data.hint.unwrap_or_default();
+    assert!(
+        hint.contains(&format!(
+            "bookrack libraries register {} --name <alias>",
+            root.display()
+        )),
+        "{hint}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&before).expect("read the registry"),
+        ""
+    );
+}
+
 /// The manifest's identity is registered under another name: the run
 /// is refused naming both ways out, and the registry is left as it was.
 #[tokio::test]
@@ -370,12 +418,24 @@ async fn a_name_the_driver_did_not_judge_is_refused_before_the_probes() {
             .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
         if taken {
             assert!(
-                matches!(refusal, WizardError::LibraryNameTaken { .. }),
+                matches!(
+                    refusal,
+                    WizardError::Refused {
+                        refusal: CreateRefusal::NameTaken { .. },
+                        ..
+                    }
+                ),
                 "{refusal:?}"
             );
         } else {
             assert!(
-                matches!(refusal, WizardError::InvalidLibraryName { .. }),
+                matches!(
+                    refusal,
+                    WizardError::Refused {
+                        refusal: CreateRefusal::InvalidName { .. },
+                        ..
+                    }
+                ),
                 "{refusal:?}"
             );
         }
@@ -402,7 +462,10 @@ async fn a_root_the_driver_did_not_judge_is_refused_before_the_name_question() {
     assert!(
         matches!(
             err.downcast_ref::<WizardError>(),
-            Some(WizardError::DataRootInUse { .. })
+            Some(WizardError::Refused {
+                refusal: CreateRefusal::InUse { .. },
+                ..
+            })
         ),
         "{err:#}"
     );
@@ -444,7 +507,10 @@ async fn a_name_registered_during_the_probes_is_refused_before_the_writes() {
     assert!(
         matches!(
             err.downcast_ref::<WizardError>(),
-            Some(WizardError::LibraryNameTaken { .. })
+            Some(WizardError::Refused {
+                refusal: CreateRefusal::NameTaken { .. },
+                ..
+            })
         ),
         "{err:#}"
     );

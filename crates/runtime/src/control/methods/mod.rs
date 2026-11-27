@@ -349,6 +349,7 @@ methods! {
 
     // library admin
     read  no_queue sync    unrouted                   "library.list" => reads::library_list_rpc,
+    write no_queue async   unrouted                   "library.create" => libraries::create,
     write no_queue async   routed(LibraryForkParams)  "library.fork" => libraries::fork,
     write no_queue async   unrouted                   "library.mount" => libraries::mount,
     write no_queue async   unrouted                   "library.unmount" => libraries::unmount,

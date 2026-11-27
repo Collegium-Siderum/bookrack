@@ -54,8 +54,8 @@ use serde::Serialize;
 use crate::backend_probe::{
     EmbedBackendState, EmbedDaemonState, check_embed_backend, check_embed_daemon,
 };
+use crate::library_create::enclosing_app_bundle;
 use crate::mcp_endpoint::McpEndpointState;
-use crate::wizard::enclosing_app_bundle;
 
 /// One row of the health report.
 #[derive(Debug, Clone, serde::Deserialize, Serialize)]

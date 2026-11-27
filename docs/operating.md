@@ -43,7 +43,11 @@ line says how to add a library. The set is not fixed at bring-up:
 restart. `libraries unmount` refuses only a library with queue jobs
 still to run; the last mounted library unmounts too, leaving the daemon
 serving none. `bookrack libraries fork` mounts the clone it
-creates, so a forked library is served on the same command.
+creates, so a forked library is served on the same command, and
+`bookrack init` run while a daemon is running has the daemon create
+the library (`library.create`), so it is served before the wizard
+closes and the closing screen starts from the first ingest; with no
+daemon running, the library mounts at the next start.
 
 A library whose index profile declares a reranker takes its backend
 when it is mounted, and a library that declares none takes nothing.

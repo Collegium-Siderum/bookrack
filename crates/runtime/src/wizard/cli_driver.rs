@@ -15,7 +15,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use bookrack_cli_grammar::first_step_lines_for;
+use bookrack_cli_grammar::{first_step_lines_for, next_step_lines_for};
 use bookrack_config::{LibraryEntry, validate_library_name};
 use bookrack_core::Explain;
 use eyre::{Context, Result};
@@ -274,25 +274,8 @@ impl WizardDriver for CliWizardDriver {
             summary.name,
             summary.registry.display()
         ));
-        match &summary.mount {
-            MountOutcome::Mounted => {
-                console.line("      The running daemon serves it now.");
-            }
-            MountOutcome::NotRunning => {
-                console
-                    .line("      The daemon is not running; it serves the library once started.");
-            }
-            MountOutcome::Failed(reason) => {
-                console.warn(&format!(
-                    "      WARN: the running daemon did not mount it: {reason}"
-                ));
-                console.warn(&format!(
-                    "            Run `bookrack libraries mount {}` to try again.",
-                    summary.name
-                ));
-            }
-        }
-        print_success(console, &summary.data_root, &summary.name);
+        print_mount(console, &summary.name, &summary.mount);
+        print_success(console, &summary.data_root, &summary.name, &summary.mount);
         Ok(())
     }
 
@@ -417,7 +400,8 @@ impl WizardDriver for CliWizardDriver {
             summary.name,
             summary.registry.display()
         ));
-        print_success(console, &summary.data_root, &summary.name);
+        print_mount(console, &summary.name, &summary.mount);
+        print_success(console, &summary.data_root, &summary.name, &summary.mount);
         Ok(())
     }
 }
@@ -427,14 +411,41 @@ fn print_intro(console: &dyn Console) {
     console.line("");
 }
 
-fn print_success(console: &dyn Console, data_root: &Path, library: &str) {
+/// Say whether a running daemon serves `library`, and how to bring it
+/// in when the daemon did not mount it.
+fn print_mount(console: &dyn Console, library: &str, mount: &MountOutcome) {
+    match mount {
+        MountOutcome::Mounted => {
+            console.line("      The running daemon serves it now.");
+        }
+        MountOutcome::NotRunning => {
+            console.line("      The daemon is not running; it serves the library once started.");
+        }
+        MountOutcome::Failed(reason) => {
+            console.warn(&format!(
+                "      WARN: the running daemon did not mount it: {reason}"
+            ));
+            console.warn(&format!(
+                "            Run `bookrack libraries mount {library}` to try again."
+            ));
+        }
+    }
+}
+
+/// The closing hints. With no daemon running they start from starting
+/// one; with one running, from the steps that act on the library.
+fn print_success(console: &dyn Console, data_root: &Path, library: &str, mount: &MountOutcome) {
     console.line("");
     console.line("bookrack is ready.");
     console.line("");
     console.line(&format!("Data root: {}", data_root.display()));
     console.line("");
     console.line("Next:");
-    for line in first_step_lines_for(library) {
+    let lines = match mount {
+        MountOutcome::NotRunning => first_step_lines_for(library),
+        MountOutcome::Mounted | MountOutcome::Failed(_) => next_step_lines_for(library),
+    };
+    for line in lines {
         console.line(&line);
     }
 }
@@ -473,6 +484,7 @@ mod tests {
 
     use super::super::PortableLayout;
     use super::*;
+    use crate::library_create::CreateRefusal;
 
     /// Answers the scripted console hands back, and everything the
     /// driver rendered, in order.
@@ -713,15 +725,23 @@ mod tests {
     }
 
     /// What a registration run closes with: where the entry went,
-    /// whether it is served, and the first steps.
+    /// whether it is served, and the steps left. A daemon that is
+    /// running, whether or not it mounted the library, is not offered
+    /// as a step.
     #[tokio::test]
     async fn the_registration_close_says_where_the_entry_went_and_whether_it_is_served() {
-        for (mount, says) in [
-            (MountOutcome::Mounted, "serves it now"),
-            (MountOutcome::NotRunning, "once started"),
+        let all = [
+            "bookrack run",
+            "bookrack ingest --library stick /path/to/book.epub",
+            "bookrack search --library stick \"your question\"",
+        ];
+        for (mount, says, offered) in [
+            (MountOutcome::Mounted, "serves it now", &all[1..]),
+            (MountOutcome::NotRunning, "once started", &all[..]),
             (
                 MountOutcome::Failed("root is locked".to_string()),
                 "libraries mount stick",
+                &all[1..],
             ),
         ] {
             let script = Script::with_answers([]);
@@ -743,15 +763,7 @@ mod tests {
                 "{captured:?}"
             );
             assert!(captured.iter().any(|l| l.contains(says)), "{captured:?}");
-            assert_eq!(
-                offered_commands(&captured),
-                [
-                    "bookrack run",
-                    "bookrack ingest --library stick /path/to/book.epub",
-                    "bookrack search --library stick \"your question\"",
-                ],
-                "{captured:?}"
-            );
+            assert_eq!(offered_commands(&captured), offered, "{captured:?}");
         }
     }
 
@@ -1047,7 +1059,10 @@ mod tests {
         assert!(
             matches!(
                 err.downcast_ref::<WizardError>(),
-                Some(WizardError::LibraryNameTaken { .. })
+                Some(WizardError::Refused {
+                    refusal: CreateRefusal::NameTaken { .. },
+                    ..
+                })
             ),
             "{err:#}"
         );
@@ -1087,6 +1102,7 @@ mod tests {
             manifest_path: root.join(bookrack_config::MANIFEST_FILENAME),
             registry: PathBuf::from("/data/registry.toml"),
             data_root: root,
+            mount: MountOutcome::NotRunning,
         }
     }
 
@@ -1154,6 +1170,48 @@ mod tests {
         assert_eq!(
             rendered,
             first_step_lines_for("shelf").iter().collect::<Vec<_>>(),
+            "the screen renders the shared list, not a copy"
+        );
+    }
+
+    /// A library a running daemon created and serves closes on the
+    /// steps that act on it: the daemon the full sequence opens with is
+    /// already running.
+    #[tokio::test]
+    async fn the_closing_screen_of_a_served_library_starts_from_the_library() {
+        let script = Script::with_answers([]);
+        let driver = scripted_driver(&script);
+
+        driver
+            .step_finalize(&FinalizeSummary {
+                mount: MountOutcome::Mounted,
+                ..finalize_summary()
+            })
+            .await
+            .expect("finalize only reports");
+
+        let captured = script.captured();
+        assert!(
+            captured
+                .iter()
+                .any(|line| line == "      The running daemon serves it now."),
+            "{captured:?}"
+        );
+        assert_eq!(
+            offered_commands(&captured),
+            [
+                "bookrack ingest --library shelf /path/to/book.epub",
+                "bookrack search --library shelf \"your question\"",
+            ],
+            "closing screen: {captured:?}"
+        );
+        let rendered: Vec<&String> = captured
+            .iter()
+            .filter(|line| line.starts_with("  bookrack "))
+            .collect();
+        assert_eq!(
+            rendered,
+            next_step_lines_for("shelf").iter().collect::<Vec<_>>(),
             "the screen renders the shared list, not a copy"
         );
     }

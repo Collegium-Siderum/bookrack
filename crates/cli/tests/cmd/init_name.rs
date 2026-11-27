@@ -130,6 +130,17 @@ async fn init_registers_the_library_under_the_name_it_is_given() {
         "the first steps name the library: {}",
         run.stdout
     );
+    assert!(
+        run.stdout
+            .contains("The daemon is not running; it serves the library once started."),
+        "no daemon is running, so the screen says when it is served: {}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("bookrack run"),
+        "no daemon is running, so the first step starts one: {}",
+        run.stdout
+    );
 }
 
 #[tokio::test]

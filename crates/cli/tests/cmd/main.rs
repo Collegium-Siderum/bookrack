@@ -25,6 +25,7 @@ mod index_profile_resolution;
 mod index_profile_unlisted_models;
 mod ingest_no_wait;
 mod ingest_rule;
+mod init_daemon_online;
 mod init_name;
 mod init_refusal;
 mod isolation;

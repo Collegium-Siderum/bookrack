@@ -461,9 +461,11 @@ enum Command {
     /// Ollama, smoke-test the ingest → embed → query pipeline
     /// end-to-end in a tempdir, and finally write the library's
     /// identity manifest and register it under its name. Run after a
-    /// fresh tarball install. A root that already holds a library, or
-    /// a name the registry already holds, is refused before anything
-    /// is probed; `libraries register` brings in an existing library.
+    /// fresh tarball install. With a daemon running, the daemon
+    /// creates the library and serves it before the wizard closes. A
+    /// root that already holds a library, or a name the registry
+    /// already holds, is refused before anything is probed;
+    /// `libraries register` brings in an existing library.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "init",
         "init --data-dir /path/to/library --name mylib --non-interactive",

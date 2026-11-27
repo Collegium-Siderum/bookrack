@@ -19,6 +19,28 @@ release workflow extracts the matching section verbatim from this file.
   root, with exit `2` and `--name` in the hint. The closing screen
   reads `Registered "<name>" in <registry>`, and the first steps it
   prints name that library.
+- **`library.create` creates a library on a running daemon.** A
+  control-plane write taking `name`, an absolute `root`, and an optional
+  `index_profile`. It judges the root, the name, and the profile the way
+  `bookrack init` does, before anything is written, and refuses with
+  `-32602` and the next step; then it creates the skeleton and the
+  identity manifest, registers the library in the registry the daemon
+  reads, and mounts it. The reply carries `name`, `data_dir`, `uuid`,
+  `registry`, and `mounted`; a mount that fails leaves the library
+  created and registered, with `mounted: false` and the `reason` the
+  mount gave, which a call naming the library reads too. A write that
+  fails takes back what the call wrote. No MCP tool is added. See
+  [control-plane.md](docs/control-plane.md).
+- **`bookrack init` with a daemon running creates the library through
+  it.** The wizard sends `library.create` once its checks and its smoke
+  run pass, so the library is served before the wizard closes; with no
+  daemon running it creates the library itself, as before, and the
+  library mounts at the next start. The closing screen says which —
+  `The running daemon serves it now.` or `The daemon is not running; it
+  serves the library once started.` — and with a daemon running, its
+  next steps start from the first ingest instead of `bookrack run`. The
+  close of a library beside the binary registered by the wizard reads
+  the same way.
 - **A registry entry carries `mount_at_start`.** `bookrack libraries
   add` and `libraries register` take `--no-mount-at-start`, which writes
   `mount_at_start = false` on the entry, and `--mount-at-start`, which
@@ -186,6 +208,16 @@ release workflow extracts the matching section verbatim from this file.
   it, and the registry is left as it was. Declining goes on to the root
   question, and the directory is no longer its default. A run with
   `--non-interactive` or `--data-dir` is never offered the registration.
+- **`libraries add`, `libraries register`, and `libraries fork` hold a
+  name to the library-name rule `bookrack init` keeps.** A name that
+  breaks it — given, or taken from the root's manifest or its directory
+  — is refused with exit `2`, the rule in the detail, and a way to name
+  the library in the hint, before a manifest or an entry is written;
+  `libraries scan --register` skips such a root with a warning, and the
+  wizard's registration of a library beside the binary refuses one with
+  `libraries register --name` in the hint. `libraries fork` used to
+  refuse only a blank name. An entry an earlier build wrote under such
+  a name still reads.
 - **`bookrack init` refuses a root it cannot create a library at
   before it probes anything.** A root carrying an identity manifest,
   readable or not, or the catalog of either side (`catalog.db`,

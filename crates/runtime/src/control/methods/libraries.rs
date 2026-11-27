@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! `library.create` — create a library at a new data root, register it,
+//! and serve it.
+//!
 //! `library.fork` — clone the active library into a sibling data
 //! root and register it in the user's library registry. The MCP
 //! parity work in Phase 5 reuses this same handler.
@@ -9,16 +12,93 @@
 
 use std::path::PathBuf;
 
-use bookrack_config::registry_target_path;
+use bookrack_config::{LibraryKind, registry_target_path};
+use bookrack_core::Problem;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::super::error_map::{handler_err, mount_err, registry_err, unmount_err};
+use super::super::error_map::{handler_err, mount_err, mount_reason, registry_err, unmount_err};
 use super::super::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, NOT_READY, RpcError};
 use super::MethodContext;
 use super::host_session::run_host_write;
 use crate::cmd::libraries::CopyMode;
+use crate::library_create::{CreateSpec, create_library};
 use bookrack_ops::write_session::ChangeSet;
+
+#[derive(Debug, Deserialize)]
+pub struct LibraryCreateParams {
+    /// The name to register the library under.
+    pub name: String,
+    /// The data root to create it at, as an absolute path.
+    pub root: PathBuf,
+    /// The index profile the library is built under.
+    #[serde(default)]
+    pub index_profile: Option<String>,
+}
+
+/// Create a library at a new data root, register it, and serve it.
+///
+/// The creation is [`create_library`], the one the setup wizard runs
+/// when no daemon is: it judges the root, the name, and the profile
+/// against the registry this daemon reads before it writes anything,
+/// and a refusal is `-32602` with its own hint. The library is then
+/// mounted. A mount that fails does not undo the creation: the library
+/// is built and registered by then, so the reply says it is not served
+/// and why, and the reason is recorded as a skipped library's is.
+///
+/// Runs as a host session on the new name ([`run_host_write`]), and
+/// announces the library once it is served.
+pub async fn create(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
+    let raw = params
+        .clone()
+        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "library.create: missing params"))?;
+    let parsed: LibraryCreateParams = serde_json::from_value(raw)
+        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("library.create params: {e}")))?;
+    let registry = registry_target_path().ok_or_else(|| {
+        RpcError::new(
+            INTERNAL_ERROR,
+            "library.create: no registry location: set BOOKRACK_REGISTRY=<path> or ensure the \
+             platform config directory is available",
+        )
+    })?;
+    let spec = CreateSpec {
+        name: parsed.name,
+        root: parsed.root,
+        kind: LibraryKind::Prod,
+        index_profile: parsed.index_profile,
+    };
+    let mounter = ctx.mounter.clone();
+    let name = spec.name.clone();
+    run_host_write(ctx, &name, async move |_session| {
+        let created =
+            create_library(&spec, &registry).map_err(|e| handler_err("library.create", e))?;
+        let mounted = match mounter {
+            Some(mounter) => mounter
+                .mount(&created.name)
+                .await
+                .map_err(|refusal| mount_reason(&created.name, &refusal)),
+            None => Err(Problem::new(
+                "this daemon dispatches without library mounts, so it cannot serve the library",
+            )),
+        };
+        let changes = match &mounted {
+            Ok(()) => ChangeSet::announced(created.name.clone()),
+            Err(_) => ChangeSet::unchanged(),
+        };
+        let mut reply = json!({
+            "name": created.name,
+            "data_dir": created.data_dir,
+            "uuid": created.uuid,
+            "registry": created.registry,
+            "mounted": mounted.is_ok(),
+        });
+        if let Err(reason) = mounted {
+            reply["reason"] = json!(reason);
+        }
+        Ok((reply, changes))
+    })
+    .await
+}
 
 #[derive(Debug, Deserialize)]
 pub struct LibraryForkParams {

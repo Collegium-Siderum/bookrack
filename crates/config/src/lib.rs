@@ -2659,6 +2659,18 @@ pub enum LibraryOpError {
         /// The manifest read failure, formatted.
         reason: String,
     },
+    /// The key the entry would be recorded under breaks
+    /// [`LIBRARY_NAME_RULE`]. `derived` says it was taken from the
+    /// root's manifest or directory name rather than given.
+    #[error("cannot name a library \"{name}\": {reason}")]
+    InvalidName {
+        /// The key.
+        name: String,
+        /// Which part of the rule it breaks.
+        reason: LibraryNameError,
+        /// Whether the key was derived rather than given.
+        derived: bool,
+    },
     /// Reading the manifest-write confirmation response failed.
     #[error("failed to read confirmation: {0}")]
     Confirm(#[source] std::io::Error),
@@ -2747,6 +2759,10 @@ pub struct AddReport {
 /// uuid-less registration rather than an error, so a snapshot or optical
 /// volume can still be registered.
 ///
+/// A key that breaks [`LIBRARY_NAME_RULE`], given or derived, is
+/// refused with [`LibraryOpError::InvalidName`] before anything is
+/// written.
+///
 /// A relative `data_dir` is joined to the working directory before
 /// anything is detected, compared, or written, so the entry records the
 /// absolute root and the key collision check compares like with like.
@@ -2780,6 +2796,11 @@ where
 
     let explicit_key = key.is_some();
     let key = resolve_add_key(key, existing.as_ref(), data_dir);
+    validate_library_name(&key).map_err(|reason| LibraryOpError::InvalidName {
+        name: key.clone(),
+        reason,
+        derived: !explicit_key,
+    })?;
     let registry = load_registry_at(registry_path)?;
     let entries = library_entries(&registry);
 
@@ -5662,6 +5683,56 @@ mod tests {
         assert!(matches!(outcome, AddOutcome::Aborted));
         assert!(load_manifest(&root).expect("load").is_none());
         assert!(!registry.exists(), "a declined add writes nothing");
+    }
+
+    /// A key that breaks the library-name rule is refused before the
+    /// manifest or the entry is written, whether it was given or taken
+    /// from the root's directory name or its manifest's birth name.
+    #[test]
+    fn add_library_refuses_a_name_that_breaks_the_rule_before_writing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = tmp.path().join("registry.toml");
+        let add = |key: Option<&str>, root: &Path| {
+            add_library(
+                &registry,
+                key,
+                root,
+                None,
+                None,
+                AddOptions::default(),
+                |_m| Ok(true),
+            )
+        };
+
+        let given = tmp.path().join("alpha");
+        std::fs::create_dir_all(&given).expect("root");
+        let err = add(Some("my lib"), &given).expect_err("a given name with a space");
+        assert_eq!(
+            err.to_string(),
+            "cannot name a library \"my lib\": it contains ' '"
+        );
+        assert!(load_manifest(&given).expect("load").is_none());
+
+        let hidden = tmp.path().join(".shelf");
+        std::fs::create_dir_all(&hidden).expect("root");
+        let err = add(None, &hidden).expect_err("a directory name with a leading dot");
+        assert_eq!(
+            err.to_string(),
+            "cannot name a library \".shelf\": it starts with '.'"
+        );
+        assert!(load_manifest(&hidden).expect("load").is_none());
+
+        let born = tmp.path().join("books");
+        std::fs::create_dir_all(&born).expect("root");
+        write_manifest(&born, &new_manifest("my books", LibraryKind::Prod, None))
+            .expect("seed manifest");
+        let err = add(None, &born).expect_err("a birth name with a space");
+        assert_eq!(
+            err.to_string(),
+            "cannot name a library \"my books\": it contains ' '"
+        );
+
+        assert!(!registry.exists(), "a refused add writes no registry");
     }
 
     #[test]

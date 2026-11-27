@@ -62,6 +62,7 @@ use super::methods::session::SessionError;
 use super::plan_registry::PlanLookupError;
 use crate::cmd::input_error::CmdInputError;
 use crate::cmd::state_error::CmdStateError;
+use crate::library_create::CreateRefusal;
 use crate::mount::MountRefusal;
 use crate::unmounted::{Repair, close_with_mount};
 
@@ -182,6 +183,9 @@ fn classify(err: &Report) -> Option<RpcError> {
         if let Some(e) = cause.downcast_ref::<CmdStateError>() {
             return Some(from_cmd_state(e));
         }
+        if let Some(e) = cause.downcast_ref::<CreateRefusal>() {
+            return Some(rpc_from_problem(INVALID_PARAMS, e.explain()));
+        }
         if let ControlFlow::Break(found) = error_class::classify_leaf_cause(cause) {
             return found.map(rpc_from_classified);
         }
@@ -290,6 +294,13 @@ pub(crate) fn registry_err(e: RegistryError) -> RpcError {
 pub(crate) fn mount_err(name: &str, e: MountRefusal) -> RpcError {
     let (code, problem) = mount_refusal(name, &e);
     rpc_from_problem(code, problem)
+}
+
+/// The reason a refused runtime mount of `name` gives, as
+/// [`mount_err`] words it on the wire: for a reply that reports the
+/// mount as one part of a call that otherwise succeeded.
+pub(crate) fn mount_reason(name: &str, e: &MountRefusal) -> Problem {
+    mount_refusal(name, e).1
 }
 
 /// The reason a refused runtime mount of `name` leaves on the record of

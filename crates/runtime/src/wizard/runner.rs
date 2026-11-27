@@ -11,12 +11,10 @@ use std::path::{Path, PathBuf};
 
 use bookrack_catalog::Catalog;
 use bookrack_config::{
-    AddOptions, AddOutcome, Config, DaemonConfig, DaemonFlags, DetectVerdict, EmbedConfig,
-    EnvSnapshot, LibraryConfig, LibraryEntry, LibraryEntryFields, LibraryKind, LibraryManifest,
-    MANIFEST_FILENAME, RootConfig, Signal, add_library, default_data_root, detect_library,
-    list_libraries_at, load_manifest, locate_pdfium, new_manifest, pdfium_library_filename,
-    portable_data_dir, registry_target_path, same_root, upsert_library_entry,
-    validate_library_name, write_manifest,
+    AddOptions, AddOutcome, Config, DaemonConfig, DaemonFlags, EmbedConfig, EnvSnapshot,
+    LibraryConfig, LibraryEntry, LibraryKind, LibraryOpError, MANIFEST_FILENAME, RootConfig,
+    add_library, default_data_root, list_libraries_at, load_manifest, locate_pdfium,
+    pdfium_library_filename, portable_data_dir, registry_target_path,
 };
 
 use bookrack_corpus::Corpus;
@@ -32,6 +30,7 @@ use super::{
     SmokeOutcome, SmokeReport, WizardDriver, WizardError,
 };
 use crate::backend_probe::check_embed_backend;
+use crate::library_create::{CreateRefusal, CreateSpec, SKELETON_SUBDIRS, create_library};
 
 /// Synthetic fixture the smoke step ingests. Carries a unique marker
 /// token so a query for it is guaranteed to hit this very chunk.
@@ -42,14 +41,11 @@ const SMOKE_FIXTURE: &[u8] = include_bytes!("fixtures/smoke.txt");
 /// pipeline is broken end-to-end.
 const SMOKE_QUERY: &str = "grommet-zarpkin-3147";
 
-/// How long the wizard waits for a running daemon to mount the library
-/// it registered.
-// setting: internal -- the wait on one mount call the wizard makes on the operator's behalf; exceeding it reports the mount as failed
-const MOUNT_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Subdirectories every data root carries, created by both the smoke
-/// tempdir and the real root.
-const SKELETON_SUBDIRS: [&str; 4] = ["sources", "books", "logs", "audit-rules"];
+/// How long the wizard waits on one call to a running daemon: the
+/// mount of a library it registered, or the creation and mount of one
+/// it creates.
+// setting: internal -- the wait on one call the wizard makes to a running daemon on the operator's behalf; a mount that exceeds it is reported as failed, a creation fails the run
+const DAEMON_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Driver-independent wizard parameters. The CLI builds one from its
 /// parsed flags; a GUI builds one from its settings form.
@@ -88,7 +84,10 @@ impl Wizard {
     /// the run after that registration: nothing is probed, smoke-tested,
     /// or created for a library that already exists. Otherwise the root
     /// and the name step 1 settles are judged before step 2, and again
-    /// before anything is written.
+    /// before anything is written. With a daemon running, step 5 asks it
+    /// to create the library with `library.create`, against the
+    /// registry it reads; with none, the library is created here, in
+    /// `registry`.
     pub async fn run_with_registry<D: WizardDriver>(
         driver: &D,
         opts: WizardOpts,
@@ -158,7 +157,13 @@ impl Wizard {
         };
         driver.step_smoke(&outcome).await?;
 
-        let summary = finalize(&data_root, &name, derived, &registry)?;
+        let spec = CreateSpec {
+            name,
+            root: data_root,
+            kind: LibraryKind::Prod,
+            index_profile: None,
+        };
+        let summary = finalize(&spec, derived, &registry).await?;
         driver.step_finalize(&summary).await?;
         Ok(())
     }
@@ -213,7 +218,16 @@ pub(super) async fn register_existing_library(
         // never asked.
         |_| Ok(false),
     )
-    .with_context(|| format!("register {}", root.display()))?;
+    .map_err(|err| match err {
+        LibraryOpError::InvalidName { name, reason, .. } => {
+            eyre::Report::new(WizardError::PortableNameInvalid {
+                root: root.to_path_buf(),
+                name,
+                reason,
+            })
+        }
+        err => eyre::Report::new(err).wrap_err(format!("register {}", root.display())),
+    })?;
     let report = match outcome {
         AddOutcome::Registered(report) => report,
         AddOutcome::KeyTaken { key, existing_path } => {
@@ -250,22 +264,40 @@ pub(super) async fn register_existing_library(
     })
 }
 
-/// Ask the daemon this environment finds, if any, to mount `name`.
-async fn mount_if_running(name: &str) -> MountOutcome {
+/// The daemon this environment finds, as the wizard can reach it.
+enum RunningDaemon {
+    /// A daemon answers on the control socket.
+    Connected(bookrack_control_client::ControlClient),
+    /// No daemon is running.
+    None,
+    /// A daemon was found and could not be reached; the reason as the
+    /// connection gave it.
+    Unreachable(String),
+}
+
+/// Find the daemon this environment would talk to and connect to it.
+async fn running_daemon() -> RunningDaemon {
     use bookrack_control_client::ControlError;
     let socket = match bookrack_control_client::discover(None) {
         Ok(socket) => socket,
-        Err(ControlError::NotRunning) => return MountOutcome::NotRunning,
-        Err(err) => return MountOutcome::Failed(err.to_string()),
+        Err(ControlError::NotRunning) => return RunningDaemon::None,
+        Err(err) => return RunningDaemon::Unreachable(err.to_string()),
     };
-    let client =
-        match bookrack_control_client::connect_with_default_timeout(&socket, MOUNT_CALL_TIMEOUT)
-            .await
-        {
-            Ok(client) => client,
-            Err(ControlError::NotRunning) => return MountOutcome::NotRunning,
-            Err(err) => return MountOutcome::Failed(err.to_string()),
-        };
+    match bookrack_control_client::connect_with_default_timeout(&socket, DAEMON_CALL_TIMEOUT).await
+    {
+        Ok(client) => RunningDaemon::Connected(client),
+        Err(ControlError::NotRunning) => RunningDaemon::None,
+        Err(err) => RunningDaemon::Unreachable(err.to_string()),
+    }
+}
+
+/// Ask the daemon this environment finds, if any, to mount `name`.
+async fn mount_if_running(name: &str) -> MountOutcome {
+    let client = match running_daemon().await {
+        RunningDaemon::Connected(client) => client,
+        RunningDaemon::None => return MountOutcome::NotRunning,
+        RunningDaemon::Unreachable(reason) => return MountOutcome::Failed(reason),
+    };
     match client
         .call_raw("library.mount", serde_json::json!({ "name": name }))
         .await
@@ -302,104 +334,26 @@ fn resolve_ollama_target() -> (String, String) {
     (daemon.ollama_url, library.embed_model)
 }
 
-/// The macOS application bundle a path sits inside, if any.
-///
-/// Upgrading replaces a bundle wholesale, so every component under a
-/// `*.app` directory is transient storage regardless of what put it
-/// there. The check runs on every platform: the shape is a path, not a
-/// syscall, and a bundle copied onto another host reads the same.
-pub(crate) fn enclosing_app_bundle(path: &Path) -> Option<PathBuf> {
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
-        prefix.push(component);
-        if prefix
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
-            return Some(prefix);
-        }
-    }
-    None
-}
-
 /// Judge `path` as the root of a new library, against the registry's
-/// `registered` entries.
-///
-/// The root is refused when it sits inside a macOS application bundle,
-/// is not a directory, already holds a library — an identity manifest,
-/// readable or not, or the catalog of either side — or is the root of a
-/// registry entry, under any name. A missing directory and an empty one
-/// the operator just made are fine. A root that holds a library is
-/// brought in by `libraries register`, which keeps what is there; this
-/// run would write a second identity over it.
+/// `registered` entries, as [`crate::library_create::judge_root`] does.
 pub(super) fn judge_new_root(path: &Path, registered: &[LibraryEntry]) -> Result<(), WizardError> {
-    if let Some(bundle) = enclosing_app_bundle(path) {
-        return Err(WizardError::DataRootInsideBundle {
-            path: path.to_path_buf(),
-            bundle,
-        });
-    }
-    if path.exists() && !path.is_dir() {
-        return Err(WizardError::DataRootNotADirectory {
-            path: path.to_path_buf(),
-        });
-    }
-    // A directory that went away since the check above holds nothing;
-    // the judgement before the writes sees it again.
-    if let Ok(verdict) = detect_library(path) {
-        let found = match verdict {
-            DetectVerdict::Confirmed(_) => Some(MANIFEST_FILENAME),
-            DetectVerdict::Unreadable { reason } => {
-                return Err(WizardError::DataRootManifestUnreadable {
-                    path: path.to_path_buf(),
-                    reason,
-                });
-            }
-            DetectVerdict::Probable { signals } | DetectVerdict::NotALibrary { signals } => signals
-                .into_iter()
-                .find(|signal| matches!(signal, Signal::CatalogDb | Signal::PapersCatalogDb))
-                .map(Signal::filename),
-        };
-        if let Some(marker) = found {
-            return Err(WizardError::DataRootInUse {
-                path: path.to_path_buf(),
-                marker,
-            });
-        }
-    }
-    if let Some(entry) = registered
-        .iter()
-        .find(|entry| same_root(&entry.data_dir, path))
-    {
-        return Err(WizardError::DataRootRegistered {
-            path: path.to_path_buf(),
-            name: entry.name.clone(),
-        });
-    }
-    Ok(())
+    crate::library_create::judge_root(path, registered).map_err(|refusal| WizardError::Refused {
+        refusal,
+        derived: false,
+    })
 }
 
 /// Judge `name` as the name of a new library, against the registry's
-/// `registered` entries: it must keep to the library-name rule and name
-/// no entry yet. `derived` says the name was taken from the data root's
-/// directory name, which the refusal then says.
+/// `registered` entries, as [`crate::library_create::judge_name`] does.
+/// `derived` says the name was taken from the data root's directory
+/// name, which the refusal then says.
 pub(super) fn judge_library_name(
     name: &str,
     derived: bool,
     registered: &[LibraryEntry],
 ) -> Result<(), WizardError> {
-    validate_library_name(name).map_err(|reason| WizardError::InvalidLibraryName {
-        name: name.to_string(),
-        reason,
-        derived,
-    })?;
-    if let Some(entry) = registered.iter().find(|entry| entry.name == name) {
-        return Err(WizardError::LibraryNameTaken {
-            name: name.to_string(),
-            existing_root: entry.data_dir.clone(),
-        });
-    }
-    Ok(())
+    crate::library_create::judge_name(name, registered)
+        .map_err(|refusal| WizardError::Refused { refusal, derived })
 }
 
 /// Step 4: ingest a synthetic fixture into a tempdir and query for its
@@ -507,62 +461,82 @@ fn build_embedder(embed_cfg: &EmbedConfig) -> Result<OllamaEmbedClient> {
     .context("build smoke embedder")
 }
 
-/// Step 5: judge the root and the name again against the registry as
-/// it is now — the probes and the smoke run leave time for either to
-/// change — then create the real data root, write its identity
-/// manifest, and register it under `name` in `registry`. No
-/// `config.toml` is written: a library with none runs on the defaults.
-fn finalize(
-    data_root: &Path,
-    name: &str,
-    derived: bool,
-    registry: &Path,
-) -> Result<FinalizeSummary> {
-    let registered = read_registry(registry)?;
-    judge_new_root(data_root, &registered)?;
-    judge_library_name(name, derived, &registered)?;
-    create_data_root_skeleton(data_root)?;
-    let manifest = new_manifest(name, LibraryKind::Prod, None);
-    write_manifest(data_root, &manifest)
-        .with_context(|| format!("write manifest in {}", data_root.display()))?;
-    write_registry_entry(registry, name, data_root, &manifest)?;
+/// Step 5: create the library `spec` describes.
+///
+/// With a daemon running, the daemon creates it with `library.create`
+/// and mounts it; the reply says which registry it wrote and whether
+/// the library is served. With none, it is created here in `registry`,
+/// and mounts when a daemon starts. A daemon that was found and could
+/// not be reached leaves the creation to this process too, and the
+/// summary says the daemon did not mount it. Either way the root and
+/// the name are judged again against the registry the creation writes,
+/// as it is then — the probes and the smoke run leave time for either
+/// to change.
+async fn finalize(spec: &CreateSpec, derived: bool, registry: &Path) -> Result<FinalizeSummary> {
+    let mount = match running_daemon().await {
+        RunningDaemon::Connected(client) => return create_through_daemon(&client, spec).await,
+        RunningDaemon::None => MountOutcome::NotRunning,
+        RunningDaemon::Unreachable(reason) => MountOutcome::Failed(reason),
+    };
+    let created =
+        create_library(spec, registry).map_err(|err| match err.downcast::<CreateRefusal>() {
+            Ok(refusal) => eyre::Report::new(WizardError::Refused { refusal, derived }),
+            Err(err) => err,
+        })?;
     Ok(FinalizeSummary {
-        data_root: data_root.to_path_buf(),
-        name: name.to_string(),
-        manifest_path: data_root.join(MANIFEST_FILENAME),
-        registry: registry.to_path_buf(),
+        data_root: created.data_dir,
+        name: created.name,
+        manifest_path: created.manifest_path,
+        registry: created.registry,
+        mount,
     })
 }
 
-fn create_data_root_skeleton(data_root: &Path) -> Result<()> {
-    for sub in SKELETON_SUBDIRS {
-        let path = data_root.join(sub);
-        std::fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
+/// Ask the running daemon behind `client` to create and mount the
+/// library `spec` describes. A refusal arrives as the daemon worded it,
+/// and fails the run with nothing written.
+async fn create_through_daemon(
+    client: &bookrack_control_client::ControlClient,
+    spec: &CreateSpec,
+) -> Result<FinalizeSummary> {
+    let mut params = serde_json::json!({ "name": spec.name, "root": spec.root });
+    if let Some(profile) = &spec.index_profile {
+        params["index_profile"] = serde_json::json!(profile);
     }
-    Ok(())
+    let reply = client
+        .call_raw("library.create", params)
+        .await
+        .context("create the library through the running daemon")?;
+    let reply: CreateReply =
+        serde_json::from_value(reply).context("read the running daemon's library.create reply")?;
+    let mount = if reply.mounted {
+        MountOutcome::Mounted
+    } else {
+        MountOutcome::Failed(
+            reply
+                .reason
+                .map(|reason| reason.summary)
+                .unwrap_or_else(|| "the daemon gave no reason".to_string()),
+        )
+    };
+    Ok(FinalizeSummary {
+        manifest_path: reply.data_dir.join(MANIFEST_FILENAME),
+        data_root: reply.data_dir,
+        name: reply.name,
+        registry: reply.registry,
+        mount,
+    })
 }
 
-/// Register `data_root` under `name` in the registry at `registry`,
-/// caching the manifest's identity fields in the entry. The entry
-/// leaves `mount_at_start` unset, so a daemon mounts the library when
-/// it starts.
-fn write_registry_entry(
-    registry: &Path,
-    name: &str,
-    data_root: &Path,
-    manifest: &LibraryManifest,
-) -> Result<()> {
-    let entry = LibraryEntryFields {
-        data_dir: data_root.to_path_buf(),
-        kind: manifest.kind.clone(),
-        description: manifest.description.clone(),
-        index_profile: None,
-        created_at: manifest.created_at.clone(),
-        uuid: Some(manifest.uuid.clone()),
-        mount_at_start: None,
-    };
-    upsert_library_entry(registry, name, &entry)
-        .with_context(|| format!("register {} into registry", data_root.display()))
+/// The fields of a `library.create` reply the wizard reports.
+#[derive(serde::Deserialize)]
+struct CreateReply {
+    name: String,
+    data_dir: PathBuf,
+    registry: PathBuf,
+    mounted: bool,
+    #[serde(default)]
+    reason: Option<bookrack_core::Problem>,
 }
 
 #[cfg(test)]
@@ -593,102 +567,28 @@ mod tests {
         }
     }
 
+    /// The wizard answers a name refusal with the two ways it takes a
+    /// name, and says when the name was taken from the directory; the
+    /// summary is the creation's own.
     #[test]
-    fn a_new_root_may_be_an_empty_directory_or_not_exist_yet() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        judge_new_root(tmp.path(), &[]).expect("an empty directory is fine");
-        judge_new_root(&tmp.path().join("not-yet-created"), &[])
-            .expect("a missing directory is fine");
-    }
-
-    /// The refusal is typed, so the CLI can draw it as summary, detail
-    /// and hint; the way out lives in the hint, not in the summary.
-    #[test]
-    fn a_root_holding_library_data_is_refused_with_register_as_the_way_out() {
-        for marker in ["catalog.db", "papers_catalog.db"] {
-            let tmp = tempfile::tempdir().expect("tempdir");
-            std::fs::write(tmp.path().join(marker), b"fake").expect("seed catalog");
-            let err = judge_new_root(tmp.path(), &[]).expect_err("should refuse");
-            assert!(
-                matches!(err, WizardError::DataRootInUse { marker: found, .. } if found == marker),
-                "unexpected refusal: {err:?}"
-            );
-            let problem = err.explain();
-            assert_eq!(
-                problem.data.detail.as_deref(),
-                Some(format!("{marker} is present.").as_str())
-            );
-            let hint = problem.data.hint.expect("a refusal says what to do next");
-            assert!(
-                hint.contains(&format!(
-                    "bookrack libraries register {}",
-                    tmp.path().display()
-                )),
-                "{hint}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_root_carrying_a_manifest_is_refused_whether_or_not_it_reads() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        write_manifest(tmp.path(), &new_manifest("shelf", LibraryKind::Prod, None))
-            .expect("write manifest");
-        let err = judge_new_root(tmp.path(), &[]).expect_err("a readable manifest");
-        assert!(
-            matches!(err, WizardError::DataRootInUse { marker, .. } if marker == MANIFEST_FILENAME),
-            "{err:?}"
-        );
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(tmp.path().join(MANIFEST_FILENAME), b"not a manifest").expect("seed");
-        let err = judge_new_root(tmp.path(), &[]).expect_err("an unreadable manifest");
-        assert!(
-            matches!(err, WizardError::DataRootManifestUnreadable { .. }),
-            "{err:?}"
-        );
-    }
-
-    /// An entry at the root is refused under whatever name it carries:
-    /// a second name for one root is two libraries the daemon has to
-    /// choose between.
-    #[test]
-    fn a_root_a_registry_entry_names_is_refused_under_any_name() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let registered = [
-            entry("alpha", Path::new("/elsewhere")),
-            entry("beta", tmp.path()),
-        ];
-        let err = judge_new_root(tmp.path(), &registered).expect_err("should refuse");
-        assert!(
-            matches!(&err, WizardError::DataRootRegistered { name, .. } if name == "beta"),
-            "{err:?}"
-        );
-        let hint = err.explain().data.hint.unwrap_or_default();
-        assert!(hint.contains("bookrack libraries remove beta"), "{hint}");
-    }
-
-    #[test]
-    fn a_name_must_keep_to_the_rule_and_name_no_entry() {
+    fn a_name_refusal_points_at_the_question_and_the_flag() {
         let registered = [entry("alpha", Path::new("/roots/alpha"))];
-        judge_library_name("beta", false, &registered).expect("a free, well-formed name");
-
-        let err = judge_library_name("alpha", false, &registered).expect_err("taken");
-        assert!(
-            matches!(&err, WizardError::LibraryNameTaken { existing_root, .. }
-                if existing_root == Path::new("/roots/alpha")),
-            "{err:?}"
+        let taken = judge_library_name("alpha", false, &registered).expect_err("taken");
+        assert_eq!(
+            taken.to_string(),
+            "the name \"alpha\" already registers another library"
+        );
+        let problem = taken.explain();
+        assert_eq!(
+            problem.data.hint.as_deref(),
+            Some("Type another name, or pass --name <name>.")
         );
         assert_eq!(
-            err.to_string(),
-            "the name \"alpha\" already registers another library"
+            problem.data.detail.as_deref(),
+            Some("The registry records \"alpha\" at /roots/alpha.")
         );
 
         let given = judge_library_name("my lib", false, &[]).expect_err("a space");
-        assert_eq!(
-            given.to_string(),
-            "cannot name a library \"my lib\": it contains ' '"
-        );
         let detail = given.explain().data.detail.unwrap_or_default();
         assert!(
             detail.contains(bookrack_config::LIBRARY_NAME_RULE),
@@ -704,91 +604,15 @@ mod tests {
         assert!(hint.contains("--name <name>"), "{hint}");
     }
 
+    /// A root refusal reads as the creation words it.
     #[test]
-    fn enclosing_app_bundle_finds_the_outermost_bundle() {
-        let cases: [(&str, Option<&str>); 7] = [
-            (
-                "/Applications/Bookrack.app/Contents/Resources/data",
-                Some("/Applications/Bookrack.app"),
-            ),
-            // The bundle need not be the `Contents` layout: anything
-            // under the directory goes with the replaced bundle.
-            (
-                "/Applications/Bookrack.app/bookrack-data",
-                Some("/Applications/Bookrack.app"),
-            ),
-            // macOS filesystems are case-insensitive by default.
-            (
-                "/Applications/Bookrack.APP/data",
-                Some("/Applications/Bookrack.APP"),
-            ),
-            // The outermost bundle wins over a nested one.
-            (
-                "/Applications/Outer.app/Inner.app/data",
-                Some("/Applications/Outer.app"),
-            ),
-            // The bundle directory itself, named as the data root.
-            (
-                "/Applications/Bookrack.app",
-                Some("/Applications/Bookrack.app"),
-            ),
-            ("/srv/bookrack/library", None),
-            // A relative path is judged on the same shape.
-            ("Bookrack.app/data", Some("Bookrack.app")),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(
-                enclosing_app_bundle(Path::new(input)).as_deref(),
-                expected.map(Path::new),
-                "wrong bundle for {input}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_root_inside_an_app_bundle_is_refused() {
-        let path = Path::new("/Applications/Bookrack.app/Contents/Resources/bookrack-data");
-        let err = judge_new_root(path, &[]).expect_err("should refuse");
-        assert!(
-            matches!(err, WizardError::DataRootInsideBundle { .. }),
-            "unexpected variant: {err:?}"
-        );
-        let rendered = format!("{err}");
-        assert!(
-            rendered.contains("/Applications/Bookrack.app"),
-            "refusal must name the bundle: {rendered}"
-        );
-        let hint = err
-            .explain()
-            .data
-            .hint
-            .expect("a refusal says what to do next");
-        assert!(
-            hint.contains("outside the bundle"),
-            "refusal must give the way out: {hint}"
-        );
-    }
-
-    #[test]
-    fn a_root_that_is_not_a_directory_is_refused() {
+    fn a_root_refusal_is_the_creation_refusal_as_it_stands() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("not-a-dir");
-        std::fs::write(&path, b"").expect("seed file");
-        let err = judge_new_root(&path, &[]).expect_err("should refuse");
-        let rendered = format!("{err}");
-        assert!(
-            rendered.contains("not a directory"),
-            "missing reason: {rendered}"
-        );
-    }
-
-    #[test]
-    fn create_data_root_skeleton_creates_each_subdir() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path().join("library");
-        create_data_root_skeleton(&root).expect("skeleton");
-        for sub in SKELETON_SUBDIRS {
-            assert!(root.join(sub).is_dir(), "{sub} not created");
-        }
+        std::fs::write(tmp.path().join("catalog.db"), b"fake").expect("seed catalog");
+        let err = judge_new_root(tmp.path(), &[]).expect_err("should refuse");
+        let WizardError::Refused { refusal, .. } = &err else {
+            panic!("a root refusal is a creation refusal: {err:?}");
+        };
+        assert_eq!(refusal.explain(), err.explain());
     }
 }

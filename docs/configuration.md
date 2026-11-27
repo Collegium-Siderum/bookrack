@@ -114,6 +114,16 @@ bookrack libraries config <name> [KEY=VALUE]   # read or edit config.toml
 bookrack libraries fork <name> --data-dir <p>  # clone into a sibling library
 ```
 
+A library name is a letter or a digit followed by letters, digits, `-`,
+`_`, and `.` — any Unicode letter or digit counts — so a command naming
+it runs as typed. `init`, `add`, `register`, `fork`, and the control
+plane's `library.create` refuse any other name, whether it was given or
+taken from the root's manifest or directory, before anything is
+written, and `scan --register` skips such a root with a warning;
+`register --name <alias>` gives it a name that keeps to the rule. An
+entry an earlier build wrote under another name still reads, and is
+named as written.
+
 `add` and `register` write an identity manifest to a root that lacks one
 (previewed and confirmed first, unless `--yes`); `--new-uuid` re-mints
 the identity so a copied root registers as a distinct library.

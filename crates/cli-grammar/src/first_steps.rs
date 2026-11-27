@@ -4,8 +4,9 @@
 //! that offers them prints the same list. The root `--help` trailer
 //! renders [`FIRST_STEPS`] through [`first_step_lines`] with an example
 //! library name, and the setup wizard's closing screen through
-//! [`first_step_lines_for`] with the name it registered; neither carries
-//! a copy of its own.
+//! [`first_step_lines_for`] with the name it registered, or through
+//! [`next_step_lines_for`] when a running daemon already serves it;
+//! none carries a copy of its own.
 
 /// The library name the shared rendering puts on a step that acts on
 /// one: a placeholder an operator reads as "your library", spelled as a
@@ -110,9 +111,37 @@ pub fn first_step_lines_for(library: &str) -> Vec<String> {
         .collect()
 }
 
+/// The steps left once a running daemon serves `library`: the ones that
+/// act on it, as indented `bookrack <invocation>` lines. The step that
+/// starts the daemon is left out, and so are the notes, which place the
+/// steps beside the daemon's terminal.
+pub fn next_step_lines_for(library: &str) -> Vec<String> {
+    FIRST_STEPS
+        .iter()
+        .filter(|step| step.names_library)
+        .map(|step| format!("  bookrack {}", step.invocation_for(library)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the daemon running, what is left is every step that acts on
+    /// the library, in order, with no note.
+    #[test]
+    fn the_steps_left_once_served_are_the_library_steps_without_notes() {
+        let lines = next_step_lines_for("papers-2026");
+        assert_eq!(
+            lines,
+            [
+                "  bookrack ingest --library papers-2026 /path/to/book.epub",
+                "  bookrack search --library papers-2026 \"your question\"",
+            ]
+        );
+        let library_steps = FIRST_STEPS.iter().filter(|step| step.names_library);
+        assert_eq!(lines.len(), library_steps.count());
+    }
 
     #[test]
     fn lines_render_every_step_once_in_order() {

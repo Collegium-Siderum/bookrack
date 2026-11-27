@@ -13,6 +13,7 @@ pub mod help_gate;
 
 pub use first_steps::{
     EXAMPLE_LIBRARY, FIRST_STEPS, FirstStep, first_step_lines, first_step_lines_for,
+    next_step_lines_for,
 };
 
 /// Renders a leaf's `Examples:` block for `#[command(after_long_help = ...)]`.

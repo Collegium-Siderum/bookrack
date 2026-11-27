@@ -22,6 +22,7 @@ mod dry_run_events;
 mod eager_mount;
 mod glean_submit;
 mod identity_manifest_refusal;
+mod library_create;
 mod library_key_declaration;
 mod library_methods;
 mod library_required;
