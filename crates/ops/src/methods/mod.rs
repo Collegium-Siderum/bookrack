@@ -440,3 +440,23 @@ fn root_schema<T: JsonSchema>(settings: SchemaSettings) -> Map<String, Value> {
     object.remove("description");
     object
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Access, AccessKind, RegionKind};
+
+    /// Each storage declaration reports the token `daemon.methods`
+    /// publishes for it: a read as `read`, a write over any region as
+    /// `write`.
+    #[test]
+    fn each_storage_declaration_reports_its_wire_token() {
+        assert_eq!(AccessKind::Read.as_wire_str(), "read");
+        assert_eq!(AccessKind::Write.as_wire_str(), "write");
+        assert_eq!(Access::Read.as_wire_str(), "read");
+        for region in [RegionKind::Curation, RegionKind::Reference] {
+            assert_eq!(Access::Write { region }.as_wire_str(), "write");
+            assert_eq!(Access::Write { region }.kind(), AccessKind::Write);
+        }
+        assert_eq!(Access::Read.kind(), AccessKind::Read);
+    }
+}
