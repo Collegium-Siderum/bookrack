@@ -10,6 +10,20 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Added
 
+- **`daemon.methods` lists the host paths each method takes.** Every
+  row gains `locations`, an array of `{ key, access }`: the params keys
+  through which the caller names a path on the daemon's host, and
+  whether the method reads (`read`) or writes (`write`) there. It is
+  empty for a method that takes none; seven methods take one —
+  `library.create` and `library.fork` the root they write,
+  `ingest.submit` and `glean.submit` the files they read, `dryrun` and
+  `papers.dryrun` the source they read and the report they write, and
+  `diagnose.run` the bundle it writes. `bookrack rpc list` prints the
+  keys after each such method, as `(out:write)`. The reference now
+  defines `kind`: a `read` opens no write session and opens the
+  library's stores read-only, though it may still record its call and
+  write its own artifacts; whether a method touches the host's files is
+  what `locations` says. See [control-plane.md](docs/control-plane.md).
 - **`bookrack init --name <name>` names the library it creates.**
   Without it the library takes the data root's directory name, which an
   interactive run offers on Enter. A library name is a letter or a

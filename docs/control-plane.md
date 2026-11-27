@@ -580,9 +580,42 @@ entry.
   `fds.pressure` as `high`.
 - `daemon.methods` — the live method table: every name this daemon
   dispatches, with its read/write class, whether a daemon without a
-  queue worker refuses it, and how a library selection reaches it.
-  Authoritative at
-  runtime where this document is authoritative at review time.
+  queue worker refuses it, how a library selection reaches it, and the
+  host paths it takes. Authoritative at runtime where this document is
+  authoritative at review time.
+
+  `kind` says what the method does to the library's stores — its
+  databases and vector tables — and to the daemon's persistent state:
+
+  - `read` — the method opens no write session and opens the stores
+    read-only, so it runs beside a write in flight and does not pause
+    MCP. It is not free of side effects: the book and paper reads
+    record each call in the catalog's `mcp_tool_calls`, a search adds a
+    `retrieval_calls` row with its hits, and `diagnose.run` writes its
+    bundle. Whether a method reads or writes the host's files is what
+    `locations` says, not `kind`.
+  - `write` — the method writes the stores through a write session,
+    submits or changes queued work, changes the set of served
+    libraries, or ends the daemon.
+  - `stream` — the method holds the connection open and pushes
+    notifications: `events.subscribe` alone.
+
+  `locations` lists the params keys through which the caller names a
+  path on the daemon's host, each as `{ key, access }`: `access` is
+  `read` when the method reads the file or walks the directory there,
+  `write` when it creates or writes one. A key carries one path string,
+  or an array of them. The array is present on every row and empty for
+  a method that takes no path. Seven methods take one:
+
+  | Method | Keys |
+  |---|---|
+  | `library.create` | `root` (write) |
+  | `library.fork` | `data_dir` (write) |
+  | `ingest.submit` | `paths`, `rule`, `source` (read) |
+  | `glean.submit` | `paths` (read) |
+  | `dryrun` | `path` (read), `out` (write) |
+  | `papers.dryrun` | `path` (read), `out` (write) |
+  | `diagnose.run` | `out` (write) |
 
   The selection field is one of four values, and `library_key` names
   the parameter that carries it:
@@ -1509,9 +1542,9 @@ the same names and the re-audit tools do.
 The two pending-review tools take a page and a `library`, and no
 filters.
 
-The read tools are not side-effect free: the four search tools append
-a `retrieval_calls` row (and its hits) per call, so a read-only data
-root cannot serve them.
+The read tools are not side-effect free: each book and paper read tool
+records its call in the catalog's `mcp_tool_calls`, and the search
+tools also append a `retrieval_calls` row and its hits.
 
 Every write tool — the `library.metadata.*` tools and
 `reference.overlay_set` — takes the runtime write mutex the

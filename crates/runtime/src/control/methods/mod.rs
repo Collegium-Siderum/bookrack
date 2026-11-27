@@ -599,6 +599,20 @@ pub fn library_key_for(method: &str) -> Option<&'static str> {
         .and_then(|sig| sig.library_key)
 }
 
+/// The params keys through which `method` takes host paths the caller
+/// names, and what it does at each; empty for a method that takes none
+/// and for a method this build does not serve.
+///
+/// A client reads which params are paths off this declaration rather
+/// than off a list of its own, so a method that gains one is covered
+/// without a second edit.
+pub fn locations_for(method: &str) -> &'static [bookrack_ops::methods::HostLocation] {
+    method_signatures()
+        .iter()
+        .find(|sig| sig.name == method)
+        .map_or(&[], |sig| sig.locations)
+}
+
 /// Whether `method` acts on one library and refuses a call that names
 /// none, so a client holding no selection refuses the call itself
 /// rather than send it to be refused.

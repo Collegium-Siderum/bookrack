@@ -13,6 +13,13 @@ use super::MethodContext;
 #[derive(Debug, Clone, Serialize)]
 pub struct MethodSignature {
     pub name: &'static str,
+    /// What the method does to the library's stores and the daemon's
+    /// persistent state: `"read"` opens no write session and opens the
+    /// stores read-only, though it may append bookkeeping rows and
+    /// write its own artifacts; `"write"` writes the stores, the queue,
+    /// the served set, or the daemon's lifecycle; `"stream"` holds the
+    /// connection open for notifications. Whether it touches the host's
+    /// files is [`Self::locations`].
     pub kind: &'static str,
     /// `true` iff a host that spawns no queue worker refuses the method
     /// with `-32002 not_ready` before it runs. Not every such method
@@ -32,8 +39,8 @@ pub struct MethodSignature {
     /// `name` parameter predates the shared spelling.
     pub library_key: Option<&'static str>,
     /// The params keys through which the caller names host paths, and
-    /// whether the method reads or writes at each.
-    #[serde(skip)]
+    /// whether the method reads or writes at each. Always present: an
+    /// empty array for a method that takes none.
     pub locations: &'static [bookrack_ops::methods::HostLocation],
 }
 
@@ -73,10 +80,84 @@ pub fn mcp_tools_rpc(
 mod tests {
     use std::collections::BTreeSet;
 
-    use bookrack_ops::methods::host_path_keys_in_schema;
+    use bookrack_ops::methods::{LocationAccess, host_path_keys_in_schema};
 
-    use super::super::{HOST_LOCATION_SCHEMAS, HOST_METHODS, method_signatures};
+    use super::super::{HOST_LOCATION_SCHEMAS, HOST_METHODS, locations_for, method_signatures};
     use super::*;
+
+    /// `daemon.methods` carries every row's host locations as an array
+    /// of `{ key, access }`, empty for a method naming no host path, and
+    /// `locations_for` answers the same by name. No location is the
+    /// library key, and the seven methods that take host paths are the
+    /// ones the reference lists.
+    #[tokio::test]
+    async fn location_declarations_are_exposed_and_well_formed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = super::super::test_method_context(dir.path(), None);
+        let value = methods(&ctx);
+        let mut taken: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        for row in value["methods"].as_array().expect("methods array") {
+            let name = row["name"].as_str().expect("name");
+            let wire: Vec<(String, String)> = row["locations"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} carries no locations array: {row}"))
+                .iter()
+                .map(|at| {
+                    let field = |key: &str| {
+                        at[key]
+                            .as_str()
+                            .unwrap_or_else(|| panic!("{name}: {key} in {at}"))
+                            .to_owned()
+                    };
+                    (field("key"), field("access"))
+                })
+                .collect();
+            let declared: Vec<(String, String)> = locations_for(name)
+                .iter()
+                .map(|at| {
+                    let access = match at.access {
+                        LocationAccess::Read => "read",
+                        LocationAccess::Write => "write",
+                    };
+                    (at.key.to_owned(), access.to_owned())
+                })
+                .collect();
+            assert_eq!(wire, declared, "{name}");
+            for (key, _) in &wire {
+                assert_ne!(Some(key.as_str()), row["library_key"].as_str(), "{name}");
+            }
+            if !wire.is_empty() {
+                taken.push((name.to_owned(), wire));
+            }
+        }
+        let at = |key: &str, access: &str| (key.to_owned(), access.to_owned());
+        assert_eq!(
+            taken,
+            [
+                ("library.create".to_owned(), vec![at("root", "write")]),
+                ("library.fork".to_owned(), vec![at("data_dir", "write")]),
+                (
+                    "ingest.submit".to_owned(),
+                    vec![
+                        at("paths", "read"),
+                        at("rule", "read"),
+                        at("source", "read")
+                    ],
+                ),
+                ("glean.submit".to_owned(), vec![at("paths", "read")]),
+                (
+                    "dryrun".to_owned(),
+                    vec![at("path", "read"), at("out", "write")],
+                ),
+                (
+                    "papers.dryrun".to_owned(),
+                    vec![at("path", "read"), at("out", "write")],
+                ),
+                ("diagnose.run".to_owned(), vec![at("out", "write")]),
+            ]
+        );
+        assert!(locations_for("library.no_such_method").is_empty());
+    }
 
     /// A host row that declares locations declares exactly the host
     /// paths its params schema carries, each key once; a row declaring
