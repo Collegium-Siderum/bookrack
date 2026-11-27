@@ -1545,8 +1545,10 @@ mod tests {
         assert_trips(&fixture.check(), Rule::T8Arguments, "/elsewhere");
     }
 
+    /// A write method passes T8 like a read, while its params stay
+    /// inside the host; a path in them that leaves it trips.
     #[test]
-    fn a_write_method_through_rpc_trips() {
+    fn a_write_method_through_rpc_is_judged_by_its_params() {
         for argv in [
             &[
                 "rpc",
@@ -1557,12 +1559,21 @@ mod tests {
             &["rpc", "call", "queue.pause"][..],
         ] {
             let fixture = Fixture::new().argv(argv);
-            assert_trips(
-                &fixture.check(),
-                Rule::T8Arguments,
-                "not a read-only method",
+            assert_clean(
+                &only(&fixture.check(), Rule::T8Arguments)
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                &format!("{argv:?}"),
             );
         }
+        let fixture = Fixture::new().argv(&[
+            "rpc",
+            "call",
+            "library.fork",
+            r#"{"new_name":"x","data_dir":"/elsewhere"}"#,
+        ]);
+        assert_trips(&fixture.check(), Rule::T8Arguments, "/elsewhere");
     }
 
     /// Global flags come off before the `rpc` grammar looks at positions,
@@ -1584,8 +1595,14 @@ mod tests {
                 &format!("{argv:?}"),
             );
         }
-        let fixture = Fixture::new().argv(&["rpc", "--json", "call", "queue.pause"]);
-        assert_trips(&fixture.check(), Rule::T8Arguments, "queue.pause");
+        let fixture = Fixture::new().argv(&[
+            "rpc",
+            "--json",
+            "call",
+            "library.info",
+            r#"{"library":"/elsewhere"}"#,
+        ]);
+        assert_trips(&fixture.check(), Rule::T8Arguments, "/elsewhere");
     }
 
     #[test]

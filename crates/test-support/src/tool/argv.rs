@@ -15,24 +15,6 @@ use std::path::Path;
 
 use super::tripwire::{Finding, Rule, is_within, resolve};
 
-/// The control-plane methods `rpc call` may name inside a sandbox: the
-/// subset of the methods the daemon's own method table marks `read`
-/// that a sandbox cell has a use for.
-pub const READ_ONLY_RPC: [&str; 12] = [
-    "daemon.version",
-    "daemon.status",
-    "daemon.config",
-    "status",
-    "daemon.methods",
-    "queue.list",
-    "library.list",
-    "library.info",
-    "library.stats",
-    "library.vectors_status",
-    "library.show_pipeline_trail",
-    "reference.lookup",
-];
-
 /// The top-level flags `bookrack` accepts anywhere, with whether each
 /// takes a value. None has a short form.
 const GLOBAL_FLAGS: [(&str, bool); 5] = [
@@ -245,7 +227,12 @@ pub fn check(argv: &[OsString], cwd: &Path, host: &Path) -> Vec<Finding> {
 }
 
 /// The `rpc` grammar: `rpc list`, or `rpc call <method> [params]` with
-/// a whitelisted method and JSON params whose every string is judged.
+/// JSON params whose every string is judged as a possible path. Any
+/// method may be named: the daemon refuses a name it does not serve, and
+/// a write lands inside the sandbox unless a path in its params leaves
+/// it, which the judgement of those strings catches. A bare word is not
+/// read as a path; it resolves under the daemon's cwd, which is the
+/// sandbox's.
 fn check_rpc(rest: &[String], cwd: &Path, host: &Path, findings: &mut Vec<Finding>) {
     let refuse = |detail: String| Finding::new(Rule::T8Arguments, detail);
     match rest.get(1).map(String::as_str) {
@@ -258,14 +245,9 @@ fn check_rpc(rest: &[String], cwd: &Path, host: &Path, findings: &mut Vec<Findin
             }
         }
         Some("call") => {
-            let Some(method) = rest.get(2) else {
+            if rest.get(2).is_none() {
                 findings.push(refuse("rpc call names no method".to_string()));
                 return;
-            };
-            if !READ_ONLY_RPC.contains(&method.as_str()) {
-                findings.push(refuse(format!(
-                    "rpc call {method} is not a read-only method"
-                )));
             }
             if rest.len() > 4 {
                 findings.push(refuse(format!(
@@ -428,46 +410,51 @@ mod tests {
         assert_eq!(s.rest, ["status", "--library", "beta"]);
     }
 
-    /// `library.show_pipeline_trail` is on the whitelist; its sibling
-    /// `library.show_audit_trail`, marked `read` in the daemon's table
-    /// too, is not.
+    /// `rpc call` admits any method, a read, a write, or one the daemon
+    /// does not serve, while its params stay inside the host; a params
+    /// string that leaves the host trips T8 whatever the method.
     #[test]
-    fn the_pipeline_trail_is_the_one_trail_rpc_call_admits() {
-        let here = Path::new(".");
-        let findings = check(
-            &args(&[
-                "rpc",
-                "call",
-                "library.show_pipeline_trail",
-                r#"{"intake_id":1}"#,
-            ]),
-            here,
-            here,
-        );
-        assert!(
-            findings.is_empty(),
-            "the pipeline trail must be admitted: {:?}",
-            findings.iter().map(|f| &f.detail).collect::<Vec<_>>()
-        );
-
-        let findings = check(
-            &args(&[
+    fn rpc_call_admits_any_method_whose_params_stay_inside_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = tmp.path().join("host");
+        let cwd = host.join("cwd");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let details = |findings: &[Finding]| -> Vec<String> {
+            findings.iter().map(|f| f.detail.clone()).collect()
+        };
+        for argv in [
+            &[
                 "rpc",
                 "call",
                 "library.show_audit_trail",
                 r#"{"intake_id":1}"#,
-            ]),
-            here,
-            here,
-        );
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.rule == Rule::T8Arguments
-                    && f.detail.contains("is not a read-only method")),
-            "the audit trail must stay refused: {:?}",
-            findings.iter().map(|f| &f.detail).collect::<Vec<_>>()
-        );
+            ][..],
+            &["rpc", "call", "queue.pause"],
+            &[
+                "rpc",
+                "call",
+                "diagnose.run",
+                r#"{"library":"alpha","out":"diag.tar.gz"}"#,
+            ],
+            &["rpc", "call", "library.no_such_method"],
+        ] {
+            let findings = check(&args(argv), &cwd, &host);
+            assert!(findings.is_empty(), "{argv:?}: {:?}", details(&findings));
+        }
+        for params in [
+            r#"{"library":"alpha","out":"/elsewhere/diag.tar.gz"}"#,
+            r#"{"library":"alpha","out":"../../escape.tar.gz"}"#,
+            r#"{"library":"alpha","out":"~/diag.tar.gz"}"#,
+            r#"{"library":"alpha","out":"file:///etc/passwd"}"#,
+            r#"{"library":"alpha","out":"\/elsewhere"}"#,
+        ] {
+            let findings = check(&args(&["rpc", "call", "diagnose.run", params]), &cwd, &host);
+            assert!(
+                findings.iter().any(|f| f.rule == Rule::T8Arguments),
+                "{params} must trip: {:?}",
+                details(&findings)
+            );
+        }
     }
 
     /// The `--data-dir` of `init` and of `libraries fork` names a
