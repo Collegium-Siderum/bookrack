@@ -17,12 +17,16 @@
 //! *MCP tool surface*; `table_parity.rs` holds that list to the live
 //! set.
 
+mod common;
+
 use std::collections::BTreeSet;
 
-/// Tools that do not mutate the library's own records. The four
-/// search tools do append a `retrieval_calls` audit row per call, so
-/// "read" here means "does not edit what it reports on", not "free of
-/// side effects".
+use common::declared_tools;
+
+/// Tools on the read side of the storage axis: they open no write
+/// session and open the library's stores read-only. Not free of side
+/// effects: the book and paper reads record each call in
+/// `mcp_tool_calls`, and a search appends a `retrieval_calls` row.
 const READ_TOOLS: &[&str] = &[
     "library.categories",
     "library.find_books",
@@ -58,7 +62,8 @@ const READ_TOOLS: &[&str] = &[
     "session.queue_status",
 ];
 
-/// Tools that mutate persistent state or the daemon's lifecycle.
+/// Tools on the write side: they write the library's stores through a
+/// write session, or end the daemon.
 const WRITE_TOOLS: &[&str] = &[
     "library.metadata.ack",
     "library.metadata.approve",
@@ -111,6 +116,20 @@ fn the_published_tool_set_is_exactly_the_documented_read_and_write_buckets() {
          update the *MCP tool surface* section of docs/control-plane.md. \
          Newly published: {added:?}; no longer published: {removed:?}"
     );
+}
+
+/// The two buckets are the storage class the tables declare: a library
+/// method's `access`, a session tool's own. A tool filed into the other
+/// bucket, or a table row whose declaration moves, is caught here.
+#[test]
+fn the_read_and_write_buckets_agree_with_the_method_tables() {
+    use bookrack_ops::methods::AccessKind;
+
+    let bucket = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    };
+    assert_eq!(declared_tools(AccessKind::Read), bucket(READ_TOOLS));
+    assert_eq!(declared_tools(AccessKind::Write), bucket(WRITE_TOOLS));
 }
 
 #[test]

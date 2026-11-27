@@ -24,7 +24,7 @@ use bookrack_obs::{LogEvent, LogStreamHandle};
 use bookrack_ops::dto::UnknownFilterValue;
 use bookrack_ops::methods::dispatch::Reply;
 use bookrack_ops::methods::params::ParamsError;
-use bookrack_ops::methods::{SchemaFn, input_schema, output_schema};
+use bookrack_ops::methods::{AccessKind, SchemaFn, input_schema, output_schema};
 use bookrack_ops::registry::RegistryError;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -260,6 +260,11 @@ pub struct SessionTool {
     pub name: &'static str,
     /// What the tool does, as an MCP client reads it in the tool list.
     pub summary: &'static str,
+    /// What the tool does to the daemon's state, on the storage axis the
+    /// library methods declare theirs on: no session tool opens a
+    /// library write session, and `session.shutdown` alone writes, by
+    /// ending the daemon.
+    pub access: AccessKind,
     /// The schema of its params.
     pub input_schema: SchemaFn,
     /// The schema of its answer.
@@ -270,6 +275,7 @@ pub struct SessionTool {
 pub const SESSION_TOOLS: &[SessionTool] = &[
     SessionTool {
         name: "session.info",
+        access: AccessKind::Read,
         summary: "Daemon runtime summary: bookrack version, uptime, the libraries \
                   this session has mounted (each with its data root), the registered \
                   libraries it did not mount (each with its data root and the reason), \
@@ -279,6 +285,7 @@ pub const SESSION_TOOLS: &[SessionTool] = &[
     },
     SessionTool {
         name: "session.logs_tail",
+        access: AccessKind::Read,
         summary: "Return the most recent N log events from the daemon's in-memory \
                   ring buffer (oldest first within the returned slice). N defaults \
                   to 100 and is capped server-side at 1024.",
@@ -287,6 +294,7 @@ pub const SESSION_TOOLS: &[SessionTool] = &[
     },
     SessionTool {
         name: "session.queue_status",
+        access: AccessKind::Read,
         summary: "Snapshot of the ingest queue: counts by lifecycle state across the \
                   whole queue, plus the most recently enqueued jobs (newest first, \
                   capped at 10). `state` lists only jobs in that state, so \
@@ -300,6 +308,7 @@ pub const SESSION_TOOLS: &[SessionTool] = &[
     },
     SessionTool {
         name: "session.shutdown",
+        access: AccessKind::Write,
         summary: "Ask the daemon to perform a graceful shutdown. Returns immediately \
                   after firing the shutdown signal; the listener and queue worker \
                   then wind down asynchronously.",

@@ -13,14 +13,19 @@
 //!   undeclared. The schema reader below implements the keywords the
 //!   derived schemas use and reports any other keyword as a violation,
 //!   so a schema it cannot read fails the check instead of passing it;
+//! * no published tool takes a host path: no input schema carries a
+//!   `format: "host-path"` key;
 //! * `docs/control-plane.md` documents, between its `control-methods`
 //!   anchors, exactly the methods `daemon.methods` lists, and between its
 //!   `mcp-tools` anchors exactly the tools the server publishes, each
-//!   once.
+//!   once, split between `mcp-tools-read` and `mcp-tools-write` as the
+//!   tables declare each tool's storage class.
 //!
 //! The fixture is one library holding a book, a paper, and a reference
 //! store, so the list answers carry rows for the schema reader to
 //! descend into.
+
+mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -37,13 +42,16 @@ use bookrack_extract::{Biblio, Block, BlockKind, Extraction, Provenance, TextLay
 use bookrack_extract::{envelope_filename, write_envelope};
 use bookrack_mcp::ProcessEndpoints;
 use bookrack_obs::LogStreamHandle;
-use bookrack_ops::methods::{LIBRARY_METHODS, Output, Selection};
+use bookrack_ops::methods::{
+    AccessKind, LIBRARY_METHODS, Output, Selection, host_path_keys_in_schema,
+};
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::{Ops, PapersPaths};
 use bookrack_refs::{NewBook, NewEntry, Refs};
 use bookrack_runtime::control::methods::method_signatures;
 use bookrack_runtime::control::methods::session::SESSION_TOOLS;
 use bookrack_test_support::{EmbedStub, ProcessEnv, process_env};
+use common::declared_tools;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, JsonObject};
 use rmcp::service::{RoleClient, RunningService};
@@ -254,6 +262,12 @@ async fn the_published_tools_are_the_two_tables_row_for_row() {
         .expect("tools/list")
         .into_iter()
         .map(|tool| {
+            let host_paths = host_path_keys_in_schema(&tool.input_schema);
+            assert!(
+                host_paths.is_empty(),
+                "{} takes host paths over MCP: {host_paths:?}",
+                tool.name
+            );
             let description = tool.description.as_deref().unwrap_or_default();
             let input = (*tool.input_schema).clone();
             let output = tool.output_schema.as_ref().map(|schema| (**schema).clone());
@@ -749,6 +763,17 @@ fn the_mcp_section_documents_every_published_tool() {
         .map(|tool| tool.name)
         .collect();
     assert_same_names(&documented, &published, "mcp-tools", "published");
+}
+
+#[test]
+fn the_mcp_section_splits_read_and_write_tools_as_the_tables_do() {
+    for (anchor, kind) in [
+        ("mcp-tools-read", AccessKind::Read),
+        ("mcp-tools-write", AccessKind::Write),
+    ] {
+        let documented = documented_names(CONTROL_PLANE_DOC, anchor);
+        assert_same_names(&documented, &declared_tools(kind), anchor, "declared so");
+    }
 }
 
 fn assert_same_names(

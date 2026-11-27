@@ -617,6 +617,8 @@ entry.
   | `papers.dryrun` | `path` (read), `out` (write) |
   | `diagnose.run` | `out` (write) |
 
+  No MCP tool takes a host path.
+
   The selection field is one of four values, and `library_key` names
   the parameter that carries it:
 
@@ -1455,6 +1457,10 @@ schema or structured content whose root is not an object.
 
 Thirty-two of the tools read:
 
+<!-- mcp-tools-read:start -->
+<!-- The read tools: the published tools a table declares read;
+     crates/mcp/tests/table_parity.rs holds the two sets equal. -->
+
 - `library.info` / `library.stats` / `library.categories` /
   `library.vectors_status` — the library's status card, counts, tag
   vocabulary, and vector-store snapshot.
@@ -1479,7 +1485,13 @@ Thirty-two of the tools read:
 - `session.info` / `session.logs_tail` / `session.queue_status` — the
   daemon's libraries, recent log events, and queue.
 
+<!-- mcp-tools-read:end -->
+
 Eleven of the tools write:
+
+<!-- mcp-tools-write:start -->
+<!-- The write tools: the published tools a table declares write;
+     crates/mcp/tests/table_parity.rs holds the two sets equal. -->
 
 - `library.metadata.set` / `library.metadata.clear` — add or remove an
   override on one bibliographic field.
@@ -1491,6 +1503,8 @@ Eleven of the tools write:
   `library.metadata.reject` — move the review row.
 - `reference.overlay_set` — layer a user edit on a reference entry.
 - `session.shutdown` — stop the daemon.
+
+<!-- mcp-tools-write:end -->
 
 <!-- mcp-tools:end -->
 
