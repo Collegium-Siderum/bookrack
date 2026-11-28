@@ -22,15 +22,12 @@ fn two_library_world(body: &str) -> Sandbox {
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     std::fs::write(beta.join("config.toml"), body).expect("write beta's config.toml");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     sandbox
 }
 
 async fn bookrack(sandbox: &Sandbox, args: &[&str]) -> Output {
-    Command::from(bookrack_cmd!(sandbox).without_data_dir().build())
+    Command::from(bookrack_cmd!(sandbox).build())
         .args(args)
         .output()
         .await
@@ -42,11 +39,10 @@ async fn a_library_with_a_retired_key_still_mounts_and_reports_it() {
     let sandbox = two_library_world("log_directive = \"debug\"\n");
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))

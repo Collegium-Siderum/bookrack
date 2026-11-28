@@ -2,11 +2,13 @@
 
 //! Fixture-driven integration tests.
 //!
-//! The single test in this file is gated by the
-//! `BOOKRACK_DISTILL_FIXTURE_DIR` environment variable: when it is
-//! unset the test early-returns as a no-op, so a clean CI checkout
-//! passes without any local data. Maintainers point the variable at
-//! a directory with the layout
+//! The single test in this file needs local data that no checkout
+//! carries, so it is marked `#[ignore]`: a default run reports it as
+//! skipped. A run that opts in with `--ignored` reads the fixture root
+//! from the `BOOKRACK_DISTILL_FIXTURE_DIR` environment variable and
+//! fails when the variable is unset or empty, so an opted-in run with
+//! no data never reads as a pass. Maintainers point the variable at a
+//! directory with the layout
 //!
 //! ```text
 //! <root>/book_tomls/<slug>.toml
@@ -25,8 +27,7 @@
 //! Every `book_tomls/*.toml` is loaded and run against the OCR
 //! sample that shares its file stem; assertions dispatch on the
 //! book's `schema_name`, so adding a fixture book requires no test
-//! change. The test is marked `#[ignore]` so it does not run on a
-//! default `cargo test`; `--ignored` opts it in.
+//! change.
 
 use std::env;
 use std::fs;
@@ -34,10 +35,23 @@ use std::path::{Path, PathBuf};
 
 use bookrack_distill::{BookToml, Coverage, EntryDraft, load_pipeline};
 
-fn fixture_root() -> Option<PathBuf> {
-    env::var("BOOKRACK_DISTILL_FIXTURE_DIR")
-        .ok()
-        .map(PathBuf::from)
+const FIXTURE_DIR_ENV: &str = "BOOKRACK_DISTILL_FIXTURE_DIR";
+
+/// The fixture root named by [`FIXTURE_DIR_ENV`].
+///
+/// # Panics
+///
+/// When the variable is unset or empty: the test only runs when opted
+/// in, and an opted-in run with nothing to check is a failure.
+fn fixture_root() -> PathBuf {
+    match env::var_os(FIXTURE_DIR_ENV) {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => panic!(
+            "{FIXTURE_DIR_ENV} is unset or empty; this test runs only when opted in with \
+             --ignored and needs it to name a fixture root holding book_tomls/ \
+             and ocr_samples/"
+        ),
+    }
 }
 
 /// Read the OCR Markdown for `slug`. Resolution tries, in order:
@@ -194,9 +208,7 @@ fn assert_philosophy(slug: &str, drafts: &[EntryDraft], coverage: &Coverage) {
 #[test]
 #[ignore]
 fn it_fixture_books() {
-    let Some(root) = fixture_root() else {
-        return;
-    };
+    let root = fixture_root();
     let toml_dir = root.join("book_tomls");
     let mut books: Vec<PathBuf> = fs::read_dir(&toml_dir)
         .unwrap_or_else(|e| panic!("read_dir {}: {e}", toml_dir.display()))

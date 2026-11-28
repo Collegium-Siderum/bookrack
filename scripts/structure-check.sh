@@ -58,6 +58,16 @@
 #      way round. A site line that matches no pair fails as stale. The
 #      check reads names only: a copy with an asymmetric name is
 #      registered by hand.
+#   7  host paths in method params. In the files that declare method
+#      params, a struct deriving `Deserialize` names a host path as a
+#      `HostPath`, never as a bare `PathBuf`: the wrapper is what makes
+#      the path visible in the params schema. A host-method params
+#      struct carrying a `HostPath` implements `located_params!` in its
+#      own file, and its row in the `methods!` table names it in
+#      `locations(...)`, so `daemon.methods` lists the path. The schema
+#      tests then hold each declaration to the fields it binds. The
+#      check reads the top-level fields of each struct block; a path
+#      reached through a nested or flattened struct is not seen.
 #
 # A [[parallel]] entry names every site of one method implemented more
 # than once. Each site's file carries the plain comment line
@@ -745,6 +755,75 @@ production $(cat "$tmp/paired.sources") |
       for (r in site_rows) if (!(r in hit)) {
         print "STRUCTURE: stale legitimate-pair line \"" r "\": no pair of definitions matches it -- delete it"
         bad = 1
+      }
+      exit bad
+    }
+  ' || fail=1
+
+# Check 7.
+params_files='crates/ops/src/methods/params.rs crates/runtime/src/control/methods/*.rs'
+host_table=crates/runtime/src/control/methods/mod.rs
+# shellcheck disable=SC2086
+git ls-files $params_files > "$tmp/params.sources"
+# shellcheck disable=SC2046
+production $(cat "$tmp/params.sources") |
+  awk -v table="$host_table" '
+    function word(pattern, text) { return text ~ ("(^|[^A-Za-z0-9_])" pattern "([^A-Za-z0-9_]|$)") }
+    {
+      file = $0; sub(/:.*/, "", file)
+      at = $0; sub(/^[^:]*:/, "", at); sub(/:.*/, "", at)
+      body = $0; sub(/^[^:]*:[^:]*:/, "", body)
+      if (file != current) { current = file; derive = ""; deserialize = 0; inside = "" }
+      if (inside != "") {
+        if (body ~ ("^" closer "}")) { inside = ""; next }
+        if (word("PathBuf", body)) {
+          print "STRUCTURE: " file ":" at ": " inside " names a host path as a bare PathBuf -- use HostPath"
+          bad = 1
+        }
+        if (word("HostPath", body)) carries[file "\t" inside] = 1
+        next
+      }
+      if (derive != "") {
+        if (body ~ /Deserialize/) deserialize = 1
+        if (body ~ /\)\]/) derive = ""
+        next
+      }
+      if (body ~ /^ *#\[derive\(/) {
+        if (body ~ /Deserialize/) deserialize = 1
+        if (body !~ /\)\]/) derive = "open"
+        next
+      }
+      if (body ~ /^ *#\[/) next
+      if (deserialize && match(body, /^ *(pub(\([^)]*\))? )?struct [A-Za-z0-9_]+/)) {
+        name = substr(body, RSTART, RLENGTH); sub(/^.*struct /, "", name)
+        if (body ~ /\{ *$/) { inside = name; match(body, /^ */); closer = substr(body, 1, RLENGTH) }
+      }
+      deserialize = 0
+      if (match(body, /located_params! *\( *[A-Za-z0-9_]+/)) {
+        name = substr(body, RSTART, RLENGTH); sub(/^.*\( */, "", name)
+        located[file "\t" name] = 1
+      }
+      if (file == table) {
+        rest = body
+        while (match(rest, /locations *\( *[A-Za-z0-9_:]+ *\)/)) {
+          name = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+          sub(/^locations *\( */, "", name); sub(/ *\)$/, "", name); sub(/^.*::/, "", name)
+          listed[name] = 1
+        }
+      }
+    }
+    END {
+      for (k in carries) {
+        split(k, f, "\t")
+        if (f[1] !~ /^crates\/runtime\//) continue
+        if (!(k in located)) {
+          print "STRUCTURE: " f[1] ": " f[2] " carries a HostPath and implements no located_params! in its file"
+          bad = 1
+        }
+        if (!(f[2] in listed)) {
+          print "STRUCTURE: " f[1] ": " f[2] " carries a HostPath and no methods! row names it in locations(...)"
+          bad = 1
+        }
       }
       exit bad
     }

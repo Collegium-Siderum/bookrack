@@ -34,6 +34,7 @@ use bookrack_index_profile::{
     Advice, AnnKind, AnnSpec, IndexProfile, ProfileOrigin, USER_PROFILE_DIR_NAME, advise,
     has_errors, list_profiles, resolve, validate,
 };
+use bookrack_ops::reads::info::RootFacts;
 use bookrack_vectors::AnnConfig;
 use eyre::{Result, eyre};
 
@@ -200,6 +201,173 @@ pub fn effective_embed_declaration(
     let embed = daemon.embed_config(&library.embed_model);
     let declaration = effective.map(|e| EmbedDeclaration { profile: e.profile });
     Ok((embed, declaration))
+}
+
+/// Whether a source names a profile for the library `cfg` serves: its
+/// manifest, read fresh, or its registry entry's cached copy.
+pub fn names_a_profile(cfg: &Config) -> bool {
+    let manifest_ref = fresh_manifest_profile_ref(cfg);
+    let registry_ref = registry_profile_ref(cfg);
+    effective_profile_reference(manifest_ref.as_deref(), registry_ref.as_deref()).is_some()
+}
+
+/// Each side of `facts` holding vectors with both an embed-model and a
+/// width stamp, as `(side, embed_model, vector_dim)`. A side whose
+/// store is empty, or whose corpus is unstamped, says nothing about the
+/// profile its vectors were built under.
+pub fn built_embeddings(facts: &RootFacts) -> Vec<(&'static str, String, String)> {
+    [
+        (Pipeline::Books, &facts.books),
+        (Pipeline::Papers, &facts.papers),
+    ]
+    .into_iter()
+    .filter(|(_, side)| side.has_vectors)
+    .filter_map(|(pipeline, side)| {
+        Some((
+            pipeline.as_str(),
+            side.stamps.embed_model.clone()?,
+            side.stamps.vector_dim.clone()?,
+        ))
+    })
+    .collect()
+}
+
+/// Whether the library `cfg` serves has lost the reference to the
+/// profile its vectors were built under: no source names one
+/// ([`names_a_profile`]), and a side holding vectors is stamped with
+/// another model or width than a library with no profile embeds at —
+/// the default model, at `probed_dim`, the width the backend produces.
+/// Returns the sides that disagree, `None` when the library has not
+/// lost a reference.
+///
+/// The chunk and normalize stamps take no part: they are this build's
+/// constants, not a profile's, and a library behind on them has a
+/// stamp to refresh, not a profile to name.
+pub fn lost_profile_reference(
+    cfg: &Config,
+    facts: &RootFacts,
+    probed_dim: u32,
+) -> Option<Vec<(&'static str, String, String)>> {
+    if names_a_profile(cfg) {
+        return None;
+    }
+    let default_model = LibraryConfig::resolve(cfg.root_config(), None).embed_model;
+    sides_built_otherwise(facts, &default_model, probed_dim)
+}
+
+/// The sides of `facts` whose vectors are stamped with another model
+/// than `model` or another width than `dim`, `None` when none is.
+fn sides_built_otherwise(
+    facts: &RootFacts,
+    model: &str,
+    dim: u32,
+) -> Option<Vec<(&'static str, String, String)>> {
+    let dim = dim.to_string();
+    let differ: Vec<_> = built_embeddings(facts)
+        .into_iter()
+        .filter(|(_, built_model, built_dim)| built_model != model || *built_dim != dim)
+        .collect();
+    (!differ.is_empty()).then_some(differ)
+}
+
+/// The profiles defined on this host — user files over built-ins —
+/// whose embed model and width match the vectors on every side of
+/// `facts` that holds them, sorted. When more than one matches, those
+/// whose ANN knob also matches what every side persisted are kept, if
+/// any is. Empty when no side holds stamped vectors.
+pub fn profiles_matching(facts: &RootFacts) -> Vec<String> {
+    let dir = user_profile_dir();
+    let defined = list_profiles(dir.as_deref())
+        .into_iter()
+        .filter_map(|entry| resolve(dir.as_deref(), &entry.name).ok().flatten())
+        .map(|(profile, _)| profile);
+    pick_profiles(defined, facts)
+}
+
+/// [`profiles_matching`] over the profiles `defined`.
+fn pick_profiles(
+    defined: impl IntoIterator<Item = IndexProfile>,
+    facts: &RootFacts,
+) -> Vec<String> {
+    let built = built_embeddings(facts);
+    if built.is_empty() {
+        return Vec::new();
+    }
+    let matching: Vec<IndexProfile> = defined
+        .into_iter()
+        .filter(|profile| sides_profile_misfits(profile, facts).is_empty())
+        .collect();
+    let persisted: Vec<&AnnConfig> = [&facts.books, &facts.papers]
+        .into_iter()
+        .filter(|side| side.has_vectors)
+        .filter_map(|side| side.ann.as_ref())
+        .collect();
+    let narrowed: Vec<&IndexProfile> = matching
+        .iter()
+        .filter(|profile| {
+            persisted
+                .iter()
+                .all(|ann| ann_matches_profile(ann, &profile.ann))
+        })
+        .collect();
+    let mut names: Vec<String> = if matching.len() > 1 && !narrowed.is_empty() {
+        narrowed
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect()
+    } else {
+        matching
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect()
+    };
+    names.sort();
+    names
+}
+
+/// What the stores of a library with no profile reference say it
+/// should name, for a manifest written back without one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileInference {
+    /// No reference: no side holds stamped vectors, or every side's are
+    /// stamped with the model a library with no profile embeds with.
+    /// Such a library ran with no reference, and keeps running so.
+    NoReference,
+    /// Exactly one profile defined on this host matches the vectors.
+    Matched(String),
+    /// The vectors are stamped with another model, and the profiles
+    /// that match them are not exactly one: the candidates, sorted,
+    /// possibly none.
+    Undecided(Vec<String>),
+}
+
+/// Infer the profile reference the library under `cfg`'s root ran
+/// with from what `facts` records: see [`ProfileInference`].
+pub fn infer_profile_reference(cfg: &Config, facts: &RootFacts) -> ProfileInference {
+    let default_model = LibraryConfig::resolve(cfg.root_config(), None).embed_model;
+    let built = built_embeddings(facts);
+    if built.iter().all(|(_, model, _)| *model == default_model) {
+        return ProfileInference::NoReference;
+    }
+    match profiles_matching(facts).as_slice() {
+        [only] => ProfileInference::Matched(only.clone()),
+        candidates => ProfileInference::Undecided(candidates.to_vec()),
+    }
+}
+
+/// The sides of `facts` whose vectors `profile` does not describe: an
+/// embed model or width other than the profile declares. Empty when
+/// the profile fits every side that holds stamped vectors.
+pub fn sides_profile_misfits(
+    profile: &IndexProfile,
+    facts: &RootFacts,
+) -> Vec<(&'static str, String, String)> {
+    built_embeddings(facts)
+        .into_iter()
+        .filter(|(_, model, dim)| {
+            profile.embed.model != *model || profile.embed.dim.to_string() != *dim
+        })
+        .collect()
 }
 
 /// The profile `name` resolves to — a user file over a built-in — or
@@ -821,6 +989,142 @@ mod tests {
 
     fn profile() -> IndexProfile {
         IndexProfile::from_named(PROFILE_QWEN3_06B_DEFAULT).expect("built-in")
+    }
+
+    /// A side holding vectors stamped with `model` at `dim`, or an
+    /// empty one carrying those stamps when `has_vectors` is off.
+    fn side(model: &str, dim: u32, has_vectors: bool) -> bookrack_ops::reads::info::StoreFacts {
+        bookrack_ops::reads::info::StoreFacts {
+            stamps: bookrack_ops::dto::info::CorpusStamps {
+                embed_model: Some(model.to_string()),
+                vector_dim: Some(dim.to_string()),
+                chunk_version: Some("1".to_string()),
+                normalize_version: Some("1".to_string()),
+                schema_version_on_disk: None,
+            },
+            has_vectors,
+            ann: None,
+        }
+    }
+
+    fn facts(
+        books: bookrack_ops::reads::info::StoreFacts,
+        papers: bookrack_ops::reads::info::StoreFacts,
+    ) -> RootFacts {
+        RootFacts {
+            books,
+            papers,
+            first_intake_at: None,
+        }
+    }
+
+    fn empty() -> bookrack_ops::reads::info::StoreFacts {
+        bookrack_ops::reads::info::StoreFacts::default()
+    }
+
+    /// A side counts against a library with no profile when its vectors
+    /// carry another model or another width; an empty side and the
+    /// chunk and normalize stamps do not count.
+    #[test]
+    fn a_side_built_otherwise_holds_vectors_of_another_model_or_width() {
+        const MODEL: &str = "default-model";
+        let sides = |f: &RootFacts| {
+            sides_built_otherwise(f, MODEL, 8).map(|differ| {
+                differ
+                    .into_iter()
+                    .map(|(side, _, _)| side)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(sides(&facts(side(MODEL, 8, true), empty())), None);
+        assert_eq!(
+            sides(&facts(side(MODEL, 16, true), empty())),
+            Some(vec!["books"]),
+            "a width other than the backend's"
+        );
+        assert_eq!(
+            sides(&facts(side("other", 8, true), empty())),
+            Some(vec!["books"])
+        );
+        assert_eq!(
+            sides(&facts(empty(), side("other", 8, true))),
+            Some(vec!["papers"])
+        );
+        assert_eq!(
+            sides(&facts(side(MODEL, 8, true), side("other", 8, false))),
+            None,
+            "an empty side's stamps describe no vectors"
+        );
+        let mut behind = side(MODEL, 8, true);
+        behind.stamps.chunk_version = Some("0".to_string());
+        assert_eq!(
+            sides(&facts(behind, empty())),
+            None,
+            "a chunk stamp is this build's, not a profile's"
+        );
+    }
+
+    /// Profiles are picked by model and width on every side holding
+    /// vectors; the ANN knob narrows several down, and is ignored when
+    /// it would leave none.
+    #[test]
+    fn profiles_are_picked_by_model_and_width_then_narrowed_by_ann() {
+        let named = |name: &str, model: &str, kind: AnnKind| {
+            let mut p = profile();
+            p.name = name.to_string();
+            p.embed.model = model.to_string();
+            p.embed.dim = 8;
+            p.ann.kind = kind;
+            p
+        };
+        let defined = || {
+            vec![
+                named("flat", "m", AnnKind::BruteForce),
+                named("pq", "m", AnnKind::IvfPq),
+                named("other", "m2", AnnKind::BruteForce),
+            ]
+        };
+        let books = side("m", 8, true);
+        assert_eq!(
+            pick_profiles(defined(), &facts(books.clone(), empty())),
+            ["flat", "pq"]
+        );
+
+        let pq = defined()
+            .into_iter()
+            .find(|p| p.name == "pq")
+            .expect("pq is defined");
+        let mut narrowed = books.clone();
+        narrowed.ann = Some(AnnConfig {
+            kind: bookrack_vectors::AnnKind::IvfPq,
+            num_partitions: pq.ann.num_partitions,
+            num_sub_vectors: pq.ann.num_sub_vectors,
+            num_bits: pq.ann.num_bits,
+            nprobes: pq.ann.nprobes,
+            refine_factor: pq.ann.refine_factor,
+        });
+        assert_eq!(pick_profiles(defined(), &facts(narrowed, empty())), ["pq"]);
+
+        let mut unmatched = books.clone();
+        unmatched.ann = Some(AnnConfig {
+            kind: bookrack_vectors::AnnKind::IvfSq,
+            num_partitions: 3,
+            num_sub_vectors: None,
+            num_bits: None,
+            nprobes: 3,
+            refine_factor: None,
+        });
+        assert_eq!(
+            pick_profiles(defined(), &facts(unmatched, empty())),
+            ["flat", "pq"],
+            "an ANN knob no candidate matches narrows nothing"
+        );
+
+        assert!(
+            pick_profiles(defined(), &facts(books, side("m2", 8, true))).is_empty(),
+            "no profile describes both sides"
+        );
+        assert!(pick_profiles(defined(), &facts(empty(), empty())).is_empty());
     }
 
     fn target(profile: &IndexProfile) -> IndexStamps {

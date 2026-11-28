@@ -39,7 +39,7 @@ use bookrack_vectors::ChunkReader;
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 /// One pipeline's reset surface.
 #[derive(Clone, Copy)]
@@ -127,7 +127,14 @@ async fn error_of(
 
 /// Submit one source through `side` and wait for its job to be `done`.
 async fn fill_one(reader: &mut Reader, w: &mut Writer, side: Side, path: &Path) -> Result<()> {
-    let resp = call(reader, w, 1, side.submit, json!({ "paths": [path] })).await?;
+    let resp = call(
+        reader,
+        w,
+        1,
+        side.submit,
+        json!({ "library": LIBRARY, "paths": [path] }),
+    )
+    .await?;
     let job = resp["result"]["job_ids"][0]
         .as_str()
         .with_context(|| format!("no job id: {resp}"))?
@@ -312,7 +319,14 @@ async fn a_reset_interrupted_mid_pass_adds_the_resume_step(
     // The dimension probe is answered from a process-wide cache once
     // the daemon has made it, so the comparison write has to embed
     // chunk text for real: the re-embed execute leg does.
-    let plan = call(&mut r, &mut w, 3, side.reembed, json!({ "dry_run": true })).await?;
+    let plan = call(
+        &mut r,
+        &mut w,
+        3,
+        side.reembed,
+        json!({ "library": LIBRARY, "dry_run": true }),
+    )
+    .await?;
     let plan_id = plan["result"]["plan_id"]
         .as_str()
         .with_context(|| format!("no plan id: {plan}"))?
@@ -323,10 +337,17 @@ async fn a_reset_interrupted_mid_pass_adds_the_resume_step(
         &mut w,
         4,
         side.reembed,
-        json!({ "yes": true, "plan_id": plan_id }),
+        json!({ "library": LIBRARY, "yes": true, "plan_id": plan_id }),
     )
     .await?;
-    let reset = error_of(&mut r, &mut w, 5, side.reset, json!({ "yes": true })).await?;
+    let reset = error_of(
+        &mut r,
+        &mut w,
+        5,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
     EmbedStub::shared().set_failure(EmbedFailure::None);
 
     assert_eq!(reset["code"], plain["code"], "{reset} vs {plain}");
@@ -366,7 +387,14 @@ async fn a_reset_that_never_started_offers_no_resume(
         },
     )?;
     let (mut r, mut w) = connect(&sock).await?;
-    let err = error_of(&mut r, &mut w, 1, side.reset, json!({ "yes": true })).await?;
+    let err = error_of(
+        &mut r,
+        &mut w,
+        1,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
     assert_eq!(
         err["code"].as_i64(),
         Some(-32602),
@@ -421,7 +449,14 @@ async fn a_reset_against_an_unreachable_dimension_changes_nothing(
     let profile = format!("{}-unreachable", side.reset_run.replace('_', "-"));
     declare_profile(&root, &profile, DEFAULT_EMBED_MODEL, UNREACHABLE_DIM)?;
 
-    let err = error_of(&mut r, &mut w, 3, side.reset, json!({ "yes": true })).await?;
+    let err = error_of(
+        &mut r,
+        &mut w,
+        3,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
     assert_eq!(
         err["code"].as_i64(),
         Some(-32602),
@@ -469,7 +504,14 @@ async fn a_resumed_reset_against_an_unreachable_dimension_is_refused(
     let sources = tempfile::tempdir()?;
     fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
     EmbedStub::shared().set_failure(EmbedFailure::Overloaded);
-    let interrupted = error_of(&mut r, &mut w, 3, side.reset, json!({ "yes": true })).await;
+    let interrupted = error_of(
+        &mut r,
+        &mut w,
+        3,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await;
     EmbedStub::shared().set_failure(EmbedFailure::None);
     interrupted?;
     let before = side_state(&root, side).await?;
@@ -486,7 +528,7 @@ async fn a_resumed_reset_against_an_unreachable_dimension_is_refused(
         &mut w,
         4,
         side.reset,
-        json!({ "yes": true, "resume": true }),
+        json!({ "library": LIBRARY, "yes": true, "resume": true }),
     )
     .await?;
     assert_eq!(err["code"].as_i64(), Some(-32602), "{}: {err}", side.reset);
@@ -517,7 +559,7 @@ async fn a_resume_with_nothing_waiting_skips_the_check(
         &mut w,
         3,
         side.reset,
-        json!({ "yes": true, "resume": true }),
+        json!({ "library": LIBRARY, "yes": true, "resume": true }),
     )
     .await?;
     assert!(resp["error"].is_null(), "{}: {resp}", side.reset);
@@ -545,7 +587,14 @@ async fn a_reset_whose_declared_dimension_matches_runs(
         EmbedStub::DIMENSION as u32,
     )?;
 
-    let resp = call(&mut r, &mut w, 3, side.reset, json!({ "yes": true })).await?;
+    let resp = call(
+        &mut r,
+        &mut w,
+        3,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
     assert!(resp["error"].is_null(), "{}: {resp}", side.reset);
     let after = side_state(&root, side).await?;
     assert_eq!(
@@ -587,7 +636,14 @@ async fn a_model_missing_mid_pass_is_caller_input_and_still_resumable(
     )?;
 
     EmbedStub::shared().set_failure(EmbedFailure::ModelNotFound);
-    let err = error_of(&mut r, &mut w, 3, side.reset, json!({ "yes": true })).await;
+    let err = error_of(
+        &mut r,
+        &mut w,
+        3,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await;
     EmbedStub::shared().set_failure(EmbedFailure::None);
     let err = err?;
     assert_eq!(err["code"].as_i64(), Some(-32602), "{}: {err}", side.reset);

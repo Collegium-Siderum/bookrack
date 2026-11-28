@@ -259,7 +259,7 @@ async fn a_frozen_golden_imports_and_passes_acceptance() {
 
     // The imported library serves: the pending job drains into gamma.
     session
-        .daemon_start(DaemonStart::library("beta"))
+        .daemon_start(DaemonStart::default())
         .await
         .unwrap_or_else(|o| panic!("daemon start: {o:?}"));
     for args in [["queue", "resume"], ["queue", "wait"]] {

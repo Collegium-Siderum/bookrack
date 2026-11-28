@@ -77,6 +77,12 @@ impl Fixture {
         let registry_dir = tempfile::tempdir()?;
         let data_dir = tempfile::tempdir()?;
         let beta_dir = tempfile::tempdir()?;
+        for (name, root) in [("alpha", data_dir.path()), ("beta", beta_dir.path())] {
+            bookrack_config::write_manifest(
+                root,
+                &bookrack_config::new_manifest(name, bookrack_config::LibraryKind::Test, None),
+            )?;
+        }
         let registry_path = registry_dir.path().join("registry.toml");
         std::fs::write(
             &registry_path,
@@ -127,7 +133,6 @@ impl Fixture {
         let output = tokio::process::Command::from(
             bookrack_cmd!(&self.sandbox)
                 .registry(&self.registry_path)
-                .without_data_dir()
                 .build(),
         )
         .args(args)

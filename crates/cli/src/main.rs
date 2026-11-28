@@ -17,18 +17,19 @@ mod run;
 mod selection_routing;
 mod util;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use bookrack_cli::libraries_local::{AddRequest, AddVerb};
 use bookrack_cli_grammar::{
     CorpusAction, DistillAction, DryrunArgs, FindArgs, IngestArgs, ListArgs, LogsArgs,
     PapersAction, QueueAction, RemoveArgs, RpcAction, SearchArgs, StampsAction,
     WriteMetadataAction, WriteVectorsAction,
 };
-use bookrack_config::{Config, ConfigError, LibrarySelection};
+use bookrack_config::LibrarySelection;
 use bookrack_runtime::cmd::audit_profile::AuditProfileAction;
 use bookrack_runtime::cmd::index_profile::IndexProfileAction;
 use bookrack_runtime::cmd::libraries::CopyMode;
-use eyre::{Context, Result};
+use eyre::Result;
 
 /// Trailing block shown by `bookrack --help`. Names the environment
 /// variables that select the library and the embed backend, opens with
@@ -42,17 +43,18 @@ use eyre::{Context, Result};
 /// enumerated here: `natural_name_hint` already holds that table, and
 /// a second copy is one that goes stale on its own schedule.
 fn top_after_help() -> String {
-    let mut out = String::from(
+    let mut out = format!(
         "\
 Environment:
-  BOOKRACK_DATA_DIR     library data root (overridden by --data-dir)
   BOOKRACK_REGISTRY     TOML file mapping --library names to roots
   BOOKRACK_OLLAMA_URL   Ollama endpoint (default http://localhost:11434)
   BOOKRACK_LOG          tracing filter directive (default info; debug for verbose)
 
 First run: `bookrack init` picks a data root, checks Ollama, and writes
-the pointer other shells use. Then:
+the pointer other shells use. Then, with `{example}` standing for the name it
+registered the library under:
 ",
+        example = bookrack_cli_grammar::EXAMPLE_LIBRARY,
     );
     for line in bookrack_cli_grammar::first_step_lines() {
         out.push_str(&line);
@@ -80,31 +82,14 @@ Prerequisites:
     after_help = top_after_help(),
 )]
 struct Cli {
-    /// Select the library at this data root, overriding the
-    /// environment.
-    ///
-    /// On local commands (`run`, `init`, `audit-profile`,
-    /// `index-profile`, `distill`, `runs`, `retrieval`, and `ingest
-    /// --rule --dry-run`) this switches the data root for the
-    /// invocation. On commands that route
-    /// through a running daemon, the registry names the library that
-    /// owns this root and the call goes there; a root no entry claims
-    /// is refused unless the daemon is the one serving it. Mutually
-    /// exclusive with `--library`.
-    #[arg(
-        long,
-        global = true,
-        conflicts_with = "library",
-        help_heading = "Common Options"
-    )]
-    data_dir: Option<PathBuf>,
     /// Select the named library from the registry.
     ///
     /// The registry is the BOOKRACK_REGISTRY file when set, else the
     /// platform-default registry. A switch on local commands; on
     /// commands that route through a running daemon the name travels
-    /// with the call, so any library the daemon serves is reachable.
-    /// Mutually exclusive with `--data-dir`.
+    /// with the call, so any library the daemon serves is reachable. A
+    /// root that is not registered yet is registered first, with
+    /// `bookrack libraries register <path>`.
     #[arg(long, global = true, help_heading = "Common Options")]
     library: Option<String>,
     /// Select an audit profile by name: the built-ins are `default`,
@@ -148,7 +133,6 @@ impl Cli {
     /// The library selection these top-level flags express.
     fn selection(&self) -> LibrarySelection {
         LibrarySelection {
-            data_dir: self.data_dir.clone(),
             library: self.library.clone(),
         }
     }
@@ -190,8 +174,8 @@ enum Command {
     /// schema version, and tally the cross-store counts: catalog intakes,
     /// vectors-meta chunk count, and intake-file existence on disk.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "verify",
         "verify --library demo",
+        "verify --library demo --json",
     ])]
     Verify,
     /// Inspect the library registry.
@@ -209,8 +193,8 @@ enum Command {
     /// catalog snapshot. The bundle is suitable for attaching to a bug
     /// report.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "diagnose",
-        "diagnose --days 20",
+        "diagnose --library demo",
+        "diagnose --days 20 --library demo",
     ])]
     Diagnose {
         /// Output path for the bundle. Defaults to
@@ -280,15 +264,15 @@ enum Command {
     /// with a non-zero status when any row fails, so a script can
     /// branch on the result.
     ///
-    /// The repair flags are mutually exclusive and replace the report
-    /// with the repair's own summary; `--dry-run` qualifies one of
-    /// them. The two deprecated install flags run first and the report
+    /// The repair flags are mutually exclusive, act on the library
+    /// `--library` names, and replace the report with the repair's own
+    /// summary; `--dry-run` qualifies one of them. The two deprecated install flags run first and the report
     /// follows.
     #[command(
         after_long_help = bookrack_cli_grammar::examples![
             "doctor",
             "doctor --json",
-            "doctor --close-abandoned-runs --dry-run",
+            "doctor --close-abandoned-runs --dry-run --library demo",
         ],
         group(clap::ArgGroup::new("repair").multiple(false).args([
             "rename_envelopes",
@@ -336,9 +320,9 @@ enum Command {
     /// previews a rule in this process and needs neither a daemon nor a
     /// library.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "ingest /path/to/book.epub",
+        "ingest /path/to/book.epub --library demo",
         "ingest --rule /path/to/rule.toml --dry-run",
-        "ingest --rule /path/to/rule.toml --source /path/to/scan.pdf",
+        "ingest --rule /path/to/rule.toml --source /path/to/scan.pdf --library demo",
     ])]
     Ingest(IngestArgs),
     /// Submit one or more papers for ingest.
@@ -347,8 +331,8 @@ enum Command {
     /// `ingest`. Requires a running bookrack daemon; the command exits
     /// with code 2 if no daemon is found.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "glean /path/to/paper.pdf",
-        "glean /path/to/papers-dir/ --recursive",
+        "glean /path/to/paper.pdf --library demo",
+        "glean /path/to/papers-dir/ --recursive --library demo",
     ])]
     Glean(bookrack_cli_grammar::PapersIngestArgs),
     /// Inspect or mutate the persistent ingest queue.
@@ -387,8 +371,8 @@ enum Command {
     },
     /// Drop a book from every store.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "remove 12",
-        "remove --sha a1b2c3d4 --yes",
+        "remove 12 --library demo",
+        "remove --sha a1b2c3d4 --yes --library demo",
     ])]
     Remove(RemoveArgs),
     /// Browse, curate, and export papers on the paper-side surface.
@@ -408,9 +392,9 @@ enum Command {
     /// side and `--year` / `--venue` / `--doi` the paper side, so each
     /// of those requires `--scope` naming the side that has it.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "find --title \"Sample Title\"",
-        "find --year 2020 --scope paper",
-        "find --scope book --awaiting-text",
+        "find --title \"Sample Title\" --library demo",
+        "find --year 2020 --scope paper --library demo",
+        "find --scope book --awaiting-text --library demo",
     ])]
     Find(FindArgs),
     /// Browse both catalogs from one verb.
@@ -425,8 +409,8 @@ enum Command {
     /// carrying each side's own total. It is not the response of any
     /// one control-plane method.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "list",
-        "list --scope paper --limit 20",
+        "list --library demo",
+        "list --scope paper --limit 20 --library demo",
     ])]
     List(ListArgs),
     /// Search both pipelines from one verb.
@@ -439,8 +423,8 @@ enum Command {
     /// results span two corpora and no single corpus fingerprint
     /// describes them. A single-sided one is recorded as usual.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "search \"a sample phrase\"",
-        "search \"a sample phrase\" --scope book --top-k 5",
+        "search \"a sample phrase\" --library demo",
+        "search \"a sample phrase\" --scope book --top-k 5 --library demo",
     ])]
     Search(SearchArgs),
     /// Show one item by its typed id.
@@ -450,8 +434,8 @@ enum Command {
     /// namespaced forms — `bookrack papers show 101` — stay, and mean
     /// the same thing.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "show book:12",
-        "show paper:101",
+        "show book:12 --library demo",
+        "show paper:101 --library demo",
     ])]
     Show {
         /// Item to show, as `<kind>:<id>`.
@@ -459,8 +443,8 @@ enum Command {
     },
     /// Simulate an ingest without writing the live stores.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "dryrun /path/to/book.epub",
-        "dryrun /path/to/book.epub --stdout",
+        "dryrun /path/to/book.epub --library demo",
+        "dryrun /path/to/book.epub --stdout --library demo",
     ])]
     Dryrun(DryrunArgs),
     /// Ask the running bookrack daemon to shut down.
@@ -468,19 +452,24 @@ enum Command {
     /// Exits with code 0 whether or not a daemon was found.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "quit",
-        "quit --library demo",
+        "quit --quiet",
     ])]
     Quit,
     /// Run the interactive install wizard.
     ///
     /// Walks the operator through a five-step install: pick a data
-    /// root, check the PDFium library, probe Ollama, smoke-test the
-    /// ingest → embed → query pipeline end-to-end in a tempdir, and
-    /// finally write `<data_root>/config.toml` plus a pointer in the
-    /// platform-default registry. Run after a fresh tarball install.
+    /// root and the library's name, check the PDFium library, probe
+    /// Ollama, smoke-test the ingest → embed → query pipeline
+    /// end-to-end in a tempdir, and finally write the library's
+    /// identity manifest and register it under its name. Run after a
+    /// fresh tarball install. With a daemon running, the daemon
+    /// creates the library and serves it before the wizard closes. A
+    /// root that already holds a library, or a name the registry
+    /// already holds, is refused before anything is probed;
+    /// `libraries register` brings in an existing library.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "init",
-        "init --data-dir /path/to/library --non-interactive",
+        "init --data-dir /path/to/library --name mylib --non-interactive",
     ])]
     Init {
         /// Where the library's data root should live.
@@ -489,14 +478,20 @@ enum Command {
         /// prompts.
         #[arg(long, value_name = "PATH")]
         data_dir: Option<PathBuf>,
+        /// The name to register the library under: a letter or a
+        /// digit, followed by letters, digits, `-`, `_`, and `.`.
+        ///
+        /// Defaults to the data root's directory name; without
+        /// `--non-interactive` the wizard asks, offering that.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         /// Skip every prompt. Requires `--data-dir`.
         #[arg(long)]
         non_interactive: bool,
-        /// Accept an existing data root that already holds a
-        /// `catalog.db`. Without this flag the wizard refuses, so a
-        /// misconfigured run cannot silently graft itself onto a
-        /// populated library.
-        #[arg(long)]
+        /// Deprecated: has no effect. A root that already holds a
+        /// library is refused either way; `libraries register` brings
+        /// it in.
+        #[arg(long, hide = true)]
         force: bool,
         /// Skip the end-to-end smoke step. Useful when developing the
         /// wizard itself or when Ollama is intentionally offline.
@@ -617,7 +612,8 @@ pub(crate) enum ConfigAction {
 pub(crate) enum LibrariesAction {
     /// List every entry in the registry.
     ///
-    /// Marks the `default = "..."` fallback when one is set.
+    /// A key the registry carries that this build ignores, such as a
+    /// retired `default`, is reported on stderr.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "libraries list",
         "libraries list --json",
@@ -633,26 +629,23 @@ pub(crate) enum LibrariesAction {
     /// configured paths, embed model, vector-store shape, and catalog
     /// counts.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "libraries info",
+        "libraries info --name demo --json",
         "libraries info --name demo",
     ])]
     Info {
-        /// Library short name. When omitted, the daemon routes the
-        /// call as it does one naming no library.
+        /// Library short name. The global `--library` names it too; a
+        /// command naming neither is refused.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
     },
-    /// Set the registry's default-library pointer to `name`.
+    /// Retired: a registry names no default library any more.
     ///
-    /// Writes straight to the on-disk registry, so it needs no running
-    /// daemon and the change persists across restarts. Errors if the
-    /// registry does not define `name`.
-    #[command(after_long_help = bookrack_cli_grammar::examples![
-        "libraries default demo",
-        "libraries default demo --json",
-    ])]
+    /// Refused with what replaced it: `--library` on every command that
+    /// acts on one library, and `mount_at_start` for what a daemon
+    /// mounts when it starts.
+    #[command(hide = true)]
     Default {
-        /// Library short name to record as the registry default.
+        /// The library a registry default once named.
         name: String,
     },
     /// Mount a registered library into the running daemon.
@@ -672,11 +665,9 @@ pub(crate) enum LibrariesAction {
     /// Unmount a library, releasing its data root.
     ///
     /// The daemon stops serving the library and lets go of its root
-    /// lock, so an offline command can touch that root. Refused for the
-    /// library the daemon came up under, for the last mounted library,
-    /// and for a library with queued work. The registry default can be
-    /// unmounted; a command naming no library is then refused until one
-    /// is named or the default is mounted again.
+    /// lock, so an offline command can touch that root. Refused for a
+    /// library with queued work; the last mounted library unmounts too,
+    /// leaving the daemon serving none.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "libraries unmount demo",
         "libraries unmount demo --json",
@@ -692,8 +683,8 @@ pub(crate) enum LibrariesAction {
     /// The new library has no vector store; run `vectors reset` against
     /// it to rebuild under whatever model the env points at.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "libraries fork demo-fork --data-dir /path/to/library",
-        "libraries fork demo-fork --data-dir /path/to/library --yes",
+        "libraries fork demo-fork --data-dir /path/to/library --library demo",
+        "libraries fork demo-fork --data-dir /path/to/library --yes --library demo",
     ])]
     Fork {
         /// Short name to register in the library registry.
@@ -755,10 +746,16 @@ pub(crate) enum LibrariesAction {
     ///
     /// Resolves locally with no daemon. Writes an identity manifest to
     /// the root when it has none (previewed and confirmed first, unless
-    /// `--yes`), then records the registry entry.
+    /// `--yes`), then records the registry entry. Run again on the
+    /// entry's own root, it updates the entry; a name the registry
+    /// gives to another root is refused, and `--repoint` moves that
+    /// entry here when this root carries its identity.
     #[command(after_long_help = bookrack_cli_grammar::examples![
         "libraries add demo /path/to/library",
         "libraries add demo /path/to/library --yes",
+        "libraries add demo /path/to/library --no-mount-at-start",
+        "libraries add demo /path/to/library --mount",
+        "libraries add demo /path/to/moved/library --repoint",
     ])]
     Add {
         /// Registry name to record the root under. Wins over the
@@ -776,6 +773,25 @@ pub(crate) enum LibrariesAction {
         /// copied data root registers as a distinct library.
         #[arg(long)]
         new_uuid: bool,
+        /// Move the registered entry NAME to this root: the library
+        /// moved. The root's manifest must record the uuid the entry
+        /// caches; only the entry's data root changes, with
+        /// `mount_at_start` when a flag names it. Refused for a library
+        /// a running daemon serves.
+        #[arg(long, conflicts_with_all = ["new_uuid", "kind", "description"])]
+        repoint: bool,
+        /// Ask a running daemon to mount the library once it is
+        /// registered. With no daemon running, says when it is served.
+        #[arg(long)]
+        mount: bool,
+        /// Leave the library out of the set a daemon mounts when it
+        /// starts; `libraries mount` brings it in. Recorded on the entry.
+        #[arg(long, conflicts_with = "mount_at_start")]
+        no_mount_at_start: bool,
+        /// Mount the library when a daemon starts, as an entry does by
+        /// default: puts back an entry that says otherwise.
+        #[arg(long)]
+        mount_at_start: bool,
         /// Skip the manifest-write confirmation prompt.
         #[arg(long)]
         yes: bool,
@@ -806,6 +822,14 @@ pub(crate) enum LibrariesAction {
         /// Re-mint the root's identity uuid before registering.
         #[arg(long)]
         new_uuid: bool,
+        /// Leave the library out of the set a daemon mounts when it
+        /// starts; `libraries mount` brings it in. Recorded on the entry.
+        #[arg(long, conflicts_with = "mount_at_start")]
+        no_mount_at_start: bool,
+        /// Mount the library when a daemon starts, as an entry does by
+        /// default: puts back an entry that says otherwise.
+        #[arg(long)]
+        mount_at_start: bool,
         /// Skip the manifest-write confirmation prompt.
         #[arg(long)]
         yes: bool,
@@ -857,6 +881,32 @@ pub(crate) enum LibrariesAction {
         /// manifest and refreshes the registry entry's cached copy.
         #[arg(long, value_name = "KEY")]
         unset: Vec<String>,
+    },
+    /// Write a library's lost identity manifest back from the registry.
+    ///
+    /// For a data root that still holds the library's data and no
+    /// longer carries its manifest. Resolves locally with no daemon,
+    /// under the root's lock; refused for a library a running daemon
+    /// serves. The uuid, kind, description, creation time, and index
+    /// profile come from the registry entry. A uuid it does not cache
+    /// is minted, asked first unless `--yes`; a profile it does not
+    /// cache is matched to the stored vectors.
+    #[command(after_long_help = bookrack_cli_grammar::examples![
+        "libraries reissue demo",
+        "libraries reissue demo --index-profile qwen3-0.6b-default",
+    ])]
+    Reissue {
+        /// Registry name of the library.
+        name: String,
+        /// Index profile to record: the one the stored vectors were
+        /// built under. On a root that carries its manifest, names back
+        /// the profile a manifest naming none lost.
+        #[arg(long, value_name = "NAME")]
+        index_profile: Option<String>,
+        /// Write the manifest under a new identity without a prompt,
+        /// when the registry caches no uuid.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -1001,43 +1051,6 @@ fn natural_name_hint(typed: &str) -> Option<String> {
     Some(suggestions.join(" or "))
 }
 
-/// Handle an unconfigured-install case when the operator typed
-/// `bookrack run`. On an interactive TTY, offer to launch the setup
-/// wizard inline; on a non-TTY, point at `bookrack init` and propagate
-/// the resolver error so the exit code is non-zero.
-async fn offer_init_or_exit(err: ConfigError) -> Result<()> {
-    use std::io::{BufRead, IsTerminal, Write};
-    if !std::io::stdin().is_terminal() {
-        eprintln!("No library configured.");
-        eprintln!("Run `bookrack init` from an interactive terminal first.");
-        return Err(eyre::Report::new(err));
-    }
-    eprintln!("No library configured.");
-    print!("Launch the setup wizard now? [Y/n]: ");
-    std::io::stdout().flush().context("flush stdout")?;
-    let mut buf = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut buf)
-        .context("read line")?;
-    let answer = buf.trim();
-    if !(answer.is_empty()
-        || answer.eq_ignore_ascii_case("y")
-        || answer.eq_ignore_ascii_case("yes"))
-    {
-        eprintln!("Aborted. Run `bookrack init` to configure, then `bookrack run`.");
-        return Err(eyre::Report::new(err));
-    }
-    init::run(init::Args {
-        data_dir: None,
-        non_interactive: false,
-        force: false,
-        no_smoke: false,
-    })
-    .await
-    .context("setup wizard")
-}
-
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     // First, before anything reads a variable: every later read then
@@ -1165,15 +1178,18 @@ async fn run() -> Result<()> {
     for notice in deprecation_notice(&cli.command) {
         eprintln!("{notice}");
     }
-    // A locally resolving command keeps its selection to itself: a path
-    // is a switch into that root, a name is resolved through the
-    // config crate, and nothing goes on a wire. A daemon-routed one
-    // hands its selection to the control-plane client, which puts it
-    // on every call — translating a path into a registry name once it
-    // has a connection, since the last question that translation asks
-    // is the daemon's to answer.
+    // A locally resolving command keeps its selection to itself: the
+    // name is resolved through the config crate, and nothing goes on a
+    // wire. A daemon-routed one hands its selection to the
+    // control-plane client, which puts the name on every call it
+    // prepares, and refuses a library-level call that names none
+    // before it connects.
     if !selection_routing::resolves_root_locally(&cli.command) {
-        bookrack_cli::library_param::init_pending(cli.selection());
+        bookrack_cli::library_param::init(
+            cli.selection()
+                .library
+                .map(bookrack_cli::library_param::Selected::named),
+        );
     }
     let json_global = cli.json;
 
@@ -1240,15 +1256,16 @@ async fn run() -> Result<()> {
     }
     if let Command::Init {
         data_dir,
+        name,
         non_interactive,
-        force,
+        force: _,
         no_smoke,
     } = &cli.command
     {
         return init::run(init::Args {
             data_dir: data_dir.clone(),
+            name: name.clone(),
             non_interactive: *non_interactive,
-            force: *force,
             no_smoke: *no_smoke,
         })
         .await;
@@ -1266,28 +1283,6 @@ async fn run() -> Result<()> {
     } = &cli.command
     {
         let selection = cli.selection();
-        // Probe the resolver before acquiring the session lock. On an
-        // unconfigured install, the operator gets the wizard inline
-        // instead of an opaque "no library configured" bail -- the
-        // platform launchers count on `bookrack run` to be a
-        // self-contained first-run flow.
-        //
-        // The probe **discards its result**: the daemon resolves again
-        // once it owns the lock, and that one is the configuration it
-        // serves. Only the failure is read here, and only to decide
-        // whether to offer the wizard. Handing this result down instead
-        // would move the resolve ahead of the lock it is supposed to
-        // follow, and would put a `Config` in the runtime's options for
-        // no behaviour that differs.
-        // root identity: read-only; a probe whose result is discarded, the daemon resolves again
-        if let Err(err) = Config::resolve(&selection) {
-            match err {
-                ConfigError::MissingDataDir | ConfigError::DataDirNotFound(_) => {
-                    offer_init_or_exit(err).await?;
-                }
-                other => return Err(eyre::Report::new(other).wrap_err("resolve configuration")),
-            }
-        }
         return run::run_daemon(run::RunOpts {
             selection,
             mcp_addr: *mcp_addr,
@@ -1299,7 +1294,7 @@ async fn run() -> Result<()> {
 
     // `rpc` is the escape hatch onto an already-running daemon. It must
     // NOT open a database — the "no DB handle outside the scheduler"
-    // invariant is what gives the daemon-REPL session its single-writer
+    // invariant is what gives the daemon its single-writer
     // guarantee — so it dispatches before Config::resolve as well.
     if let Command::Rpc { action } = &cli.command {
         return cmd::cli_client::rpc::run(action, None).await;
@@ -1327,24 +1322,32 @@ async fn run() -> Result<()> {
                 IndexProfileAction::Diff { json, .. } => *json = *json || json_global,
                 _ => {}
             }
-            // Both library-selecting verbs resolve the data root through
-            // the shared resolver, so the global selection reaches them
-            // whole — no per-field bridging.
+            // The two verbs that act on one library take it from
+            // `--library`, and are refused here when it names none.
             //
             // `apply` orchestrates control-plane calls (planning offline
             // under `--dry-run`), so it dispatches to the daemon client;
             // every other verb resolves locally.
-            if let IndexProfileAction::Apply {
-                name,
-                pipeline,
-                dry_run,
-                yes,
-            } = action
-            {
-                cmd::cli_client::index_profile::run(&name, &selection, pipeline, dry_run, yes, None)
+            match action {
+                IndexProfileAction::Apply {
+                    name,
+                    pipeline,
+                    dry_run,
+                    yes,
+                } => {
+                    cmd::cli_client::index_profile::run(
+                        &name, &selection, pipeline, dry_run, yes, None,
+                    )
                     .await
-            } else {
-                bookrack_runtime::cmd::index_profile::run(action, &selection)
+                }
+                IndexProfileAction::Current { json } => {
+                    let library = bookrack_cli::library_param::offline_library(
+                        &selection,
+                        "index-profile current",
+                    )?;
+                    bookrack_runtime::cmd::index_profile::current(library, json)
+                }
+                other => bookrack_runtime::cmd::index_profile::run(other),
             }
         }
         Command::Verify => cmd::cli_client::verify::run(None).await,
@@ -1372,110 +1375,15 @@ async fn run() -> Result<()> {
                         bookrack_runtime::cmd::libraries::list(json, daemon.as_ref())
                     }
                 }
-                LibrariesAction::Default { name } => {
-                    // A running daemon caches this pointer, and a
-                    // registry write it never hears about leaves the two
-                    // disagreeing: `libraries list` would read the new
-                    // default off disk while unnamed calls kept going to
-                    // the old one. So hand the change to the daemon when
-                    // one is there — it writes the same registry file and
-                    // refreshes its own cache — and write the registry
-                    // here only when nothing is listening.
-                    match cmd::cli_client::helpers::connect(None).await {
-                        Ok(client) => {
-                            let params = serde_json::json!({ "name": name });
-                            let response = cmd::cli_client::helpers::dispatch(
-                                &client,
-                                "library.set_default",
-                                params,
-                            )
-                            .await?;
-                            if bookrack_cli::render::ctx().is_json() {
-                                cmd::cli_client::helpers::print_value(&response);
-                            } else if !bookrack_cli::render::ctx().is_quiet() {
-                                println!(
-                                    "default library set to '{name}'; \
-                                     the running daemon follows it now"
-                                );
-                            }
-                            return Ok(());
-                        }
-                        // Only "nothing is listening" falls through to the
-                        // offline write. A daemon that is there but cannot
-                        // be reached is a failure to report, not a reason
-                        // to write behind its back and leave the two
-                        // answers disagreeing.
-                        Err(err) => {
-                            let absent = err
-                                .downcast_ref::<bookrack_cli::error::BookrackCliError>()
-                                .is_some_and(|e| {
-                                    matches!(
-                                        e,
-                                        bookrack_cli::error::BookrackCliError::DaemonNotRunning
-                                    )
-                                });
-                            if !absent {
-                                return Err(err);
-                            }
-                        }
+                // Retired: a registry names no default library. Kept
+                // hidden for one minor so a script that still runs it is
+                // told what replaced it, rather than meeting an unknown
+                // subcommand.
+                LibrariesAction::Default { .. } => {
+                    Err(bookrack_cli::error::BookrackCliError::InputRefused {
+                        problem: no_default_library(),
                     }
-                    // No daemon: write the registry directly, so the
-                    // pointer still persists across restarts. Resolve the
-                    // registry file the same way the daemon's fork helper
-                    // does.
-                    let registry_path =
-                        bookrack_config::registry_target_path().ok_or_else(|| {
-                            eyre::eyre!(
-                                "no registry location: set BOOKRACK_REGISTRY=<path> or ensure \
-                                 the platform config directory is available"
-                            )
-                        })?;
-                    bookrack_config::set_default_library(&registry_path, &name).map_err(|err| {
-                        match err {
-                            // An unknown name is operator input, not a
-                            // system fault: exit 2, not the exit-1 fallback.
-                            ConfigError::UnknownLibrary { .. } => eyre::Report::new(
-                                bookrack_cli::error::BookrackCliError::LocalUserError {
-                                    message: err.to_string(),
-                                },
-                            ),
-                            other => eyre::Report::new(other),
-                        }
-                    })?;
-                    if bookrack_cli::render::ctx().is_json() {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "ok": true,
-                                "name": name,
-                                "registry": registry_path.display().to_string(),
-                            })
-                        );
-                    } else if !bookrack_cli::render::ctx().is_quiet() {
-                        println!(
-                            "default library set to '{name}' ({})",
-                            registry_path.display()
-                        );
-                    }
-                    // The write persists across restarts, but a set
-                    // BOOKRACK_DATA_DIR outranks the registry default on
-                    // the next resolve. Warn at the moment the mistaken
-                    // expectation forms — CLI-local, no daemon involved.
-                    // root identity: registry
-                    let default_root = bookrack_config::find_library(&registry_path, &name)?
-                        .map(|entry| entry.data_dir);
-                    if !bookrack_cli::render::ctx().is_quiet()
-                        && env_data_dir_shadows_default(
-                            std::env::var(bookrack_config::DATA_DIR_ENV).ok(),
-                            default_root.as_deref(),
-                        )
-                    {
-                        eprintln!(
-                            "note: {} is set and will shadow this default until it is unset",
-                            bookrack_config::DATA_DIR_ENV
-                        );
-                    }
-                    Ok(())
+                    .into())
                 }
                 // `detect` / `scan` are read-only and resolve locally,
                 // never touching a daemon.
@@ -1491,41 +1399,117 @@ async fn run() -> Result<()> {
                     register,
                     kind.map(Into::into),
                 ),
+                // `add`, `register`, and `remove` write the registry
+                // offline. What a running daemon serves is asked first,
+                // best-effort: it gates a move of a served library and
+                // decides the lines said about the daemon afterwards.
                 LibrariesAction::Add {
                     name,
                     path,
                     kind,
                     description,
                     new_uuid,
+                    repoint,
+                    mount,
+                    no_mount_at_start,
+                    mount_at_start,
                     yes,
-                } => bookrack_cli::libraries_local::add(
-                    Some(name),
-                    path,
-                    kind.map(Into::into),
-                    description,
-                    new_uuid,
-                    yes,
-                ),
+                } => {
+                    let daemon = cmd::cli_client::helpers::daemon_library_view(None).await;
+                    let registered = bookrack_cli::libraries_local::add(
+                        AddRequest {
+                            verb: AddVerb::Add,
+                            key: Some(name),
+                            path,
+                            kind: kind.map(Into::into),
+                            description,
+                            new_uuid,
+                            repoint,
+                            mount_at_start: mount_at_start_choice(
+                                mount_at_start,
+                                no_mount_at_start,
+                            ),
+                            yes,
+                        },
+                        daemon.as_ref(),
+                    )?;
+                    cmd::cli_client::libraries::after_registration(
+                        registered,
+                        mount,
+                        daemon.as_ref(),
+                        None,
+                    )
+                    .await
+                }
                 LibrariesAction::Register {
                     path,
                     name,
                     kind,
                     description,
                     new_uuid,
+                    no_mount_at_start,
+                    mount_at_start,
                     yes,
-                } => bookrack_cli::libraries_local::add(
-                    name,
-                    path,
-                    kind.map(Into::into),
-                    description,
-                    new_uuid,
-                    yes,
-                ),
+                } => {
+                    let daemon = cmd::cli_client::helpers::daemon_library_view(None).await;
+                    let registered = bookrack_cli::libraries_local::add(
+                        AddRequest {
+                            verb: AddVerb::Register,
+                            key: name,
+                            path,
+                            kind: kind.map(Into::into),
+                            description,
+                            new_uuid,
+                            repoint: false,
+                            mount_at_start: mount_at_start_choice(
+                                mount_at_start,
+                                no_mount_at_start,
+                            ),
+                            yes,
+                        },
+                        daemon.as_ref(),
+                    )?;
+                    cmd::cli_client::libraries::after_registration(
+                        registered,
+                        false,
+                        daemon.as_ref(),
+                        None,
+                    )
+                    .await
+                }
                 LibrariesAction::Remove { name, purge, yes } => {
-                    bookrack_cli::libraries_local::remove(name, purge, yes)
+                    let daemon = if purge {
+                        None
+                    } else {
+                        cmd::cli_client::helpers::daemon_library_view(None).await
+                    };
+                    bookrack_cli::libraries_local::remove(name, purge, yes, daemon.as_ref())
                 }
                 LibrariesAction::Config { name, sets, unset } => {
                     bookrack_cli::libraries_local::config(name, sets, unset)
+                }
+                LibrariesAction::Reissue {
+                    name,
+                    index_profile,
+                    yes,
+                } => {
+                    let daemon = cmd::cli_client::helpers::daemon_library_view(None).await;
+                    let reissued = bookrack_cli::libraries_reissue::reissue(
+                        bookrack_cli::libraries_reissue::ReissueRequest {
+                            name,
+                            index_profile,
+                            yes,
+                        },
+                        daemon.as_ref(),
+                    )
+                    .await?;
+                    cmd::cli_client::libraries::after_registration(
+                        reissued,
+                        false,
+                        daemon.as_ref(),
+                        None,
+                    )
+                    .await
                 }
                 other => cmd::cli_client::libraries::run(other, None).await,
             }
@@ -1645,22 +1629,38 @@ fn deprecation_notice(command: &Command) -> Vec<&'static str> {
             );
         }
     }
+    if let Command::Init { force: true, .. } = command {
+        notices.push(
+            "warning: `bookrack init --force` is deprecated and has no effect; a root that \
+             already holds a library is registered with `bookrack libraries register <path>`",
+        );
+    }
     notices
 }
 
-/// Whether a set `BOOKRACK_DATA_DIR` will shadow a freshly written
-/// registry default on the next resolve. True when the variable is set
-/// to a non-blank path other than `default_root` — the case where the
-/// env root outranks the registry default and points somewhere else.
-/// Pure over its inputs so the decision is tested without mutating the
-/// process environment.
-fn env_data_dir_shadows_default(env: Option<String>, default_root: Option<&Path>) -> bool {
-    let Some(dir) = env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    match default_root {
-        Some(root) => Path::new(&dir) != root,
-        None => true,
+/// The refusal the retired `libraries default` earns: a registry names
+/// no default library, so there is none to set.
+fn no_default_library() -> bookrack_core::Problem {
+    bookrack_core::Problem::new("there is no default library any more")
+        .detail(
+            "A command that acts on one library names it with --library, and which libraries \
+             a daemon mounts when it starts is each registry entry's mount_at_start.",
+        )
+        .hint(
+            "Run `bookrack --library <name> ...` to act on a library, and \
+             `bookrack libraries add <name> <path> --mount-at-start` to have a daemon mount it \
+             when it starts.",
+        )
+}
+
+/// The entry's `mount_at_start` a `libraries add` or `register` asks
+/// for: one of the two exclusive flags, or neither, which leaves the
+/// entry as it is.
+fn mount_at_start_choice(mount_at_start: bool, no_mount_at_start: bool) -> Option<bool> {
+    match (mount_at_start, no_mount_at_start) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        (false, false) => None,
     }
 }
 
@@ -1669,22 +1669,10 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use bookrack_cli_grammar::help_gate;
+    use bookrack_config::Config;
 
     use super::*;
     use clap::Parser;
-
-    #[test]
-    fn data_dir_and_library_are_mutually_exclusive() {
-        let parsed = Cli::try_parse_from([
-            "bookrack",
-            "--data-dir",
-            "/x",
-            "--library",
-            "test",
-            "verify",
-        ]);
-        assert!(parsed.is_err(), "the two selectors must not be combined");
-    }
 
     #[test]
     fn selection_carries_the_flags_through() {
@@ -1692,7 +1680,6 @@ mod tests {
             .expect("a lone --library parses");
         let selection = cli.selection();
         assert_eq!(selection.library.as_deref(), Some("test"));
-        assert!(selection.data_dir.is_none());
     }
 
     #[test]
@@ -1711,35 +1698,6 @@ mod tests {
     fn libraries_default_requires_a_name() {
         let parsed = Cli::try_parse_from(["bookrack", "libraries", "default"]);
         assert!(parsed.is_err(), "the name argument is required");
-    }
-
-    #[test]
-    fn env_data_dir_shadows_a_default_pointing_elsewhere() {
-        assert!(env_data_dir_shadows_default(
-            Some("/env/root".to_string()),
-            Some(Path::new("/roots/prod")),
-        ));
-    }
-
-    #[test]
-    fn env_data_dir_does_not_shadow_when_unset() {
-        assert!(!env_data_dir_shadows_default(
-            None,
-            Some(Path::new("/roots/prod"))
-        ));
-        // Whitespace-only counts as unset.
-        assert!(!env_data_dir_shadows_default(
-            Some("   ".to_string()),
-            Some(Path::new("/roots/prod")),
-        ));
-    }
-
-    #[test]
-    fn env_data_dir_does_not_shadow_when_it_points_at_the_default_root() {
-        assert!(!env_data_dir_shadows_default(
-            Some("/roots/prod".to_string()),
-            Some(Path::new("/roots/prod")),
-        ));
     }
 
     #[test]
@@ -1934,12 +1892,11 @@ mod tests {
         }
     }
 
-    /// The library selectors on the two library-selecting verbs are the
-    /// global flags, accepted after the subcommand as well as before it,
-    /// and they reach the verb as a [`LibrarySelection`] rather than as a
-    /// subcommand-local field. The bare form is legal too: resolution
-    /// then falls through to the data-root variable and the registry
-    /// default.
+    /// The library selector on the library-selecting verbs is the
+    /// global flag, accepted after the subcommand as well as before it,
+    /// and it reaches the verb as a [`LibrarySelection`] rather than as
+    /// a subcommand-local field. The bare form parses too, and the verb
+    /// refuses it for naming no library.
     #[test]
     fn index_profile_selection_comes_from_the_global_flags() {
         for argv in [
@@ -1948,15 +1905,15 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(argv.iter().copied())
                 .unwrap_or_else(|_| panic!("argv must parse: {argv:?}"));
-            assert!(cli.data_dir.is_none() && cli.library.is_none());
+            assert!(cli.library.is_none());
             let Command::IndexProfile { action } = cli.command else {
                 panic!("must parse as index-profile");
             };
             assert!(matches!(action, IndexProfileAction::Current { .. }));
         }
 
-        // Either selector, on either verb, on either side of the
-        // subcommand, lands in the same selection.
+        // The selector, on either side of the subcommand, lands in the
+        // same selection.
         for argv in [
             vec!["bookrack", "index-profile", "current", "--library", "x"],
             vec!["bookrack", "--library", "x", "index-profile", "current"],
@@ -1964,48 +1921,18 @@ mod tests {
             let cli = Cli::try_parse_from(argv.iter().copied())
                 .unwrap_or_else(|_| panic!("argv must parse: {argv:?}"));
             assert_eq!(cli.selection().library.as_deref(), Some("x"));
-            assert!(cli.selection().data_dir.is_none());
         }
+        // A data root is no selector: the flag is unknown on either side
+        // of the subcommand.
         for argv in [
-            vec![
-                "bookrack",
-                "index-profile",
-                "apply",
-                "p",
-                "--data-dir",
-                "/roots/x",
-            ],
-            vec![
-                "bookrack",
-                "--data-dir",
-                "/roots/x",
-                "index-profile",
-                "apply",
-                "p",
-            ],
+            vec!["bookrack", "index-profile", "current", "--data-dir", "/x"],
+            vec!["bookrack", "--data-dir", "/x", "index-profile", "current"],
         ] {
-            let cli = Cli::try_parse_from(argv.iter().copied())
-                .unwrap_or_else(|_| panic!("argv must parse: {argv:?}"));
-            assert_eq!(
-                cli.selection().data_dir.as_deref(),
-                Some(std::path::Path::new("/roots/x"))
-            );
-            assert!(cli.selection().library.is_none());
+            let Err(err) = Cli::try_parse_from(argv.iter().copied()) else {
+                panic!("--data-dir must be refused: {argv:?}");
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
         }
-
-        // The two selectors stay mutually exclusive here as everywhere.
-        let Err(err) = Cli::try_parse_from([
-            "bookrack",
-            "index-profile",
-            "current",
-            "--library",
-            "x",
-            "--data-dir",
-            "/roots/x",
-        ]) else {
-            panic!("--library and --data-dir must conflict");
-        };
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -2436,14 +2363,14 @@ mod tests {
         };
 
         let args = glean(&["/x/paper.pdf", "--force", "--priority", "high"]);
-        assert_eq!(args.path, Path::new("/x/paper.pdf"));
+        assert_eq!(args.path, std::path::Path::new("/x/paper.pdf"));
         assert!(args.force);
         assert_eq!(args.priority.as_deref(), Some("high"));
         assert!(!args.recursive);
         assert!(!args.no_wait);
 
         let args = glean(&["/x/papers/", "--recursive", "--no-wait"]);
-        assert_eq!(args.path, Path::new("/x/papers/"));
+        assert_eq!(args.path, std::path::Path::new("/x/papers/"));
         assert!(args.recursive && args.no_wait);
         assert!(!args.force);
         assert_eq!(args.priority, None);
@@ -2676,7 +2603,7 @@ mod tests {
         ("bookrack corpus", 1),
         ("bookrack distill", 4),
         ("bookrack index-profile", 6),
-        ("bookrack libraries", 12),
+        ("bookrack libraries", 13),
         ("bookrack metadata", 9),
         ("bookrack papers", 12),
         ("bookrack papers corpus", 1),
@@ -2769,6 +2696,11 @@ mod tests {
         (&["doctor", "--install-pdfium"], "setup pdfium"),
         (&["doctor", "--install-reranker"], "setup reranker"),
     ];
+
+    /// Flags kept through their deprecation period that no longer do
+    /// anything: an invocation that carries the flag, and the command
+    /// that does what the flag was for.
+    const INERT_FLAGS: &[(&[&str], &str)] = &[(&["init", "--force"], "libraries register")];
 
     /// Collects `(invocation path, summary)` for every command in the
     /// tree, clap's generated `help` pseudo-subcommand excepted.
@@ -2888,6 +2820,34 @@ mod tests {
         }
     }
 
+    /// An inert flag warns that it does nothing and names the command
+    /// that does what it was for; the same invocation without it does
+    /// not warn.
+    #[test]
+    fn an_inert_flag_says_it_has_no_effect_and_where_to_go_instead() {
+        for (argv, instead) in INERT_FLAGS {
+            let old = Cli::try_parse_from(std::iter::once("bookrack").chain(argv.iter().copied()))
+                .expect("the deprecated form parses");
+            let notices = deprecation_notice(&old.command);
+            let [notice] = notices.as_slice() else {
+                panic!("{argv:?} prints {} deprecation warnings", notices.len());
+            };
+            let flat = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.starts_with(&format!(
+                    "warning: `bookrack {}` is deprecated and has no effect",
+                    argv.join(" ")
+                )) && flat.contains(&format!("`bookrack {instead} ")),
+                "the warning names the flag and the command to use: {notice:?}"
+            );
+            let (_, without) = argv.split_last().expect("a command and its flag");
+            let plain =
+                Cli::try_parse_from(std::iter::once("bookrack").chain(without.iter().copied()))
+                    .expect("the command parses without the flag");
+            assert!(deprecation_notice(&plain.command).is_empty(), "{without:?}");
+        }
+    }
+
     /// Two deprecated flags on one invocation each get their own line.
     #[test]
     fn each_deprecated_flag_on_one_invocation_is_warned_about() {
@@ -2953,6 +2913,7 @@ mod tests {
         (&["setup"], Reach::Local),
         (&["setup", "pdfium"], Reach::Local),
         (&["libraries", "detect", "/tmp/library"], Reach::Local),
+        (&["libraries", "reissue", "demo"], Reach::Local),
         (&["libraries", "list"], Reach::Routed),
         (&["libraries", "mount", "demo"], Reach::Routed),
         (&["libraries", "unmount", "demo"], Reach::Routed),
@@ -3136,6 +3097,220 @@ mod tests {
         );
     }
 
+    /// The control-plane methods each daemon-routed command with
+    /// examples sends, keyed by the command path
+    /// `help_gate::examples_in_tree` yields. Every such path has a row,
+    /// so a new command fails the gate below until it is filed here;
+    /// whether a method acts on one library is read from the method
+    /// table, and whether an invocation reaches the daemon at all from
+    /// `selection_routing`, not written here. `index-profile apply`
+    /// sends its actions under the library its plan resolved, and `rpc
+    /// call` the method its example names.
+    const SENT_BY_COMMAND: &[(&str, &[&str])] = &[
+        ("corpus rebuild", &["corpus.rebuild"]),
+        ("diagnose", &["diagnose.run"]),
+        ("doctor", &["doctor.gather"]),
+        ("dryrun", &["dryrun"]),
+        ("find", &["library.find_books", "library.find_papers"]),
+        ("glean", &["glean.submit"]),
+        ("index-profile apply", &[]),
+        ("ingest", &["ingest.submit"]),
+        ("libraries fork", &["library.fork"]),
+        ("libraries info", &["library.info"]),
+        ("libraries list", &[]),
+        ("libraries mount", &["library.mount"]),
+        ("libraries unmount", &["library.unmount"]),
+        ("list", &["library.list_books", "library.list_papers"]),
+        ("logs", &["logs.tail"]),
+        ("metadata ack", &["metadata.ack"]),
+        ("metadata approve", &["metadata.approve"]),
+        ("metadata clear", &["metadata.clear"]),
+        ("metadata contributor-add", &["metadata.contributor_add"]),
+        (
+            "metadata contributor-remove",
+            &["metadata.contributor_remove"],
+        ),
+        ("metadata reaudit", &["metadata.reaudit"]),
+        ("metadata reject", &["metadata.reject"]),
+        ("metadata set", &["metadata.set"]),
+        ("metadata void", &["metadata.void"]),
+        ("papers corpus rebuild", &["papers.corpus_rebuild"]),
+        ("papers dryrun", &["papers.dryrun"]),
+        ("papers export-csl", &["papers.export_csl"]),
+        ("papers find", &["library.find_papers"]),
+        ("papers list", &["library.list_papers"]),
+        ("papers metadata ack", &["papers.metadata.ack"]),
+        ("papers metadata approve", &["papers.metadata.approve"]),
+        ("papers metadata clear", &["papers.metadata.clear"]),
+        (
+            "papers metadata contributor-add",
+            &["papers.metadata.contributor_add"],
+        ),
+        (
+            "papers metadata contributor-remove",
+            &["papers.metadata.contributor_remove"],
+        ),
+        ("papers metadata reaudit", &["papers.metadata.reaudit"]),
+        ("papers metadata reject", &["papers.metadata.reject"]),
+        ("papers metadata reopen", &["papers.metadata.reopen"]),
+        ("papers metadata set", &["papers.metadata.set"]),
+        ("papers metadata void", &["papers.metadata.void"]),
+        ("papers remove", &["papers.remove"]),
+        ("papers show", &["library.show_paper"]),
+        ("papers source", &["papers.fetch_source"]),
+        ("papers stamps reconcile", &["papers.stamps_reconcile"]),
+        ("papers toc", &["library.show_paper_toc"]),
+        ("papers vectors drop", &["papers.vectors_drop"]),
+        ("papers vectors rebuild", &["papers.vectors_rebuild"]),
+        ("papers vectors reembed", &["papers.vectors_reembed"]),
+        ("papers vectors reset", &["papers.vectors_reset"]),
+        ("queue cancel", &["ingest.cancel"]),
+        ("queue clear", &["queue.clear"]),
+        ("queue list", &["queue.list"]),
+        ("queue pause", &["queue.pause"]),
+        ("queue resume", &["queue.resume"]),
+        ("queue retry", &["queue.retry"]),
+        ("queue wait", &["queue.list"]),
+        ("quit", &["daemon.shutdown"]),
+        ("remove", &["remove"]),
+        ("rpc call", &[]),
+        ("rpc list", &["daemon.methods", "daemon.mcp_tools"]),
+        ("search", &["library.search"]),
+        ("show", &["library.show_book", "library.show_paper"]),
+        ("stamps reconcile", &["stamps.reconcile"]),
+        ("status", &["status", "daemon.version"]),
+        ("vectors drop", &["vectors.drop"]),
+        ("vectors rebuild", &["vectors.rebuild"]),
+        ("vectors reembed", &["vectors.reembed"]),
+        ("vectors reset", &["vectors.reset"]),
+        ("verify", &["verify.run"]),
+    ];
+
+    /// Whether each command that resolves in this process, and has
+    /// examples, acts on one library — keyed as [`SENT_BY_COMMAND`] is,
+    /// and as exhaustive: a new local command fails the gate below until
+    /// it is filed here. These take their library from `--library` and
+    /// are refused without it, as the daemon-routed ones are.
+    const LOCAL_BY_COMMAND: &[(&str, bool)] = &[
+        ("audit-profile diff", false),
+        ("audit-profile list", false),
+        ("audit-profile show", false),
+        ("config effective", false),
+        ("config fixed", false),
+        ("config knobs", false),
+        ("distill build", true),
+        ("distill lint", false),
+        ("distill list", true),
+        ("distill verify", true),
+        ("index-profile apply", true),
+        ("index-profile current", true),
+        ("index-profile diff", false),
+        ("index-profile list", false),
+        ("index-profile show", false),
+        ("index-profile validate", false),
+        ("ingest", false),
+        ("init", false),
+        ("libraries add", false),
+        ("libraries config", false),
+        ("libraries detect", false),
+        ("libraries register", false),
+        ("libraries reissue", false),
+        ("libraries remove", false),
+        ("libraries scan", false),
+        ("retrieval list", true),
+        ("retrieval show", true),
+        ("run", false),
+        ("runs list", true),
+        ("runs show", true),
+        ("setup pdfium", false),
+        ("setup reranker", false),
+    ];
+
+    /// The library key `method` must carry, read off the method table:
+    /// `Some` for a method that acts on one library.
+    fn required_library_key(method: &str) -> Option<&'static str> {
+        let sig = bookrack_runtime::control::methods::method_signatures()
+            .iter()
+            .find(|sig| sig.name == method)
+            .unwrap_or_else(|| panic!("`{method}` is not a method the daemon serves"));
+        (sig.selection == "routed")
+            .then_some(sig.library_key)
+            .flatten()
+    }
+
+    /// An example of a command that acts on one library names it: the
+    /// daemon refuses a library-level call that names none, so an
+    /// example without the flag documents a command that cannot run.
+    /// `rpc call` is held to the method it shows: a library method's
+    /// example carries `--library` or the key in its JSON.
+    #[test]
+    fn every_example_of_a_library_level_command_names_its_library() {
+        use clap::CommandFactory;
+
+        let table: BTreeMap<&str, &[&str]> = SENT_BY_COMMAND.iter().copied().collect();
+        let local: BTreeMap<&str, bool> = LOCAL_BY_COMMAND.iter().copied().collect();
+        let mut unfiled: BTreeSet<String> = BTreeSet::new();
+        let mut unnamed: Vec<String> = Vec::new();
+        for (path, invocation) in help_gate::examples_in_tree(&Cli::command()) {
+            let tokens = help_gate::split_example(&invocation).expect("balanced quotes");
+            let argv = std::iter::once("bookrack".to_string()).chain(tokens.iter().cloned());
+            let parsed = Cli::try_parse_from(argv).expect("every example parses");
+            let names_library = tokens.iter().any(|t| t == "--library");
+            if selection_routing::resolves_root_locally(&parsed.command) {
+                match local.get(path.as_str()) {
+                    None => {
+                        unfiled.insert(path);
+                    }
+                    Some(true) if !names_library => unnamed.push(invocation.clone()),
+                    Some(_) => {}
+                }
+                continue;
+            }
+            // The doctor repairs act on one library in this process,
+            // whatever the report around them does.
+            if path == "doctor"
+                && tokens
+                    .iter()
+                    .any(|t| t == "--close-abandoned-runs" || t == "--rename-envelopes")
+                && !names_library
+            {
+                unnamed.push(invocation.clone());
+            }
+            let Some(sent) = table.get(path.as_str()) else {
+                unfiled.insert(path);
+                continue;
+            };
+            let flags: Vec<&str> = sent
+                .iter()
+                .filter_map(|method| required_library_key(method))
+                .map(|key| if key == "name" { "--name" } else { "--library" })
+                .collect();
+            let named = |flag: &str| tokens.iter().any(|t| t == "--library" || t == flag);
+            if flags.iter().any(|flag| !named(flag)) {
+                unnamed.push(invocation.clone());
+            }
+            if path == "rpc call"
+                && let [_, _, method, rest @ ..] = tokens.as_slice()
+                && let Some(key) = required_library_key(method)
+                && !named("--library")
+                && !rest
+                    .iter()
+                    .any(|params| params.contains(&format!("\"{key}\"")))
+            {
+                unnamed.push(invocation.clone());
+            }
+        }
+        assert!(
+            unfiled.is_empty(),
+            "commands with examples that SENT_BY_COMMAND or LOCAL_BY_COMMAND does not \
+             file: {unfiled:?}"
+        );
+        assert!(
+            unnamed.is_empty(),
+            "examples of a library-level command that name no library: {unnamed:#?}"
+        );
+    }
+
     /// The first-run sequence is offered on the wizard's closing screen
     /// and in the root help trailer, so a step naming a verb the binary
     /// lacks is the first thing a new operator fails at. The same parse
@@ -3144,13 +3319,14 @@ mod tests {
     fn every_first_step_is_a_command_the_binary_accepts() {
         let mut rejected: Vec<String> = Vec::new();
         for step in bookrack_cli_grammar::FIRST_STEPS {
-            let Ok(tokens) = help_gate::split_example(step.invocation) else {
-                rejected.push(format!("{} (unbalanced quotes)", step.invocation));
+            let invocation = step.invocation();
+            let Ok(tokens) = help_gate::split_example(&invocation) else {
+                rejected.push(format!("{invocation} (unbalanced quotes)"));
                 continue;
             };
             let argv = std::iter::once("bookrack".to_string()).chain(tokens);
             if let Err(err) = Cli::try_parse_from(argv) {
-                rejected.push(format!("{} ({})", step.invocation, err.kind()));
+                rejected.push(format!("{invocation} ({})", err.kind()));
             }
         }
         assert!(
@@ -3169,7 +3345,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let mut rest = readme.as_str();
         for step in bookrack_cli_grammar::FIRST_STEPS {
-            let line = format!("./bookrack {}", step.invocation);
+            let line = format!("./bookrack {}", step.invocation());
             let at = rest.find(&line).unwrap_or_else(|| {
                 panic!(
                     "README.md has no `{line}` after the steps before it; \

@@ -158,6 +158,9 @@ pub fn audit_profile_diff(a_name: &str, a: &AuditProfile, b_name: &str, b: &Audi
 /// argument means the registry is not configured at all — surfaced as
 /// a single explanatory line rather than an empty body.
 ///
+/// The `mount_at_start` column says `yes` or `no` for every entry: whether
+/// a daemon mounts it when it starts.
+///
 /// `daemon` is what a running daemon said about the entries: which it
 /// serves, and which it skipped with what reason. `None` means nobody
 /// was asked or nobody answered, and the served column is left out
@@ -178,11 +181,11 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
     match daemon {
         Some(daemon) => {
             println!(
-                "{:<20}  {:<10}  {:<8}  {:<8}  data_dir",
-                "name", "default", "kind", "served"
+                "{:<20}  {:<8}  {:<14}  {:<8}  data_dir",
+                "name", "kind", "mount_at_start", "served"
             );
             for entry in entries {
-                let served = if daemon.served.contains(&entry.name) {
+                let served = if daemon.serves(&entry.name) {
                     "yes"
                 } else if daemon.skipped(&entry.name).is_some() {
                     "skipped"
@@ -190,10 +193,10 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
                     ""
                 };
                 println!(
-                    "{:<20}  {:<10}  {:<8}  {:<8}  {}",
+                    "{:<20}  {:<8}  {:<14}  {:<8}  {}",
                     entry.name,
-                    default_mark(entry),
                     entry.kind.as_str(),
+                    mount_mark(entry),
                     served,
                     entry.data_dir.display(),
                 );
@@ -210,13 +213,16 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
             }
         }
         None => {
-            println!("{:<20}  {:<10}  {:<8}  data_dir", "name", "default", "kind");
+            println!(
+                "{:<20}  {:<8}  {:<14}  data_dir",
+                "name", "kind", "mount_at_start"
+            );
             for entry in entries {
                 println!(
-                    "{:<20}  {:<10}  {:<8}  {}",
+                    "{:<20}  {:<8}  {:<14}  {}",
                     entry.name,
-                    default_mark(entry),
                     entry.kind.as_str(),
+                    mount_mark(entry),
                     entry.data_dir.display(),
                 );
             }
@@ -224,16 +230,17 @@ pub fn libraries_list(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLi
     }
 }
 
-fn default_mark(entry: &LibraryEntry) -> &'static str {
-    if entry.is_default { "yes" } else { "" }
+fn mount_mark(entry: &LibraryEntry) -> &'static str {
+    if entry.mount_at_start { "yes" } else { "no" }
 }
 
 /// Same registry as a JSON array — `null` when no registry is set.
 ///
-/// `daemon` follows the human listing: each object carries a `served`
-/// boolean when a daemon answered, and the key is absent from every
-/// object when none did; an entry the daemon skipped also carries
-/// `unmounted`, the reason as a three-part diagnostic.
+/// Each object carries `mount_at_start`. `daemon` follows the human
+/// listing: each object carries a `served` boolean when a daemon
+/// answered, and the key is absent from every object when none did; an
+/// entry the daemon skipped also carries `unmounted`, the reason as a
+/// three-part diagnostic.
 pub fn libraries_list_json(entries: Option<&[LibraryEntry]>, daemon: Option<&DaemonLibraries>) {
     let Some(entries) = entries else {
         println!("null");
@@ -251,13 +258,10 @@ pub fn libraries_list_json(entries: Option<&[LibraryEntry]>, daemon: Option<&Dae
         out.push(',');
         write_string_field(&mut out, "kind", entry.kind.as_str());
         out.push(',');
-        out.push_str(&format!("\"is_default\":{}", entry.is_default));
+        out.push_str(&format!("\"mount_at_start\":{}", entry.mount_at_start));
         if let Some(daemon) = daemon {
             out.push(',');
-            out.push_str(&format!(
-                "\"served\":{}",
-                daemon.served.contains(&entry.name)
-            ));
+            out.push_str(&format!("\"served\":{}", daemon.serves(&entry.name)));
             if let Some(reason) = daemon.skipped(&entry.name)
                 && let Ok(reason) = serde_json::to_string(reason)
             {

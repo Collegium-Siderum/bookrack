@@ -94,8 +94,7 @@ impl WriteContext<'_> {
 /// Arguments for `translate.plan`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TranslatePlanArgs {
-    /// The library to plan in. Required: a write never falls back to
-    /// the default library.
+    /// The library to plan in. Required.
     pub library: String,
     pub intake_id: i64,
     pub target_lang: String,
@@ -2596,7 +2595,7 @@ mod tests {
             catalogs,
             None,
             &crate::translate::TranslateFetchSegmentArgs {
-                library: None,
+                library: "fixture".into(),
                 segment_id: Some(planned.segments[4].segment_id),
                 node_id: None,
                 target_lang: None,
@@ -3540,7 +3539,7 @@ mod tests {
             Some(&tm),
             stored.as_ref(),
             &crate::translate::TranslateTmSearchArgs {
-                library: None,
+                library: "fixture".into(),
                 text: "Gregor".into(),
                 source_lang: "und".into(),
                 target_lang: "zh".into(),
@@ -3565,7 +3564,7 @@ mod tests {
             catalogs,
             None,
             &crate::translate::TranslateFetchSegmentArgs {
-                library: None,
+                library: "fixture".into(),
                 segment_id: Some(ids[0]),
                 node_id: None,
                 target_lang: None,

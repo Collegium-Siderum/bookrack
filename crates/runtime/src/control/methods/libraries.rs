@@ -1,33 +1,110 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! `library.create` — create a library at a new data root, register it,
+//! and serve it.
+//!
 //! `library.fork` — clone the active library into a sibling data
 //! root and register it in the user's library registry. The MCP
 //! parity work in Phase 5 reuses this same handler.
 //!
-//! `library.set_default` — re-point the registry's default-library
-//! pointer at one of its known libraries. The change is persisted to
-//! the on-disk registry, then the daemon's in-memory pointer — a cache
-//! of that on-disk value — is refreshed, so the default survives a
-//! daemon restart and the running daemon's routing follows immediately.
+//! `library.mount` / `library.unmount` — change the set of libraries
+//! the daemon serves.
 
-use std::path::PathBuf;
-
-use bookrack_config::{registry_target_path, set_default_library};
+use bookrack_config::{LibraryKind, registry_target_path};
+use bookrack_core::Problem;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::super::error_map::{config_err, handler_err, mount_err, registry_err, unmount_err};
-use super::super::events::Event;
+use super::super::error_map::{handler_err, mount_err, mount_reason, registry_err, unmount_err};
 use super::super::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, NOT_READY, RpcError};
 use super::MethodContext;
 use super::host_session::run_host_write;
 use crate::cmd::libraries::CopyMode;
+use crate::library_create::{CreateSpec, create_library};
+use bookrack_ops::methods::HostPath;
 use bookrack_ops::write_session::ChangeSet;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LibraryCreateParams {
+    /// The name to register the library under.
+    pub name: String,
+    /// The data root to create it at, as an absolute path.
+    pub root: HostPath,
+    /// The index profile the library is built under.
+    #[serde(default)]
+    pub index_profile: Option<String>,
+}
+
+bookrack_ops::located_params!(LibraryCreateParams { root: write });
+
+/// Create a library at a new data root, register it, and serve it.
+///
+/// The creation is [`create_library`], the one the setup wizard runs
+/// when no daemon is: it judges the root, the name, and the profile
+/// against the registry this daemon reads before it writes anything,
+/// and a refusal is `-32602` with its own hint. The library is then
+/// mounted. A mount that fails does not undo the creation: the library
+/// is built and registered by then, so the reply says it is not served
+/// and why, and the reason is recorded as a skipped library's is.
+///
+/// Runs as a host session on the new name ([`run_host_write`]), and
+/// announces the library once it is served.
+pub async fn create(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
+    let raw = params
+        .clone()
+        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "library.create: missing params"))?;
+    let parsed: LibraryCreateParams = serde_json::from_value(raw)
+        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("library.create params: {e}")))?;
+    let registry = registry_target_path().ok_or_else(|| {
+        RpcError::new(
+            INTERNAL_ERROR,
+            "library.create: no registry location: set BOOKRACK_REGISTRY=<path> or ensure the \
+             platform config directory is available",
+        )
+    })?;
+    let spec = CreateSpec {
+        name: parsed.name,
+        root: parsed.root.into_path_buf(),
+        kind: LibraryKind::Prod,
+        index_profile: parsed.index_profile,
+    };
+    let mounter = ctx.mounter.clone();
+    let name = spec.name.clone();
+    run_host_write(ctx, &name, async move |_session| {
+        let created =
+            create_library(&spec, &registry).map_err(|e| handler_err("library.create", e))?;
+        let mounted = match mounter {
+            Some(mounter) => mounter
+                .mount(&created.name)
+                .await
+                .map_err(|refusal| mount_reason(&created.name, &refusal)),
+            None => Err(Problem::new(
+                "this daemon dispatches without library mounts, so it cannot serve the library",
+            )),
+        };
+        let changes = match &mounted {
+            Ok(()) => ChangeSet::announced(created.name.clone()),
+            Err(_) => ChangeSet::unchanged(),
+        };
+        let mut reply = json!({
+            "name": created.name,
+            "data_dir": created.data_dir,
+            "uuid": created.uuid,
+            "registry": created.registry,
+            "mounted": mounted.is_ok(),
+        });
+        if let Err(reason) = mounted {
+            reply["reason"] = json!(reason);
+        }
+        Ok((reply, changes))
+    })
+    .await
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct LibraryForkParams {
     pub new_name: String,
-    pub data_dir: PathBuf,
+    pub data_dir: HostPath,
     /// `"hardlink"` (default) or `"copy"`. Mirrors the cli's
     /// `--copy-mode` flag.
     #[serde(default = "default_copy_mode")]
@@ -37,14 +114,13 @@ pub struct LibraryForkParams {
     /// forwards `yes: true` once the operator confirms.
     #[serde(default)]
     pub yes: bool,
-    /// The library being forked — the source of the clone. Absent
-    /// means the registry's current default. `library.fork` is the one
-    /// method that legitimately holds two libraries at once, so the
-    /// source is named explicitly rather than inherited from whichever
-    /// library the daemon came up under.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library being forked — the source of the clone.
+    /// `library.fork` is the one method that holds two libraries at
+    /// once: the source is named here, the copy by `new_name`.
+    library: String,
 }
+
+bookrack_ops::located_params!(LibraryForkParams { data_dir: write });
 
 fn default_copy_mode() -> String {
     "hardlink".to_string()
@@ -81,10 +157,10 @@ pub async fn fork(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, 
     })?;
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
-    let target = parsed.data_dir.clone();
+    let target = parsed.data_dir.clone().into_path_buf();
     let new_name = parsed.new_name.clone();
     // A daemon that cannot mount still forks: the clone is a real
     // library on disk either way, and refusing to make one because
@@ -130,62 +206,6 @@ pub async fn fork(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, 
 }
 
 #[derive(Debug, Deserialize)]
-pub struct LibrarySetDefaultParams {
-    pub name: String,
-}
-
-/// Re-point the default-library pointer at `name`, persisting it to the
-/// registry.
-///
-/// The registry file is the single home of the default. The name is
-/// validated against the daemon's registered libraries first, so an
-/// unknown name is rejected before any write; the change is then written
-/// to the on-disk registry, and only afterwards is the daemon's
-/// in-memory pointer — a cache of the on-disk value — refreshed. Writing
-/// disk before memory keeps the truth ahead of its cache: a memory flip
-/// that outran a failed disk write would silently evaporate on restart.
-/// Fires a `library.changed` event so subscribers refresh their view.
-pub async fn set_default(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let raw = params
-        .clone()
-        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "library.set_default: missing params"))?;
-    let parsed: LibrarySetDefaultParams = serde_json::from_value(raw)
-        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("library.set_default params: {e}")))?;
-
-    // Validate before touching disk, so an unknown name fails without a
-    // write. The mounted set is not the whole answer: a library the
-    // registry carries but this daemon is not serving is a legitimate
-    // target, and refusing it would mean the pointer could only ever
-    // move between the libraries that happened to be mounted. Mount it
-    // instead, so the daemon is serving whatever it is about to route
-    // unnamed calls to.
-    if ctx.registry.get(Some(&parsed.name)).is_err() {
-        let mounter = require_mounter("library.set_default", ctx)?;
-        mounter
-            .mount(&parsed.name)
-            .await
-            .map_err(|e| mount_err(&parsed.name, e))?;
-    }
-
-    // Persist to the registry, then refresh the in-memory cache.
-    let registry_path = registry_target_path().ok_or_else(|| {
-        RpcError::new(
-            INTERNAL_ERROR,
-            "library.set_default: no registry file to persist the default",
-        )
-    })?;
-    set_default_library(&registry_path, &parsed.name).map_err(config_err)?;
-    ctx.registry
-        .set_default(&parsed.name)
-        .map_err(registry_err)?;
-
-    ctx.event_stream.publish(Event::LibraryChanged {
-        library: parsed.name.clone(),
-    });
-    Ok(json!({ "ok": true, "name": parsed.name }))
-}
-
-#[derive(Debug, Deserialize)]
 pub struct LibraryMountParams {
     pub name: String,
 }
@@ -220,10 +240,9 @@ pub async fn mount(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
 
 /// Stop serving a library and let go of its data root.
 ///
-/// Refuses the library the daemon came up under, the last mounted
-/// library, and a library with queued work; see
-/// [`crate::mount::Mounter::unmount`] for why each of the three would
-/// otherwise leave the daemon describing something it no longer serves.
+/// Refuses a library with queued work; see
+/// [`crate::mount::Mounter::unmount`] for why. The last mounted library
+/// unmounts too, leaving the daemon serving none.
 ///
 /// The root lock is released when the last caller holding the library's
 /// handle is done with it, which may be after this call returns: an
@@ -242,9 +261,6 @@ async fn unmount_library(
     before_remove: impl FnOnce() + Send + 'static,
 ) -> Result<Value, RpcError> {
     let mounter = require_mounter("library.unmount", ctx)?;
-    // The in-memory key, so a root selected by path is protected under
-    // the name the registry serves it as.
-    let primary = Some(ctx.library_name.clone());
     let queue_state = std::sync::Arc::clone(&ctx.queue_state);
     let target = name.clone();
     run_host_write(ctx, &name, async move |_session| {
@@ -253,7 +269,7 @@ async fn unmount_library(
         // same lock after confirming its library is mounted, so the row
         // lands either before the count, which then refuses this
         // unmount, or after the removal, which refuses the submit.
-        let handle = {
+        let entry = {
             let queue = queue_state.lock().map_err(|_| {
                 RpcError::new(
                     INTERNAL_ERROR,
@@ -261,15 +277,18 @@ async fn unmount_library(
                 )
             })?;
             let facts = crate::mount::UnmountFacts {
-                primary: primary.as_deref(),
                 queued_jobs: queued_against(&queue, &target),
             };
             before_remove();
             mounter.unmount(&target, facts).map_err(unmount_err)?
         };
         // Outside the queue lock: the last handle going may close the
-        // library's stores.
-        drop(handle);
+        // library's stores, and giving up the last lease on a reranker
+        // backend waits for it to stop.
+        drop(entry.handle);
+        if let Some(lease) = entry.lease {
+            mounter.release(lease).await;
+        }
         tracing::info!(library = %target, "library unmounted at runtime");
         let changes = ChangeSet::announced(target.clone());
         Ok((json!({ "ok": true, "name": target }), changes))
@@ -344,7 +363,7 @@ mod tests {
     /// same however long the window is.
     const RACE_WINDOW: Duration = Duration::from_millis(200);
 
-    /// `alpha`, the library the daemon came up under, and `beta`, both
+    /// `alpha` and `beta`, both
     /// mounted, with a mounter bound to the same registry.
     fn two_library_context(alpha: &Path, beta: &Path) -> MethodContext {
         let mut ctx = test_method_context(alpha, Some("alpha"));
@@ -353,7 +372,11 @@ mod tests {
             .expect("beta mounts beside alpha");
         ctx.mounter = Some(Arc::new(Mounter::new(
             Arc::clone(&ctx.registry),
-            None,
+            crate::rerank_slots::RerankSlots::new(
+                &ctx.daemon_config.reranker,
+                alpha.to_path_buf(),
+                None,
+            ),
             Arc::clone(&ctx.daemon_config),
         )));
         ctx
@@ -391,7 +414,7 @@ mod tests {
             .jobs
             .iter()
             .filter(|job| matches!(job.state, JobState::Pending | JobState::Running))
-            .filter(|job| ctx.registry.get(Some(&job.library)).is_err())
+            .filter(|job| ctx.registry.get(&job.library).is_err())
             .map(|job| format!("{} against {:?}", job.id, job.library))
             .collect()
     }
@@ -480,7 +503,7 @@ mod tests {
         let err = reply.expect_err("an unmount behind a written row is refused");
         assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
         assert!(
-            ctx.registry.get(Some("beta")).is_ok(),
+            ctx.registry.get("beta").is_ok(),
             "a refused unmount leaves beta mounted"
         );
         assert_eq!(ctx.queue_state.lock().unwrap().jobs.len(), 1);

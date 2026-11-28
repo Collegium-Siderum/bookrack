@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A profile that promises a reranker model the managed install cannot
-//! provide is refused at bring-up with a way out that works.
+//! provide is refused its reranker slot with a way out that works.
 //!
 //! The managed installer downloads only the pinned models, so a tag with
 //! no pin is never fixed by `setup reranker`; the refusal has
@@ -15,7 +15,7 @@ use bookrack_config::{
     ManifestIdentitySeed, set_manifest_index_profile,
 };
 use bookrack_index_profile::USER_PROFILE_DIR_NAME;
-use bookrack_runtime::rerank_supervisor::{RerankerModelRefusal, RerankerModelState};
+use bookrack_runtime::rerank_slots::RerankSlots;
 use bookrack_test_support::{ProcessEnv, process_env};
 
 const PROFILE: &str = "unpinned-reranker";
@@ -75,33 +75,33 @@ async fn an_unpinned_reranker_model_is_not_sent_to_the_installer() {
     let runtime_dir = tempfile::tempdir().expect("tempdir");
 
     let daemon = DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default());
-    let err = bookrack_runtime::rerank_supervisor::bring_up_reranker(
-        &cfg,
-        &daemon,
-        runtime_dir.path(),
-        None,
-    )
-    .await
-    .map(|_| ())
-    .expect_err("a reranker model nothing can provide must refuse bring-up");
-    let refusal = err
-        .downcast_ref::<RerankerModelRefusal>()
-        .unwrap_or_else(|| panic!("a typed refusal the CLI can render: {err:#}"));
-    assert_eq!(
-        refusal.state,
-        RerankerModelState::Unpinned {
-            tag: UNPINNED_TAG.to_string()
-        }
-    );
-    assert_eq!(refusal.profile, PROFILE);
-    let text = format!("{err:#}");
+    let slots = RerankSlots::new(&daemon.reranker, runtime_dir.path().to_path_buf(), None);
+    let refusal = slots
+        .acquire_for("default", &cfg)
+        .await
+        .map(|_| ())
+        .expect_err("a reranker model nothing can provide must refuse the slot");
+    assert_eq!(refusal.summary, "cannot mount library \"default\"");
+    assert!(!refusal.data.retryable, "{refusal:?}");
+    let detail = refusal.data.detail.as_deref().unwrap_or_default();
     assert!(
-        !text.contains("--install-reranker") && !text.contains("setup reranker"),
-        "the installer cannot provide an unpinned model: {text}"
+        detail.contains(PROFILE)
+            && detail.contains(UNPINNED_TAG)
+            && detail.contains("no pinned download"),
+        "{refusal:?}"
+    );
+    let hint = refusal.data.hint.as_deref().unwrap_or_default();
+    assert!(
+        !hint.contains("--install-reranker") && !hint.contains("setup reranker"),
+        "the installer cannot provide an unpinned model: {hint}"
     );
     assert!(
-        !text.contains("BOOKRACK_RERANKER_MODEL"),
-        "no search reads a variable naming a model file: {text}"
+        !hint.contains("BOOKRACK_RERANKER_MODEL"),
+        "no search reads a variable naming a model file: {hint}"
     );
-    assert!(text.contains(bookrack_config::RERANKER_URL_ENV), "{text}");
+    assert!(hint.contains(bookrack_config::RERANKER_URL_ENV), "{hint}");
+    assert!(
+        slots.backends().await.is_empty(),
+        "a refused slot holds nothing"
+    );
 }

@@ -4,18 +4,15 @@
 //! its rule form, and `glean.submit` — resolve their target library
 //! through the registry at enqueue time.
 //!
-//! An unnamed submit lands on the registry's current default pointer,
-//! not on the library the daemon came up under; a submit naming a
-//! library the registry does not hold is refused with `-32010` before
-//! a job is written; and the name a job carries is fixed when it is
-//! enqueued, so moving the default pointer afterwards does not move
-//! the job.
+//! A submit naming no library is refused with `-32602`, and one naming
+//! a library the registry does not hold with `-32010`, both before a
+//! job is written; a submit naming a mounted library that is not the
+//! default lands on that library.
 //!
-//! Two libraries: `alpha` is the registry default, and the daemon is
-//! brought up under `beta`, so the primary and the default differ —
-//! which is what makes the fallback's source observable. The queue is
-//! paused before anything is submitted, so the rows stay pending and
-//! the assertions read a stable queue. The embedder probe daemon
+//! Two libraries, both served: `alpha` is the registry default and
+//! `beta` is not, so a submit that fell back to the default is
+//! observable. The queue is paused before anything is submitted, so
+//! the rows stay pending and the assertions read a stable queue. The embedder probe daemon
 //! bring-up performs is answered by
 //! `bookrack_test_support::EmbedStub`, so no Ollama daemon is
 //! required.
@@ -37,14 +34,11 @@ use crate::common::{Reader, Writer, connect, join_with_deadline, recv, send};
 /// sandbox.
 fn world() -> &'static Sandbox {
     static SEEDED: OnceLock<()> = OnceLock::new();
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox = process_env(ProcessEnv::daemon());
     SEEDED.get_or_init(|| {
         let alpha = sandbox.data_root("alpha-root");
         let beta = sandbox.data_root("beta-root");
-        sandbox.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-        );
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     });
     sandbox
 }
@@ -137,54 +131,22 @@ fn library_of<'a>(rows: &'a [Value], job_id: &str) -> Result<&'a str> {
         .with_context(|| format!("job {job_id} carries no library"))
 }
 
-/// Submit every form without a library and assert every queued
-/// row names `expected`.
-async fn unnamed_submits_land_on(
-    reader: &mut Reader,
-    w: &mut Writer,
-    next_id: &mut u64,
-    f: &Fixtures,
-    expected: &str,
-) -> Result<Vec<String>> {
-    let mut all_ids = Vec::new();
-    for (method, params) in submits(f, None) {
-        *next_id += 1;
-        let resp = call(reader, w, *next_id, method, params).await?;
-        all_ids.extend(job_ids(method, &resp)?.into_iter().map(|id| (method, id)));
-    }
-    *next_id += 1;
-    let rows = queue_rows(reader, w, *next_id).await?;
-    for (method, id) in &all_ids {
-        assert_eq!(
-            library_of(&rows, id)?,
-            expected,
-            "{method}: an unnamed submit must land on the registry's current default"
-        );
-    }
-    Ok(all_ids.into_iter().map(|(_, id)| id).collect())
-}
-
-/// An unnamed submit resolves to the registry's current default, and
-/// follows the pointer when `library.set_default` moves it; a job
-/// already queued keeps the name it was enqueued with.
+/// A submit naming no library is refused before enqueueing, though the
+/// registry declares a default: no row is written in memory or on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unnamed_submit_lands_on_the_registry_default() -> Result<()> {
+async fn a_submit_naming_no_library_is_refused_before_enqueueing() -> Result<()> {
     world();
     let runtime_root = tempfile::tempdir()?;
     let fixture_dir = tempfile::tempdir()?;
     let f = fixtures(fixture_dir.path())?;
 
-    // `alpha` is the registry default; come up under `beta`.
-    let mut opts = RuntimeOpts::headless(None, Some("beta".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
-    assert_eq!(
-        runtime.registry.get(None)?.name(),
-        "alpha",
-        "the fixture's default pointer has to differ from the primary \
-         for this test to discriminate"
-    );
+    let queue_state_path = bookrack_config::daemon_state_dir()
+        .map_err(|e| eyre!("resolve the daemon state directory: {e}"))?
+        .join("queue.json");
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
@@ -193,66 +155,41 @@ async fn an_unnamed_submit_lands_on_the_registry_default() -> Result<()> {
         let (mut reader, mut w) = connect(&sock).await?;
         let mut id = 0u64;
 
-        // Control: the daemon itself reports the primary and the
-        // default on different rows, so a wrong answer below is the
-        // fallback's doing and not the fixture's.
-        id += 1;
-        let status = call(&mut reader, &mut w, id, "daemon.status", Value::Null).await?;
-        assert_eq!(status["result"]["library"], "beta", "{status}");
-        let served = status["result"]["served"]
-            .as_array()
-            .with_context(|| format!("status carries no served rows: {status}"))?;
-        let default_row = served
-            .iter()
-            .find(|row| row["default"] == Value::Bool(true))
-            .with_context(|| format!("no default row in served: {status}"))?;
-        assert_eq!(default_row["name"], "alpha", "{status}");
-
-        // Pause first, so the rows stay pending for `queue.list`.
         id += 1;
         let paused = call(&mut reader, &mut w, id, "queue.pause", Value::Null).await?;
         assert_eq!(paused["result"]["paused"], Value::Bool(true), "{paused}");
 
-        let first = unnamed_submits_land_on(&mut reader, &mut w, &mut id, &f, "alpha").await?;
-
-        // Move the pointer at run time: new unnamed submits follow it.
         id += 1;
-        let flipped = call(
-            &mut reader,
-            &mut w,
-            id,
-            "library.set_default",
-            json!({ "name": "beta" }),
-        )
-        .await?;
-        assert_eq!(flipped["result"]["ok"], Value::Bool(true), "{flipped}");
+        let before = queue_rows(&mut reader, &mut w, id).await?.len();
+        let disk_before = std::fs::read_to_string(&queue_state_path).unwrap_or_default();
 
-        let _second = unnamed_submits_land_on(&mut reader, &mut w, &mut id, &f, "beta").await?;
-
-        // The rows queued before the flip keep the name they were
-        // enqueued with.
-        id += 1;
-        let rows = queue_rows(&mut reader, &mut w, id).await?;
-        for job in &first {
+        for (method, params) in submits(&f, None) {
+            id += 1;
+            let resp = call(&mut reader, &mut w, id, method, params).await?;
             assert_eq!(
-                library_of(&rows, job)?,
-                "alpha",
-                "a queued job must keep its library when the default pointer moves"
+                resp["error"]["code"].as_i64(),
+                Some(-32602),
+                "{method}: a submit naming no library must be refused: {resp}"
+            );
+            assert_eq!(
+                resp["error"]["message"], "this call names no library",
+                "{method}: {resp}"
+            );
+            let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
+            assert!(
+                hint.contains("alpha") && hint.contains("beta"),
+                "{method}: {resp}"
             );
         }
 
-        // Restore the registry default for any other test sharing the
-        // sandbox.
         id += 1;
-        let restored = call(
-            &mut reader,
-            &mut w,
-            id,
-            "library.set_default",
-            json!({ "name": "alpha" }),
-        )
-        .await?;
-        assert_eq!(restored["result"]["ok"], Value::Bool(true), "{restored}");
+        let after = queue_rows(&mut reader, &mut w, id).await?.len();
+        assert_eq!(after, before, "a refused submit must not add a row");
+        let disk_after = std::fs::read_to_string(&queue_state_path).unwrap_or_default();
+        assert_eq!(
+            disk_after, disk_before,
+            "a refused submit must not rewrite the queue document on disk"
+        );
 
         id += 1;
         let _ = call(&mut reader, &mut w, id, "daemon.shutdown", Value::Null).await?;
@@ -272,7 +209,7 @@ async fn a_submit_naming_an_unknown_library_is_refused_before_enqueueing() -> Re
     let fixture_dir = tempfile::tempdir()?;
     let f = fixtures(fixture_dir.path())?;
 
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;

@@ -322,7 +322,7 @@ impl Explain for TypedIdParseError {
                 ))
                 .hint(format!(
                     "Pass it as `{}:{payload}`, drop the prefix, or read the item you \
-                     named with `bookrack show {written}`.",
+                     named with `bookrack show {written} --library <name>`.",
                     expected.as_scope_str()
                 ))
             }

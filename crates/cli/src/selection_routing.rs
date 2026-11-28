@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Classifies every command by how an explicit library selection
-//! (`--data-dir` / `--library` / `BOOKRACK_DATA_DIR`) reaches it.
+//! (`--library`) reaches it.
 //!
 //! Two sides:
 //!
@@ -74,7 +74,8 @@ pub(crate) fn resolves_root_locally(command: &Command) -> bool {
             | LibrariesAction::Add { .. }
             | LibrariesAction::Register { .. }
             | LibrariesAction::Remove { .. }
-            | LibrariesAction::Config { .. } => true,
+            | LibrariesAction::Config { .. }
+            | LibrariesAction::Reissue { .. } => true,
             LibrariesAction::List { .. }
             | LibrariesAction::Info { .. }
             | LibrariesAction::Fork { .. }

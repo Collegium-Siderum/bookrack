@@ -27,6 +27,8 @@ use eyre::{Context, Result};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 
 pub async fn run(args: LogsArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
@@ -49,7 +51,7 @@ pub async fn run(args: LogsArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     };
 
     if let Some(n) = args.tail {
-        let response = helpers::dispatch(&client, "logs.tail", json!({ "n": n })).await?;
+        let response = helpers::dispatch(&client, prepare("logs.tail", json!({ "n": n }))?).await?;
         if let Some(events) = response.get("events").and_then(Value::as_array) {
             for raw in events {
                 if let Ok(ev) = serde_json::from_value::<LogEvent>(raw.clone()) {

@@ -9,12 +9,12 @@
 //! nothing, and an ingest writes a second store into the mount point,
 //! where the volume covers it the moment it comes back. The manifest
 //! is what tells that directory apart from the library, so bring-up
-//! skips it — or, with nothing else to serve, refuses — and the runtime
-//! `library.mount` refuses, before anything is locked or written.
+//! skips it — the daemon serving none when it was the only one — and
+//! the runtime `library.mount` refuses, before anything is locked or
+//! written.
 //!
-//! A skip is recorded while the daemon goes on serving, so its reason
-//! reads like the runtime mount that repairs it, word for word; a
-//! refused bring-up's reason says to start the daemon again.
+//! A skip's reason reads like the runtime mount that repairs it, word
+//! for word.
 //!
 //! The embedder probe the daemon performs is answered by
 //! `bookrack_test_support::EmbedStub`, so no Ollama daemon is required.
@@ -24,13 +24,9 @@
 use std::path::Path;
 
 use bookrack_config::{
-    LibraryEntryFields, LibraryKind, new_manifest, upsert_library_entry_claiming_default,
-    write_manifest,
+    LibraryEntryFields, LibraryKind, new_manifest, upsert_library_entry, write_manifest,
 };
-use bookrack_core::{Explain, Problem};
 use bookrack_ops::registry::UnmountedLibrary;
-use bookrack_runtime::backend_probe::PreflightRefusal;
-use bookrack_runtime::unmounted::NoServableLibrary;
 use bookrack_runtime::{DaemonRuntime, RuntimeOpts};
 use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
 use eyre::{ContextCompat, Result, eyre};
@@ -41,7 +37,7 @@ use crate::common::{connect, join_with_deadline, recv, send};
 /// Register `name` at `root` with `uuid` cached on the entry, the way
 /// `libraries add` records a root whose manifest it wrote.
 fn register(sandbox: &Sandbox, name: &str, root: &Path, uuid: &str) {
-    upsert_library_entry_claiming_default(
+    upsert_library_entry(
         &sandbox.registry_path(),
         name,
         &LibraryEntryFields {
@@ -51,13 +47,14 @@ fn register(sandbox: &Sandbox, name: &str, root: &Path, uuid: &str) {
             index_profile: None,
             created_at: None,
             uuid: Some(uuid.to_string()),
+            mount_at_start: None,
         },
     )
     .expect("seed the registry entry");
 }
 
 /// The names of the directory's entries, so an assertion can say what
-/// a refused bring-up left behind.
+/// a start left behind.
 fn contents(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(root)
         .expect("read the data root")
@@ -73,39 +70,35 @@ fn contents(root: &Path) -> Vec<String> {
     names
 }
 
-fn headless(name: &str, runtime_root: &Path) -> RuntimeOpts {
-    let mut opts = RuntimeOpts::headless(None, Some(name.to_string()));
+/// A headless start named with no library: every registered entry is a
+/// candidate.
+fn headless(runtime_root: &Path) -> RuntimeOpts {
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     opts
 }
 
-/// Start under `name` and return the error bring-up refused with,
-/// shutting the daemon down first when it came up instead.
-async fn bring_up_error(name: &str, root: &Path) -> Result<eyre::Report> {
+/// Start, require the daemon to serve none of the registered libraries,
+/// and return the record it kept for each of `names`; the daemon is
+/// shut down before this returns.
+async fn skipped_at_start(names: &[&str]) -> Result<Vec<UnmountedLibrary>> {
     let runtime_root = tempfile::tempdir()?;
-    match DaemonRuntime::start(headless(name, runtime_root.path())).await {
-        Ok(runtime) => {
-            let shutdown_tx = runtime.shutdown_tx.clone();
-            let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
-            let _ = shutdown_tx.send(());
-            runtime.run_until_shutdown(None, repl_handle).await?;
-            Err(eyre!(
-                "bring-up on {} came up and left {:?} behind; expected a refusal",
-                root.display(),
-                contents(root)
-            ))
-        }
-        Err(e) => Ok(e),
-    }
-}
-
-/// Start under `name` and return the refusal, shutting the daemon down
-/// first when it came up instead.
-async fn refusal_of(name: &str, root: &Path) -> Result<(String, Problem)> {
-    let err = bring_up_error(name, root).await?;
-    err.downcast_ref::<PreflightRefusal>()
-        .map(|refusal| (refusal.library.clone(), refusal.problem.clone()))
-        .ok_or_else(|| eyre!("bring-up must refuse with a PreflightRefusal: {err:#}"))
+    let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
+    let served = runtime.registry.list()?;
+    let records: Result<Vec<UnmountedLibrary>> = names
+        .iter()
+        .map(|name| skip_record(&runtime, name))
+        .collect();
+    let shutdown_tx = runtime.shutdown_tx.clone();
+    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
+    let _ = shutdown_tx.send(());
+    runtime.run_until_shutdown(None, repl_handle).await?;
+    assert!(
+        served.is_empty(),
+        "no library may be served: {:?}",
+        served.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    records
 }
 
 /// The record bring-up kept for `name`, or a failure naming what it
@@ -196,9 +189,12 @@ async fn mount_answers_with_the_skip(
     join_with_deadline(runtime, repl_handle, driver).await
 }
 
+/// The only library's root is a bare directory under a cached uuid:
+/// the start comes up serving none, the record says to reconnect the
+/// volume and then mount, and nothing is written to the mount point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_registered_root_without_its_manifest_refuses_bring_up() -> Result<()> {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+async fn a_registered_root_without_its_manifest_is_skipped_at_start() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
     // The entry caches a uuid; the root is a bare directory, which is
     // what an unconnected volume's mount point looks like.
     let alpha = sandbox.data_root("alpha-mount");
@@ -213,9 +209,9 @@ async fn a_registered_root_without_its_manifest_refuses_bring_up() -> Result<()>
         "the fixture root has to start empty"
     );
 
-    let (library, problem) = refusal_of("alpha", &alpha).await?;
+    let records = skipped_at_start(&["alpha"]).await?;
+    let problem = records[0].reason();
 
-    assert_eq!(library, "alpha", "{problem:?}");
     assert!(
         problem.summary.contains("identity manifest"),
         "the summary must say the root carries no identity manifest: {problem:?}"
@@ -226,13 +222,13 @@ async fn a_registered_root_without_its_manifest_refuses_bring_up() -> Result<()>
         "the hint must say to reconnect the volume first: {problem:?}"
     );
     assert!(
-        hint.ends_with(" Then start the daemon again."),
-        "a bring-up that refused must say to start the daemon again: {problem:?}"
+        hint.ends_with(" Then run `bookrack libraries mount alpha`."),
+        "a serving daemon's retry is the mount: {problem:?}"
     );
     assert_eq!(
         contents(&alpha),
         Vec::<String>::new(),
-        "a refused bring-up must leave nothing in the mount point"
+        "a skipped library must leave nothing in the mount point"
     );
     Ok(())
 }
@@ -242,10 +238,10 @@ async fn a_registered_root_without_its_manifest_refuses_bring_up() -> Result<()>
 /// reads as the mount that repairs it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bare_root_beside_a_served_library_is_skipped_with_the_mounts_wording() -> Result<()> {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-served");
     let beta = sandbox.data_root("beta-mount");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     register(
         sandbox,
         "beta",
@@ -254,11 +250,8 @@ async fn a_bare_root_beside_a_served_library_is_skipped_with_the_mounts_wording(
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = DaemonRuntime::start(headless("alpha", runtime_root.path())).await?;
-    assert!(
-        runtime.registry.get(Some("alpha")).is_ok(),
-        "alpha is served"
-    );
+    let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
     let record = skip_record(&runtime, "beta")?;
     assert!(
         record.reason().summary.contains("no identity manifest"),
@@ -279,10 +272,10 @@ async fn a_bare_root_beside_a_served_library_is_skipped_with_the_mounts_wording(
 /// skip reads as the mount that repairs it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swapped_root_beside_a_served_library_is_skipped_with_the_mounts_wording() -> Result<()> {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-served");
     let beta = sandbox.data_root("beta-swapped");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let present = new_manifest("other", LibraryKind::Test, None);
     write_manifest(&beta, &present)?;
     let manifest_path = beta.join(bookrack_config::MANIFEST_FILENAME);
@@ -295,11 +288,8 @@ async fn a_swapped_root_beside_a_served_library_is_skipped_with_the_mounts_wordi
     );
     let runtime_root = tempfile::tempdir()?;
 
-    let runtime = DaemonRuntime::start(headless("alpha", runtime_root.path())).await?;
-    assert!(
-        runtime.registry.get(Some("alpha")).is_ok(),
-        "alpha is served"
-    );
+    let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
     let record = skip_record(&runtime, "beta")?;
     assert!(
         record.reason().summary.contains("another uuid"),
@@ -323,11 +313,11 @@ async fn a_swapped_root_beside_a_served_library_is_skipped_with_the_mounts_wordi
     Ok(())
 }
 
-/// With no library to serve, the refusal's reasons say to start the
-/// daemon again — not to mount through a daemon that is not running.
+/// Two bare roots: both are on the record, each with the mount as the
+/// retry, and the daemon serves none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_bare_roots_refuse_bring_up_saying_to_start_again() -> Result<()> {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+async fn two_bare_roots_are_skipped_and_the_daemon_serves_none() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-mount");
     let beta = sandbox.data_root("beta-mount");
     for (name, root) in [("alpha", &alpha), ("beta", &beta)] {
@@ -339,39 +329,34 @@ async fn two_bare_roots_refuse_bring_up_saying_to_start_again() -> Result<()> {
         );
     }
 
-    let err = bring_up_error("alpha", &alpha).await?;
+    let records = skipped_at_start(&["alpha", "beta"]).await?;
 
-    let refusal = err
-        .downcast_ref::<NoServableLibrary>()
-        .ok_or_else(|| eyre!("two skips must refuse as NoServableLibrary: {err:#}"))?;
-    let names: Vec<&str> = refusal.libraries.iter().map(|l| l.name()).collect();
-    assert_eq!(names, ["alpha", "beta"]);
-    for library in &refusal.libraries {
-        let hint = library.reason().data.hint.as_deref().unwrap_or_default();
+    for record in &records {
+        let hint = record.reason().data.hint.as_deref().unwrap_or_default();
         assert!(
-            hint.ends_with(" Then start the daemon again."),
-            "{}'s reason in a refused bring-up must say to start again: {hint}",
-            library.name()
+            hint.ends_with(&format!(
+                " Then run `bookrack libraries mount {}`.",
+                record.name()
+            )),
+            "{}'s reason must close with its mount: {hint}",
+            record.name()
         );
     }
-    let hint = refusal.explain().data.hint.unwrap_or_default();
-    assert!(
-        !hint.contains("libraries mount"),
-        "a refused bring-up has no daemon to mount through: {hint}"
-    );
     for root in [&alpha, &beta] {
         assert_eq!(
             contents(root),
             Vec::<String>::new(),
-            "a refused bring-up must leave nothing in the mount point"
+            "a skipped library must leave nothing in the mount point"
         );
     }
     Ok(())
 }
 
+/// The only library's root carries another library's manifest: the
+/// record names both uuids, and the root is left as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_registered_root_with_another_identity_refuses_bring_up() -> Result<()> {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+async fn a_registered_root_with_another_identity_is_skipped_at_start() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
     // The registry caches one uuid; the manifest at the root records
     // another: a different library's volume is mounted where this
     // one's belongs.
@@ -382,24 +367,24 @@ async fn a_registered_root_with_another_identity_refuses_bring_up() -> Result<()
     write_manifest(&alpha, &present)?;
     register(sandbox, "alpha", &alpha, &registered);
 
-    let (library, problem) = refusal_of("alpha", &alpha).await?;
+    let records = skipped_at_start(&["alpha"]).await?;
+    let problem = records[0].reason();
 
-    assert_eq!(library, "alpha", "{problem:?}");
     let detail = problem
         .data
         .detail
         .as_deref()
-        .unwrap_or_else(|| panic!("the refusal carries no detail: {problem:?}"));
+        .unwrap_or_else(|| panic!("the record carries no detail: {problem:?}"));
     for uuid in [&registered, &present.uuid] {
         assert!(
             detail.contains(uuid.as_str()),
-            "the refusal must name uuid {uuid} on its side: {detail}"
+            "the record must name uuid {uuid} on its side: {detail}"
         );
     }
     assert_eq!(
         contents(&alpha),
         vec![bookrack_config::MANIFEST_FILENAME.to_string()],
-        "a refused bring-up must add nothing to the root"
+        "a skipped library must add nothing to the root"
     );
     Ok(())
 }
@@ -409,12 +394,12 @@ async fn a_registered_root_with_another_identity_refuses_bring_up() -> Result<()
 /// bare directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mount_refuses_a_registered_root_without_its_manifest() -> Result<()> {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-served");
     let beta = sandbox.data_root("beta-mount");
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     let runtime_root = tempfile::tempdir()?;
-    let runtime = DaemonRuntime::start(headless("alpha", runtime_root.path())).await?;
+    let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
     register(
         sandbox,
         "beta",
@@ -478,4 +463,147 @@ fn library_names(resp: &Value) -> Result<Vec<&str>> {
         .as_array()
         .ok_or_else(|| eyre!("library.list did not return an array: {resp}"))?;
     Ok(entries.iter().filter_map(|e| e["name"].as_str()).collect())
+}
+
+/// Beside a library that comes up, a root holding a catalog and no
+/// manifest is the library with its manifest gone, not an unconnected
+/// volume: the skip names `libraries reissue`, and reads as the mount
+/// that repairs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_root_holding_library_data_without_its_manifest_is_skipped_as_lost() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
+    let alpha = sandbox.data_root("alpha-served");
+    let beta = sandbox.data_root("beta-lost");
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
+    std::fs::write(beta.join("catalog.db"), b"")?;
+    register(
+        sandbox,
+        "beta",
+        &beta,
+        &new_manifest("beta", LibraryKind::Test, None).uuid,
+    );
+    let runtime_root = tempfile::tempdir()?;
+
+    let runtime = DaemonRuntime::start(headless(runtime_root.path())).await?;
+    assert!(runtime.registry.get("alpha").is_ok(), "alpha is served");
+    let record = skip_record(&runtime, "beta")?;
+    assert_eq!(
+        record.reason().summary,
+        "cannot serve library \"beta\": its identity manifest is missing",
+        "{:?}",
+        record.reason()
+    );
+    let hint = record.reason().data.hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.starts_with("Rewrite it from the registry with `bookrack libraries reissue beta`."),
+        "the hint names the reissue: {hint}"
+    );
+    assert!(
+        !hint.contains("Reconnect the volume") && !hint.contains("--repoint"),
+        "a lost manifest is neither an unconnected volume nor a move: {hint}"
+    );
+
+    mount_answers_with_the_skip(
+        runtime,
+        "beta",
+        record,
+        &beta,
+        vec!["catalog.db".to_string()],
+    )
+    .await
+}
+
+/// An unconnected volume is told to come back, and nothing else: it is
+/// not a move, and the library's name is quoted as every other reason
+/// quotes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_root_is_told_to_reconnect_its_volume_and_nothing_else() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
+    let alpha = sandbox.data_root("alpha-mount");
+    register(
+        sandbox,
+        "alpha",
+        &alpha,
+        &new_manifest("alpha", LibraryKind::Test, None).uuid,
+    );
+
+    let records = skipped_at_start(&["alpha"]).await?;
+    let problem = records[0].reason();
+
+    assert_eq!(
+        problem.summary,
+        "cannot serve library \"alpha\": its data root carries no identity manifest"
+    );
+    assert_eq!(
+        problem.data.hint.as_deref(),
+        Some("Reconnect the volume that holds it. Then run `bookrack libraries mount alpha`.")
+    );
+    Ok(())
+}
+
+/// An entry caching no uuid over a writable root with no manifest is
+/// judged like any other: an empty root is an unconnected volume, not
+/// an empty library to serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_writable_root_with_no_cached_uuid_is_not_served() -> Result<()> {
+    let sandbox = process_env(ProcessEnv::daemon());
+    let alpha = sandbox.data_root("alpha-mount");
+    upsert_library_entry(
+        &sandbox.registry_path(),
+        "alpha",
+        &LibraryEntryFields {
+            data_dir: alpha.clone(),
+            kind: LibraryKind::Test,
+            description: None,
+            index_profile: None,
+            created_at: None,
+            uuid: None,
+            mount_at_start: None,
+        },
+    )?;
+
+    let records = skipped_at_start(&["alpha"]).await?;
+
+    assert!(
+        records[0]
+            .reason()
+            .summary
+            .contains("carries no identity manifest"),
+        "{:?}",
+        records[0].reason()
+    );
+    assert_eq!(contents(&alpha), Vec::<String>::new());
+    Ok(())
+}
+
+/// A root the daemon cannot write to, holding library data and no
+/// manifest, is let through the identity check: whatever keeps it from
+/// serving, it is not its identity, and nothing is written to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_only_root_without_its_manifest_passes_the_identity_check() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = process_env(ProcessEnv::daemon());
+    let alpha = sandbox.data_root("alpha-read-only");
+    std::fs::write(alpha.join("catalog.db"), b"")?;
+    register(
+        sandbox,
+        "alpha",
+        &alpha,
+        &new_manifest("alpha", LibraryKind::Test, None).uuid,
+    );
+    std::fs::set_permissions(&alpha, std::fs::Permissions::from_mode(0o555))?;
+
+    let records = skipped_at_start(&["alpha"]).await;
+    let left = contents(&alpha);
+    std::fs::set_permissions(&alpha, std::fs::Permissions::from_mode(0o755))?;
+
+    let records = records?;
+    let problem = records[0].reason();
+    assert!(
+        !problem.summary.contains("identity manifest"),
+        "a read-only root is not refused for its identity: {problem:?}"
+    );
+    assert_eq!(left, ["catalog.db"], "nothing may be written to the root");
+    Ok(())
 }

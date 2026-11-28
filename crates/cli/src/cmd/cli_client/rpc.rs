@@ -30,6 +30,8 @@ use bookrack_cli_grammar::RpcAction;
 use eyre::Result;
 use serde_json::{Value, json};
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 
 pub async fn run(action: &RpcAction, runtime_dir: Option<&Path>) -> Result<()> {
@@ -59,16 +61,17 @@ async fn call(method: &str, params: Option<&str>, runtime_dir: Option<&Path>) ->
         }
         None => Value::Null,
     };
+    let call = prepare(method, payload)?;
     let client = helpers::connect(runtime_dir).await?;
-    let value = helpers::dispatch(&client, method, payload).await?;
+    let value = helpers::dispatch(&client, call).await?;
     helpers::print_value(&value);
     Ok(())
 }
 
 async fn list(runtime_dir: Option<&Path>) -> Result<()> {
     let client = helpers::connect(runtime_dir).await?;
-    let methods = helpers::dispatch(&client, "daemon.methods", Value::Null).await?;
-    let mcp = helpers::dispatch(&client, "daemon.mcp_tools", Value::Null).await?;
+    let methods = helpers::dispatch(&client, prepare("daemon.methods", Value::Null)?).await?;
+    let mcp = helpers::dispatch(&client, prepare("daemon.mcp_tools", Value::Null)?).await?;
     let ctx = ctx();
     if ctx.is_quiet() {
         return Ok(());
@@ -84,18 +87,7 @@ async fn list(runtime_dir: Option<&Path>) -> Result<()> {
     println!("Control-plane methods:");
     if let Some(rows) = methods.get("methods").and_then(Value::as_array) {
         for row in rows {
-            let name = row.get("name").and_then(Value::as_str).unwrap_or("?");
-            let kind = row.get("kind").and_then(Value::as_str).unwrap_or("?");
-            // The parameter a library selection travels in, for the
-            // methods that act on one. Blank for the rest: an empty
-            // column reads as "takes none", where a placeholder would
-            // read as a value.
-            let library = row
-                .get("library_key")
-                .and_then(Value::as_str)
-                .map(|key| format!("  [{key}]"))
-                .unwrap_or_default();
-            println!("  {kind:<6}  {name}{library}");
+            println!("{}", format_method_line(row));
         }
     }
     println!();
@@ -113,4 +105,91 @@ async fn list(runtime_dir: Option<&Path>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One `daemon.methods` row as `rpc list` prints it: the kind, the
+/// name, the parameter a library selection travels in for the methods
+/// that act on one, and the host paths the method takes, each as
+/// `key:access`. A column the row has nothing for stays blank: an empty
+/// column reads as "takes none", where a placeholder would read as a
+/// value.
+fn format_method_line(row: &Value) -> String {
+    let name = row.get("name").and_then(Value::as_str).unwrap_or("?");
+    let kind = row.get("kind").and_then(Value::as_str).unwrap_or("?");
+    let library = row
+        .get("library_key")
+        .and_then(Value::as_str)
+        .map(|key| format!("  [{key}]"))
+        .unwrap_or_default();
+    let locations: Vec<String> = row
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|at| {
+            let key = at.get("key").and_then(Value::as_str).unwrap_or("?");
+            let access = at.get("access").and_then(Value::as_str).unwrap_or("?");
+            format!("{key}:{access}")
+        })
+        .collect();
+    let locations = if locations.is_empty() {
+        String::new()
+    } else {
+        format!("  ({})", locations.join(", "))
+    };
+    format!("  {kind:<6}  {name}{library}{locations}")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::format_method_line;
+
+    /// A method taking host paths lists each key with what it does
+    /// there after the library key; a method taking none prints as it
+    /// always has.
+    #[test]
+    fn a_method_line_lists_the_host_paths_it_takes() {
+        let diagnose = json!({
+            "name": "diagnose.run",
+            "kind": "read",
+            "library_key": "library",
+            "locations": [{ "key": "out", "access": "write" }],
+        });
+        assert_eq!(
+            format_method_line(&diagnose),
+            "  read    diagnose.run  [library]  (out:write)"
+        );
+        let ingest = json!({
+            "name": "ingest.submit",
+            "kind": "write",
+            "library_key": "library",
+            "locations": [
+                { "key": "paths", "access": "read" },
+                { "key": "rule", "access": "read" },
+            ],
+        });
+        assert_eq!(
+            format_method_line(&ingest),
+            "  write   ingest.submit  [library]  (paths:read, rule:read)"
+        );
+        let create = json!({
+            "name": "library.create",
+            "kind": "write",
+            "library_key": null,
+            "locations": [{ "key": "root", "access": "write" }],
+        });
+        assert_eq!(
+            format_method_line(&create),
+            "  write   library.create  (root:write)"
+        );
+        let status = json!({
+            "name": "status",
+            "kind": "read",
+            "library_key": null,
+            "locations": [],
+        });
+        assert_eq!(format_method_line(&status), "  read    status");
+    }
 }

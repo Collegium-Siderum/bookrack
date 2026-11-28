@@ -227,7 +227,7 @@ impl Source {
 /// What a new sandbox is filled with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preset {
-    /// One empty library root, `alpha`, registered as the default.
+    /// One empty library root, registered as `alpha`.
     Bare,
     /// Five libraries in every state a command meets: served ones with
     /// books, papers, an index and none, a failed and a paused job, a

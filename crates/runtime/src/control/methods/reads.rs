@@ -4,11 +4,12 @@
 //!
 //! Carries the Phase 1 surface — `daemon.version` / `daemon.shutdown`
 //! / `status` / `doctor.gather` / `queue.list` / `library.list` /
-//! `events.snapshot` — plus the snapshot bundle the
-//! socket layer emits on `events.subscribe`. Phase 2 expands the
-//! snapshot channels with `queue.tick`, `library.changed`, and
-//! `mcp.availability` so a reconnecting client sees the same view as a
-//! freshly connected one.
+//! `events.snapshot` — plus the snapshot bundle the socket layer emits
+//! on `events.subscribe`, which carries `queue.tick` and
+//! `mcp.availability` beside them so a reconnecting client sees the
+//! same view as a freshly connected one. The mounted set arrives as
+//! `library.list`; `library.changed` is an increment on it and has no
+//! snapshot.
 
 use bookrack_ops::registry::{LibrarySummary, UnmountedLibrary};
 use serde::Deserialize;
@@ -26,7 +27,6 @@ pub const SNAPSHOT_CHANNELS: &[&str] = &[
     "queue.list",
     "queue.tick",
     "library.list",
-    "library.changed",
     "mcp.availability",
     "daemon.version",
 ];
@@ -46,7 +46,6 @@ pub fn snapshot_for(channel: &str, ctx: &MethodContext) -> Option<Value> {
             Some(serde_json::to_value(tick).ok()?)
         }
         "library.list" => ctx.registry.list().ok().map(library_list_value),
-        "library.changed" => Some(json!({ "library": ctx.library_name })),
         "mcp.availability" => Some(
             Event::McpAvailability {
                 paused: ctx.event_stream.rpc_write_active(),
@@ -87,7 +86,7 @@ pub fn daemon_config(ctx: &MethodContext) -> Value {
         .list()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|summary| ctx.registry.get(Some(&summary.name)).ok())
+        .filter_map(|summary| ctx.registry.get(&summary.name).ok())
         .map(|handle| {
             json!({
                 "name": handle.name(),
@@ -147,7 +146,7 @@ pub fn status(ctx: &MethodContext) -> Value {
     // be read rather than implying empty ones.
     let (served, unmounted) = match ctx.registry.snapshot() {
         Ok(snapshot) => (
-            served_rows(ctx, snapshot.mounted),
+            served_rows(snapshot.mounted),
             unmounted_rows(&snapshot.unmounted),
         ),
         Err(_) => (Value::Null, Value::Null),
@@ -160,26 +159,14 @@ pub fn status(ctx: &MethodContext) -> Value {
         // clients that would enqueue work (e.g. `index-profile apply`)
         // check this up front instead of failing on their first call.
         "queue_worker_enabled": ctx.queue_worker_enabled,
-        // Identity of the primary (bring-up-selected) library.
-        // `library` is its registry name and `null` when the data root
-        // was selected directly by path — a normal state, not the
-        // fabricated fallback in `ctx.library_name`. Both fields stay a
-        // single-library snapshot of the primary; the set this daemon
-        // serves is `served` below. `data_dir` is also what a client
-        // with a path-shaped selection compares against when no
-        // registry entry claims that root.
-        "library": ctx.info_context.library_name,
-        "data_dir": ctx.info_context.data_dir,
+        // The libraries this daemon serves; `[]` when it serves none.
         "served": served,
-        // The registered libraries bring-up did not mount, each with
-        // its root and the three-part reason; `[]` when every one came
-        // up. Read in the same instant as `served`, so a mount landing
-        // between two reads cannot show one name in both lists.
+        // The registered libraries this daemon does not serve — skipped
+        // at bring-up, unmounted, or refused by a mount — each with its
+        // root and the three-part reason; `[]` when none is. Read in the
+        // same instant as `served`, so a mount landing between two
+        // reads cannot show one name in both lists.
         "unmounted": unmounted,
-        // What bring-up registered for the selected root this session;
-        // empty when nothing was. Not persisted: a restart on the same
-        // root finds it registered and reports nothing here.
-        "auto_registered": ctx.auto_registered,
         // This process's open descriptors against its soft limit, read
         // now: they accumulate while the daemon runs, so a value cached
         // at bring-up would say nothing.
@@ -194,36 +181,22 @@ pub fn status(ctx: &MethodContext) -> Value {
 }
 
 /// Every library this daemon has mounted, one row each, sorted by name,
-/// from the registry snapshot `summaries` was read in.
-///
-/// `default` marks the library an unnamed call resolves to, `primary`
-/// the one the daemon came up under. They are two bits rather than one
-/// because they are two facts: a daemon started under a library that is
-/// not the registry's default carries them on different rows, and a
-/// client that folded them together could not answer which library an
-/// unnamed call reaches. `primary` is compared against the key the
-/// daemon serves the library under, so a root selected by path — which
-/// `library` above reports as `null` — still has its row marked.
-/// `data_dir` is each library's own root, so a registry pointing two
-/// names at one root is visible as such.
-fn served_rows(ctx: &MethodContext, summaries: Vec<LibrarySummary>) -> Value {
-    let primary = ctx.library_name.as_str();
+/// from the registry snapshot `summaries` was read in. `data_dir` is
+/// each library's own root.
+fn served_rows(summaries: Vec<LibrarySummary>) -> Value {
     let rows: Vec<Value> = summaries
         .into_iter()
         .map(|s| {
-            let is_primary = s.name == primary;
             json!({
                 "name": s.name,
                 "data_dir": s.data_dir.display().to_string(),
-                "default": s.is_default,
-                "primary": is_primary,
             })
         })
         .collect();
     Value::Array(rows)
 }
 
-/// The registered libraries bring-up did not mount, one row each,
+/// The registered libraries the daemon does not serve, one row each,
 /// sorted by name: `{ name, data_dir, reason }`, the reason in the four
 /// flat fields a `Problem` serializes to.
 fn unmounted_rows(unmounted: &[UnmountedLibrary]) -> Value {
@@ -240,29 +213,41 @@ fn unmounted_rows(unmounted: &[UnmountedLibrary]) -> Value {
     Value::Array(rows)
 }
 
-/// Which library `doctor.gather` reports on.
+/// Which library `doctor.gather` reports on, if any: the one method
+/// whose library is optional.
 #[derive(Debug, Default, Deserialize)]
 pub struct DoctorGatherParams {
     /// The library whose root, stores, open runs, and free disk the
-    /// report covers. Absent means the library a call naming none is routed to.
+    /// report covers. Absent, `null`, or empty, the report covers the
+    /// process alone.
     #[serde(default)]
     library: Option<String>,
 }
 
-routed_params!(DoctorGatherParams);
+impl super::RoutedParams for DoctorGatherParams {
+    const LIBRARY_KEY: &'static str = "library";
+
+    fn library(&self) -> Option<&str> {
+        self.library.as_deref().filter(|name| !name.is_empty())
+    }
+}
 
 pub async fn doctor_gather(ctx: &MethodContext, library: Option<&str>) -> Result<Value, RpcError> {
-    // The library-level rows come from the selected handle's own
+    // The library-level rows come from the named handle's own
     // configuration; the daemon-level rows — the address this daemon
     // bound, the reranker it supervises, the state directory — are the
-    // session's whatever library was named.
-    let handle = super::select_library(ctx, library)?;
+    // session's whatever library was named, and are the whole report
+    // when none was.
+    let target = match library {
+        Some(name) => doctor::LibraryTarget::Resolved(super::select_library(ctx, name)?.cfg_arc()),
+        None => doctor::LibraryTarget::Unnamed,
+    };
     let report = doctor::gather_with(
-        Ok(handle.cfg_arc()),
+        target,
         &ctx.daemon_config,
         doctor::Reporter::Daemon {
-            rerank_supervisor: ctx.rerank_supervisor.as_deref(),
-            mcp_addr: ctx.info_context.mcp_addr.as_str(),
+            rerank_slots: ctx.rerank_slots.as_deref(),
+            mcp_addr: ctx.mcp_addr.as_str(),
             control_socket: ctx.control_socket.as_deref(),
         },
     )
@@ -284,7 +269,7 @@ pub async fn doctor_gather_rpc(
         })?,
         _ => DoctorGatherParams::default(),
     };
-    doctor_gather(ctx, parsed.library.as_deref()).await
+    doctor_gather(ctx, super::RoutedParams::library(&parsed)).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -377,7 +362,6 @@ fn library_list_value(summaries: Vec<bookrack_ops::registry::LibrarySummary>) ->
         .map(|s| {
             json!({
                 "name": s.name,
-                "default": s.is_default,
                 "dimension": s.dimension,
             })
         })
@@ -497,25 +481,35 @@ mod tests {
         }
     }
 
+    /// `status` names no library and no root of its own: the served
+    /// rows carry each library's name and root, and only the default
+    /// is marked.
     #[test]
-    fn status_reports_the_registry_name_for_a_named_library() {
+    fn status_names_the_served_set_and_no_library_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = method_context(dir.path(), Some("main"));
         let value = status(&ctx);
-        assert_eq!(value["library"], "main");
-        assert_eq!(value["data_dir"], dir.path().display().to_string());
+        assert!(value.get("library").is_none(), "{value}");
+        assert!(value.get("data_dir").is_none(), "{value}");
+        assert_eq!(
+            value["served"],
+            json!([{
+                "name": "main",
+                "data_dir": dir.path().display().to_string(),
+            }]),
+            "{value}"
+        );
     }
 
+    /// The snapshot bundle carries the mounted set and no
+    /// `library.changed`, which is an increment on it.
     #[test]
-    fn status_reports_null_library_for_a_path_selected_root() {
+    fn the_snapshot_bundle_has_the_mounted_set_and_no_library_changed() {
+        assert!(SNAPSHOT_CHANNELS.contains(&"library.list"));
+        assert!(!SNAPSHOT_CHANNELS.contains(&"library.changed"));
         let dir = tempfile::tempdir().unwrap();
-        let ctx = method_context(dir.path(), None);
-        let value = status(&ctx);
-        assert!(
-            value["library"].is_null(),
-            "a path-selected root has no registry name: {value}"
-        );
-        assert_eq!(value["data_dir"], dir.path().display().to_string());
+        let ctx = method_context(dir.path(), Some("main"));
+        assert_eq!(snapshot_for("library.changed", &ctx), None);
     }
 
     /// Route one parameterless method through the real router and
@@ -556,20 +550,6 @@ mod tests {
         ] {
             assert!(value.get(key).is_some(), "missing key {key}: {value}");
         }
-    }
-
-    /// A root selected by path is the library the daemon came up under,
-    /// and its served row says so even though it has no registry name.
-    #[test]
-    fn a_path_selected_root_is_marked_primary_in_served() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = method_context(dir.path(), None);
-        let card = status(&ctx);
-        assert!(card["library"].is_null(), "{card}");
-        let served = card["served"].as_array().expect("served rows");
-        assert_eq!(served.len(), 1, "{card}");
-        assert_eq!(served[0]["name"], "default", "{card}");
-        assert_eq!(served[0]["primary"], Value::Bool(true), "{card}");
     }
 
     /// A library bring-up skipped is listed under `unmounted` with its

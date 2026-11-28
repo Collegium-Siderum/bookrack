@@ -12,22 +12,24 @@
 
 use std::sync::OnceLock;
 
-use bookrack_config::{Config, LibrarySelection, ResolutionSource};
+use bookrack_config::{Config, ConfigError, DaemonConfig, DaemonFlags, EnvSnapshot};
 use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
 
-/// The name the platform-default registry uses for its default library.
-/// Any leak of that registry into a resolution shows up as this string.
+/// The name of the one library the platform-default registry carries.
+/// Any leak of that registry into a resolution shows up as this name
+/// resolving.
 const PLATFORM: &str = "platform";
 
 /// A sandbox carrying two registries: the one the environment names,
-/// holding a single entry and **no** `default`, and a platform-default
-/// one whose `default` would win if it were ever consulted.
+/// holding a single entry, and a platform-default one carrying a
+/// library of another name, which would resolve if that registry were
+/// ever consulted.
 fn world() -> &'static Sandbox {
     static SEEDED: OnceLock<()> = OnceLock::new();
-    let sandbox = process_env(ProcessEnv::isolated().without_data_dir());
+    let sandbox = process_env(ProcessEnv::isolated());
     SEEDED.get_or_init(|| {
         let pinned = sandbox.data_root("pinned");
-        sandbox.write_registry_entries(None, &[("pinned", pinned.as_path())]);
+        sandbox.write_registry_entries(&[("pinned", pinned.as_path())]);
 
         // Written through the path the code under test computes, not a
         // hand-rolled per-platform join: if the redirection did not take,
@@ -48,7 +50,7 @@ fn world() -> &'static Sandbox {
         std::fs::write(
             &platform_path,
             format!(
-                "default = \"{PLATFORM}\"\n\n[libraries.{PLATFORM}]\ndata_dir = {:?}\n",
+                "[libraries.{PLATFORM}]\ndata_dir = {:?}\n",
                 platform_root.display().to_string(),
             ),
         )
@@ -57,63 +59,27 @@ fn world() -> &'static Sandbox {
     sandbox
 }
 
-/// A pinned registry with no `default` ends the ladder. The last rung —
-/// the platform-default registry's `default` — must not answer for it.
-///
-/// Before the suppression this was green for the wrong reason: rung 5
-/// found no default, rung 6 read the machine's own registry, and the
-/// resolution succeeded against a root the caller never named.
+/// A name the pinned registry lacks is unknown, even though the
+/// platform-default registry carries it: that registry must not answer
+/// a lookup the pinned one has already ended.
 #[test]
-fn a_pinned_registry_without_a_default_does_not_fall_through_to_the_platform_one() {
+fn a_pinned_registry_does_not_fall_through_to_the_platform_one() {
     let sandbox = world();
-    match Config::resolve(&LibrarySelection::default()) {
+    let daemon = DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default());
+    match Config::resolve(PLATFORM, &daemon) {
         Ok(config) => panic!(
             "resolution reached {} via {:?}; the platform-default registry \
-             answered a question the pinned registry had already ended",
+             answered a lookup the pinned registry had already ended",
             config.data_dir().display(),
             config.source(),
         ),
-        Err(err) => {
-            let message = err.to_string();
-            assert!(
-                message.contains("no library configured"),
-                "expected the unconfigured verdict, got: {message}",
-            );
-            assert!(
-                !message.contains(PLATFORM),
-                "the platform registry must not appear in the failure: {message}",
-            );
+        Err(ConfigError::UnknownLibrary { name, available }) => {
+            assert_eq!(name, PLATFORM);
+            assert_eq!(available, ["pinned"], "only the pinned registry is listed");
             assert!(sandbox.path().is_dir());
         }
+        Err(other) => panic!("expected an unknown library, got {other}"),
     }
-}
-
-/// A root fixed by `--data-dir` is annotated from the pinned registry
-/// or not at all. The platform-default registry must contribute neither
-/// a shadowed default nor a library name.
-///
-/// Before the suppression, `detect_shadowed_default` reached past the
-/// pinned registry to the platform one and reported its `default` as
-/// eclipsed — the machine's own configuration showing up in the output
-/// of a fully pinned run.
-#[test]
-fn a_path_class_root_is_not_shadowed_by_the_platform_registry() {
-    let sandbox = world();
-    let root = sandbox.data_root("explicit");
-    let config = Config::resolve(&LibrarySelection {
-        data_dir: Some(root.clone()),
-        library: None,
-    })
-    .expect("a root named by the flag resolves");
-
-    assert_eq!(config.source(), ResolutionSource::DataDirFlag);
-    assert_eq!(config.data_dir(), root.as_path());
-    assert_eq!(
-        config.shadowed_default(),
-        None,
-        "the platform registry's default was reported as eclipsed: {:?}",
-        config.shadowed_default(),
-    );
-    assert_eq!(config.library_identification(), None);
-    assert_eq!(config.library(), None);
+    let pinned = Config::resolve("pinned", &daemon).expect("the pinned entry resolves");
+    assert_eq!(pinned.library(), Some("pinned"));
 }

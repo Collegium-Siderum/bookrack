@@ -32,7 +32,7 @@ use std::path::{Component, Path, PathBuf};
 use eyre::{Context, Result, eyre};
 
 /// Environment variable naming the session runtime directory (lock
-/// file, REPL history). Optional; the default is platform-conventional.
+/// file, control socket). Optional; the default is platform-conventional.
 pub const RUNTIME_DIR_ENV: &str = "BOOKRACK_RUNTIME_DIR";
 
 const TTY_LOCK_NAME_STR: &str = "bookrack.tty.lock";
@@ -48,7 +48,7 @@ pub const CONTROL_SOCKET_NAME: &str = "control.sock";
 pub const WINDOWS_CONTROL_PIPE_NAME: &str = r"\\.\pipe\bookrack-control";
 
 /// File name of the session-scoped lock under the runtime directory.
-/// Exposed so siblings (the `cli` REPL, `bookrack rpc`) discover the
+/// Exposed so every client that looks for the daemon discovers the
 /// active session through the same path.
 pub fn tty_lock_name() -> &'static str {
     TTY_LOCK_NAME_STR

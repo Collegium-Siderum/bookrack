@@ -23,13 +23,12 @@ pub struct Args {
     /// interactive mode, the wizard prompts; in non-interactive mode,
     /// this is required.
     pub data_dir: Option<PathBuf>,
+    /// The name to register the library under. When `None`, it is the
+    /// data root's directory name, which an interactive run offers.
+    pub name: Option<String>,
     /// Skip every prompt. Requires `data_dir`. Suitable for scripted
     /// installs and CI; an interactive operator should leave it off.
     pub non_interactive: bool,
-    /// Accept an existing data root that already holds a `catalog.db`.
-    /// Without this flag the wizard refuses, so a misconfigured run
-    /// cannot silently graft itself onto a populated library.
-    pub force: bool,
     /// Skip the end-to-end smoke step. Useful when developing the
     /// wizard itself or when Ollama is intentionally offline.
     pub no_smoke: bool,
@@ -39,7 +38,7 @@ pub struct Args {
 /// errors to stderr.
 pub async fn run(args: Args) -> Result<()> {
     let opts = WizardOpts {
-        force: args.force,
+        name: args.name,
         no_smoke: args.no_smoke,
         non_interactive: args.non_interactive,
         data_dir: args.data_dir,

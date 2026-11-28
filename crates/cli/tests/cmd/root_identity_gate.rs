@@ -44,11 +44,14 @@ const CLASSES: &[&str] = &["gated", "read-only", "mount-checked", "registry"];
 /// they are matched by when the scan runs.
 const CALLS: &[(&str, &str)] = &[
     ("Config", "resolve"),
-    ("Config", "load"),
+    ("", "resolve_offline"),
+    ("", "resolve_named"),
     ("", "find_library"),
     ("", "list_libraries"),
-    ("", "list_libraries_with_default"),
+    ("", "list_libraries_with_notices"),
     ("", "list_libraries_at"),
+    ("", "list_libraries_at_if_present"),
+    ("", "list_libraries_with_notices_at_if_present"),
 ];
 
 /// The text a call is matched by: `<qualifier>::<function>(`, or a bare

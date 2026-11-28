@@ -11,7 +11,8 @@
 //!
 //! The data-root lock is covered from both sides: a serving daemon
 //! excludes every other writer from its root until shutdown, and a root
-//! already locked by someone else refuses bring-up.
+//! already locked by someone else is skipped, the daemon serving none
+//! when it was the only one.
 //!
 //! The embedder probe daemon bring-up performs is answered by
 //! `bookrack_test_support::EmbedStub`, so no Ollama daemon is
@@ -97,7 +98,7 @@ async fn serving_daemon_holds_the_root_lock_until_shutdown() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bring_up_refuses_a_root_locked_by_another_writer() -> Result<()> {
+async fn a_root_locked_by_another_writer_is_skipped_and_the_daemon_serves_none() -> Result<()> {
     process_env(ProcessEnv::daemon());
     let data_root = tempfile::tempdir()?;
     let runtime_root = tempfile::tempdir()?;
@@ -106,21 +107,26 @@ async fn bring_up_refuses_a_root_locked_by_another_writer() -> Result<()> {
 
     let held = RootLock::acquire(&data_path, std::process::id(), "test")?;
 
-    let err = match DaemonRuntime::start(build_opts(data_path, runtime_path.clone(), false)).await {
-        Ok(_) => panic!("bring-up must refuse a root another writer holds"),
-        Err(e) => e,
-    };
+    let runtime = DaemonRuntime::start(build_opts(data_path, runtime_path.clone(), false)).await?;
+    assert!(runtime.registry.is_empty(), "the held root is not served");
+    let unmounted = runtime.registry.unmounted()?;
+    assert_eq!(unmounted.len(), 1, "{unmounted:?}");
+    let detail = unmounted[0].reason().data.detail.as_deref().unwrap_or("");
     assert!(
-        is_root_lock_conflict(&err),
-        "bring-up failure must name the root lock conflict: {err}"
+        detail.contains("role=test"),
+        "the skip names the writer holding the root: {:?}",
+        unmounted[0].reason()
     );
 
-    // A failed bring-up leaves no orphaned session lock behind.
+    let shutdown_tx = runtime.shutdown_tx.clone();
+    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
+    let _ = shutdown_tx.send(());
+    runtime.run_until_shutdown(None, repl_handle).await?;
     let session_lock = runtime_path.join(tty_lock_name());
     let reacquired = TtyLock::acquire(&session_lock, std::process::id(), "test", None);
     assert!(
         reacquired.is_ok(),
-        "a bring-up that fails on the root lock must release the session lock",
+        "the session lock is released at shutdown"
     );
 
     drop(held);

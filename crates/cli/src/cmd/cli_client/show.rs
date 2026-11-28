@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use bookrack_cli::error::BookrackCliError;
-use bookrack_cli::library_param;
+use bookrack_cli::library_param::prepare;
 use bookrack_cli::render::ctx;
 use bookrack_cli::render::table::KvTable;
 use bookrack_core::{Explain, Problem, TypedItemId};
@@ -34,7 +34,6 @@ use eyre::Result;
 use serde_json::{Value, json};
 
 use super::helpers;
-use super::listing::card_library;
 use super::papers::format_paper_detail;
 
 pub async fn run(id: String, runtime_dir: Option<PathBuf>) -> Result<()> {
@@ -42,10 +41,11 @@ pub async fn run(id: String, runtime_dir: Option<PathBuf>) -> Result<()> {
         problem: err.explain(),
     })?;
     let call = call_for(&id)?;
+    let prepared = prepare(call.method, call.params)?;
+    let library = prepared.library().map(String::from);
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let response = helpers::dispatch(&client, call.method, call.params).await?;
+    let response = helpers::dispatch(&client, prepared).await?;
     if (call.missing)(&response) {
-        let library = helpers::answering_library(&client).await;
         return Err(BookrackCliError::ItemNotFound {
             problem: not_found_problem(&id, library.as_deref()),
         }
@@ -59,15 +59,7 @@ pub async fn run(id: String, runtime_dir: Option<PathBuf>) -> Result<()> {
         return Ok(());
     }
     println!("{}", (call.card)(&response));
-
-    // Only the human branch asks: `--json` and `--quiet` return above,
-    // and neither draws a card for the row to sit under.
-    let selected = library_param::selected();
-    let status = match selected {
-        Some(_) => None,
-        None => helpers::dispatch(&client, "status", Value::Null).await.ok(),
-    };
-    if let Some(name) = card_library(selected, status.as_ref()) {
+    if let Some(name) = library {
         println!("library: {name}");
     }
     Ok(())
@@ -78,8 +70,8 @@ pub async fn run(id: String, runtime_dir: Option<PathBuf>) -> Result<()> {
 struct Call {
     /// Method the id addresses.
     method: &'static str,
-    /// Parameters for that method. The library selection is injected
-    /// downstream by `library_param`, not here.
+    /// Parameters for that method. The library selection is applied
+    /// when the call is prepared, not here.
     params: Value,
     /// Card the human-readable branch draws from the response.
     card: fn(&Value) -> String,
@@ -148,31 +140,34 @@ fn whole_reference_book() -> Problem {
              itself.",
         )
         .hint(
-            "Name an entry as `reference:<slug>/<key>`. `bookrack distill list` lists the \
-             reference books.",
+            "Name an entry as `reference:<slug>/<key>`. `bookrack distill list --library \
+             <name>` lists the reference books.",
         )
 }
 
 /// The three-part refusal for an id the library does not hold.
-/// `library` is the name the read was answered under, when the
-/// invocation or the daemon could say.
+/// `library` is the name the read was answered under.
 pub(super) fn not_found_problem(id: &TypedItemId, library: Option<&str>) -> Problem {
     let summary = match library {
         Some(name) => format!("no item \"{id}\" in library \"{name}\""),
         None => format!("no item \"{id}\" in this library"),
     };
+    let on = match library {
+        Some(name) => format!(" --library {name}"),
+        None => String::new(),
+    };
     let (detail, hint) = match id {
         TypedItemId::Book(intake_id) => (
             format!("The library has no book with intake id {intake_id}."),
-            "Run `bookrack list` to see the books and their ids.",
+            format!("Run `bookrack list{on}` to see the books and their ids."),
         ),
         TypedItemId::Paper(intake_id) => (
             format!("The library has no paper with intake id {intake_id}."),
-            "Run `bookrack papers list` to see the papers and their ids.",
+            format!("Run `bookrack papers list{on}` to see the papers and their ids."),
         ),
         TypedItemId::Reference { .. } => (
             "The lookup tried the key as given and in its latin form.".to_string(),
-            "Run `bookrack distill list` to see the reference books.",
+            format!("Run `bookrack distill list{on}` to see the reference books."),
         ),
     };
     Problem::new(summary).detail(detail).hint(hint)
@@ -528,7 +523,8 @@ mod tests {
     }
 
     /// The refusal names the id as the operator wrote it, the library
-    /// when one is known, and a listing command for the kind.
+    /// when one is known, and a listing command for the kind on that
+    /// library.
     #[test]
     fn the_not_found_problem_names_the_id_the_library_and_a_listing() {
         let book = not_found_problem(&TypedItemId::Book(999), Some("alpha"));
@@ -539,7 +535,7 @@ mod tests {
                 .hint
                 .as_deref()
                 .unwrap()
-                .contains("`bookrack list`")
+                .contains("`bookrack list --library alpha`")
         );
 
         let paper = not_found_problem(&TypedItemId::Paper(999), None);

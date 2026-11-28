@@ -29,13 +29,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 #[cfg(test)]
 use bookrack_config::Config;
-use bookrack_config::LibrarySelection;
 use bookrack_core::DaemonIdentity;
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::stream::LogStreamHandle;
-use bookrack_ops::methods::{Access, LIBRARY_METHODS, MethodSpec, Selection, library_method};
-use bookrack_ops::reads::info::LibraryInfoContext;
+use bookrack_ops::methods::dispatch::check_library_named;
+use bookrack_ops::methods::{LIBRARY_METHODS, MethodSpec, Selection, library_method};
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSet, Region, SessionRunError, WriteSession};
 use bookrack_ops::{Caller, OpsError};
@@ -54,9 +53,9 @@ use crate::cmd::input_error::CmdInputError;
 pub use bookrack_ops::methods::RoutedParams;
 pub use library::ProcessHost;
 
-/// Implement [`RoutedParams`] for params types that spell the key
-/// `library`. Invoked in the module that owns the type, so the field
-/// need not be public.
+/// Implement [`RoutedParams`] for params types that require their
+/// library under the key `library`. Invoked in the module that owns the
+/// type, so the field need not be public.
 macro_rules! routed_params {
     ($( $t:ty ),+ $(,)?) => {
         $(
@@ -64,7 +63,7 @@ macro_rules! routed_params {
                 const LIBRARY_KEY: &'static str = "library";
 
                 fn library(&self) -> Option<&str> {
-                    self.library.as_deref()
+                    Some(self.library.as_str())
                 }
             }
         )+
@@ -124,7 +123,10 @@ pub type DaemonRegistry = LibraryRegistry<OllamaEmbedClient>;
 #[derive(Clone)]
 pub struct MethodContext {
     pub registry: Arc<DaemonRegistry>,
-    pub info_context: LibraryInfoContext,
+    /// The address the MCP listener bound, or `disabled`: a library's
+    /// status card and `doctor.gather` report it beside the library's
+    /// own facts.
+    pub mcp_addr: String,
     pub queue_state: Arc<Mutex<QueueState>>,
     pub queue_state_path: PathBuf,
     pub event_stream: EventStreamHandle,
@@ -136,22 +138,6 @@ pub struct MethodContext {
     /// What that configuration resolved to, row by row, as taken at
     /// start; `daemon.config` reports it.
     pub config_snapshot: Arc<crate::config_snapshot::ProcessSnapshot>,
-    pub selection: LibrarySelection,
-    /// Name of the primary (bring-up-selected) library. A single-value
-    /// snapshot consumed by the `status` card and the `library.changed`
-    /// snapshot a subscriber receives on connect; per-library status
-    /// surfaces are a later milestone. It is not a routing fallback:
-    /// a call that names no library resolves through
-    /// [`select_library`], whose rule never consults this field.
-    /// A `library.changed` published *by a write* names the library
-    /// that write touched instead — [`run_write`] takes it from the
-    /// handler's own handle.
-    pub library_name: String,
-    /// Registry names bring-up registered for the selected root, in
-    /// the order written; empty when it registered nothing. A fact
-    /// about this session, reported by `daemon.status` and not
-    /// persisted anywhere.
-    pub auto_registered: Vec<String>,
     /// Cached MCP tool list, populated by the daemon at startup from
     /// `bookrack_mcp::list_tools()`. Empty in entry points that do
     /// not bring up the MCP listener.
@@ -161,10 +147,10 @@ pub struct MethodContext {
     /// dispatch routes queue-bound write methods to a
     /// `-32002 not_ready` response without invoking the handler.
     pub queue_worker_enabled: bool,
-    /// The supervised llama-server, when the effective profile enables
-    /// a reranker and no operator URL overrides the backend. `doctor.
-    /// gather` reads its state for the backend row.
-    pub rerank_supervisor: Option<Arc<crate::rerank_supervisor::RerankSupervisor>>,
+    /// The reranker backends the mounted libraries hold. `doctor.gather`
+    /// reads each one's state for the backend rows. `None` in entry
+    /// points that dispatch without library mounts.
+    pub rerank_slots: Option<Arc<crate::rerank_slots::RerankSlots>>,
     /// The control socket this daemon is answering on. `doctor.gather`
     /// names it so a report says which daemon produced it. `None` in
     /// entry points that dispatch without a bound socket.
@@ -246,9 +232,14 @@ use verify::VerifyParams;
 ///    hand-written arm in `dispatch`).
 /// 4. `selection` — how an explicit library selection reaches the
 ///    method:
-///    * `routed(<Params>)` — the method takes one, under the key the
-///      params type's [`RoutedParams`] impl declares. Naming the type
-///      is what makes the claim checkable rather than asserted.
+///    * `routed(<Params>)` — the method acts on one library and
+///      requires it, under the key the params type's [`RoutedParams`]
+///      impl declares; a call naming none is refused with `-32602`
+///      before the handler runs. Naming the type is what makes the
+///      claim checkable rather than asserted.
+///    * `optional(<Params>)` — the method takes a library under that
+///      key when the caller names one and answers about the process
+///      when it names none: `doctor.gather` alone.
 ///    * `process` — the method describes the process, not a library:
 ///      `daemon.*`, the queue verbs (whose job ids address one
 ///      daemon-wide queue), `logs.tail`. A selection is meaningless
@@ -260,7 +251,11 @@ use verify::VerifyParams;
 ///    * `unrouted` — the method answers about the daemon or about
 ///      every library at once, so a selection naming one library
 ///      cannot be honoured and must be refused rather than dropped.
-/// 5. The method `name` and `=> handler` path (omitted for `sidebar`
+/// 5. `locations(<Params>)`, optional — the method takes host paths
+///    the caller names, under the keys the params type's
+///    [`LocatedParams`](bookrack_ops::methods::LocatedParams) impl
+///    declares; a row without it names none.
+/// 6. The method `name` and `=> handler` path (omitted for `sidebar`
 ///    entries).
 ///
 /// The macro emits both the public `HOST_METHODS` const and the
@@ -274,6 +269,7 @@ use verify::VerifyParams;
 macro_rules! methods {
     (
         $( $kind:ident $queue:ident $shape:ident $selection:ident $( ( $params:path ) )?
+           $( locations ( $located:path ) )?
            $name:literal $( => $handler:path )? ),* $(,)?
     ) => {
         pub const HOST_METHODS: &[meta::MethodSignature] = &[
@@ -284,7 +280,26 @@ macro_rules! methods {
                     queue_bound: methods!(@queue $queue),
                     selection: methods!(@selection $selection),
                     library_key: methods!(@key $selection $( ( $params ) )?),
+                    locations: methods!(@locations $( $located )?),
                 },
+            )*
+        ];
+
+        /// Each row's name and declared locations beside the schema of
+        /// the params type that declares them, `None` for a row naming
+        /// no host path.
+        #[cfg(test)]
+        const HOST_LOCATION_SCHEMAS: &[(
+            &str,
+            &[bookrack_ops::methods::HostLocation],
+            Option<bookrack_ops::methods::SchemaFn>,
+        )] = &[
+            $(
+                (
+                    $name,
+                    methods!(@locations $( $located )?),
+                    methods!(@location_schema $( $located )?),
+                ),
             )*
         ];
 
@@ -308,14 +323,28 @@ macro_rules! methods {
     (@queue no_queue) => { false };
 
     (@selection routed)   => { "routed" };
+    (@selection optional) => { "optional" };
     (@selection process)  => { "process" };
     (@selection unrouted) => { "unrouted" };
 
     (@key routed ( $params:path )) => {
         Some(<$params as RoutedParams>::LIBRARY_KEY)
     };
+    (@key optional ( $params:path )) => {
+        Some(<$params as RoutedParams>::LIBRARY_KEY)
+    };
     (@key process)  => { None };
     (@key unrouted) => { None };
+
+    (@locations $located:path) => {
+        <$located as bookrack_ops::methods::LocatedParams>::LOCATIONS
+    };
+    (@locations) => { &[] };
+
+    (@location_schema $located:path) => {
+        Some(bookrack_ops::methods::input_schema::<$located> as bookrack_ops::methods::SchemaFn)
+    };
+    (@location_schema) => { None };
 
     (@stmt sync $name:literal => $handler:path; $m:expr, $p:expr, $c:expr) => {
         if $m == $name {
@@ -340,7 +369,7 @@ methods! {
     read  no_queue sync    unrouted                   "status" => reads::status_rpc,
     read  no_queue sync    unrouted                   "daemon.status" => reads::status_rpc,
     read  no_queue sync    unrouted                   "daemon.config" => reads::daemon_config_rpc,
-    read  no_queue async   routed(reads::DoctorGatherParams)
+    read  no_queue async   optional(reads::DoctorGatherParams)
         "doctor.gather" => reads::doctor_gather_rpc,
     read  no_queue sync    process                    "daemon.methods" => meta::methods_rpc,
     read  no_queue sync    process                    "daemon.mcp_tools" => meta::mcp_tools_rpc,
@@ -354,9 +383,10 @@ methods! {
 
     // library admin
     read  no_queue sync    unrouted                   "library.list" => reads::library_list_rpc,
-    write no_queue async   routed(LibraryForkParams)  "library.fork" => libraries::fork,
-    write no_queue async   unrouted
-        "library.set_default" => libraries::set_default,
+    write no_queue async   unrouted locations(libraries::LibraryCreateParams)
+        "library.create" => libraries::create,
+    write no_queue async   routed(LibraryForkParams) locations(LibraryForkParams)
+        "library.fork" => libraries::fork,
     write no_queue async   unrouted                   "library.mount" => libraries::mount,
     write no_queue async   unrouted                   "library.unmount" => libraries::unmount,
 
@@ -365,9 +395,11 @@ methods! {
     read  no_queue sync    unrouted                   "events.snapshot" => reads::events_snapshot,
 
     // ingest / glean
-    write queue    async   routed(IngestSubmitParams) "ingest.submit" => ingest::submit,
+    write queue    async   routed(IngestSubmitParams) locations(IngestSubmitParams)
+        "ingest.submit" => ingest::submit,
     write queue    async   process                    "ingest.cancel" => ingest::cancel,
-    write queue    async   routed(GleanSubmitParams)  "glean.submit" => glean::submit,
+    write queue    async   routed(GleanSubmitParams) locations(GleanSubmitParams)
+        "glean.submit" => glean::submit,
 
     // book vectors / corpus / stamps
     write queue    async   routed(VectorsRebuildParams) "vectors.rebuild" => vectors::rebuild,
@@ -380,7 +412,8 @@ methods! {
 
     // remove / dryrun (books)
     write queue    async   routed(RemoveParams)       "remove" => remove::run,
-    write queue    async   routed(DryrunParams)       "dryrun" => dryrun::run,
+    write queue    async   routed(DryrunParams) locations(DryrunParams)
+        "dryrun" => dryrun::run,
 
     // paper maintenance triplet
     write queue    async   routed(PapersRemoveParams) "papers.remove" => papers_remove::run,
@@ -396,7 +429,8 @@ methods! {
         "papers.vectors_drop" => papers_vectors::drop_index,
     write queue    async   routed(PaperStampsReconcileParams)
         "papers.stamps_reconcile" => papers_stamps::reconcile,
-    write queue    async   routed(PapersDryrunParams) "papers.dryrun" => papers_dryrun::run,
+    write queue    async   routed(PapersDryrunParams) locations(PapersDryrunParams)
+        "papers.dryrun" => papers_dryrun::run,
 
     // paper metadata curation
     write no_queue async   routed(PapersMetadataReauditParams)
@@ -423,6 +457,7 @@ methods! {
     // verify / diagnose / logs
     read  no_queue async   routed(VerifyParams)       "verify.run" => verify::run_rpc,
     read  no_queue async   routed(diagnose::DiagnoseRunParams)
+        locations(diagnose::DiagnoseRunParams)
         "diagnose.run" => diagnose::run,
     read  no_queue sync    process                    "logs.tail" => logs::tail,
 }
@@ -458,6 +493,15 @@ pub async fn dispatch(req: &Request, ctx: &MethodContext) -> Result<DispatchOutc
             ));
         }
         _ => {}
+    }
+
+    if let Some(sig) = HOST_METHODS
+        .iter()
+        .find(|sig| sig.name == req.method && sig.selection == "routed")
+        && let Some(key) = sig.library_key
+    {
+        check_library_named(&ctx.registry, sig.name, key, req.params.as_ref())
+            .map_err(super::error_map::dispatch_err)?;
     }
 
     match dispatch_normal(req.method.as_str(), &req.params, ctx).await {
@@ -520,14 +564,11 @@ fn library_signature(spec: &MethodSpec) -> meta::MethodSignature {
     };
     meta::MethodSignature {
         name: spec.name,
-        kind: match spec.access {
-            Access::Read => "read",
-            Access::Write { .. } | Access::Bookkeeping => "write",
-            Access::Stream => "stream",
-        },
+        kind: spec.access.as_wire_str(),
         queue_bound: spec.needs_queue,
         selection,
         library_key,
+        locations: spec.locations,
     }
 }
 
@@ -558,6 +599,33 @@ pub fn library_key_for(method: &str) -> Option<&'static str> {
         .and_then(|sig| sig.library_key)
 }
 
+/// The params keys through which `method` takes host paths the caller
+/// names, and what it does at each; empty for a method that takes none
+/// and for a method this build does not serve.
+///
+/// A client reads which params are paths off this declaration rather
+/// than off a list of its own, so a method that gains one is covered
+/// without a second edit.
+pub fn locations_for(method: &str) -> &'static [bookrack_ops::methods::HostLocation] {
+    method_signatures()
+        .iter()
+        .find(|sig| sig.name == method)
+        .map_or(&[], |sig| sig.locations)
+}
+
+/// Whether `method` acts on one library and refuses a call that names
+/// none, so a client holding no selection refuses the call itself
+/// rather than send it to be refused.
+///
+/// False for a method this build does not know, for the same reason
+/// [`library_key_for`] answers `None`, and for `doctor.gather`, whose
+/// library is optional.
+pub fn requires_library(method: &str) -> bool {
+    method_signatures()
+        .iter()
+        .any(|sig| sig.name == method && sig.selection == "routed")
+}
+
 /// Whether `method` cannot honour a library selection at all, so a
 /// client holding an explicit one must refuse the call rather than
 /// send it and let the selection evaporate.
@@ -570,17 +638,12 @@ pub fn refuses_library(method: &str) -> bool {
         .any(|sig| sig.name == method && sig.selection == "unrouted")
 }
 
-/// The handle a routed method acts on: the library `name` names, or,
-/// when the caller named none, the one the registry routes an unnamed
-/// call to — the registry default while it is mounted, the only
-/// mounted library when no default is declared, and otherwise a
-/// refusal. One lookup shared by every library-level method, so the
-/// unnamed route is decided in one place, at the registry; a name the
-/// registry does not hold and an unnamed call it cannot route are
-/// both `-32010`.
+/// The handle a routed method acts on: the library `name` names. One
+/// lookup shared by every library-level method; a name the registry
+/// does not hold, or holds but does not serve, is `-32010`.
 pub fn select_library(
     ctx: &MethodContext,
-    name: Option<&str>,
+    name: &str,
 ) -> Result<Arc<LibraryHandle<OllamaEmbedClient>>, RpcError> {
     ctx.registry
         .get(name)
@@ -588,13 +651,9 @@ pub fn select_library(
 }
 
 /// The registry name a queue-submitting method writes into its job:
-/// [`select_library`]'s answer for `name`, so an unnamed submit is
-/// pinned to the library the registry routes it to at enqueue time,
-/// and a name the registry does not hold or an unnamed submit it
-/// cannot route is `-32010` before any row exists. The job carries the
-/// resolved name from then on; moving the default pointer later does
-/// not move a queued job.
-pub fn resolve_submit_target(ctx: &MethodContext, name: Option<&str>) -> Result<String, RpcError> {
+/// [`select_library`]'s answer for `name`, so a name the registry does
+/// not serve is `-32010` before any row exists.
+pub fn resolve_submit_target(ctx: &MethodContext, name: &str) -> Result<String, RpcError> {
     Ok(select_library(ctx, name)?.name().to_string())
 }
 
@@ -741,13 +800,6 @@ pub(crate) fn ok_reply<T: serde::Serialize>(report: &T) -> Result<Value, RpcErro
     Ok(value)
 }
 
-/// Workspace path forwarded into the dispatcher's selection. Exposed
-/// for tests that want to fabricate a [`MethodContext`].
-#[allow(dead_code)]
-pub fn selection_data_dir(selection: &LibrarySelection) -> Option<&PathBuf> {
-    selection.data_dir.as_ref()
-}
-
 /// Reject a destructive RPC with [`CONFIRMATION_REQUIRED`] unless the
 /// caller explicitly opted in with `yes = true` or the request takes
 /// a non-destructive path (`dry_run`, `resume`, ...).
@@ -771,12 +823,40 @@ pub(crate) fn require_yes(method: &str, yes: bool, exempt: bool) -> Result<(), R
 
 /// Build a [`MethodContext`] over a catalog-only ops handle rooted at
 /// `dir`, so no embedder probe runs. `library_name` is the registry name
-/// of the served library, `None` for a path-selected root. Shared by the
-/// handler test modules so they all drive the same shape of context.
+/// of the served library, `default` when `None`. Shared by the handler
+/// test modules so they all drive the same shape of context.
 #[cfg(test)]
 pub(crate) fn test_method_context(
     dir: &std::path::Path,
     library_name: Option<&str>,
+) -> MethodContext {
+    build_test_method_context(
+        dir,
+        library_name,
+        |events| Arc::new(host_session::DaemonChangeSink::new(events.clone())),
+        false,
+    )
+}
+
+/// [`test_method_context`] whose registry reports its write sessions to
+/// `sink` instead of the daemon's event stream, on a host that spawned a
+/// queue worker when `queue_worker_enabled`.
+#[cfg(test)]
+pub(crate) fn test_method_context_with(
+    dir: &std::path::Path,
+    library_name: Option<&str>,
+    sink: Arc<dyn bookrack_ops::write_session::ChangeSink>,
+    queue_worker_enabled: bool,
+) -> MethodContext {
+    build_test_method_context(dir, library_name, |_| sink, queue_worker_enabled)
+}
+
+#[cfg(test)]
+fn build_test_method_context(
+    dir: &std::path::Path,
+    library_name: Option<&str>,
+    sink: impl FnOnce(&EventStreamHandle) -> Arc<dyn bookrack_ops::write_session::ChangeSink>,
+    queue_worker_enabled: bool,
 ) -> MethodContext {
     use crate::control::events::{DaemonState, DaemonStateFlag};
 
@@ -786,22 +866,8 @@ pub(crate) fn test_method_context(
     let event_stream = EventStreamHandle::new(8, state);
     let (shutdown_tx, _) = broadcast::channel(8);
     MethodContext {
-        registry: LibraryRegistry::from_handles_with_sink(
-            [handle],
-            Some(name.to_string()),
-            Arc::new(host_session::DaemonChangeSink::new(event_stream.clone())),
-        )
-        .expect("a one-library registry"),
-        info_context: LibraryInfoContext {
-            data_dir: dir.display().to_string(),
-            library_name: library_name.map(str::to_string),
-            resolution_source: "explicit".to_string(),
-            shadowed_default: None,
-            library_identification: None,
-            ollama_url: "http://127.0.0.1:11434".to_string(),
-            embed_model_configured: "test-model".to_string(),
-            mcp_addr: String::new(),
-        },
+        registry: LibraryRegistry::from_handles_with_sink([handle], sink(&event_stream)),
+        mcp_addr: String::new(),
         queue_state: Arc::new(Mutex::new(QueueState::default())),
         queue_state_path: dir.join("queue.json"),
         event_stream,
@@ -822,12 +888,9 @@ pub(crate) fn test_method_context(
             },
         )),
         config_snapshot: Arc::default(),
-        selection: LibrarySelection::default(),
-        library_name: library_name.unwrap_or("default").to_string(),
-        auto_registered: Vec::new(),
         mcp_tools: Arc::new(Vec::new()),
-        queue_worker_enabled: false,
-        rerank_supervisor: None,
+        queue_worker_enabled,
+        rerank_slots: None,
         control_socket: None,
         queue_paused: Arc::new(AtomicBool::new(false)),
         log_stream: LogStreamHandle::new(8, 8),
@@ -911,17 +974,13 @@ mod tests {
         assert!(saw_idle, "expected DaemonState::Idle after paused:false");
     }
 
-    /// Drive `op` through [`run_write`] on the handle `name` selects in
-    /// a single-library context served under `served`, so the library
-    /// name reaches `run_write` the way a handler hands it over.
-    async fn write_reply(
-        served: Option<&str>,
-        name: Option<&str>,
-        reply: Result<Value, RpcError>,
-    ) -> Result<Value, RpcError> {
+    /// Drive `op` through [`run_write`] on the handle of a
+    /// single-library context serving `alpha`, selected by name, so the
+    /// library name reaches `run_write` the way a handler hands it over.
+    async fn write_reply(reply: Result<Value, RpcError>) -> Result<Value, RpcError> {
         let dir = tempfile::tempdir().unwrap();
-        let ctx = test_method_context(dir.path(), served);
-        let handle = select_library(&ctx, name).expect("the served library resolves");
+        let ctx = test_method_context(dir.path(), Some("alpha"));
+        let handle = select_library(&ctx, "alpha").expect("the served library resolves");
         run_write(&ctx, &handle, async move |_session| reply).await
     }
 
@@ -942,7 +1001,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_method_context(dir.path(), Some("alpha"));
         let mut rx = ctx.event_stream.subscribe();
-        let handle = select_library(&ctx, Some("alpha")).expect("alpha resolves");
+        let handle = select_library(&ctx, "alpha").expect("alpha resolves");
 
         run_write(&ctx, &handle, async move |_session| Ok(json!({})))
             .await
@@ -965,7 +1024,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_method_context(dir.path(), Some("alpha"));
         let mut rx = ctx.event_stream.subscribe();
-        let handle = select_library(&ctx, Some("alpha")).expect("alpha resolves");
+        let handle = select_library(&ctx, "alpha").expect("alpha resolves");
 
         let reply = run_dry_run(&ctx, &handle, async move |_session| Ok(json!({})))
             .await
@@ -985,7 +1044,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_names_the_library_on_a_bare_ok_reply() {
-        let reply = write_reply(Some("alpha"), None, Ok(serde_json::json!({ "ok": true })))
+        let reply = write_reply(Ok(serde_json::json!({ "ok": true })))
             .await
             .expect("the write succeeds");
         assert_eq!(reply, serde_json::json!({ "ok": true, "library": "alpha" }));
@@ -993,43 +1052,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_adds_library_beside_existing_fields() {
-        let reply = write_reply(
-            Some("alpha"),
-            Some("alpha"),
-            Ok(serde_json::json!({ "name": "x" })),
-        )
-        .await
-        .expect("the write succeeds");
+        let reply = write_reply(Ok(serde_json::json!({ "name": "x" })))
+            .await
+            .expect("the write succeeds");
         assert_eq!(reply["name"], "x", "{reply}");
         assert_eq!(reply["library"], "alpha", "{reply}");
     }
 
-    /// A path-selected root is served under the handle name `default`,
-    /// the same name `daemon.rs` gives an unnamed configuration; the
-    /// reply reports that name as it is.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_write_names_the_anonymous_root_default() {
-        let reply = write_reply(None, None, Ok(serde_json::json!({ "ok": true })))
-            .await
-            .expect("the write succeeds");
-        assert_eq!(reply["library"], "default", "{reply}");
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_keeps_an_existing_library_key() {
-        let reply = write_reply(
-            Some("alpha"),
-            None,
-            Ok(serde_json::json!({ "library": "keep" })),
-        )
-        .await
-        .expect("the write succeeds");
+        let reply = write_reply(Ok(serde_json::json!({ "library": "keep" })))
+            .await
+            .expect("the write succeeds");
         assert_eq!(reply, serde_json::json!({ "library": "keep" }));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_leaves_a_non_object_reply_alone() {
-        let reply = write_reply(Some("alpha"), None, Ok(serde_json::json!([1, 2])))
+        let reply = write_reply(Ok(serde_json::json!([1, 2])))
             .await
             .expect("the write succeeds");
         assert_eq!(reply, serde_json::json!([1, 2]));
@@ -1037,16 +1077,114 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_write_does_not_touch_an_error_reply() {
-        let err = write_reply(
-            Some("alpha"),
-            None,
-            Err(RpcError::new(INVALID_PARAMS, "refused as given")),
-        )
-        .await
-        .expect_err("the write fails");
+        let err = write_reply(Err(RpcError::new(INVALID_PARAMS, "refused as given")))
+            .await
+            .expect_err("the write fails");
         assert_eq!(err.code, INVALID_PARAMS);
         assert_eq!(err.message, "refused as given");
         assert!(err.data.is_none(), "{err:?}");
+    }
+
+    /// The write sessions a registry opened, in order.
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<bookrack_ops::write_session::WriteIntent>>);
+
+    impl RecordingSink {
+        fn take_started(&self) -> Vec<bookrack_ops::write_session::WriteIntent> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl bookrack_ops::write_session::ChangeSink for RecordingSink {
+        fn exclusive_write_started(&self, intent: &bookrack_ops::write_session::WriteIntent) {
+            self.0.lock().unwrap().push(intent.clone());
+        }
+        fn library_changed(&self, _library: &str) {}
+        fn exclusive_write_ended(&self, _intent: &bookrack_ops::write_session::WriteIntent) {}
+    }
+
+    async fn call(ctx: &MethodContext, method: &str, params: Value) -> DispatchOutcome {
+        let req = Request {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: method.to_string(),
+            params: Some(params),
+        };
+        dispatch(&req, ctx)
+            .await
+            .unwrap_or_else(|e| panic!("{method} must answer: {e:?}"))
+    }
+
+    fn kind_of(method: &str) -> &'static str {
+        HOST_METHODS
+            .iter()
+            .find(|sig| sig.name == method)
+            .unwrap_or_else(|| panic!("{method} is a host method"))
+            .kind
+    }
+
+    /// Each kind of host write does what makes it one: a store write
+    /// opens one write session, a queue verb changes the persistent
+    /// queue without one, and the lifecycle write signals the shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_write_categories_match_declared_write_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let ctx = test_method_context_with(
+            dir.path(),
+            Some("alpha"),
+            Arc::clone(&sink) as Arc<dyn bookrack_ops::write_session::ChangeSink>,
+            true,
+        );
+        bookrack_corpus::Corpus::open_for_write(&dir.path().join("corpus.db"))
+            .expect("corpus")
+            .reconcile_index_stamps(
+                &bookrack_ops::pipeline::common::stamps::current_index_stamps("test-model", 8),
+            )
+            .expect("index stamps");
+        bookrack_vectors::ChunkStore::open_for_write(&dir.path().join("lancedb"), 8)
+            .await
+            .expect("chunk table");
+
+        assert_eq!(kind_of("vectors.drop"), "write");
+        call(
+            &ctx,
+            "vectors.drop",
+            json!({ "library": "alpha", "yes": true }),
+        )
+        .await;
+        let started = sink.take_started();
+        assert_eq!(started.len(), 1, "vectors.drop opened {started:?}");
+
+        let queued = |ctx: &MethodContext| {
+            let state = ctx.queue_state.lock().unwrap();
+            (state.jobs.len(), state.paused)
+        };
+        assert_eq!(kind_of("queue.pause"), "write");
+        call(&ctx, "queue.pause", Value::Null).await;
+        assert_eq!(queued(&ctx), (0, true), "queue.pause pauses the queue");
+        assert!(ctx.queue_paused.load(std::sync::atomic::Ordering::SeqCst));
+        for (method, file) in [("ingest.submit", "book.txt"), ("glean.submit", "paper.pdf")] {
+            assert_eq!(kind_of(method), "write");
+            let path = dir.path().join(file);
+            std::fs::write(&path, b"x").unwrap();
+            let before = queued(&ctx).0;
+            call(&ctx, method, json!({ "library": "alpha", "paths": [path] })).await;
+            assert_eq!(queued(&ctx).0, before + 1, "{method} queues one job");
+        }
+        assert!(
+            sink.take_started().is_empty(),
+            "a queue verb opened a write session"
+        );
+
+        assert_eq!(kind_of("daemon.shutdown"), "write");
+        let mut shutdown = ctx.shutdown_tx.subscribe();
+        assert!(matches!(
+            call(&ctx, "daemon.shutdown", Value::Null).await,
+            DispatchOutcome::Shutdown(_)
+        ));
+        shutdown.try_recv().expect("the shutdown is signalled");
+        assert!(sink.take_started().is_empty());
     }
 
     #[test]

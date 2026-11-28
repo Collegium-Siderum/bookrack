@@ -11,11 +11,12 @@
 use std::path::Path;
 
 use bookrack_catalog::Catalog;
+use bookrack_config::Config;
 use bookrack_corpus::{
     CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
 };
 use bookrack_embed::Embedder;
-use bookrack_vectors::ChunkReader;
+use bookrack_vectors::{AnnConfig, ChunkReader};
 
 use crate::Caller;
 use crate::Ops;
@@ -32,16 +33,6 @@ pub struct LibraryInfoContext {
     pub data_dir: String,
     /// Registry name of the open library, when one was selected.
     pub library_name: Option<String>,
-    /// How the data-dir was resolved.
-    pub resolution_source: String,
-    /// A registry `default` library eclipsed by a path-class
-    /// resolution, pre-rendered for the card, or `None` when no default
-    /// is silently overridden.
-    pub shadowed_default: Option<String>,
-    /// How the open library's name was identified against the registry
-    /// for a path-class root, pre-rendered for the card, or `None` when
-    /// the root is anonymous or the name came from a registry selection.
-    pub library_identification: Option<String>,
     /// Ollama HTTP endpoint the daemon will reach.
     pub ollama_url: String,
     /// Model tag the daemon is configured to embed with.
@@ -110,9 +101,6 @@ pub async fn show_library_info<E: Embedder>(
         Ok(LibraryInfo {
             data_dir: ctx.data_dir,
             library_name: ctx.library_name,
-            resolution_source: ctx.resolution_source,
-            shadowed_default: ctx.shadowed_default,
-            library_identification: ctx.library_identification,
             ollama_url: ctx.ollama_url,
             embed_model_configured: ctx.embed_model_configured,
             corpus_schema_version_expected: bookrack_corpus::SCHEMA_VERSION,
@@ -171,6 +159,78 @@ async fn read_papers_info<E: Embedder>(ops: &Ops<E>) -> Option<PapersInfo> {
         intake_count,
         catalog_error,
         disk: disk_usage(catalog_db, corpus_db, lancedb_dir),
+    })
+}
+
+/// What one side of a data root holds about the vectors it serves.
+#[derive(Debug, Clone, Default)]
+pub struct StoreFacts {
+    /// The stamps the side's corpus records; every field `None` when
+    /// it has no corpus.
+    pub stamps: CorpusStamps,
+    /// Whether the side's vector store holds at least one chunk. An
+    /// empty store's stamps describe no vectors.
+    pub has_vectors: bool,
+    /// The ANN configuration the side's `vectors_meta.json` persists,
+    /// when it persists one.
+    pub ann: Option<AnnConfig>,
+}
+
+/// What a data root's stores say about the library they hold: each
+/// side's vectors, and when the first intake was registered.
+#[derive(Debug, Clone, Default)]
+pub struct RootFacts {
+    /// The book side.
+    pub books: StoreFacts,
+    /// The paper side.
+    pub papers: StoreFacts,
+    /// The registration time of the earliest intake on either side, as
+    /// the catalog records it.
+    pub first_intake_at: Option<String>,
+}
+
+/// Read the [`RootFacts`] of the stores under `cfg`'s data root, every
+/// store opened read-only. A store that is absent contributes nothing;
+/// one that is present and cannot be read is an error, so a caller
+/// never mistakes an unreadable store for an empty one.
+pub async fn read_root_facts(cfg: &Config) -> Result<RootFacts> {
+    let books = read_store_facts(&cfg.corpus_db(), &cfg.lancedb_dir()).await?;
+    let papers = read_store_facts(&cfg.papers_corpus_db(), &cfg.papers_lancedb_dir()).await?;
+    let mut first_intake_at: Option<String> = None;
+    for catalog_db in [cfg.catalog_db(), cfg.papers_catalog_db()] {
+        if !catalog_db.exists() {
+            continue;
+        }
+        let first = Catalog::open_read_only(&catalog_db)?
+            .intakes_head(1)?
+            .pop()
+            .map(|intake| intake.intake_at);
+        first_intake_at = match (first_intake_at, first) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    Ok(RootFacts {
+        books,
+        papers,
+        first_intake_at,
+    })
+}
+
+async fn read_store_facts(corpus_db: &Path, lancedb_dir: &Path) -> Result<StoreFacts> {
+    let stamps = read_corpus_stamps(corpus_db)?;
+    let has_vectors = match ChunkReader::open(lancedb_dir).await? {
+        Some(store) => store.count_rows().await? > 0,
+        None => false,
+    };
+    let ann = match bookrack_vectors::meta::load(lancedb_dir)? {
+        Some(meta) => Some(AnnConfig::from_meta(&meta)?),
+        None => None,
+    };
+    Ok(StoreFacts {
+        stamps,
+        has_vectors,
+        ann,
     })
 }
 

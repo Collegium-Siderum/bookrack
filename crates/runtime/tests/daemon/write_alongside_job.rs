@@ -26,7 +26,7 @@ use bookrack_test_support::{EmbedStub, ProcessEnv, process_env};
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
 
 /// How long a test waits for the held job's embed request to park.
 const PARK_WITHIN: Duration = Duration::from_secs(30);
@@ -102,7 +102,8 @@ async fn job_state(reader: &mut Reader, w: &mut Writer, id: u64, job: &str) -> R
         .to_string())
 }
 
-/// Submit `path` through `method` and return the one job id it queued.
+/// Submit `path` through `method` to the served library and return the
+/// one job id it queued.
 async fn submit(
     reader: &mut Reader,
     w: &mut Writer,
@@ -110,7 +111,8 @@ async fn submit(
     method: &str,
     path: &Path,
 ) -> Result<String> {
-    let submitted = ok_result(reader, w, id, method, json!({ "paths": [path] })).await?;
+    let params = json!({ "library": LIBRARY, "paths": [path] });
+    let submitted = ok_result(reader, w, id, method, params).await?;
     Ok(submitted["job_ids"][0]
         .as_str()
         .with_context(|| format!("no job id: {submitted}"))?
@@ -206,7 +208,12 @@ async fn a_book_metadata_write_returns_while_an_ingest_is_embedding() -> Result<
                 &mut w,
                 3,
                 "metadata.set",
-                json!({ "book": book, "field": "title", "value": "Edited Alongside" }),
+                json!({
+                    "library": LIBRARY,
+                    "book": book,
+                    "field": "title",
+                    "value": "Edited Alongside",
+                }),
             )
             .await?;
             assert!(
@@ -255,7 +262,12 @@ async fn a_paper_metadata_write_returns_while_a_glean_is_embedding_and_reaudit_w
                 &mut wa,
                 3,
                 "papers.metadata.set",
-                json!({ "intake_id": paper, "field": "title", "value": "Edited Alongside" }),
+                json!({
+                    "library": LIBRARY,
+                    "intake_id": paper,
+                    "field": "title",
+                    "value": "Edited Alongside",
+                }),
             )
             .await?;
             assert!(
@@ -276,7 +288,7 @@ async fn a_paper_metadata_write_returns_while_a_glean_is_embedding_and_reaudit_w
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "papers.metadata.reaudit",
-                "params": { "intake_id": paper },
+                "params": { "library": LIBRARY, "intake_id": paper },
             });
             send(&mut wb, &req.to_string()).await?;
             let early = tokio::time::timeout(STILL_WAITING, recv(&mut rb)).await;
@@ -293,7 +305,12 @@ async fn a_paper_metadata_write_returns_while_a_glean_is_embedding_and_reaudit_w
                 &mut wa,
                 7,
                 "papers.metadata.set",
-                json!({ "intake_id": paper, "field": "title", "value": "Edited While Waiting" }),
+                json!({
+                    "library": LIBRARY,
+                    "intake_id": paper,
+                    "field": "title",
+                    "value": "Edited While Waiting",
+                }),
             )
             .await?;
             assert_eq!(

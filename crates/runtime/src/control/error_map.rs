@@ -62,8 +62,9 @@ use super::methods::session::SessionError;
 use super::plan_registry::PlanLookupError;
 use crate::cmd::input_error::CmdInputError;
 use crate::cmd::state_error::CmdStateError;
+use crate::library_create::CreateRefusal;
 use crate::mount::MountRefusal;
-use crate::unmounted::{MountOccasion, Repair};
+use crate::unmounted::{Repair, close_with_mount};
 
 /// Map a handler's `eyre::Report` onto a JSON-RPC error envelope.
 ///
@@ -182,6 +183,9 @@ fn classify(err: &Report) -> Option<RpcError> {
         if let Some(e) = cause.downcast_ref::<CmdStateError>() {
             return Some(from_cmd_state(e));
         }
+        if let Some(e) = cause.downcast_ref::<CreateRefusal>() {
+            return Some(rpc_from_problem(INVALID_PARAMS, e.explain()));
+        }
         if let ControlFlow::Break(found) = error_class::classify_leaf_cause(cause) {
             return found.map(rpc_from_classified);
         }
@@ -275,14 +279,6 @@ pub(crate) fn registry_err(e: RegistryError) -> RpcError {
     rpc_from_classified(error_class::from_registry(&e))
 }
 
-/// Map a directly-held [`ConfigError`] from a registry write onto the
-/// corresponding wire code. An unknown library named against the
-/// on-disk registry is caller input ([`INVALID_LIBRARY`]); every other
-/// registry fault is a server-side [`INTERNAL_ERROR`].
-pub(crate) fn config_err(e: ConfigError) -> RpcError {
-    rpc_from_classified(error_class::from_config(&e))
-}
-
 /// Map a refused runtime mount of `name` onto the corresponding wire
 /// code.
 ///
@@ -296,19 +292,47 @@ pub(crate) fn config_err(e: ConfigError) -> RpcError {
 /// A reason whose hint replaces the library — a catalog holding retired
 /// labels — names `name` in that hint and is followed by no mount.
 pub(crate) fn mount_err(name: &str, e: MountRefusal) -> RpcError {
-    refusal_rpc(e, Some(name), |problem, repair| {
-        MountOccasion::Serving.close(name, problem, repair)
+    let (code, problem) = mount_refusal(name, &e);
+    rpc_from_problem(code, problem)
+}
+
+/// The reason a refused runtime mount of `name` gives, as
+/// [`mount_err`] words it on the wire: for a reply that reports the
+/// mount as one part of a call that otherwise succeeded.
+pub(crate) fn mount_reason(name: &str, e: &MountRefusal) -> Problem {
+    mount_refusal(name, e).1
+}
+
+/// The reason a refused runtime mount of `name` leaves on the record of
+/// why the library is not served: the problem [`mount_err`] answers the
+/// mount with, so a call naming the library afterwards reads the
+/// mount's reason word for word. `None` for a refusal the registry
+/// worded — a name already mounted — which leaves nothing to record.
+/// Whether `name` is registered at all is the recorder's to check.
+pub(crate) fn mount_record_reason(name: &str, e: &MountRefusal) -> Option<Problem> {
+    match e {
+        MountRefusal::Registry(_) => None,
+        _ => Some(mount_refusal(name, e).1),
+    }
+}
+
+/// The code and the reason a refused runtime mount of `name` answers
+/// with, each hint closed with the mount command.
+fn mount_refusal(name: &str, e: &MountRefusal) -> (i32, Problem) {
+    refusal_problem(e, Some(name), |problem, repair| {
+        close_with_mount(name, problem, repair)
     })
 }
 
 /// Map a refused unmount onto the corresponding wire code, each reason
 /// as it is: none of them is repaired by a mount.
 pub(crate) fn unmount_err(e: MountRefusal) -> RpcError {
-    refusal_rpc(e, None, |problem, _| problem)
+    let (code, problem) = refusal_problem(&e, None, |problem, _| problem);
+    rpc_from_problem(code, problem)
 }
 
-/// The envelope a change to the mounted set is refused with, `close`
-/// applied to every reason the mounter worded. `library` is the
+/// The code and the reason a change to the mounted set is refused with,
+/// `close` applied to every reason the mounter worded. `library` is the
 /// registry name the change is for, when the caller holds one for a
 /// reason to name.
 ///
@@ -321,11 +345,11 @@ pub(crate) fn unmount_err(e: MountRefusal) -> RpcError {
 /// failure when it skips the library. The registry's own refusals —
 /// already mounted, not mounted — are worded by the registry and left
 /// as they are.
-fn refusal_rpc(
-    e: MountRefusal,
+fn refusal_problem(
+    e: &MountRefusal,
     library: Option<&str>,
     close: impl Fn(Problem, Repair) -> Problem,
-) -> RpcError {
+) -> (i32, Problem) {
     match e {
         MountRefusal::Unresolvable { library, source } => {
             let code = match source.as_ref() {
@@ -335,25 +359,28 @@ fn refusal_rpc(
                 ConfigError::DataDirNotFound(_) => STATE_UNUSABLE,
                 _ => INTERNAL_ERROR,
             };
-            rpc_from_problem(
+            (
                 code,
                 close(
-                    crate::unmounted::resolve_problem(&library, &source),
+                    crate::unmounted::resolve_problem(library, source),
                     Repair::InPlace,
                 ),
             )
         }
-        MountRefusal::Registry(e) => registry_err(e),
+        MountRefusal::Registry(e) => {
+            let classified = error_class::from_registry(e);
+            (code_of(classified.kind), classified.problem)
+        }
         MountRefusal::Refused { problem, .. } => {
-            rpc_from_problem(INVALID_PARAMS, close(problem, Repair::InPlace))
+            (INVALID_PARAMS, close(problem.clone(), Repair::InPlace))
         }
         MountRefusal::RootLocked { problem, .. } => {
-            rpc_from_problem(BACKEND_UNAVAILABLE, close(problem, Repair::InPlace))
+            (BACKEND_UNAVAILABLE, close(problem.clone(), Repair::InPlace))
         }
         MountRefusal::BringUp(err) => {
-            let code = classify(&err).map_or(INTERNAL_ERROR, |rpc| rpc.code);
-            let (problem, repair) = skip_reason(library, &err);
-            rpc_from_problem(code, close(problem, repair))
+            let code = classify(err).map_or(INTERNAL_ERROR, |rpc| rpc.code);
+            let (problem, repair) = skip_reason(library, err);
+            (code, close(problem, repair))
         }
     }
 }
@@ -451,7 +478,9 @@ fn from_cmd_input(e: &CmdInputError) -> RpcError {
 /// read against that claim before it ships.
 fn from_cmd_state(e: &CmdStateError) -> RpcError {
     let code = match e {
-        CmdStateError::VectorTableMissing { .. } => STATE_UNUSABLE,
+        CmdStateError::VectorTableMissing { .. } | CmdStateError::ProfileReferenceLost { .. } => {
+            STATE_UNUSABLE
+        }
     };
     rpc_from_problem(code, e.explain())
 }
@@ -497,12 +526,6 @@ mod tests {
         });
         assert_eq!(unknown.code, INVALID_LIBRARY);
         assert_eq!(unknown.message, "no library named \"ghost\"");
-
-        let config = config_err(ConfigError::UnknownLibrary {
-            name: "ghost".into(),
-            available: vec!["main".into()],
-        });
-        assert_eq!(config.code, INVALID_LIBRARY);
 
         let reference = reference_err(ReferenceError::Open {
             path: std::path::PathBuf::from("/some/where/reference.db"),

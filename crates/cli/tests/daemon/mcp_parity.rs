@@ -13,28 +13,35 @@
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bookrack_config::LibrarySelection;
 use bookrack_runtime::{DaemonRuntime, RuntimeOpts};
-use bookrack_test_support::{ProcessEnv, process_env};
+use bookrack_test_support::{ProcessEnv, Sandbox, process_env, register_root};
 use eyre::Result;
 use serde_json::Value;
 
+/// Headless bring-up options for a daemon serving `data_dir` alone,
+/// by `name`.
+///
+/// Both daemons of a test share the process's one registry, and a
+/// daemon mounts every entry the registry lists when it starts. So the
+/// registry holds this library and no other at the moment the daemon
+/// is started: the caller starts each daemon before registering the
+/// next library, and the two never contend for a root.
 fn build_opts_with_queue_worker(
-    data_dir: PathBuf,
+    sandbox: &Sandbox,
+    name: &str,
+    data_dir: &Path,
     runtime_dir: PathBuf,
     spawn_queue_worker: bool,
 ) -> RuntimeOpts {
-    let mut opts = RuntimeOpts::headless(Some(data_dir), None);
+    sandbox.write_registry("");
+    register_root(&sandbox.registry_path(), name, data_dir);
+    let mut opts = RuntimeOpts::headless(Some(name.to_string()));
     opts.runtime_dir = Some(runtime_dir);
     opts.spawn_queue_worker = spawn_queue_worker;
     opts.mcp_tools = bookrack_mcp::list_tools();
-    opts.selection = LibrarySelection {
-        data_dir: opts.selection.data_dir,
-        library: opts.selection.library,
-    };
     opts
 }
 
@@ -55,20 +62,24 @@ async fn collect_method_names(sock: &std::path::Path) -> Result<BTreeSet<String>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bookrack_run_and_bookrack_mcp_share_method_set() -> Result<()> {
-    process_env(ProcessEnv::daemon());
+    let sandbox = process_env(ProcessEnv::daemon());
     let data_root_a = tempfile::tempdir()?;
     let runtime_root_a = tempfile::tempdir()?;
     let data_root_b = tempfile::tempdir()?;
     let runtime_root_b = tempfile::tempdir()?;
 
     let daemon_a = DaemonRuntime::start(build_opts_with_queue_worker(
-        data_root_a.path().into(),
+        sandbox,
+        "a",
+        data_root_a.path(),
         runtime_root_a.path().into(),
         true,
     ))
     .await?;
     let daemon_b = DaemonRuntime::start(build_opts_with_queue_worker(
-        data_root_b.path().into(),
+        sandbox,
+        "b",
+        data_root_b.path(),
         runtime_root_b.path().into(),
         false,
     ))

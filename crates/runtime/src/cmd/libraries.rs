@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use bookrack_config::{
-    Config, LibraryEntryFields, LibraryKind, load_manifest, new_manifest,
-    upsert_library_entry_claiming_default, write_manifest,
+    Config, LIBRARY_NAME_RULE, LibraryEntryFields, LibraryKind, load_manifest, new_manifest,
+    upsert_library_entry, validate_library_name, write_manifest,
 };
 use eyre::{Context, ContextCompat, Result, bail};
 
@@ -22,20 +22,25 @@ use crate::cmd::input_error::CmdInputError;
 use crate::render;
 
 /// What a running daemon says about the registered libraries: the ones
-/// it serves, and the ones bring-up did not mount with the reason each
-/// was skipped for. Built by the client from `daemon.status` and read
+/// it serves, and the ones it does not with the reason it recorded for
+/// each. Built by the client from `daemon.status` and read
 /// by the listing; a daemon that predates the unmounted list reports an
 /// empty one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaemonLibraries {
     /// Names of the libraries the daemon serves.
     pub served: Vec<String>,
-    /// Each library the daemon did not mount, with its reason.
+    /// Each library the daemon does not serve, with its reason.
     pub unmounted: Vec<(String, Problem)>,
 }
 
 impl DaemonLibraries {
-    /// The reason `name` was not mounted, when the daemon skipped it.
+    /// Whether the daemon serves `name`.
+    pub fn serves(&self, name: &str) -> bool {
+        self.served.iter().any(|served| served == name)
+    }
+
+    /// The reason `name` is not served, when the daemon recorded one.
     pub fn skipped(&self, name: &str) -> Option<&Problem> {
         self.unmounted
             .iter()
@@ -49,13 +54,26 @@ impl DaemonLibraries {
 /// answered — the registry read itself never needs a daemon, so the
 /// listing is the same either way apart from the served column and the
 /// skipped libraries' reasons.
+///
+/// A key the registry carries that this build ignores is reported on
+/// stderr, under either output mode, so the listing on stdout keeps
+/// its shape.
 pub fn list(json: bool, daemon: Option<&DaemonLibraries>) -> Result<()> {
     // root identity: registry
-    let entries = bookrack_config::list_libraries().context("list libraries")?;
+    let loaded = bookrack_config::list_libraries_with_notices().context("list libraries")?;
+    let entries = loaded.as_ref().map(|loaded| loaded.entries.as_slice());
     if json {
-        render::libraries_list_json(entries.as_deref(), daemon);
+        render::libraries_list_json(entries, daemon);
     } else {
-        render::libraries_list(entries.as_deref(), daemon);
+        render::libraries_list(entries, daemon);
+    }
+    for notice in loaded.iter().flat_map(|loaded| &loaded.notices) {
+        eprintln!(
+            "notice: the registry key `{}` is {} and ignored: {}",
+            notice.key(),
+            notice.kind(),
+            notice.help()
+        );
     }
     Ok(())
 }
@@ -190,8 +208,9 @@ where
         index_profile: None,
         created_at: manifest.created_at.clone(),
         uuid: Some(manifest.uuid.clone()),
+        mount_at_start: None,
     };
-    upsert_library_entry_claiming_default(registry_path, new_name, &entry)
+    upsert_library_entry(registry_path, new_name, &entry)
         .with_context(|| format!("register '{}' in {}", new_name, registry_path.display()))?;
 
     println!();
@@ -209,8 +228,13 @@ fn validate_inputs(
     target: &Path,
     registry_path: &Path,
 ) -> Result<()> {
-    if new_name.trim().is_empty() {
-        return Err(refused("new library name must not be empty", None));
+    if let Err(reason) = validate_library_name(new_name) {
+        return Err(refused(
+            format!("cannot name a library \"{new_name}\": {reason}"),
+            Some(&format!(
+                "Pick another name: a library name is {LIBRARY_NAME_RULE}."
+            )),
+        ));
     }
     // The target arrives over the control socket, where a relative path
     // has no working directory to resolve against; the client resolves
@@ -413,6 +437,7 @@ mod tests {
             index_profile: None,
             created_at: source_manifest.created_at.clone(),
             uuid: Some(source_manifest.uuid.clone()),
+            mount_at_start: None,
         };
         upsert_library_entry(&registry_path, "source-lib", &entry).expect("register source");
 
@@ -455,6 +480,7 @@ mod tests {
             index_profile: None,
             created_at: Some("2020-01-01T00:00:00Z".to_string()),
             uuid: None,
+            mount_at_start: None,
         };
         upsert_library_entry(&registry_path, "taken", &entry).expect("register source");
         let occupied = dir.path().join("occupied");
@@ -496,6 +522,45 @@ mod tests {
             ),
             "a missing parent directory is caller input: {err:#}"
         );
+    }
+
+    /// The copy's name keeps to the library-name rule `init` and
+    /// `libraries add` hold names to, and the refusal says which
+    /// character breaks it.
+    #[test]
+    fn a_fork_name_that_breaks_the_rule_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).expect("source");
+        let cfg = Config::new(source);
+        let registry_path = dir.path().join("registry.toml");
+        for (name, summary) in [
+            (
+                "my copy",
+                "cannot name a library \"my copy\": it contains ' '",
+            ),
+            (
+                "-copy",
+                "cannot name a library \"-copy\": it starts with '-'",
+            ),
+            ("", "cannot name a library \"\": the name is empty"),
+        ] {
+            let err = validate_inputs(&cfg, name, &dir.path().join("fresh"), &registry_path)
+                .expect_err("a name that breaks the rule");
+            let Some(CmdInputError::Refused {
+                summary: said,
+                hint,
+            }) = err.root_cause().downcast_ref::<CmdInputError>()
+            else {
+                panic!("{name:?} must reach the caller as caller input: {err:#}");
+            };
+            assert_eq!(said, summary);
+            let hint = hint.as_deref().unwrap_or_default();
+            assert!(
+                hint.contains(bookrack_config::LIBRARY_NAME_RULE),
+                "the hint states the rule: {hint}"
+            );
+        }
     }
 
     #[test]

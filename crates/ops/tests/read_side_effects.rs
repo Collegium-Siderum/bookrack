@@ -44,9 +44,6 @@ impl Fixture {
         LibraryInfoContext {
             data_dir: self.root().display().to_string(),
             library_name: None,
-            resolution_source: "test".to_string(),
-            shadowed_default: None,
-            library_identification: None,
             ollama_url: "http://localhost:0/".to_string(),
             embed_model_configured: "test-model".to_string(),
             mcp_addr: String::new(),

@@ -28,9 +28,10 @@
 //! status` renders. Both of those need a daemon; this command does not,
 //! which is why it stays the diagnosis of last resort.
 //!
-//! The command runs **before** `Config::resolve`, so an unconfigured
-//! install still produces a row stating that — rather than the resolver
-//! short-circuiting the very diagnosis the user needs.
+//! The report is about at most one library, named or selected; see
+//! [`LibraryTarget`]. With none, it covers the process and the registry
+//! alone, so an unconfigured install still produces a report — rather
+//! than the resolver short-circuiting the very diagnosis the user needs.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -38,10 +39,10 @@ use std::sync::Arc;
 use bookrack_catalog::Catalog;
 use bookrack_config::{
     Config, ConfigError, ConfigNotice, DEFAULT_EMBED_MODEL, DaemonConfig, DaemonFlags, EnvSnapshot,
-    LibraryEntry, LibraryIdentification, LibrarySelection, ManifestError, ProfileRefDrift,
-    ProfileRefOrigin, ResolutionSource, ShadowedDefault, default_registry_path,
-    effective_profile_reference, list_libraries, load_manifest, locate_pdfium,
-    pdfium_library_filename, profile_reference_drift,
+    LibraryEntry, LibrarySelection, MANIFEST_FILENAME, ManifestError, ProfileRefDrift,
+    ProfileRefOrigin, ResolutionSource, default_registry_path, effective_profile_reference,
+    list_libraries_with_notices, load_manifest, locate_pdfium, pdfium_library_filename,
+    profile_reference_drift,
 };
 use bookrack_core::bytes_human;
 use bookrack_corpus::IndexStamps;
@@ -50,9 +51,12 @@ use bookrack_index_profile::{ProfileOrigin, has_errors, resolve, validate};
 use eyre::{Context, Result};
 use serde::Serialize;
 
-use crate::backend_probe::{EmbedBackendState, check_embed_backend};
+use crate::backend_probe::{
+    EmbedBackendState, EmbedDaemonState, check_embed_backend, check_embed_daemon,
+};
+use crate::identity_check::BareRoot;
+use crate::library_create::enclosing_app_bundle;
 use crate::mcp_endpoint::McpEndpointState;
-use crate::wizard::enclosing_app_bundle;
 
 /// One row of the health report.
 #[derive(Debug, Clone, serde::Deserialize, Serialize)]
@@ -155,8 +159,8 @@ pub fn render_value(value: &serde_json::Value, json: bool) -> Result<bool> {
 pub enum Reporter<'a> {
     /// The daemon serving the library answered `doctor.gather`.
     Daemon {
-        /// The supervised reranker backend, when the profile enables one.
-        rerank_supervisor: Option<&'a crate::rerank_supervisor::RerankSupervisor>,
+        /// The reranker backends the daemon runs for its libraries.
+        rerank_slots: Option<&'a crate::rerank_slots::RerankSlots>,
         /// The MCP address this daemon bound.
         mcp_addr: &'a str,
         /// The control socket a client reached it on.
@@ -170,6 +174,49 @@ pub enum Reporter<'a> {
     },
 }
 
+/// Which library a report covers.
+///
+/// The library-level rows — the data root, `config.toml`, the stores,
+/// open runs, free disk, the embed model, the reranker artifacts — are
+/// about one library, and a report that names none leaves them out
+/// rather than failing them. The process rows and the registry's are
+/// there in all three.
+pub enum LibraryTarget {
+    /// A library resolved; the library-level rows are about it.
+    Resolved(Arc<Config>),
+    /// A library was selected and did not resolve; the data-root row
+    /// states why, and the library-level rows that need a root are
+    /// left out.
+    Failed(ConfigError),
+    /// No library was named.
+    Unnamed,
+}
+
+impl LibraryTarget {
+    /// The target `selection` resolves to in this process, against the
+    /// environment `daemon` was resolved from. A selection that names
+    /// no library is [`LibraryTarget::Unnamed`]; a name that does not
+    /// resolve is [`LibraryTarget::Failed`].
+    pub fn resolve(selection: &LibrarySelection, daemon: &DaemonConfig) -> Self {
+        let Some(name) = selection.library.as_deref() else {
+            return Self::Unnamed;
+        };
+        // root identity: read-only; the report probes and writes nothing
+        match Config::resolve(name, daemon) {
+            Ok(cfg) => Self::Resolved(Arc::new(cfg)),
+            Err(err) => Self::Failed(err),
+        }
+    }
+
+    /// The resolved configuration, when there is one.
+    pub fn config(&self) -> Option<&Config> {
+        match self {
+            Self::Resolved(cfg) => Some(cfg),
+            Self::Failed(_) | Self::Unnamed => None,
+        }
+    }
+}
+
 /// Build a [`Report`] for the given selection, gathered in-process.
 /// Pure over its inputs in the sense that every observation is fresh —
 /// there is no in-process cache to invalidate between successive calls.
@@ -180,58 +227,81 @@ pub enum Reporter<'a> {
 pub async fn gather(selection: &LibrarySelection, runtime_dir: Option<&Path>) -> Report {
     let daemon = DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default());
     gather_with(
-        // root identity: read-only; the report probes and writes nothing
-        Config::resolve(selection).map(Arc::new),
+        LibraryTarget::resolve(selection, &daemon),
         &daemon,
         Reporter::InProcess { runtime_dir },
     )
     .await
 }
 
-/// [`gather`] over an already-resolved configuration, from a named
-/// vantage point; see [`Reporter`]. The daemon passes the selected
-/// library handle's own configuration, so the library-level rows are
-/// about that library and not about whatever a fresh resolve would
-/// find; the in-process path resolves the selection and passes the
-/// outcome, failure included, so a broken configuration is a row.
-/// `daemon` is the process-level configuration the report is about: a
-/// daemon passes the one it was started with.
+/// [`gather`] over an already-resolved target, from a named vantage
+/// point; see [`Reporter`]. The daemon passes the selected library
+/// handle's own configuration, so the library-level rows are about that
+/// library and not about whatever a fresh resolve would find; the
+/// in-process path resolves the selection and passes the outcome,
+/// failure included, so a broken configuration is a row. `daemon` is
+/// the process-level configuration the report is about: a daemon passes
+/// the one it was started with.
+///
+/// With [`LibraryTarget::Unnamed`] the embed backend is probed for
+/// reachability alone, and a backend that does not answer is a warning:
+/// no library has said which model it embeds with, and nothing embeds
+/// until one is served.
 pub async fn gather_with(
-    resolved: Result<Arc<Config>, ConfigError>,
+    target: LibraryTarget,
     daemon: &DaemonConfig,
     reporter: Reporter<'_>,
 ) -> Report {
     let mut rows = Vec::new();
-    let (rerank_supervisor, served_mcp_addr) = match &reporter {
+    let (rerank_slots, served_mcp_addr) = match &reporter {
         Reporter::Daemon {
-            rerank_supervisor,
+            rerank_slots,
             mcp_addr,
             ..
-        } => (*rerank_supervisor, Some(*mcp_addr)),
+        } => (*rerank_slots, Some(*mcp_addr)),
         Reporter::InProcess { .. } => (None, None),
     };
 
+    // One read feeds every registry-backed row, so they can never
+    // disagree about what the registry says.
+    // root identity: registry
+    let listed = list_libraries_with_notices();
+    let notices = match &listed {
+        Ok(Some(loaded)) => loaded.notices.clone(),
+        Ok(None) | Err(_) => Vec::new(),
+    };
+    let registry = probe_registry(listed.map(|loaded| loaded.map(|loaded| loaded.entries)));
+
+    let unnamed = matches!(target, LibraryTarget::Unnamed);
     push_reporter_row(&mut rows, &reporter);
-    let cfg = push_data_root_row(&mut rows, resolved);
+    let cfg = push_data_root_row(&mut rows, target);
     push_pdfium_row(&mut rows);
     push_fd_limit_row(&mut rows, &reporter);
+    push_retired_variables_row(&mut rows, daemon.retired_seen());
     if let Some(cfg) = &cfg {
+        push_identity_row(&mut rows, cfg, &registry);
         push_root_config_row(&mut rows, cfg.config_notices(), daemon);
-        push_retired_variables_row(&mut rows, daemon.retired_seen());
         push_store_rows(&mut rows, cfg);
         push_open_runs_row(&mut rows, cfg);
         push_disk_free_row(&mut rows, cfg);
     }
     push_daemon_state_rows(&mut rows, daemon);
-    // One resolution feeds both registry-backed sections, so they can
-    // never disagree about what the registry says.
-    // root identity: registry
-    let registry = probe_registry(list_libraries());
     push_registry_consistency_rows(&mut rows, &registry);
+    push_registry_notice_row(&mut rows, &notices);
     push_index_profile_coherence_rows(&mut rows, &registry);
-    let embed_model = embed_model_for_probe(cfg.as_deref());
-    push_ollama_rows(&mut rows, &daemon.ollama_url, &embed_model).await;
-    push_reranker_rows(&mut rows, cfg.as_deref(), daemon, rerank_supervisor).await;
+    if unnamed {
+        push_ollama_reachability_row(&mut rows, &daemon.ollama_url).await;
+    } else {
+        let embed_model = embed_model_for_probe(cfg.as_deref());
+        push_ollama_rows(&mut rows, &daemon.ollama_url, &embed_model).await;
+    }
+    match (&cfg, rerank_slots) {
+        (Some(_), _) => {
+            push_reranker_rows(&mut rows, cfg.as_deref(), daemon, rerank_slots).await;
+        }
+        (None, Some(slots)) if unnamed => rows.extend(backend_rows(&slots.backends().await)),
+        (None, _) => {}
+    }
     push_mcp_endpoint_row(&mut rows, served_mcp_addr, daemon).await;
 
     Report { rows }
@@ -289,15 +359,9 @@ pub struct RenameFailure {
 /// [`RenameReport::target_exists`].
 ///
 /// With `dry_run = true` the plan is computed and returned without
-/// touching the disk.
-pub async fn rename_envelopes(selection: &LibrarySelection, dry_run: bool) -> Result<RenameReport> {
-    // root identity: gated; the CLI doctor::run judges the root before calling this
-    let cfg = Config::resolve(selection).context("resolve config for envelope rename")?;
-    Ok(rename_envelopes_in(
-        &cfg.books_dir(),
-        &cfg.papers_dir(),
-        dry_run,
-    ))
+/// touching the disk. The caller judges `cfg`'s root before it calls.
+pub fn rename_envelopes(cfg: &Config, dry_run: bool) -> RenameReport {
+    rename_envelopes_in(&cfg.books_dir(), &cfg.papers_dir(), dry_run)
 }
 
 /// Pure, sync core of [`rename_envelopes`]: scans the two given
@@ -442,25 +506,16 @@ pub fn render_rename_report(report: &RenameReport, json: bool) {
     }
 }
 
-fn push_data_root_row(
-    rows: &mut Vec<Row>,
-    resolved: Result<Arc<Config>, ConfigError>,
-) -> Option<Arc<Config>> {
-    match resolved {
-        Ok(cfg) => {
+/// The data-root row for `target`, and the configuration the
+/// library-level rows read. An unnamed target has no root to report on
+/// and adds no row.
+fn push_data_root_row(rows: &mut Vec<Row>, target: LibraryTarget) -> Option<Arc<Config>> {
+    match target {
+        LibraryTarget::Unnamed => None,
+        LibraryTarget::Resolved(cfg) => {
             let value = cfg.data_dir().display().to_string();
             let source = resolution_source_label(cfg.source());
-            let identified = cfg
-                .library_identification()
-                .and_then(library_identification_label)
-                .zip(cfg.library())
-                .map(|(label, name)| format!("identified as '{name}' by {label}"));
-            let status = data_root_status(
-                source,
-                cfg.shadowed_default(),
-                identified.as_deref(),
-                enclosing_app_bundle(cfg.data_dir()).as_deref(),
-            );
+            let status = data_root_status(source, enclosing_app_bundle(cfg.data_dir()).as_deref());
             rows.push(Row {
                 label: "data root".to_string(),
                 value,
@@ -468,21 +523,7 @@ fn push_data_root_row(
             });
             Some(cfg)
         }
-        Err(ConfigError::MissingDataDir) => {
-            let registry_hint = match default_registry_path() {
-                Some(p) => format!("run `bookrack init` (writes {})", p.display()),
-                None => "run `bookrack init`".to_string(),
-            };
-            rows.push(Row {
-                label: "data root".to_string(),
-                value: "(none configured)".to_string(),
-                status: Status::Fail {
-                    note: registry_hint,
-                },
-            });
-            None
-        }
-        Err(e) => {
+        LibraryTarget::Failed(e) => {
             rows.push(Row {
                 label: "data root".to_string(),
                 value: "(unresolved)".to_string(),
@@ -498,48 +539,21 @@ fn push_data_root_row(
 /// Judge the resolved data root. `bundle` is the macOS application
 /// bundle the root sits inside, if any; the wizard refuses such a path,
 /// so this is the only surface that reaches a root established before
-/// the guard existed. It leads the note when both warnings hold: a
-/// registry default the selection passed over may mean the wrong
-/// library is served, a bundled root loses the library outright on the
-/// next upgrade. The default is stated as a fact — which source chose
-/// the root, where the default points — because on a daemon serving the
-/// registry an unnamed call still reaches that default.
-fn data_root_status(
-    source: &str,
-    shadowed: Option<&ShadowedDefault>,
-    identified: Option<&str>,
-    bundle: Option<&Path>,
-) -> Status {
-    let suffix = identified
-        .map(|note| format!("; {note}"))
-        .unwrap_or_default();
-    let shadow_note = shadowed.map(|shadowed| {
-        format!(
-            "resolved via {source}; the registry default '{}' points at {}, which was \
-             not consulted; unset it or pass --library {} to serve the registered library",
-            shadowed.name,
-            shadowed.data_dir.display(),
-            shadowed.name,
-        )
-    });
-    let bundle_note = bundle.map(|bundle| {
-        format!(
-            "the data root sits inside the application bundle {}; upgrading \
-             replaces the whole bundle, and every book, index, and log under \
-             it goes with it -- move the root outside the bundle and rerun \
-             `bookrack init`, or point --data-dir at a root outside it",
-            bundle.display(),
-        )
-    });
-    match (bundle_note, shadow_note) {
-        (Some(bundle), Some(shadow)) => Status::Warn {
-            note: format!("{bundle}; {shadow}{suffix}"),
+/// the guard existed: a bundled root loses the library outright on the
+/// next upgrade.
+fn data_root_status(source: &str, bundle: Option<&Path>) -> Status {
+    match bundle {
+        Some(bundle) => Status::Warn {
+            note: format!(
+                "the data root sits inside the application bundle {}; upgrading \
+                 replaces the whole bundle, and every book, index, and log under \
+                 it goes with it -- move the root outside the bundle, then point \
+                 the library at it with `bookrack libraries add <name> <path> --repoint`",
+                bundle.display(),
+            ),
         },
-        (Some(note), None) | (None, Some(note)) => Status::Warn {
-            note: format!("{note}{suffix}"),
-        },
-        (None, None) => Status::Ok {
-            note: Some(format!("resolved via {source}{suffix}")),
+        None => Status::Ok {
+            note: Some(format!("resolved via {source}")),
         },
     }
 }
@@ -672,7 +686,7 @@ fn push_reporter_row(rows: &mut Vec<Row>, reporter: &Reporter<'_>) {
         Reporter::Daemon { control_socket, .. } => {
             rows.push(Row {
                 label,
-                value: "the daemon serving this library".to_string(),
+                value: "the running daemon".to_string(),
                 status: Status::Ok {
                     note: control_socket.map(|s| format!("control socket {}", s.display())),
                 },
@@ -1075,12 +1089,12 @@ fn push_retired_variables_row(rows: &mut Vec<Row>, seen: &[bookrack_config::Reti
 enum Absent {
     /// The library is expected to carry it, so its absence is a
     /// warning: something the operator meant to have is not there.
-    Expected(&'static str),
+    Expected(String),
     /// Normal for a library that does not use that pipeline. The row
     /// still appears, saying the store was looked for and found
     /// missing — "checked and legitimately absent" and "never checked"
     /// are different answers.
-    Optional(&'static str),
+    Optional(String),
 }
 
 /// Every store under the resolved data root, in a fixed order: present
@@ -1093,20 +1107,22 @@ enum Absent {
 fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
     const BOOKS_ABSENT: &str = "no books ingested yet; the first `bookrack ingest` creates it";
     const PAPERS_ABSENT: &str = "no papers ingested yet; the first `bookrack glean` creates it";
+    let on = library_flag(cfg.library());
 
     let books_index = if cfg.corpus_db().exists() {
-        Absent::Expected(
-            "books are ingested but no vector index is built; run `bookrack vectors rebuild`",
-        )
+        Absent::Expected(format!(
+            "books are ingested but no vector index is built; run `bookrack vectors rebuild{on}`"
+        ))
     } else {
-        Absent::Optional("no vector index built yet; ingesting books builds one")
+        Absent::Optional("no vector index built yet; ingesting books builds one".to_string())
     };
     let papers_index = if cfg.papers_corpus_db().exists() {
-        Absent::Expected(
-            "papers are ingested but no vector index is built; run `bookrack papers vectors rebuild`",
-        )
+        Absent::Expected(format!(
+            "papers are ingested but no vector index is built; run \
+             `bookrack papers vectors rebuild{on}`"
+        ))
     } else {
-        Absent::Optional("no paper vector index built yet; ingesting papers builds one")
+        Absent::Optional("no paper vector index built yet; ingesting papers builds one".to_string())
     };
 
     for (label, path, door, absent) in [
@@ -1114,13 +1130,13 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
             "catalog.db",
             cfg.catalog_db(),
             Door::Catalog,
-            Absent::Expected(BOOKS_ABSENT),
+            Absent::Expected(BOOKS_ABSENT.to_string()),
         ),
         (
             "corpus.db",
             cfg.corpus_db(),
             Door::Corpus,
-            Absent::Expected(BOOKS_ABSENT),
+            Absent::Expected(BOOKS_ABSENT.to_string()),
         ),
         (
             "lancedb/",
@@ -1132,13 +1148,13 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
             "papers_catalog.db",
             cfg.papers_catalog_db(),
             Door::Catalog,
-            Absent::Optional(PAPERS_ABSENT),
+            Absent::Optional(PAPERS_ABSENT.to_string()),
         ),
         (
             "papers_corpus.db",
             cfg.papers_corpus_db(),
             Door::Corpus,
-            Absent::Optional(PAPERS_ABSENT),
+            Absent::Optional(PAPERS_ABSENT.to_string()),
         ),
         (
             "lancedb_papers/",
@@ -1151,7 +1167,7 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
             cfg.reference_db(),
             Door::Refs,
             Absent::Optional(
-                "no reference books distilled yet; `bookrack distill build` creates it",
+                "no reference books distilled yet; `bookrack distill build` creates it".to_string(),
             ),
         ),
     ] {
@@ -1193,18 +1209,21 @@ fn store_row(label: &str, path: &std::path::Path, door: Door, absent: Absent) ->
         Absent::Expected(note) => Row {
             label: label.to_string(),
             value: "(not initialised)".to_string(),
-            status: Status::Warn {
-                note: note.to_string(),
-            },
+            status: Status::Warn { note },
         },
         Absent::Optional(note) => Row {
             label: label.to_string(),
             value: "(absent)".to_string(),
-            status: Status::Ok {
-                note: Some(note.to_string()),
-            },
+            status: Status::Ok { note: Some(note) },
         },
     }
+}
+
+/// The ` --library <name>` a runnable command in a note carries: the
+/// library's own name when the report knows it, a placeholder when it
+/// does not.
+fn library_flag(library: Option<&str>) -> String {
+    format!(" --library {}", library.unwrap_or("<name>"))
 }
 
 /// The directory a schema migration snapshots databases into before it
@@ -1285,14 +1304,20 @@ fn registry_entry_issue(entry: &LibraryEntry, probe: &ManifestProbe) -> Option<S
             "'{}' identity manifest at {root} is unreadable (corrupt, or an unmounted volume): {reason}",
             entry.name
         )),
-        ManifestProbe::NoManifest => entry.uuid.as_ref().map(|_| {
-            format!(
-                "'{}' has a cached uuid but {root} carries no manifest, so the daemon refuses to \
-                 serve it; if the root sits on an external volume, reconnect the volume first, \
-                 and re-register only once the manifest is confirmed gone",
+        ManifestProbe::NoManifest => match crate::identity_check::bare_root(&entry.data_dir) {
+            BareRoot::Empty => Some(format!(
+                "'{}' data root {root} carries neither an identity manifest nor library data \
+                 (an unmounted volume?); reconnect the volume that holds it",
                 entry.name
-            )
-        }),
+            )),
+            BareRoot::Lost => Some(format!(
+                "'{}' data root {root} holds library data but its identity manifest is missing; \
+                 `bookrack libraries reissue {}` rewrites it from the registry",
+                entry.name, entry.name
+            )),
+            // Served unverified: the library-level identity row says so.
+            BareRoot::ReadOnly => None,
+        },
         ManifestProbe::Loaded { uuid } => entry
             .uuid
             .as_deref()
@@ -1306,6 +1331,35 @@ fn registry_entry_issue(entry: &LibraryEntry, probe: &ManifestProbe) -> Option<S
                     short(uuid),
                 )
             }),
+    }
+}
+
+/// One warning row when the library `cfg` resolves is served from a
+/// read-only root that carries no identity manifest: nothing checks it
+/// is the library the registry names. No row otherwise — every other
+/// identity fault is a registry row.
+fn push_identity_row(rows: &mut Vec<Row>, cfg: &Config, registry: &RegistryProbe) {
+    let RegistryProbe::Entries(entries) = registry else {
+        return;
+    };
+    let Some(entry) = cfg
+        .library()
+        .and_then(|name| entries.iter().find(|entry| entry.name == name))
+    else {
+        return;
+    };
+    if crate::identity_check::passes_unverified(entry, cfg.data_dir()) {
+        rows.push(Row {
+            label: "identity".to_string(),
+            value: "unverified".to_string(),
+            status: Status::Warn {
+                note: format!(
+                    "the read-only data root carries no {MANIFEST_FILENAME}, so nothing checks \
+                     it is the library the registry names \"{}\"",
+                    entry.name
+                ),
+            },
+        });
     }
 }
 
@@ -1343,9 +1397,10 @@ fn manifest_error_reason(error: &ManifestError) -> String {
 #[derive(Debug, Clone)]
 enum RegistryProbe {
     /// No registry is configured, or the file it names does not exist.
-    /// Both sections stay silent: the registry is optional and the write
-    /// verbs create it on first use, so its absence is a fresh install
-    /// rather than a fault.
+    /// The registry is optional and the write verbs create it on first
+    /// use, so its absence is a fresh install rather than a fault: the
+    /// consistency section states it without a warning, and the
+    /// index-profile section stays silent.
     Absent,
     /// The registry resolved; the entries it lists, sorted by name.
     Entries(Vec<LibraryEntry>),
@@ -1400,12 +1455,17 @@ fn registry_error_reason(error: &ConfigError) -> String {
 
 /// Emit the registry–manifest consistency check. One WARN row per
 /// drifted entry, or a single OK summary when every entry agrees with its
-/// manifest. Skipped entirely when there is no registry or it is empty;
-/// a registry that exists but cannot be read is reported as its own WARN
-/// row instead of joining that silence.
+/// manifest. A registry that is absent or lists nothing is one OK row
+/// saying so, with the command that creates the first library; one that
+/// exists but cannot be read is a WARN row.
 fn push_registry_consistency_rows(rows: &mut Vec<Row>, probe: &RegistryProbe) {
     let entries = match probe {
-        RegistryProbe::Absent => return,
+        RegistryProbe::Absent => {
+            rows.push(absent_registry_row(
+                bookrack_config::registry_target_path().as_deref(),
+            ));
+            return;
+        }
         RegistryProbe::Unreadable { path, reason } => {
             rows.push(Row {
                 label: "registry".to_string(),
@@ -1422,6 +1482,13 @@ fn push_registry_consistency_rows(rows: &mut Vec<Row>, probe: &RegistryProbe) {
         RegistryProbe::Entries(entries) => entries,
     };
     if entries.is_empty() {
+        rows.push(Row {
+            label: "registry".to_string(),
+            value: "0 entries".to_string(),
+            status: Status::Ok {
+                note: Some("no library is registered; `bookrack init` creates one".to_string()),
+            },
+        });
         return;
     }
     let mut clean = true;
@@ -1444,6 +1511,57 @@ fn push_registry_consistency_rows(rows: &mut Vec<Row>, probe: &RegistryProbe) {
                 note: Some("consistent with their manifests".to_string()),
             },
         });
+    }
+}
+
+/// One warning row naming every key the registry carries that this
+/// build ignores, when it carries any.
+fn push_registry_notice_row(rows: &mut Vec<Row>, notices: &[ConfigNotice]) {
+    if notices.is_empty() {
+        return;
+    }
+    let each: Vec<String> = notices
+        .iter()
+        .map(|notice| match notice {
+            ConfigNotice::Retired { key, help, .. } => format!("`{key}` is retired: {help}"),
+            ConfigNotice::Unknown { key } => format!("`{key}` is not a key this build reads"),
+        })
+        .collect();
+    rows.push(Row {
+        label: "registry".to_string(),
+        value: match notices.len() {
+            1 => "1 key ignored".to_string(),
+            n => format!("{n} keys ignored"),
+        },
+        status: Status::Warn {
+            note: each.join("; "),
+        },
+    });
+}
+
+/// The registry row when no registry file exists. `path` is where the
+/// write verbs would create it; with no location at all, nothing can
+/// register a library until one is named.
+fn absent_registry_row(path: Option<&Path>) -> Row {
+    match path {
+        Some(path) => Row {
+            label: "registry".to_string(),
+            value: path.display().to_string(),
+            status: Status::Ok {
+                note: Some("not created yet; `bookrack init` creates it".to_string()),
+            },
+        },
+        None => Row {
+            label: "registry".to_string(),
+            value: "(no location)".to_string(),
+            status: Status::Warn {
+                note: format!(
+                    "the platform config directory cannot be located; set {} to the \
+                     registry file",
+                    bookrack_config::REGISTRY_ENV
+                ),
+            },
+        },
     }
 }
 
@@ -1540,8 +1658,8 @@ fn stamp_issue(
             };
             Some(format!(
                 "the {pipeline} index of '{entry_name}' disagrees with index profile \
-                 {profile_label}: {}{consequence} (`bookrack index-profile current` compares \
-                 every stamp)",
+                 {profile_label}: {}{consequence} (`bookrack index-profile current --library \
+                 {entry_name}` compares every stamp)",
                 summarise_findings(&findings)
             ))
         }
@@ -1601,7 +1719,8 @@ fn drift_issue(entry_name: &str, effective: &str, drift: &[ProfileRefDrift]) -> 
         .join(", ");
     Some(format!(
         "'{entry_name}' runs under index profile '{effective}' but {stale}; \
-         re-run `bookrack index-profile apply {effective}` to rewrite the stale copies, \
+         re-run `bookrack index-profile apply {effective} --library {entry_name}` to rewrite \
+         the stale copies, \
          or `bookrack libraries config {entry_name} --unset index_profile` to clear a \
          stale config.toml declaration"
     ))
@@ -1749,12 +1868,13 @@ fn embed_model_for_probe(cfg: Option<&Config>) -> String {
 /// doctor does not warn about machinery the library never uses. With
 /// an operator URL configured the artifact rows are skipped too: the
 /// operator's server is the backend, and a missing managed binary
-/// would be noise.
+/// would be noise. Gathered inside the daemon, the backend row is the
+/// supervised server serving the library's model.
 async fn push_reranker_rows(
     rows: &mut Vec<Row>,
     cfg: Option<&Config>,
     daemon: &DaemonConfig,
-    supervisor: Option<&crate::rerank_supervisor::RerankSupervisor>,
+    slots: Option<&crate::rerank_slots::RerankSlots>,
 ) {
     let Some(cfg) = cfg else {
         return;
@@ -1784,12 +1904,49 @@ async fn push_reranker_rows(
             bookrack_config::reranker_model_pin::locate_reranker_model(model_tag),
         ),
     ));
-    rows.push(match supervisor {
-        Some(supervisor) => {
-            supervised_backend_row(&supervisor.state().await, supervisor.restarts())
-        }
+    let running = match slots {
+        Some(slots) => slots.supervised(model_tag).await,
+        None => None,
+    };
+    rows.push(match running.and_then(|view| view.supervised) {
+        Some((state, restarts)) => supervised_backend_row(&state, restarts),
         None => not_running_backend_row(),
     });
+}
+
+/// One row per reranker backend a daemon runs, for a report that names
+/// no library: which model each serves, from where, in what state, and
+/// for which libraries. None when no library holds a backend.
+fn backend_rows(backends: &[crate::rerank_slots::BackendView]) -> Vec<Row> {
+    backends
+        .iter()
+        .map(|backend| {
+            let held = format!("held by {}", backend.holders.join(", "));
+            let mut row = match (&backend.url, &backend.supervised) {
+                (Some(url), _) => Row {
+                    label: "reranker backend".to_string(),
+                    value: url.clone(),
+                    status: Status::Ok { note: None },
+                },
+                (None, Some((state, restarts))) => supervised_backend_row(state, *restarts),
+                (None, None) => not_running_backend_row(),
+            };
+            row.value = format!("{} ({})", backend.model, row.value);
+            row.status = match row.status {
+                Status::Ok { note: Some(note) } => Status::Ok {
+                    note: Some(format!("{note}; {held}")),
+                },
+                Status::Ok { note: None } => Status::Ok { note: Some(held) },
+                Status::Warn { note } => Status::Warn {
+                    note: format!("{note}; {held}"),
+                },
+                Status::Fail { note } => Status::Fail {
+                    note: format!("{note}; {held}"),
+                },
+            };
+            row
+        })
+        .collect()
 }
 
 fn reranker_binary_row(path: Option<std::path::PathBuf>) -> Row {
@@ -1995,6 +2152,37 @@ async fn push_ollama_rows(rows: &mut Vec<Row>, base_url: &str, embed_model: &str
     rows.extend(ollama_rows(base_url, embed_model, state));
 }
 
+/// The embed backend with no library named: one row on whether the
+/// address answers, with no model to ask about.
+async fn push_ollama_reachability_row(rows: &mut Vec<Row>, base_url: &str) {
+    let state = check_embed_daemon(base_url).await;
+    rows.push(ollama_reachability_row(base_url, state));
+}
+
+/// The pure layout half of [`push_ollama_reachability_row`]. A backend
+/// that does not answer warns rather than fails: nothing embeds until a
+/// library is served, and that library's report judges its own model.
+fn ollama_reachability_row(base_url: &str, state: EmbedDaemonState) -> Row {
+    let status = match state {
+        EmbedDaemonState::Reachable { models } => Status::Ok {
+            note: Some(format!("{} model(s) pulled", models.len())),
+        },
+        EmbedDaemonState::Unreachable => Status::Warn {
+            note: format!(
+                "unreachable within {}s -- a library embeds through it once one is served; \
+                 is Ollama running? install: https://ollama.com",
+                DEFAULT_PROBE_TIMEOUT.as_secs(),
+            ),
+        },
+        EmbedDaemonState::ProbeFailed { reason } => Status::Warn { note: reason },
+    };
+    Row {
+        label: "Ollama daemon".to_string(),
+        value: base_url.to_string(),
+        status,
+    }
+}
+
 /// The pure layout half of [`push_ollama_rows`], separated so the four
 /// outcomes can be pinned without a network.
 fn ollama_rows(base_url: &str, embed_model: &str, state: EmbedBackendState) -> [Row; 2] {
@@ -2050,26 +2238,8 @@ fn ollama_rows(base_url: &str, embed_model: &str, state: EmbedBackendState) -> [
 
 fn resolution_source_label(source: ResolutionSource) -> &'static str {
     match source {
-        ResolutionSource::DataDirFlag => "--data-dir flag",
         ResolutionSource::LibraryFlag => "--library flag",
-        ResolutionSource::EnvVar => "BOOKRACK_DATA_DIR env",
-        ResolutionSource::PortableExeNeighbor => "portable layout",
-        ResolutionSource::RegistryDefault => "registry default",
-        ResolutionSource::DefaultRegistryDefault => "default registry default",
         ResolutionSource::Explicit => "explicit",
-    }
-}
-
-/// Render a [`LibraryIdentification`] as the note appended to the data
-/// root row, or `None` when there is nothing worth surfacing.
-/// `Selected` yields `None`: a registry selection is already conveyed by
-/// the resolution source, so only a path-class root claimed after the
-/// fact carries a note.
-fn library_identification_label(id: LibraryIdentification) -> Option<&'static str> {
-    match id {
-        LibraryIdentification::Selected => None,
-        LibraryIdentification::ManifestUuid => Some("manifest uuid"),
-        LibraryIdentification::Path => Some("path"),
     }
 }
 
@@ -2342,6 +2512,77 @@ mod tests {
         }
     }
 
+    /// A report naming no library lists every backend the daemon runs,
+    /// each with the model it serves and the libraries holding it.
+    #[test]
+    fn the_backend_rows_name_each_model_and_its_holders() {
+        use crate::rerank_slots::BackendView;
+        use crate::rerank_supervisor::SupervisorState;
+        let rows = backend_rows(&[
+            BackendView {
+                model: "m-a".to_string(),
+                url: None,
+                supervised: Some((SupervisorState::Ready, 0)),
+                holders: vec!["alpha".to_string(), "beta".to_string()],
+            },
+            BackendView {
+                model: "m-b".to_string(),
+                url: Some("http://127.0.0.1:9000".to_string()),
+                supervised: None,
+                holders: vec!["gamma".to_string()],
+            },
+        ]);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].label, "reranker backend");
+        assert_eq!(rows[0].value, "m-a (supervised)");
+        assert!(
+            matches!(&rows[0].status, Status::Ok { note: Some(n) } if n == "held by alpha, beta"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[1].value, "m-b (http://127.0.0.1:9000)");
+        assert!(
+            matches!(&rows[1].status, Status::Ok { note: Some(n) } if n == "held by gamma"),
+            "{rows:?}"
+        );
+        assert!(backend_rows(&[]).is_empty());
+    }
+
+    /// With no library named the backend is judged for reachability
+    /// alone, and one that does not answer warns: nothing embeds until
+    /// a library is served.
+    #[test]
+    fn the_unnamed_ollama_row_warns_and_never_fails() {
+        let row = ollama_reachability_row(
+            "http://host:11434",
+            EmbedDaemonState::Reachable {
+                models: vec!["m".into(), "n".into()],
+            },
+        );
+        assert_eq!(row.label, "Ollama daemon");
+        assert_eq!(row.value, "http://host:11434");
+        assert!(
+            matches!(&row.status, Status::Ok { note: Some(n) } if n == "2 model(s) pulled"),
+            "{row:?}"
+        );
+
+        let row = ollama_reachability_row("http://host:11434", EmbedDaemonState::Unreachable);
+        assert!(
+            matches!(&row.status, Status::Warn { note } if note.starts_with("unreachable within 2s")),
+            "{row:?}"
+        );
+
+        let row = ollama_reachability_row(
+            "http://host:11434",
+            EmbedDaemonState::ProbeFailed {
+                reason: "not Ollama".to_string(),
+            },
+        );
+        assert!(
+            matches!(&row.status, Status::Warn { note } if note == "not Ollama"),
+            "{row:?}"
+        );
+    }
+
     /// Silence means opposite things on the two sides of the
     /// `serving` flag, and a stranger answering means the same thing
     /// on both. Every combination is pinned, because the whole point
@@ -2530,12 +2771,12 @@ mod tests {
         LibraryEntry {
             name: name.to_string(),
             data_dir: std::path::PathBuf::from(format!("/roots/{name}")),
-            is_default: false,
             kind: bookrack_config::LibraryKind::Prod,
             description: None,
             index_profile: None,
             created_at: None,
             uuid: uuid.map(str::to_string),
+            mount_at_start: true,
         }
     }
 
@@ -2656,23 +2897,42 @@ mod tests {
         assert!(unreadable.contains("unreadable"), "{unreadable}");
     }
 
+    /// With no manifest, what else the root holds decides the note,
+    /// whether or not the entry caches a uuid: an empty root is a volume
+    /// to reconnect, a root holding library data has lost its manifest,
+    /// and a read-only one is left to the library-level identity row.
+    #[cfg(unix)]
     #[test]
-    fn registry_entry_no_manifest_flags_only_a_cached_uuid() {
-        // A legacy bare root with no cached uuid is consistent; one that
-        // caches a uuid but has lost its manifest is not.
-        assert!(registry_entry_issue(&entry("legacy", None), &ManifestProbe::NoManifest).is_none());
-        let note = registry_entry_issue(&entry("cached", Some("u")), &ManifestProbe::NoManifest)
-            .expect("a cached uuid without a manifest is flagged");
-        // Reconnecting an unmounted volume comes before re-registering:
-        // re-registering against an empty mount point mints a new
-        // identity for a root that is not the library.
-        let reconnect = note
-            .find("reconnect")
-            .expect("the note says to reconnect the volume");
-        let reregister = note
-            .find("re-register")
-            .expect("the note says when to re-register");
-        assert!(reconnect < reregister, "{note}");
+    fn registry_entry_no_manifest_is_judged_by_what_the_root_holds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for uuid in [Some("u"), None] {
+            let empty = tempfile::tempdir().expect("tempdir");
+            let mut e = entry("alpha", uuid);
+            e.data_dir = empty.path().to_path_buf();
+            let note = registry_entry_issue(&e, &ManifestProbe::NoManifest)
+                .expect("an empty root is flagged");
+            assert!(note.contains("reconnect the volume"), "{uuid:?}: {note}");
+            assert!(!note.contains("reissue"), "{uuid:?}: {note}");
+
+            let lost = tempfile::tempdir().expect("tempdir");
+            std::fs::write(lost.path().join("catalog.db"), b"").expect("seed a catalog");
+            e.data_dir = lost.path().to_path_buf();
+            let note = registry_entry_issue(&e, &ManifestProbe::NoManifest)
+                .expect("a lost manifest is flagged");
+            assert!(
+                note.contains("`bookrack libraries reissue alpha`"),
+                "{uuid:?}: {note}"
+            );
+            assert!(!note.contains("refuses"), "{uuid:?}: {note}");
+
+            std::fs::set_permissions(lost.path(), std::fs::Permissions::from_mode(0o555))
+                .expect("make the root read-only");
+            let read_only = registry_entry_issue(&e, &ManifestProbe::NoManifest);
+            std::fs::set_permissions(lost.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("make the root writable again");
+            assert!(read_only.is_none(), "{uuid:?}: {read_only:?}");
+        }
     }
 
     #[test]
@@ -2967,7 +3227,7 @@ mod tests {
         push_reporter_row(
             &mut rows,
             &Reporter::Daemon {
-                rerank_supervisor: None,
+                rerank_slots: None,
                 mcp_addr: "127.0.0.1:8391",
                 control_socket: Some(&socket),
             },
@@ -3413,12 +3673,12 @@ mod tests {
     }
 
     #[test]
-    fn a_registry_that_is_absent_or_uncreated_leaves_both_sections_silent() {
+    fn a_registry_that_is_absent_or_uncreated_is_one_row_and_no_fault() {
         // `Ok(None)` is "no registry is configured"; a `NotFound` read
         // failure is a configured path the write verbs have not created
-        // yet. Neither is a fault, so neither may produce a row — the
+        // yet. Neither is a fault, so neither may fail or warn — the
         // reporting above must not be bought by warning on fresh
-        // installs.
+        // installs — and the index-profile section has nothing to say.
         let listed: [Result<Option<Vec<LibraryEntry>>, ConfigError>; 2] = [
             Ok(None),
             Err(ConfigError::RegistryUnreadable {
@@ -3435,8 +3695,45 @@ mod tests {
             let mut rows = Vec::new();
             push_registry_consistency_rows(&mut rows, &probe);
             push_index_profile_coherence_rows(&mut rows, &probe);
-            assert!(rows.is_empty(), "{rows:?}");
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].label, "registry", "{rows:?}");
+            assert!(!rows[0].status.is_fail(), "{rows:?}");
         }
+    }
+
+    #[test]
+    fn an_absent_registry_names_where_init_creates_it() {
+        let row = absent_registry_row(Some(Path::new("/config/bookrack/registry.toml")));
+        assert_eq!(row.label, "registry");
+        assert_eq!(row.value, "/config/bookrack/registry.toml");
+        assert!(
+            matches!(&row.status, Status::Ok { note: Some(n) } if n == "not created yet; `bookrack init` creates it"),
+            "{row:?}"
+        );
+
+        // With no location, nothing can register a library until one
+        // is named: a warning that names the variable.
+        let row = absent_registry_row(None);
+        assert_eq!(row.value, "(no location)");
+        assert!(
+            matches!(&row.status, Status::Warn { note } if note.contains(bookrack_config::REGISTRY_ENV)),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_registry_is_one_row_saying_how_to_create_a_library() {
+        let probe = RegistryProbe::Entries(Vec::new());
+        let mut rows = Vec::new();
+        push_registry_consistency_rows(&mut rows, &probe);
+        push_index_profile_coherence_rows(&mut rows, &probe);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "registry");
+        assert_eq!(rows[0].value, "0 entries");
+        assert!(
+            matches!(&rows[0].status, Status::Ok { note: Some(n) } if n.contains("`bookrack init`")),
+            "{rows:?}"
+        );
     }
 
     /// Target stamps standing in for a clean build, and the record a
@@ -3697,68 +3994,20 @@ mod tests {
     }
 
     #[test]
-    fn data_root_status_is_ok_when_nothing_is_shadowed() {
-        let status = data_root_status("--data-dir flag", None, None, None);
+    fn data_root_status_is_ok_outside_a_bundle() {
+        let status = data_root_status("--library flag", None);
         match status {
             Status::Ok { note } => {
-                assert_eq!(note.as_deref(), Some("resolved via --data-dir flag"));
+                assert_eq!(note.as_deref(), Some("resolved via --library flag"));
             }
             other => panic!("expected Ok, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn data_root_status_appends_the_identification_note() {
-        let status = data_root_status(
-            "BOOKRACK_DATA_DIR env",
-            None,
-            Some("identified as 'hammer' by manifest uuid"),
-            None,
-        );
-        match status {
-            Status::Ok { note } => {
-                assert_eq!(
-                    note.as_deref(),
-                    Some(
-                        "resolved via BOOKRACK_DATA_DIR env; identified as 'hammer' by manifest uuid"
-                    )
-                );
-            }
-            other => panic!("expected Ok, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn data_root_status_carries_identification_alongside_a_shadow() {
-        let shadowed = ShadowedDefault {
-            name: "eval-data".to_string(),
-            data_dir: std::path::PathBuf::from("/roots/eval-data"),
-        };
-        let status = data_root_status(
-            "BOOKRACK_DATA_DIR env",
-            Some(&shadowed),
-            Some("identified as 'hammer' by path"),
-            None,
-        );
-        match status {
-            Status::Warn { note } => {
-                assert!(
-                    note.contains("registry default 'eval-data'"),
-                    "missing shadow: {note}"
-                );
-                assert!(
-                    note.ends_with("identified as 'hammer' by path"),
-                    "missing identification: {note}"
-                );
-            }
-            other => panic!("expected Warn, got {other:?}"),
         }
     }
 
     #[test]
     fn data_root_status_warns_when_the_root_is_inside_a_bundle() {
         let bundle = std::path::PathBuf::from("/Applications/Bookrack.app");
-        let status = data_root_status("--data-dir flag", None, None, Some(&bundle));
+        let status = data_root_status("--library flag", Some(&bundle));
         let Status::Warn { note } = status else {
             panic!("a root inside a bundle must warn");
         };
@@ -3767,91 +4016,9 @@ mod tests {
             "missing the bundle: {note}"
         );
         assert!(
-            note.contains("bookrack init"),
+            note.contains("bookrack libraries add <name> <path> --repoint"),
             "missing the way out: {note}"
         );
-    }
-
-    /// The two warnings are independent, and the bundle one leads: a
-    /// default the selection passed over may mean the wrong library is
-    /// served, a bundled root loses the library on the next upgrade.
-    #[test]
-    fn data_root_status_leads_with_the_bundle_when_both_warnings_hold() {
-        let shadowed = ShadowedDefault {
-            name: "eval-data".to_string(),
-            data_dir: std::path::PathBuf::from("/roots/eval-data"),
-        };
-        let bundle = std::path::PathBuf::from("/Applications/Bookrack.app");
-        let status = data_root_status(
-            "BOOKRACK_DATA_DIR env",
-            Some(&shadowed),
-            Some("identified as 'hammer' by path"),
-            Some(&bundle),
-        );
-        let Status::Warn { note } = status else {
-            panic!("expected Warn");
-        };
-        let bundle_at = note
-            .find("/Applications/Bookrack.app")
-            .expect("missing the bundle");
-        let shadow_at = note
-            .find("registry default 'eval-data'")
-            .expect("missing the shadow");
-        assert!(bundle_at < shadow_at, "bundle must lead: {note}");
-        assert!(
-            note.ends_with("identified as 'hammer' by path"),
-            "missing identification: {note}"
-        );
-    }
-
-    #[test]
-    fn library_identification_label_hides_a_registry_selection() {
-        assert_eq!(
-            library_identification_label(LibraryIdentification::Selected),
-            None
-        );
-        assert_eq!(
-            library_identification_label(LibraryIdentification::ManifestUuid),
-            Some("manifest uuid")
-        );
-        assert_eq!(
-            library_identification_label(LibraryIdentification::Path),
-            Some("path")
-        );
-    }
-
-    /// The row states facts, not a verdict: which source selected the
-    /// root, and where the default it passed over points. "Shadowed"
-    /// would be wrong on a daemon serving the registry, where an unnamed
-    /// call still reaches that default.
-    #[test]
-    fn data_root_status_states_the_facts_when_a_registry_default_was_passed_over() {
-        let shadowed = ShadowedDefault {
-            name: "eval-data".to_string(),
-            data_dir: std::path::PathBuf::from("/roots/eval-data"),
-        };
-        let status = data_root_status("BOOKRACK_DATA_DIR env", Some(&shadowed), None, None);
-        match status {
-            Status::Warn { note } => {
-                assert!(
-                    note.contains("the registry default 'eval-data' points at /roots/eval-data"),
-                    "missing name and path: {note}"
-                );
-                assert!(
-                    note.starts_with("resolved via BOOKRACK_DATA_DIR env"),
-                    "missing source: {note}"
-                );
-                assert!(
-                    !note.contains("shadowed"),
-                    "the row must state facts, not a verdict: {note}"
-                );
-                assert!(
-                    note.contains("pass --library eval-data"),
-                    "missing remedy: {note}"
-                );
-            }
-            other => panic!("expected Warn, got {other:?}"),
-        }
     }
 
     #[test]

@@ -36,20 +36,17 @@ struct Roots {
 /// sandbox.
 fn world() -> &'static Roots {
     static ROOTS: OnceLock<Roots> = OnceLock::new();
-    let sandbox: &Sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox: &Sandbox = process_env(ProcessEnv::daemon());
     ROOTS.get_or_init(|| {
         let alpha = sandbox.data_root("alpha-root");
         let beta = sandbox.data_root("beta-root");
-        sandbox.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-        );
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
         Roots { alpha }
     })
 }
 
 async fn start(runtime_root: &Path) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     DaemonRuntime::start(opts).await

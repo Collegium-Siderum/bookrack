@@ -5,14 +5,11 @@
 //!
 //! The two facts come from different places — the entries from the
 //! registry file, the served set from the daemon — and the listing has
-//! to keep them apart. Three shapes cover that:
+//! to keep them apart. The shapes that cover it:
 //!
-//! * a daemon whose primary is registered mounts every entry, so every
-//!   row is served;
-//! * a daemon started on a root no entry claims mounts that root alone,
-//!   so **no** row is served even though the registry is unchanged —
-//!   this is the case an implementation that copied `is_default`, or
-//!   the entry list itself, into the column would fail;
+//! * a daemon started with no library named mounts every entry, so
+//!   every row is served;
+//! * an entry the daemon could not bring up is marked with its reason;
 //! * with no daemon the column is absent, rather than a column of noes:
 //!   nobody was asked, which is not the same as nobody serving them.
 //!
@@ -31,16 +28,13 @@ fn two_library_world() -> Sandbox {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     sandbox
 }
 
 /// `bookrack --json libraries list` against the given sandbox.
 async fn listing(sandbox: &Sandbox) -> String {
-    let output = Command::from(bookrack_cmd!(sandbox).without_data_dir().build())
+    let output = Command::from(bookrack_cmd!(sandbox).build())
         .args(["--json", "libraries", "list"])
         .output()
         .await
@@ -66,11 +60,10 @@ async fn every_entry_is_served_when_the_daemon_came_up_through_the_registry() {
     let sandbox = two_library_world();
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))
@@ -82,40 +75,6 @@ async fn every_entry_is_served_when_the_daemon_came_up_through_the_registry() {
         stdout.matches("\"served\":true").count(),
         2,
         "a registry-selected daemon mounts every entry: {stdout}",
-    );
-
-    stop(daemon).await;
-}
-
-#[tokio::test]
-async fn no_entry_is_served_when_the_daemon_holds_a_root_the_registry_does_not_name() {
-    let sandbox = two_library_world();
-    let stranger = sandbox.data_root("stranger-root");
-    let mut daemon_cmd = Command::from(
-        bookrack_cmd!(&sandbox)
-            .without_data_dir()
-            .ollama_url(EmbedStub::shared().url())
-            .build(),
-    );
-    daemon_cmd.args(["--data-dir", &stranger.display().to_string(), "run"]);
-    let daemon = DaemonProcess::spawn(daemon_cmd)
-        .expect("spawn bookrack run")
-        .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))
-        .await
-        .expect("bookrack run did not become ready");
-
-    let stdout = listing(&sandbox).await;
-    // The registry is the same file as in the test above; only the
-    // daemon differs. A column derived from the entries rather than
-    // from the daemon would be `true` here.
-    assert_eq!(
-        stdout.matches("\"served\":false").count(),
-        2,
-        "a daemon on an unregistered root serves no registered library: {stdout}",
-    );
-    assert!(
-        !stdout.contains("\"served\":true"),
-        "no entry may be marked served: {stdout}",
     );
 
     stop(daemon).await;
@@ -146,11 +105,10 @@ async fn a_skipped_entry_is_marked_with_its_reason() {
         .expect("hold the beta root");
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))
@@ -179,7 +137,7 @@ async fn a_skipped_entry_is_marked_with_its_reason() {
         "the reason names the lock: {stdout}"
     );
 
-    let output = Command::from(bookrack_cmd!(&sandbox).without_data_dir().build())
+    let output = Command::from(bookrack_cmd!(&sandbox).build())
         .args(["libraries", "list"])
         .output()
         .await

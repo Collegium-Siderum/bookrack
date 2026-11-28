@@ -15,48 +15,71 @@ control plane see [control-plane.md](control-plane.md).
 streamable-HTTP at `127.0.0.1:8765/mcp` and a local control socket
 where the one-shot write subcommands arrive.
 
-When its root is selected through the registry (`--library`, or the
-registry's `default`), the daemon mounts **every** registered library
-it can bring up: each one answers reads, and queue jobs route to their
-target library by name. A library that cannot come up — its root
-missing or on a volume that is not connected, its lock held by another
-process, its stores unreadable by this build, its embed backend
-unusable, or its index profile disagreeing with the rest on the
-reranker — does not stop the daemon: it is skipped with the reason, its
+Started with no library named, the daemon mounts **every** registered
+library whose `mount_at_start` is on — every entry, until `libraries add
+--no-mount-at-start` turns one off — and `bookrack --library <name> run`
+mounts that library alone. Each one answers reads, and queue jobs route
+to their target library by name. A library that cannot come up — its
+root missing or on a volume that is not connected, its lock held by
+another process, its stores unreadable by this build, its embed backend
+unusable, or the reranker backend its index profile declares not to be
+had — does not stop the daemon: it is skipped with the reason, its
 queued jobs are marked failed with that reason, and a command naming it
 is refused with the reason and `bookrack libraries mount <name>`, which
 brings it in once it is repaired. A library whose catalog holds rows of
 the removed OCR intake path is the exception: nothing repairs it in
 place, and its reason names `bookrack libraries remove <name> --purge`
-instead. Two failures still stop the daemon:
-the library it was started under cannot be resolved (for example, its
-data root is missing), or the reranker cannot start. When no library
-comes up at all, the daemon refuses: with that library's own error when
-there was one to try, naming each library with its reason when there
-were several. A root selected directly by path that the registry does
-not know is served alone, as before. The set is not fixed at bring-up:
+instead. A library the start left out — another one was named, or its
+`mount_at_start` is off — is listed the same way, with the mount as its
+next step. No library stops the daemon: when none comes up, it serves
+none, and `bookrack status` says so. Two starts are refused instead,
+each in three parts at exit 2: one whose registry file cannot be read,
+and one naming a library the registry does not carry. With no registry
+file at all, `bookrack run` on a terminal offers the setup wizard first;
+off a terminal it comes up serving none, and the line after the ready
+line says how to add a library. The set is not fixed at bring-up:
 `bookrack libraries mount <name>` adds a registered library to it and
 `bookrack libraries unmount <name>` takes one back out, both without a
-restart. `libraries unmount` refuses the library
-the daemon came up under — what `bookrack status` reports the daemon
-as — the last mounted library, and a library with queue jobs still to
-run. The registry default can be taken out; every unqualified command
-is then refused, naming the mounted libraries and `--library`, until
-it is mounted again. `bookrack libraries fork` mounts the clone it creates, so a forked
-library is served on the same command.
+restart. `libraries unmount` refuses only a library with queue jobs
+still to run; the last mounted library unmounts too, leaving the daemon
+serving none. `bookrack libraries fork` mounts the clone it
+creates, so a forked library is served on the same command, and
+`bookrack init` run while a daemon is running has the daemon create
+the library (`library.create`), so it is served before the wizard
+closes and the closing screen starts from the first ingest; with no
+daemon running, the library mounts at the next start.
+
+A command that acts on a library names it with `--library <name>`,
+before or after the subcommand, and one that names none is refused
+with exit `2` before anything is sent; the examples below write it as
+`--library <name>`. Commands about the daemon itself — `status`,
+`queue`, `logs`, `quit` — name none, and `doctor` reports on the
+library it is given or, given none, on the process alone.
+
+A library whose index profile declares a reranker takes its backend
+when it is mounted, and a library that declares none takes nothing.
+Libraries declaring the same model share one backend, each reranked to
+its own profile's window: the daemon starts the supervised
+`llama-server` when the first of them mounts and stops it once the last
+is unmounted. That server serves one model at a time, so while it runs
+a library declaring another model is refused, naming the libraries that
+hold it; unmount those first. With `BOOKRACK_RERANKER_URL` set nothing
+is started, and each library checks that the operator's server answers
+when it mounts.
 
 `bookrack libraries list` reads the registry file, so it works with no
-daemon and always shows every registered library. When a daemon does
-answer, a `served` column marks the ones it holds — `yes` — and the
-ones it tried and could not bring up — `skipped`, with each one's
+daemon and always shows every registered library, with a
+`mount_at_start` column saying whether a daemon mounts it when it
+starts. When a daemon does answer, a `served` column marks the ones it
+holds — `yes` — and the ones it keeps a reason for not serving —
+`skipped`, whether the start left it out or could not bring it up, an
+operator unmounted it, or a mount of it was refused — with each one's
 reason and next step listed under the table (`--json` carries the
-reason as `unmounted` on the entry). The two differ from the registry
-whenever the daemon came up on a root the registry does not name, since
-such a daemon serves that root alone. With no daemon the column is
+reason as `unmounted` on the entry). With no daemon the column is
 absent rather than empty: nobody was asked, which is not the same
 answer as nobody serving them. `bookrack status` reports the same sets
-from the other side, with each library's root, which one an unqualified
-command reaches, and the skipped libraries with their reasons. The
+from the other side, with each library's root and the libraries it
+does not serve with their reasons. The
 `bookrack run` ready output names what was skipped on the lines after
 the ready line.
 
@@ -68,21 +91,58 @@ data-root lock, `<data_root>/.bookrack.lock`, admits one writer per
 library: a second daemon — even from a different
 `BOOKRACK_RUNTIME_DIR` — skips a library whose root is already held,
 lists it as not mounted with the holder in the reason, and serves the
-rest; it fails to start only when no library is left for it to serve.
+rest, or none.
 Offline commands that would destroy data take it too, so `bookrack
 libraries remove --purge` refuses a root a daemon is serving rather
-than deleting it underneath. An eager daemon holds the lock on the
-root of every registered library it serves, so a purge of a served
-root always meets a held lock — a library skipped at bring-up holds
-none: give that root back with `bookrack libraries unmount <name>`
-first, or —
-for the library the daemon came up under and the last mounted library,
-which unmounting refuses — `bookrack quit`. The root is released once
+than deleting it underneath. A daemon holds the lock on the root of
+every library it serves and of no other, so a purge of a served root
+always meets a held lock: give that root back with `bookrack
+libraries unmount <name>` first, or stop the daemon with `bookrack
+quit`. The root is released once
 any call still using that library finishes, so a purge racing a long
 read may need a second attempt. Read-only commands take neither.
 
 `bookrack quit` stops a running daemon. `bookrack logs` streams or
 snapshots its log ring (see [Observability](#observability)).
+
+### A library whose manifest is gone
+
+Every data root carries an identity manifest, `bookrack-library.toml`,
+recording the uuid the registry caches for the library. A root that
+carries none is judged by what else it holds:
+
+- **Nothing of a library** — no `catalog.db` and no
+  `papers_catalog.db` — is what the mount point of a volume that is not
+  connected looks like. The library is not served, and the reason says
+  to reconnect the volume.
+- **The library's data, with the manifest gone** — deleted, or left
+  behind by a copy that skipped it. The library is not served, and the
+  reason names `bookrack libraries reissue <name>`, which writes the
+  manifest back from the registry entry: the uuid it caches, so the
+  library keeps its identity, with its kind, description, creation
+  time, and index profile. An entry that caches no uuid gets a new one,
+  asked first unless `--yes`; a creation time it does not cache is the
+  first intake's; a profile it does not cache is read off the stored
+  vectors — none when they were built with the default model, else the
+  one profile defined on this host that matches them, and a refusal
+  naming `--index-profile` when that is not exactly one. Then run
+  `bookrack libraries mount <name>`. `reissue` runs with no daemon in
+  between, under the root's lock, and refuses a library a running
+  daemon serves.
+- **The library's data on a root this process cannot write** — a
+  read-only snapshot or optical volume — is not refused for its
+  identity: no manifest can be put there to check it against.
+  `bookrack doctor --library <name>` shows an `identity: unverified`
+  row for it.
+
+A library whose vectors were built under an index profile that neither
+its manifest nor its registry entry names any more is not served
+either: a library with no profile embeds with the default model, and
+its vectors say otherwise. The reason names the profile that matches
+the vectors, when one does; `bookrack libraries reissue <name>
+--index-profile <profile>` names it back, on a root that carries its
+manifest too, and only when the vectors match it. Changing the profile
+a library runs under is `bookrack index-profile apply`'s.
 
 ## Ingesting
 
@@ -94,10 +154,10 @@ a second cluster under the same data root. `bookrack ingest --rule
 <rule.toml>` submits a book whose text sits in plain-text files; see
 [Ingesting text through a rule file](#ingesting-text-through-a-rule-file).
 
-```
-bookrack ingest /path/to/book.epub
-bookrack ingest --recursive /path/to/books-dir/
-bookrack glean --recursive /path/to/papers-dir/
+```sh
+bookrack --library <name> ingest /path/to/book.epub
+bookrack --library <name> ingest --recursive /path/to/books-dir/
+bookrack --library <name> glean --recursive /path/to/papers-dir/
 ```
 
 The command exits `5` when an awaited batch had any `Failed` or
@@ -127,21 +187,21 @@ daemon itself.
 
 macOS — `caffeinate` blocks idle sleep without blocking display sleep:
 
-```
+```sh
 caffeinate -i ./bookrack run
 ```
 
 Linux (systemd) — `systemd-inhibit` takes the same lock the desktop
 uses for media playback:
 
-```
+```sh
 systemd-inhibit --what=idle --why="bookrack" ./bookrack run
 ```
 
 Windows (PowerShell) — flip the active power scheme's idle-sleep
 timeout to zero for the session, then restore it:
 
-```
+```powershell
 powercfg /change standby-timeout-ac 0
 .\bookrack.exe run
 powercfg /change standby-timeout-ac 30   # restore the previous value
@@ -163,7 +223,7 @@ at the same point.
 Ingest work runs through a persistent queue the worker drains on a
 fixed tick. `bookrack queue` inspects and steers it:
 
-```
+```sh
 bookrack queue list          # jobs plus a per-state count footer
 bookrack queue list --state failed      # one state, failures grouped by cause
 bookrack queue list --state pending --limit 20
@@ -217,11 +277,11 @@ bookrack stays engine-agnostic: run any OCR tool over a listed source,
 describe its output in a rule file (next section), and bring the text
 in with `--source` naming the scan.
 
-```
-bookrack find --scope book --awaiting-text
+```sh
+bookrack --library <name> find --scope book --awaiting-text
 # ...run an OCR engine over each listed source...
 bookrack ingest --rule <rule.toml> --dry-run
-bookrack ingest --rule <rule.toml> --source <scan.pdf>
+bookrack --library <name> ingest --rule <rule.toml> --source <scan.pdf>
 ```
 
 `--source` takes the scan PDF itself, at any path that holds the same
@@ -316,7 +376,8 @@ marker = '^<!-- page (?P<label>\S*) \(sheet (?P<sheet>\d+)\) -->$'
 `--dry-run` previews a rule in the calling process: it needs no daemon
 and no library, queues and writes nothing, and reports the units and
 their numbering, the title, the counts of blocks, table-of-contents
-entries and chunks, and the audit verdict the book would receive. It takes none of `--source`, `--allow-partial`,
+entries and chunks, and the audit verdict the book would receive. It
+takes none of `--source`, `--allow-partial`,
 `--force`, `--priority`, or `--no-wait`. Without `--dry-run` the rule
 file is checked when it is submitted — it parses, and it matches at
 least one member — and a rule that fails is refused with exit `2` and
@@ -351,11 +412,11 @@ papers` reads the paper catalog, and the unprefixed write commands —
 
 An id can also be written with the pipeline in front of it:
 
-```
-bookrack papers show paper:101
-bookrack papers metadata set paper:101 --field title --value "..."
-bookrack metadata set book:12 --field title --value "..."
-bookrack remove book:12
+```sh
+bookrack --library <name> papers show paper:101
+bookrack --library <name> papers metadata set paper:101 --field title --value "..."
+bookrack --library <name> metadata set book:12 --field title --value "..."
+bookrack --library <name> remove book:12
 ```
 
 Both forms mean the same thing, and every command that takes an intake
@@ -367,12 +428,12 @@ papers show book:12` names the other catalog, so it is refused while
 arguments are being read — before anything is looked up or written —
 and exits `2`:
 
-```
+```console
 $ bookrack papers show book:12
 error: invalid value 'book:12' for '<INTAKE_ID>': "book:12" names the
 book catalog, and this command reads the paper catalog. Pass it as
 `paper:12`, drop the prefix, or read the item you named with `bookrack
-show book:12`.
+show book:12 --library <name>`.
 ```
 
 Refusing it is the point: the number is a valid paper id too, so
@@ -384,16 +445,15 @@ side refuses `paper:101` the same way, and for the same reason.
 A typed id needs no namespace to resolve it, so there is a verb that
 takes one directly:
 
-```
-bookrack show book:12
-bookrack show paper:101
-bookrack show 'reference:names/Ashgrove, Wren'
+```sh
+bookrack --library <name> show book:12
+bookrack --library <name> show paper:101
+bookrack --library <name> show 'reference:names/Ashgrove, Wren'
 ```
 
 `bookrack show paper:101` and `bookrack papers show 101` are the same
-read; both stay. Under the card is the library the record came from —
-the one `--library` named, or the one an unnamed call resolves to. If
-no daemon can be asked, the line is absent rather than guessed.
+read; both stay. Under the card is the library the record came from,
+the one `--library` named.
 
 A keyed `reference:` id reads one entry of a reference book: the key
 is everything after the first `/`, tried as written and then in its
@@ -416,15 +476,14 @@ A `reference:` id without a key names a whole reference book, which
 card belongs to the reference query model. The refusal names the keyed
 form and `bookrack distill list`, which lists the reference books.
 
-
 ### Browsing and searching both catalogs
 
 Three verbs read across the pipelines rather than within one:
 
-```
-bookrack list
-bookrack find --title "Sample Title"
-bookrack search "a sample phrase"
+```sh
+bookrack --library <name> list
+bookrack --library <name> find --title "Sample Title"
+bookrack --library <name> search "a sample phrase"
 ```
 
 Each takes `--scope`, one of `book`, `paper`, or `all`; `all` is the
@@ -445,9 +504,11 @@ one has: `--format` on the book side, `--year` / `--venue` / `--doi` on
 the paper side. Each of those requires `--scope`, and a scope that
 reaches the other side is refused before anything is sent:
 
-```
+```console
 $ bookrack find --year 2020 --scope all
 bookrack: --year filters the paper side only
+  The paper catalog carries this column and the other one has no equivalent, so the filter has nothing to match on the side this scope also reaches.
+  hint: Pass --scope paper to filter on it.
 ```
 
 `--status` is shared but its vocabulary is not: each catalog enforces
@@ -468,44 +529,50 @@ describes them. A single-sided search is recorded as usual.
 
 ## The status card
 
-```
+```sh
 bookrack status
 ```
 
-One no-argument call answers "is a daemon running, which library does
-it serve, is it busy". With a live daemon it renders a single card in
-three sections — `daemon.*` (version, pid, uptime, state, MCP and
-control endpoints, open file descriptors against the limit), `library.*` (name, data root, chunk and ready-book
-counts, disk usage), `queue.*` (pending, running, worker) — and a hint
-pointing at `bookrack doctor` for the health probes the card
-deliberately skips (embedder and reranker reachability involve network
-round-trips; status stays fast). The identity rows come from the
-daemon over RPC, so they name what is actually served, not what a lock
-file once recorded. `library.name` is empty when the served data root
-was selected directly by path — a normal state, not a fault. When
-bring-up skipped a registered library, the card carries a
-`library.unmounted` section — one line per skipped library, its root
-and the reason — and the hint names the `libraries mount` command that
-brings it in once repaired; when the skipped library is the one the
-daemon was started under, the card keeps its identity rows and shows no
-counts for it. When the open descriptors reach 75% of the limit, the
-`daemon.fds` row says so and the hint asks for a restart (see *Long
-ingestions*).
+One no-argument call answers "is a daemon running, which libraries
+does it serve, is it busy". With a live daemon it renders a single card
+in three sections — `daemon.*` (version, pid, uptime, state, MCP and
+control endpoints, open file descriptors against the limit), `library.*`
+(each served library with its root),
+`queue.*` (pending,
+running, worker) — and a hint pointing at `bookrack doctor` for the
+health probes the card deliberately skips (embedder and reranker
+reachability involve network round-trips; status stays fast). The rows
+come from the daemon over RPC, so they name what is actually served,
+not what a lock file once recorded. The card is about the daemon, not
+about any one library: `bookrack libraries info --name <name>` reports
+one library's chunk and book counts, disk use, and stores. A daemon
+serving no library shows `library.served` as `(none)`, and the hint
+says how to register a library and mount it. When the daemon does not
+serve a registered library — the start left it out or could not bring
+it up, an operator unmounted it, or a mount of it was refused — the
+card carries a `library.unmounted` section, one line per such library
+with its root and the reason, and the hint names the `libraries mount`
+command, which serves the library or answers with what to repair first.
+A library removed from the registry while the daemon runs drops out of
+the section. A daemon too old to report the served set gets a card
+without the `library` section, and a hint naming both versions. When
+the open descriptors reach 75% of the limit, the `daemon.fds` row says
+so and the hint asks for a restart (see *Long ingestions*).
 
-The short card answers one thing the full card has no use for: the
-`registry.default` row names the library a `bookrack run` here would
-serve. It reads `(none)` when no registry is set or none of its entries
-is the default, and `(unreadable: …)` when the registry file exists but
-could not be read — reported in the row rather than as a failure, since
-the card's own question was answered. `--json` carries the same three
-states as a name, `null`, and `{"error": "…"}`.
+The short card reads the registry in the daemon's place: the
+`registry.registered` row counts the registered libraries and
+`registry.mount_at_start` those a daemon mounts when it starts, both `0`
+when no registry is set. A registry file that exists but could not be
+read reads `(unreadable: …)` — reported in the section rather than as a
+failure, since the card's own question was answered — and `--json`
+carries it as `{"error": "…"}`.
 
 The card distinguishes four verdicts:
 
 | Verdict | How it is decided | Output | Exit |
 | --- | --- | --- | --- |
 | running | session lock held, control plane answers the probe | full card | 0 |
-| not running | no lock, or a leftover lock nobody holds | short card pointing at `bookrack run`, with the library a restart would serve | 0 |
+| not running | no lock, or a leftover lock nobody holds | short card pointing at `bookrack run`, with the registry's counts | 0 |
 | stale | lock held, the daemon it records does not answer the probe | error naming the recorded pid, with the steps to find the holder | 3 |
 | unprobeable | lock held but records no control socket | short card with the recorded pid | 0 |
 
@@ -532,13 +599,11 @@ output, where an unreachable control plane surfaces as
 `daemon.control: null`.
 
 Other exits follow the standard buckets in
-[control-plane.md](control-plane.md): 2 when an explicit selection
-cannot be routed — `--library` naming a library the registry does not
-hold, or `--data-dir` / `BOOKRACK_DATA_DIR` naming a root no registry
-entry claims — or when the daemon exits in the race between the probe
-and the connect; RPC failures map to 1 / 2 / 4 as everywhere else. A
-selection the registry can name is routed to the daemon, which serves
-every registered library, so it no longer disagrees with anything.
+[control-plane.md](control-plane.md): 2 when the invocation carries
+`--library` — the card is about the daemon and takes no library, so
+any name is refused — or when the daemon exits in the race between
+the probe and the connect; RPC failures map to 1 / 2 / 4 as everywhere
+else.
 
 `--json` prints the same card as one JSON object
 (`{ "daemon": …, "library": …, "queue": … }`); the short cards are
@@ -547,7 +612,7 @@ got. `--quiet` prints nothing and lets the exit code answer.
 
 ## Health and diagnostics
 
-```
+```sh
 bookrack doctor
 ```
 
@@ -558,6 +623,14 @@ daemon already holds — the Ollama daemon is reachable, the embed model is pull
 each registry entry agrees with its on-disk identity manifest, and each
 library's referenced index profile is coherent with its built index
 stamps.
+
+The data root, everything under it, the embed model, and the reranker
+rows are about one library: the one `--library` names. With no
+library named, the report leaves those rows out and covers the
+process and the registry alone. The Ollama row then
+says only whether the address answers, and one that does not is a
+`WARN`, since nothing embeds until a library is served. Such a report
+exits `0` unless a process row fails.
 
 The store rows cover the whole data root — the book catalog, corpus and
 vector store, the three paper stores, the reference store, and the
@@ -599,10 +672,13 @@ by an earlier version have no record and fall in that third case.
 
 The registry sections need a readable registry: when one is
 configured but cannot be read, they report that as a row apiece instead
-of dropping out of the report, which would be indistinguishable from an
-install that has no registry at all. When the effective profile enables
-a reranker, three more rows cover its backend: the `llama-server`
-binary, the reranker model, and whichever server is serving. A last row
+of dropping out of the report. A registry that does not exist yet, or
+lists no library, is one `OK` row saying so and naming `bookrack init`.
+When the effective profile enables a reranker, three more rows cover
+its backend: the `llama-server`
+binary, the reranker model, and whichever server is serving; a report
+the daemon answers names the supervised server serving that library's
+model. A last row
 covers the MCP endpoint itself: it sends a real `initialize` at the
 address and checks that bookrack is what answers, so a port taken over
 by another service is reported rather than assumed healthy. With a
@@ -663,15 +739,17 @@ where each component was found and every place that was checked.
 same installs before the report and print a deprecation warning; they
 go in the next minor release.
 
-Two maintenance flags cover one-off repairs; `--dry-run` computes
-either one's plan without touching disk:
+Two maintenance flags cover one-off repairs on the library `--library`
+names — one naming none is refused before anything runs; `--dry-run`
+computes either one's plan without touching disk:
 
-- `bookrack doctor --rename-envelopes` migrates envelope files from
-  older libraries into the kind-prefixed filename layout. A legacy file
-  whose new name is already taken is left beside the file holding it
-  and reported as skipped; nothing is overwritten.
-- `bookrack doctor --close-abandoned-runs` closes registry rows left
-  at `running` by a command whose process died, stamping each
+- `bookrack --library <name> doctor --rename-envelopes` migrates
+  envelope files from older libraries into the kind-prefixed filename
+  layout. A legacy file whose new name is already taken is left beside
+  the file holding it and reported as skipped; nothing is overwritten.
+- `bookrack --library <name> doctor --close-abandoned-runs` closes
+  registry rows left at `running` by a command whose process died,
+  stamping each
   `abandoned`. See the `pipeline runs` row below for how a run's owner
   is judged; only rows proven ownerless are touched. A catalog the
   pass cannot read — behind this build, newer than it, or damaged — is
@@ -720,9 +798,9 @@ below a severity. `--json` emits newline-delimited `LogEvent` records.
 top-level command that drives a pipeline over a set of items, grouped
 with the audit rows it wrote:
 
-```
-bookrack runs list [--last N] [--command <name>]
-bookrack runs show <run-id>       # profiles, verdict / flag / coverage histograms
+```sh
+bookrack --library <name> runs list [--last N] [--command <name>]
+bookrack --library <name> runs show <run-id>  # profiles, verdict / flag / coverage histograms
 ```
 
 Everything `runs show` prints below the header is the rollup the run
@@ -760,7 +838,7 @@ recompute one intake's rollup, and their trail lives on the
 per single-store search invocation, stamped with the 16-hex corpus
 fingerprint that served it and its per-hit detail:
 
-```
-bookrack retrieval list [--last N] [--corpus-fingerprint <hex>]
-bookrack retrieval show <call-id>
+```sh
+bookrack --library <name> retrieval list [--last N] [--corpus-fingerprint <hex>]
+bookrack --library <name> retrieval show <call-id>
 ```

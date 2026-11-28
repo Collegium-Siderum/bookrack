@@ -22,7 +22,7 @@ use std::time::Duration;
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, Reader, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{EmbedFailure, EmbedStub, ProcessEnv, process_env};
 
 /// A synthetic text long enough for the ingest pipeline to extract
@@ -142,9 +142,13 @@ async fn drive_jobs(
         .await?;
         let resp = recv(&mut obs_reader).await?;
         assert_eq!(resp["result"]["subscribed"], Value::Bool(true), "{resp}");
-        // Drain the snapshot bundle so only live broadcasts remain.
-        for _ in 0..7 {
-            let _ = recv(&mut obs_reader).await?;
+        // Drain the snapshot bundle, whose last channel is `daemon.version`,
+        // so only live broadcasts remain.
+        loop {
+            let frame = recv(&mut obs_reader).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut wr_reader, mut wr_w) = connect(&sock).await?;
@@ -200,8 +204,8 @@ async fn drive_a_forced_resubmit_with_the_backend_failing(
     let outcomes = drive_jobs(
         submit_method,
         vec![
-            json!({"paths": [path]}),
-            json!({"paths": [path], "force": true}),
+            json!({"library": LIBRARY, "paths": [path]}),
+            json!({"library": LIBRARY, "paths": [path], "force": true}),
         ],
         || EmbedStub::shared().set_failure(EmbedFailure::ModelNotFound),
     )
@@ -245,8 +249,11 @@ async fn a_book_job_reports_processing_and_no_stage_it_cannot_observe() -> Resul
     let book_path = book_dir.path().join("synthetic-ledger.txt");
     std::fs::write(&book_path, BOOK_TEXT)?;
 
-    let (progress, last_finished) =
-        drive_one_job("ingest.submit", json!({"paths": [book_path]})).await?;
+    let (progress, last_finished) = drive_one_job(
+        "ingest.submit",
+        json!({"library": LIBRARY, "paths": [book_path]}),
+    )
+    .await?;
     assert_embed_progress("book", "book", &progress, &last_finished)
 }
 
@@ -268,8 +275,11 @@ async fn a_paper_job_reports_embed_progress_under_its_own_kind() -> Result<()> {
     let paper_path = paper_dir.path().join("synthetic-paper.txt");
     std::fs::write(&paper_path, PAPER_TEXT)?;
 
-    let (progress, last_finished) =
-        drive_one_job("glean.submit", json!({"paths": [paper_path]})).await?;
+    let (progress, last_finished) = drive_one_job(
+        "glean.submit",
+        json!({"library": LIBRARY, "paths": [paper_path]}),
+    )
+    .await?;
     assert_embed_progress("paper", "paper", &progress, &last_finished)
 }
 
@@ -337,7 +347,8 @@ async fn a_rule_job_reports_embed_progress_like_a_book() -> Result<()> {
         "schema = 1\n[members]\ninclude = [\"*.txt\"]\n[units]\nby = \"file\"\n",
     )?;
 
-    let (progress, last_finished) = drive_one_job("ingest.submit", json!({ "rule": rule })).await?;
+    let (progress, last_finished) =
+        drive_one_job("ingest.submit", json!({ "library": LIBRARY, "rule": rule })).await?;
     assert_embed_progress("rule", "book", &progress, &last_finished)
 }
 
@@ -350,8 +361,11 @@ async fn a_paper_job_reports_processing_under_its_own_kind() -> Result<()> {
     // and the job then fails on its own.
     let paper_path = paper_dir.path().join("absent-paper.pdf");
 
-    let (progress, last_finished) =
-        drive_one_job("glean.submit", json!({"paths": [paper_path]})).await?;
+    let (progress, last_finished) = drive_one_job(
+        "glean.submit",
+        json!({"library": LIBRARY, "paths": [paper_path]}),
+    )
+    .await?;
 
     assert_eq!(
         last_finished["kind"].as_str(),
@@ -386,8 +400,11 @@ async fn a_paper_job_with_nothing_to_embed_reports_processing_alone() -> Result<
     let paper_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../ops/tests/fixtures/pdf/synthetic_paper_no_abstract.pdf");
 
-    let (progress, last_finished) =
-        drive_one_job("glean.submit", json!({"paths": [paper_path]})).await?;
+    let (progress, last_finished) = drive_one_job(
+        "glean.submit",
+        json!({"library": LIBRARY, "paths": [paper_path]}),
+    )
+    .await?;
 
     assert_eq!(
         last_finished["state"].as_str(),

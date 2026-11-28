@@ -74,25 +74,40 @@ impl DistillPaths {
     }
 }
 
-/// Dispatch the requested distill action.
+/// Dispatch the requested distill action. `lint` reads only the
+/// source files it is given and needs no library; every other verb
+/// acts on the one the invocation names.
 pub async fn run(
     selection: &bookrack_config::LibrarySelection,
     action: DistillAction,
 ) -> Result<()> {
-    // root identity: gated; a build or dry run passes refuse_offline_write below
-    let cfg = Config::resolve(selection).context("resolve configuration")?;
-    // A build writes the catalog and `reference.db`, a dry run the
-    // catalog's audit rows: both judge the root's identity first.
-    if matches!(action, DistillAction::Build(_)) {
+    match action {
+        DistillAction::Lint(args) => lint(args),
+        DistillAction::Build(args) => {
+            build(&library_paths(selection, "distill build", true)?, args)
+        }
+        DistillAction::Verify(args) => {
+            verify(&library_paths(selection, "distill verify", false)?, args).map(|_| ())
+        }
+        DistillAction::List(args) => list(&library_paths(selection, "distill list", false)?, args),
+    }
+}
+
+/// The paths of the library `verb` acts on, the one `selection` names.
+/// A verb that `writes` — a build writes the catalog and
+/// `reference.db` — judges the root's identity first.
+fn library_paths(
+    selection: &bookrack_config::LibrarySelection,
+    verb: &str,
+    writes: bool,
+) -> Result<DistillPaths> {
+    let library = crate::library_param::offline_library(selection, verb)?;
+    // root identity: gated; a writing verb passes refuse_offline_write below
+    let cfg = crate::library_param::resolve_named(library).context("resolve configuration")?;
+    if writes {
         refuse_offline_write(&cfg)?;
     }
-    let paths = DistillPaths::of(&cfg);
-    match action {
-        DistillAction::Build(args) => build(&paths, args),
-        DistillAction::Verify(args) => verify(&paths, args).map(|_| ()),
-        DistillAction::Lint(args) => lint(args),
-        DistillAction::List(args) => list(&paths, args),
-    }
+    Ok(DistillPaths::of(&cfg))
 }
 
 // ---------------------------------------------------------------------------

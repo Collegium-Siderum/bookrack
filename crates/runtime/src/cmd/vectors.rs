@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! REPL-side vector-store writes: ANN rebuild, brute-force drop, and
+//! Daemon-side vector-store writes: ANN rebuild, brute-force drop, and
 //! re-embed against the active model. Status reads live at
 //! `bookrack rpc call library.vectors_status`.
 

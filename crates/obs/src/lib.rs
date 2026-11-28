@@ -29,7 +29,7 @@ pub use tracing_appender::non_blocking::WorkerGuard;
 /// in-process log stream handle.
 ///
 /// The subscriber carries three filtered layers driven by independent
-/// `EnvFilter` directives so the foreground REPL, the persisted
+/// `EnvFilter` directives so the attached terminal, the persisted
 /// operational log, and live subscribers can run at different
 /// verbosities:
 ///
@@ -139,8 +139,10 @@ where
 }
 
 /// Probe whether `dir` accepts file creation by writing and removing a
-/// short-named sentinel file. Returns `true` on success.
-fn probe_writable(dir: &Path) -> bool {
+/// short-named sentinel file. Returns `true` on success; a read-only
+/// volume, a directory the process may not write to, and one that is
+/// gone all answer `false`.
+pub fn probe_writable(dir: &Path) -> bool {
     let probe = dir.join(".bookrack-writable-probe");
     let opened = std::fs::OpenOptions::new()
         .write(true)

@@ -48,18 +48,15 @@ fn data_root_value(report: &Value) -> Result<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_named_library_reaches_doctor_and_diagnose_through_the_daemon() -> Result<()> {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     seed_root(&alpha)?;
     seed_root(&beta)?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime_root = tempfile::tempdir()?;
 
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
     let shutdown_tx = runtime.shutdown_tx.clone();
@@ -75,7 +72,6 @@ async fn the_named_library_reaches_doctor_and_diagnose_through_the_daemon() -> R
             let out = tokio::process::Command::from(
                 bookrack_cmd!(sandbox)
                     .runtime_dir(&runtime_dir_for_child)
-                    .without_data_dir()
                     .build(),
             )
             .args(args)
@@ -101,8 +97,8 @@ async fn the_named_library_reaches_doctor_and_diagnose_through_the_daemon() -> R
     assert_eq!(
         data_root_value(&report)?,
         beta_str,
-        "doctor must report the library the flag named, not the one the daemon \
-         was brought up under; stderr={stderr}"
+        "doctor must report the library the flag named, not the registry \
+         default; stderr={stderr}"
     );
 
     let diagnose = &outputs[1];

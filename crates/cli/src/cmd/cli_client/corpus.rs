@@ -12,10 +12,11 @@ use bookrack_cli_grammar::CorpusAction;
 use eyre::Result;
 use serde_json::json;
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 
 pub async fn run(action: CorpusAction, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     let CorpusAction::Rebuild {
         include_vectors,
         book,
@@ -23,24 +24,32 @@ pub async fn run(action: CorpusAction, runtime_dir: Option<PathBuf>) -> Result<(
         dry_run,
         yes,
     } = action;
-    let selectors = json!({
-        "include_vectors": include_vectors,
-        "book": book,
-        "stale_only": stale_only,
-    });
+    let call = prepare(
+        "corpus.rebuild",
+        json!({
+            "include_vectors": include_vectors,
+            "book": book,
+            "stale_only": stale_only,
+        }),
+    )?;
     let prompt = if include_vectors {
         "About to overwrite corpus.db node rows for the intakes above,\n\
          then re-embed each book's chunks into LanceDB. This is\n\
          irreversible (the existing corpus tree is replaced).\n\
          Type 'yes' to continue: "
+            .to_string()
     } else {
-        "About to overwrite corpus.db node rows for the intakes above.\n\
-         LanceDB will retain its current chunks; the index_meta build\n\
-         stamps are re-stamped from the existing chunks so search can\n\
-         continue to run. Re-embed with `bookrack vectors reembed`\n\
-         if you bumped the chunking or normalization algorithm.\n\
-         This is irreversible (the existing corpus tree is replaced).\n\
-         Type 'yes' to continue: "
+        format!(
+            "About to overwrite corpus.db node rows for the intakes above.\n\
+             LanceDB will retain its current chunks; the index_meta build\n\
+             stamps are re-stamped from the existing chunks so search can\n\
+             continue to run. Re-embed with `bookrack vectors reembed --library {}`\n\
+             if you bumped the chunking or normalization algorithm.\n\
+             This is irreversible (the existing corpus tree is replaced).\n\
+             Type 'yes' to continue: ",
+            call.library().unwrap_or("<name>")
+        )
     };
-    helpers::run_pinned_destructive(client, "corpus.rebuild", selectors, dry_run, yes, prompt).await
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    helpers::run_pinned_destructive(client, call, dry_run, yes, &prompt).await
 }

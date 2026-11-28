@@ -13,10 +13,9 @@
 //! tool's name, description, and schemas are its row's, and its body is
 //! that table's dispatcher, the one the control plane calls too; this
 //! crate adds the MCP envelope around a reply and moves a judged
-//! failure onto the MCP error envelope. The `library` selector routes a
-//! call through the registry; absent, the registry routes the call as
-//! it does one naming no library — the default when it is mounted,
-//! else the only mounted library, else a refusal.
+//! failure onto the MCP error envelope. A tool that acts on one library
+//! requires the `library` argument naming it, and the registry routes
+//! the call by that name.
 
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
@@ -372,11 +371,9 @@ impl ServerHandler for BookrackServer {
 /// Two HTTP routes are mounted:
 ///
 /// * `/mcp` — the MCP streamable-HTTP service. Connect an MCP client
-///   to `http://<addr>/mcp`. Every tool resolves its target library
-///   through the registry — by the `library` selector when present,
-///   by the registry's rule for an unnamed call when absent. Write tools
-///   require an explicit `library` name in their input; read tools
-///   accept `library` as optional.
+///   to `http://<addr>/mcp`. Every tool that acts on one library
+///   requires the `library` argument naming it, and resolves the
+///   library through the registry by that name.
 /// * `/session/logs` — a Server-Sent Events endpoint that streams
 ///   `LogEvent`s from `log_stream` as soon as they are produced. Each
 ///   SSE frame's `data:` payload is one log event serialised as JSON;

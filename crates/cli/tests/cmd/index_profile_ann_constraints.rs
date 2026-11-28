@@ -60,7 +60,7 @@ async fn run(spawn: Spawn, args: &[&str]) -> (Option<i32>, String, String) {
 async fn a_zero_refine_factor_is_refused_at_both_write_entrances() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root(LIBRARY);
-    let registry = sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
+    let registry = sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
     let profiles = registry
         .parent()
         .expect("the registry has a parent")
@@ -70,7 +70,7 @@ async fn a_zero_refine_factor_is_refused_at_both_write_entrances() {
         .expect("write the user profile");
 
     let (code, stdout, stderr) = run(
-        bookrack_cmd!(&sandbox).without_data_dir(),
+        bookrack_cmd!(&sandbox),
         &["index-profile", "validate", PROFILE],
     )
     .await;
@@ -99,7 +99,7 @@ async fn a_zero_refine_factor_is_refused_at_both_write_entrances() {
         ),
     ];
     for (entrance, args) in entrances {
-        let (code, stdout, stderr) = run(bookrack_cmd!(&sandbox).without_data_dir(), &args).await;
+        let (code, stdout, stderr) = run(bookrack_cmd!(&sandbox), &args).await;
         assert_eq!(code, Some(2), "{entrance} refuses: {stdout} {stderr}");
         assert!(
             stderr.contains(&format!("index profile '{PROFILE}' has validation errors")),

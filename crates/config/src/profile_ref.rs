@@ -305,7 +305,7 @@ mod tests {
             index_profile: profile.map(str::to_string),
             created_at: None,
             uuid: None,
-            is_default: false,
+            mount_at_start: true,
         }
     }
 

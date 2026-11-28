@@ -174,7 +174,7 @@ pub enum BookrackCliError {
     RpcMethodNotNamespaced { method: String },
 
     /// A locally-resolved command (one that acts on the registry or a
-    /// data root without a daemon, e.g. `libraries default <name>`
+    /// data root without a daemon, e.g. `libraries remove <name>`
     /// naming a library the registry does not define) rejected the
     /// operator's input. Shares the exit-2 user-error bucket; carries
     /// the underlying message verbatim so the reason is self-contained.
@@ -194,16 +194,6 @@ pub enum BookrackCliError {
         hint: String,
     },
 
-    /// The invocation selects a data root by path — `--data-dir` or
-    /// `BOOKRACK_DATA_DIR` — on a command that routes through the
-    /// daemon, and the root cannot be turned into a name the daemon can
-    /// be asked for: no registry entry claims it, or its manifest
-    /// identity belongs to an entry pointing somewhere else. Operator
-    /// input, not a bug: exit 2, and the reporter draws the three
-    /// parts.
-    #[error("{}", .problem.summary)]
-    RootNotRoutable { problem: Problem },
-
     /// The invocation names a library with `--library`, but the
     /// command it names it on reports on the daemon itself — or on
     /// every library at once — so the selection cannot be honoured.
@@ -212,6 +202,14 @@ pub enum BookrackCliError {
     /// draws the three parts.
     #[error("{}", .problem.summary)]
     LibraryNotRoutable { problem: Problem },
+
+    /// The invocation names no library, and the command sends a call
+    /// that acts on one. Refused in this process before anything is
+    /// asked of a daemon: before the connection, a confirmation, or a
+    /// subscription. Operator input, not a bug: exit 2, and the
+    /// reporter draws the three parts.
+    #[error("{}", .problem.summary)]
+    LibraryRequired { problem: Problem },
 
     /// The daemon refused to start: an external backend it needs is
     /// unusable, an endpoint it must serve on is taken, or its queue
@@ -276,9 +274,10 @@ pub enum BookrackCliError {
     QueueWaitRefused { problem: Problem },
 
     /// A command that writes to a library from the CLI process, with no
-    /// daemon in between, refused the library's data root: the registry
-    /// caches a uuid for it, and the root carries no identity manifest
-    /// or one recording another uuid. Judged before anything in the
+    /// daemon in between, refused the library's data root: it carries
+    /// neither an identity manifest nor library data, holds library data
+    /// whose manifest is gone, or carries a manifest recording another
+    /// uuid than the registry caches. Judged before anything in the
     /// root is read or written. Operator input, not a bug: exit 2, and
     /// the reporter draws the three parts.
     #[error("{}", .problem.summary)]
@@ -334,7 +333,7 @@ impl BookrackCliError {
             Self::LocalUserError { .. } => 2,
             Self::ConfirmationUnanswerable { .. } => 2,
             Self::LibraryNotRoutable { .. }
-            | Self::RootNotRoutable { .. }
+            | Self::LibraryRequired { .. }
             | Self::PreflightRefused { .. }
             | Self::ItemIdUnusable { .. }
             | Self::ItemNotFound { .. }
@@ -420,7 +419,7 @@ impl BookrackCliError {
             | Self::RpcBackendUnavailable { data, .. }
             | Self::RpcStateUnusable { data, .. } => data.as_ref()?,
             Self::LibraryNotRoutable { problem }
-            | Self::RootNotRoutable { problem }
+            | Self::LibraryRequired { problem }
             | Self::PreflightRefused { problem }
             | Self::ItemIdUnusable { problem }
             | Self::ItemNotFound { problem }
@@ -683,9 +682,9 @@ mod tests {
         );
         assert_eq!(BookrackCliError::DoctorUnhealthy.exit_code(), 1);
         assert_eq!(
-            BookrackCliError::RootNotRoutable {
+            BookrackCliError::LibraryNotRoutable {
                 problem: bookrack_core::Problem {
-                    summary: "no registered library at \"/x\"".into(),
+                    summary: "cannot run this command against library 'x'".into(),
                     data: ProblemData {
                         detail: None,
                         hint: None,
@@ -748,27 +747,27 @@ mod tests {
     /// `Display` that reached into `data` would print the same
     /// sentence twice.
     #[test]
-    fn a_root_refusal_renders_its_summary_and_carries_the_rest() {
-        let err = BookrackCliError::RootNotRoutable {
+    fn a_routing_refusal_renders_its_summary_and_carries_the_rest() {
+        let err = BookrackCliError::LibraryNotRoutable {
             problem: bookrack_core::Problem {
-                summary: "no registered library at \"/asked\"".into(),
+                summary: "cannot run this command against library 'asked'".into(),
                 data: ProblemData {
-                    detail: Some("A running daemon serves libraries by name.".into()),
-                    hint: Some("Register it with `bookrack libraries register`.".into()),
+                    detail: Some("The `status` call behind it reports on the daemon.".into()),
+                    hint: Some("Drop the flag to report on the daemon.".into()),
                     retryable: false,
                 },
             },
         };
         let rendered = err.to_string();
-        assert!(rendered.contains("/asked"), "{rendered}");
+        assert!(rendered.contains("'asked'"), "{rendered}");
         assert!(
-            !rendered.contains("libraries register"),
+            !rendered.contains("Drop the flag"),
             "the hint belongs to the reporter, not to the one-line form: {rendered}"
         );
         let data = err.problem_data().expect("the three parts survive");
         assert_eq!(
             data.hint.as_deref(),
-            Some("Register it with `bookrack libraries register`.")
+            Some("Drop the flag to report on the daemon.")
         );
     }
 

@@ -12,18 +12,22 @@ use bookrack_cli_grammar::RemoveArgs;
 use eyre::Result;
 use serde_json::json;
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 
 pub async fn run(args: RemoveArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare(
+        "remove",
+        json!({
+            "intake_id": args.intake_id,
+            "sha": args.sha,
+        }),
+    )?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let selectors = json!({
-        "intake_id": args.intake_id,
-        "sha": args.sha,
-    });
     helpers::run_pinned_destructive(
         client,
-        "remove",
-        selectors,
+        call,
         args.dry_run,
         args.yes,
         "About to delete this book from every store. This is\n\

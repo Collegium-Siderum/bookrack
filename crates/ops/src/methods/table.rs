@@ -18,17 +18,21 @@ use crate::writes::reference::ReferenceOverlaySetResult;
 
 /// One row. The selection keys are read from the params types'
 /// [`RoutedParams`] impls, so a row cannot name a key its params do not
-/// carry.
+/// carry. A row whose params name host paths says `located` before
+/// them, and its locations are read from their
+/// [`LocatedParams`](super::LocatedParams) impl;
+/// any other row names none.
 macro_rules! method {
     (
-        $name:literal => $mcp:expr, $access:expr,
-        $params:ty => $mcp_params:ty, $output:expr, $summary:expr $(,)?
+        @row $name:literal => $mcp:expr, $access:expr, $locations:expr,
+        $params:ty => $mcp_params:ty, $output:expr, $summary:expr
     ) => {
         MethodSpec {
             name: $name,
             mcp_name: $mcp,
             summary: $summary,
             access: $access,
+            locations: $locations,
             selection: Selection::Routed {
                 control_key: <$params as RoutedParams>::LIBRARY_KEY,
                 mcp_key: <$mcp_params as RoutedParams>::LIBRARY_KEY,
@@ -38,6 +42,21 @@ macro_rules! method {
             mcp_input_schema: input_schema::<$mcp_params>,
             output: $output,
         }
+    };
+    (
+        $name:literal => $mcp:expr, $access:expr,
+        located $params:ty => $mcp_params:ty, $output:expr, $summary:expr $(,)?
+    ) => {
+        method!(
+            @row $name => $mcp, $access, <$params as $crate::methods::LocatedParams>::LOCATIONS,
+            $params => $mcp_params, $output, $summary
+        )
+    };
+    (
+        $name:literal => $mcp:expr, $access:expr,
+        $params:ty => $mcp_params:ty, $output:expr, $summary:expr $(,)?
+    ) => {
+        method!(@row $name => $mcp, $access, &[], $params => $mcp_params, $output, $summary)
     };
     ($name:literal, $access:expr, $params:ty, $output:expr, $summary:expr $(,)?) => {
         method!($name => Some($name), $access, $params => $params, $output, $summary)
@@ -528,11 +547,93 @@ pub const LIBRARY_METHODS: &[MethodSpec] = &[
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
 
     use serde_json::{Map, Value};
 
-    use super::super::{Access, LIBRARY_METHODS, MethodSpec, Output, Selection, library_tool};
+    use super::super::{
+        Access, HostLocation, HostPath, LIBRARY_METHODS, LocationAccess, MethodSpec, Output,
+        RoutedParams, Selection, host_path_keys_in_schema, input_schema, library_tool,
+    };
+    use super::READ;
+
+    /// Params naming one host path of each field shape a params type
+    /// may carry, beside an ordinary string.
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct ProbeParams {
+        library: String,
+        path: HostPath,
+        out: Option<HostPath>,
+        inputs: Vec<HostPath>,
+    }
+
+    impl RoutedParams for ProbeParams {
+        const LIBRARY_KEY: &'static str = "library";
+
+        fn library(&self) -> Option<&str> {
+            Some(&self.library)
+        }
+    }
+
+    crate::located_params!(ProbeParams {
+        path: read,
+        out: write,
+        inputs: read,
+    });
+
+    /// A row MCP does not carry whose params name host paths.
+    const LOCATED: MethodSpec = method!(
+        "probe.located" => None,
+        READ,
+        located ProbeParams => ProbeParams,
+        Output::TextOnly,
+        "A probe.",
+    );
+
+    /// The same row, carried on MCP.
+    const LOCATED_ON_MCP: MethodSpec = method!(
+        "probe.located_on_mcp" => Some("probe.located_on_mcp"),
+        READ,
+        located ProbeParams => ProbeParams,
+        Output::TextOnly,
+        "A probe.",
+    );
+
+    /// How `spec`'s declared locations disagree with the host paths its
+    /// params schemas carry, or `None` when the control-plane schema
+    /// carries exactly the declared keys, each declared once, and the
+    /// MCP schema of a row MCP carries carries none.
+    fn location_mismatch(spec: &MethodSpec) -> Option<String> {
+        let declared: Vec<&str> = spec.locations.iter().map(|at| at.key).collect();
+        let keys: BTreeSet<String> = declared.iter().map(|key| key.to_string()).collect();
+        if keys.len() != declared.len() {
+            return Some(format!("{} declares a key twice: {declared:?}", spec.name));
+        }
+        let carried = host_path_keys_in_schema(&(spec.input_schema)());
+        if carried != keys {
+            return Some(format!(
+                "{}: the params carry host paths {carried:?}, the row declares {keys:?}",
+                spec.name
+            ));
+        }
+        let on_mcp = host_path_keys_in_schema(&(spec.mcp_input_schema)());
+        if spec.mcp_name.is_some() && !on_mcp.is_empty() {
+            return Some(format!(
+                "{}: its MCP params carry host paths {on_mcp:?}",
+                spec.name
+            ));
+        }
+        None
+    }
+
+    /// The rows of `rows` that MCP carries and that declare a host
+    /// location.
+    fn mcp_rows_naming_host_paths(rows: &[MethodSpec]) -> Vec<&'static str> {
+        rows.iter()
+            .filter(|spec| spec.mcp_name.is_some() && !spec.locations.is_empty())
+            .map(|spec| spec.name)
+            .collect()
+    }
 
     fn mcp_rows() -> impl Iterator<Item = &'static MethodSpec> {
         LIBRARY_METHODS
@@ -682,5 +783,77 @@ mod tests {
         }
         let paper = library_tool("library.show_paper_metadata_report").expect("a table row");
         assert!(properties(&(paper.mcp_input_schema)()).contains_key("audit_profile"));
+    }
+
+    /// A `located` row reads its locations from its params' impl, and
+    /// the schema of each host-path field shape — a path, an optional
+    /// path, a list of paths — says it is one; the ordinary string does
+    /// not.
+    #[test]
+    fn a_located_row_declares_each_host_path_field_of_its_params() {
+        assert_eq!(
+            LOCATED.locations,
+            [
+                HostLocation {
+                    key: "path",
+                    access: LocationAccess::Read,
+                },
+                HostLocation {
+                    key: "out",
+                    access: LocationAccess::Write,
+                },
+                HostLocation {
+                    key: "inputs",
+                    access: LocationAccess::Read,
+                },
+            ]
+        );
+        assert_eq!(
+            host_path_keys_in_schema(&input_schema::<ProbeParams>()),
+            BTreeSet::from(["path".to_owned(), "out".to_owned(), "inputs".to_owned()]),
+        );
+        assert_eq!(location_mismatch(&LOCATED), None);
+    }
+
+    /// Every row declares exactly the host paths its params carry. A row
+    /// declaring fewer, more, or the same key twice is caught.
+    #[test]
+    fn every_table_row_matches_its_schema_host_path_fields() {
+        for spec in LIBRARY_METHODS {
+            assert_eq!(location_mismatch(spec), None);
+        }
+        const fn at(key: &'static str) -> HostLocation {
+            HostLocation {
+                key,
+                access: LocationAccess::Read,
+            }
+        }
+        const FEWER: &[HostLocation] = &[at("path"), at("inputs")];
+        const MORE: &[HostLocation] = &[at("path"), at("out"), at("inputs"), at("elsewhere")];
+        const TWICE: &[HostLocation] = &[at("path"), at("out"), at("inputs"), at("out")];
+        for locations in [FEWER, MORE, TWICE, &[]] {
+            let spec = MethodSpec {
+                locations,
+                ..LOCATED
+            };
+            assert!(
+                location_mismatch(&spec).is_some(),
+                "{locations:?} disagrees with the probe's params"
+            );
+        }
+    }
+
+    /// No row MCP carries declares a host location; a row that did is
+    /// caught.
+    #[test]
+    fn no_mcp_tool_declares_host_locations() {
+        assert_eq!(
+            mcp_rows_naming_host_paths(LIBRARY_METHODS),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            mcp_rows_naming_host_paths(&[LOCATED, LOCATED_ON_MCP]),
+            ["probe.located_on_mcp"]
+        );
     }
 }

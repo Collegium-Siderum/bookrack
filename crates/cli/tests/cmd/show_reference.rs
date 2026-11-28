@@ -24,35 +24,31 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use bookrack_cli_grammar::{DistillAction, DistillBuildArgs};
-use bookrack_config::LibrarySelection;
 use bookrack_test_support::fixtures::{DISTILL_TINY_BOOK_TOML, DISTILL_TINY_SOURCE};
 use bookrack_test_support::{DaemonProcess, EmbedStub, Sandbox, bookrack_cmd};
 use serde_json::Value;
 use tokio::process::Command;
 
-/// Build the `tiny` reference book into `root` through the offline
-/// `distill build` entry point, as an operator would.
-async fn build_tiny_reference_book(root: &Path) {
+/// Build the `tiny` reference book into the library `name`, whose
+/// data root is `root`, through the offline `distill build` an operator
+/// runs.
+async fn build_tiny_reference_book(sandbox: &Sandbox, name: &str, root: &Path) {
     let book_dir = root.join("refsrc").join("tiny");
     fs::create_dir_all(&book_dir).expect("mkdir refsrc/tiny");
     fs::write(book_dir.join("book.toml"), DISTILL_TINY_BOOK_TOML).expect("write book.toml");
     fs::write(book_dir.join("source.md"), DISTILL_TINY_SOURCE).expect("write source.md");
-    let selection = LibrarySelection {
-        data_dir: Some(root.to_path_buf()),
-        library: None,
-    };
-    let args = DistillBuildArgs {
-        paths: vec![book_dir],
-        recursive: false,
-        dry_run: false,
-        retention_threshold: 0.10,
-        no_retention_check: false,
-        no_audit_write: false,
-    };
-    bookrack_cli::distill_cmd::run(&selection, DistillAction::Build(args))
+    let out = Command::from(bookrack_cmd!(sandbox).library(name).build())
+        .args(["distill", "build"])
+        .arg(&book_dir)
+        .stdin(Stdio::null())
+        .output()
         .await
-        .expect("distill build");
+        .expect("run distill build");
+    assert!(
+        out.status.success(),
+        "distill build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         root.join("reference.db").is_file(),
         "distill build leaves the reference store at the data root"
@@ -65,20 +61,16 @@ async fn serve_alpha_and_beta() -> (Sandbox, DaemonProcess) {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    build_tiny_reference_book(&alpha).await;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
+    build_tiny_reference_book(&sandbox, "alpha", &alpha).await;
 
     let lock_path = sandbox.tty_lock_path();
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&lock_path, Duration::from_secs(20))
@@ -94,7 +86,7 @@ struct Run {
 }
 
 async fn bookrack(sandbox: &Sandbox, args: &[&str]) -> Run {
-    let mut cmd = Command::from(bookrack_cmd!(sandbox).without_data_dir().build());
+    let mut cmd = Command::from(bookrack_cmd!(sandbox).build());
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -241,16 +233,20 @@ async fn a_book_or_paper_id_the_library_does_not_hold_is_refused() {
     let (sandbox, daemon) = serve_alpha_and_beta().await;
 
     let cases: [(&[&str], &str, &str); 3] = [
-        (&["show", "book:999"], "book:999", "`bookrack list`"),
+        (
+            &["show", "book:999"],
+            "book:999",
+            "`bookrack list --library alpha`",
+        ),
         (
             &["show", "paper:999"],
             "paper:999",
-            "`bookrack papers list`",
+            "`bookrack papers list --library alpha`",
         ),
         (
             &["papers", "show", "999"],
             "paper:999",
-            "`bookrack papers list`",
+            "`bookrack papers list --library alpha`",
         ),
     ];
     for (tail, id, hint_names) in cases {

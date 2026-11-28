@@ -2,14 +2,11 @@
 
 //! A listing names the library its rows came from, end to end.
 //!
-//! The name and the rows are produced by two different calls: the rows
-//! come from `library.list_books` / `library.list_papers`, and the name
-//! from the served set `status` reports. An unnamed invocation reaches
-//! the registry's default pointer, while `status`'s own `library` field
-//! reports the primary — the library the daemon came up under. On a
-//! daemon started under a library that is not the default, an
-//! implementation reading that field would print one library's name
-//! above another library's rows.
+//! The rows come from `library.list_books` / `library.list_papers` and
+//! the name from the library the invocation named. `alpha` is the
+//! registry default and `beta` is not, so an implementation that took
+//! the name from the default, or from any served library but the one
+//! named, would print one library's name above another library's rows.
 //!
 //! What makes this discriminate is that the two roots hold different
 //! items: `alpha` carries `alpha-book.epub` and `alpha-paper.pdf`,
@@ -68,39 +65,33 @@ async fn a_listing_names_the_library_its_rows_came_from() {
     let beta = sandbox.data_root("beta-root");
     seed(&alpha, "alpha");
     seed(&beta, "beta");
-    // `alpha` is the registry default; the daemon comes up under `beta`.
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    // `alpha` is the registry default; both libraries are served.
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
 
     let lock_path = sandbox.tty_lock_path();
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "beta", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&lock_path, Duration::from_secs(20))
         .await
         .expect("bookrack run did not become ready");
 
-    // An unnamed invocation reaches the registry default, and says so.
-    let unnamed = run_list(&sandbox, &[]).await;
+    // Each named listing reaches the library it named, and says that,
+    // whether or not it is the registry default.
+    let default = run_list(&sandbox, &["--library", "alpha"]).await;
     assert!(
-        unnamed.contains("alpha-book.epub") && unnamed.contains("alpha-paper.pdf"),
-        "an unnamed listing reads the registry default:\n{unnamed}",
+        default.contains("alpha-book.epub") && default.contains("alpha-paper.pdf"),
+        "a listing naming the default reads it:\n{default}",
     );
     assert!(
-        unnamed.ends_with("library: alpha"),
-        "the name under the rows must be the library they came from, not the \
-         primary the daemon came up under:\n{unnamed}",
+        default.ends_with("library: alpha"),
+        "the name under the rows must be the library they came from:\n{default}",
     );
-
-    // A named one reaches the library it named, and says that.
     let named = run_list(&sandbox, &["--library", "beta"]).await;
     assert!(
         named.contains("beta-book.epub") && named.contains("beta-paper.pdf"),
@@ -112,7 +103,7 @@ async fn a_listing_names_the_library_its_rows_came_from() {
     );
 
     // The machine-readable form answers the same question the same way.
-    let payload = run_list(&sandbox, &["--json"]).await;
+    let payload = run_list(&sandbox, &["--json", "--library", "alpha"]).await;
     let payload: Value = serde_json::from_str(&payload)
         .unwrap_or_else(|e| panic!("the payload is not JSON ({e}): {payload}"));
     assert_eq!(
@@ -142,7 +133,7 @@ async fn a_listing_names_the_library_its_rows_came_from() {
 
 /// Run `bookrack list` with extra leading arguments and return stdout.
 async fn run_list(sandbox: &Sandbox, prefix: &[&str]) -> String {
-    let mut cmd = Command::from(bookrack_cmd!(sandbox).without_data_dir().build());
+    let mut cmd = Command::from(bookrack_cmd!(sandbox).build());
     cmd.args(prefix).arg("list");
     let output = cmd.output().await.expect("run bookrack list");
     let stdout = String::from_utf8_lossy(&output.stdout)

@@ -534,10 +534,8 @@ mod tests {
         let alpha = handle("alpha");
         let registry = LibraryRegistry::from_handles_with_sink(
             [Arc::clone(&alpha), handle("beta")],
-            Some("alpha".into()),
             Arc::clone(&sink) as Arc<dyn ChangeSink>,
-        )
-        .expect("registry");
+        );
         Fixture {
             registry,
             sink,

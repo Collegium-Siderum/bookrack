@@ -8,18 +8,16 @@
 //! reconciliation plan; the planning here stays offline and read-only,
 //! while executing the plan is the CLI orchestrator's job.
 //!
-//! The two verbs that need a library — `current` and `apply` — take it
-//! from a [`LibrarySelection`] handed down whole and resolved by
-//! [`Config::resolve`], so they sit on the same precedence ladder as
-//! every other command. Neither carries a selector of its own: a verb
-//! that re-declared one field of the selection would silently drop the
-//! rest.
+//! The two verbs that need a library — `current` and `apply` — take its
+//! registry name, resolved by [`Config::resolve`] as every other
+//! command's is. Neither carries a selector of its own: the caller
+//! refuses an invocation that names no library before it gets here.
 
 use std::path::{Path, PathBuf};
 
 use bookrack_config::{
-    Config, LibraryConfig, LibraryEntry, LibraryKind, LibrarySelection, list_libraries,
-    load_manifest,
+    Config, DaemonConfig, DaemonFlags, EnvSnapshot, LibraryConfig, LibraryEntry, LibraryKind,
+    list_libraries,
 };
 use bookrack_index_profile::{
     Advice, Finding, IndexProfile, ProfileOrigin, RerankerKind, Severity, builtin_toml, has_errors,
@@ -75,12 +73,11 @@ pub enum IndexProfileAction {
     /// the resolved combination, and marks where the built index stamps
     /// disagree. Offline and read-only.
     ///
-    /// The library is the one the global selection resolves to:
-    /// `--data-dir`, `--library`, the data-root variable, the portable
-    /// layout, then the registry default.
+    /// The library is the one `--library` names; an invocation naming
+    /// none is refused.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "index-profile current",
-        "index-profile current --json",
+        "index-profile current --library demo",
+        "index-profile current --json --library demo",
     ])]
     Current {
         /// Emit machine-readable JSON instead of the plain report.
@@ -111,11 +108,11 @@ pub enum IndexProfileAction {
     /// `vectors` / `stamps` namespaces remain as low-level escape
     /// hatches.
     ///
-    /// The library is the one the global selection resolves to, the same
-    /// as for `current`.
+    /// The library is the one `--library` names, the same as for
+    /// `current`.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "index-profile apply qwen3-0.6b-default",
-        "index-profile apply qwen3-0.6b-default --dry-run",
+        "index-profile apply qwen3-0.6b-default --library demo",
+        "index-profile apply qwen3-0.6b-default --dry-run --library demo",
     ])]
     Apply {
         /// Profile name to apply.
@@ -158,13 +155,18 @@ impl PipelineFilter {
     }
 }
 
-pub fn run(action: IndexProfileAction, selection: &LibrarySelection) -> Result<()> {
+/// Run a verb that needs no library. `current` and `apply` act on one
+/// and have entry points of their own, [`current`] and [`plan_apply`],
+/// which the CLI dispatches to once it holds the library's name.
+pub fn run(action: IndexProfileAction) -> Result<()> {
     match action {
         IndexProfileAction::List { json } => list(json),
         IndexProfileAction::Show { name } => show(&name),
         IndexProfileAction::Validate { name } => validate_cmd(&name),
-        IndexProfileAction::Current { json } => current(selection, json),
         IndexProfileAction::Diff { a, b, json } => diff(&a, &b, json),
+        IndexProfileAction::Current { .. } => {
+            bail!("index-profile current is dispatched with the library it reports on")
+        }
         // Apply connects to the daemon and confirms interactively, so
         // the CLI dispatches it to its control-plane client before this
         // local surface is reached.
@@ -286,8 +288,8 @@ fn validate_cmd(name: &str) -> Result<()> {
 /// findings in the report, not errors, because reconciling them is
 /// `index-profile apply`'s job (a stale registry copy is also what
 /// `libraries scan` refreshes).
-fn current(selection: &LibrarySelection, json: bool) -> Result<()> {
-    let target = resolve_target(selection)?;
+pub fn current(library: &str, json: bool) -> Result<()> {
+    let target = resolve_target(library)?;
     let effective = crate::profile::effective_index_profile(target.config())?;
     let resolved = effective.as_ref().map(|e| (&e.profile, e.origin, e.source));
     let drift = effective.as_ref().map_or(&[][..], |e| e.drift.as_slice());
@@ -304,7 +306,6 @@ fn current(selection: &LibrarySelection, json: bool) -> Result<()> {
     if json {
         let value = serde_json::json!({
             "library": target.label(),
-            "registered": target.entry.is_some(),
             "data_dir": target.data_dir().display().to_string(),
             "profile": resolved.as_ref().map(|(p, origin, source)| serde_json::json!({
                 "name": p.name,
@@ -342,12 +343,6 @@ fn current(selection: &LibrarySelection, json: bool) -> Result<()> {
         target.label(),
         target.data_dir().display()
     );
-    if target.entry.is_none() {
-        println!(
-            "note: this data root is not in the registry; \
-             `bookrack libraries add` registers it"
-        );
-    }
     match &resolved {
         Some((profile, origin, source)) => {
             println!(
@@ -378,8 +373,9 @@ fn current(selection: &LibrarySelection, json: bool) -> Result<()> {
     }
     if !drift.is_empty() {
         println!(
-            "note: `bookrack index-profile apply` rewrites the stale copies, \
-             or `bookrack libraries scan` refreshes the registry cache alone"
+            "note: `bookrack index-profile apply <profile> --library {}` rewrites the stale \
+             copies, or `bookrack libraries scan` refreshes the registry cache alone",
+            target.label()
         );
     }
     println!("effective embed model: {effective_model}");
@@ -414,7 +410,10 @@ fn current(selection: &LibrarySelection, json: bool) -> Result<()> {
         }
     }
     if mismatched {
-        println!("note: `bookrack index-profile apply` reconciles this");
+        println!(
+            "note: `bookrack index-profile apply <profile> --library {}` reconciles this",
+            target.label()
+        );
     }
     Ok(())
 }
@@ -477,17 +476,14 @@ fn stamp_pair(built: &crate::profile::BuiltStamps) -> String {
     )
 }
 
-/// The library a profile verb operates on: the data root the shared
-/// resolver picked, plus the registry entry that root maps to when the
-/// registry carries one.
+/// The library a profile verb operates on: the configuration the
+/// shared resolver produced, and the registry entry it was resolved
+/// from.
 #[derive(Debug, Clone)]
 pub struct ProfileTarget {
     config: Config,
-    /// The registry entry the resolved root was matched to. `None` for a
-    /// root the registry does not carry: its manifest still holds the
-    /// profile reference, there is simply no cache beside it.
-    pub entry: Option<LibraryEntry>,
-    label: String,
+    /// The registry entry the library was resolved from.
+    pub entry: LibraryEntry,
 }
 
 impl ProfileTarget {
@@ -502,69 +498,43 @@ impl ProfileTarget {
     }
 
     /// The name this library goes by in output and in the apply
-    /// confirmation prompt: its registry name, else its manifest birth
-    /// name, else the data root's directory basename.
+    /// confirmation prompt: its registry name.
     pub fn label(&self) -> &str {
-        &self.label
+        &self.entry.name
     }
 
-    /// The kind the registry records, or the default for a root the
-    /// registry does not carry.
+    /// The kind the registry records.
     pub fn kind(&self) -> LibraryKind {
-        match &self.entry {
-            Some(entry) => entry.kind.clone(),
-            None => LibraryKind::default(),
-        }
+        self.entry.kind.clone()
     }
 
     /// The description the registry entry carries, when it has one.
     pub fn description(&self) -> Option<&str> {
-        self.entry.as_ref().and_then(|e| e.description.as_deref())
+        self.entry.description.as_deref()
     }
 }
 
-/// Resolve the library a profile verb operates on from a CLI selection.
+/// Resolve the library registered as `library`, with the registry entry
+/// it was resolved from.
 ///
-/// The root comes from [`Config::resolve`], so these verbs sit on the
-/// same precedence ladder as every other command: `--data-dir`, then
-/// `--library`, then the data-root variable, then the portable layout,
-/// then a registry `default`. The registry entry is then looked up by
-/// the name the resolver settled on — which for a path-class root is the
-/// entry it was matched to by manifest uuid or by path — so a root the
-/// registry does not carry resolves without an entry instead of failing.
-fn resolve_target(selection: &LibrarySelection) -> Result<ProfileTarget> {
+/// The root comes from [`Config::resolve`], against a daemon
+/// configuration resolved from this process's environment, as every
+/// other command's does. The entry is read back from the registry by
+/// the same name: a registry rewritten between the two reads, so that
+/// it no longer carries the name, is refused rather than guessed at.
+fn resolve_target(library: &str) -> Result<ProfileTarget> {
+    let daemon = DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default());
     // root identity: gated; plan_apply judges the target right after, current only reads
-    let config = Config::resolve(selection)?;
-    let entry = match config.library() {
-        // root identity: registry
-        Some(name) => list_libraries()?
-            .unwrap_or_default()
-            .into_iter()
-            .find(|e| e.name == name),
-        None => None,
-    };
-    let label = match &entry {
-        Some(entry) => entry.name.clone(),
-        None => root_label(config.data_dir()),
-    };
-    Ok(ProfileTarget {
-        config,
-        entry,
-        label,
-    })
-}
-
-/// The name an unregistered data root goes by: its manifest's birth
-/// name, else the root's directory basename. Mirrors how the registry
-/// write path names a root it is asked to add without an explicit name.
-fn root_label(data_dir: &Path) -> String {
-    if let Ok(Some(manifest)) = load_manifest(data_dir) {
-        return manifest.name;
-    }
-    data_dir
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "library".to_string())
+    let config = Config::resolve(library, &daemon)?;
+    // root identity: registry
+    let entry = list_libraries()?
+        .unwrap_or_default()
+        .into_iter()
+        .find(|e| e.name == library)
+        .ok_or_else(|| {
+            eyre::eyre!("the registry no longer carries library '{library}'; run the command again")
+        })?;
+    Ok(ProfileTarget { config, entry })
 }
 
 /// Compare two profiles field by field.
@@ -813,18 +783,14 @@ impl ApplyPlan {
 }
 
 /// Derive the apply plan for profile `name` against the library
-/// `selection` resolves to. Offline and read-only: registry,
+/// registered as `library`. Offline and read-only: registry,
 /// `config.toml`, profile files, corpus stamps, and the vector-store
 /// meta — no daemon involved. Refusals that are the operator's to fix
 /// surface as [`ApplyRefusal`]; a root that does not carry the
 /// identity its registry entry caches is refused first, as
 /// [`crate::identity_check::OfflineWriteRefusal`].
-pub async fn plan_apply(
-    name: &str,
-    selection: &LibrarySelection,
-    filter: PipelineFilter,
-) -> Result<ApplyPlan> {
-    let target = resolve_target(selection)?;
+pub async fn plan_apply(name: &str, library: &str, filter: PipelineFilter) -> Result<ApplyPlan> {
+    let target = resolve_target(library)?;
     // Deriving the plan reads the root and executing it declares the
     // profile in the root's manifest: the root's identity is judged
     // before either, dry run included.

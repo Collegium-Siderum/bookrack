@@ -15,9 +15,9 @@ use std::sync::Arc;
 use bookrack_catalog::Catalog;
 use bookrack_corpus::Corpus;
 use bookrack_ops::error_class;
-use bookrack_ops::methods::dispatch::DispatchError;
+use bookrack_ops::methods::dispatch::{DispatchError, check_library_named};
 use bookrack_ops::methods::params::ParamsError;
-use bookrack_ops::methods::{SchemaFn, input_schema};
+use bookrack_ops::methods::{AccessKind, SchemaFn, input_schema};
 use bookrack_ops::reads::reference;
 use bookrack_ops::registry::LibraryHandle;
 use bookrack_ops::write_session::{ChangeSet, Region, SessionRunError};
@@ -35,6 +35,10 @@ use crate::{translate_tm, translate_write};
 pub struct TranslateTool {
     /// The tool's name.
     pub name: &'static str,
+    /// What the tool does to the library, on the storage axis the
+    /// library methods declare theirs on: a write runs inside a write
+    /// session on its library, a read opens none.
+    pub access: AccessKind,
     /// What the tool does, as an MCP client reads it in the tool list.
     pub summary: &'static str,
     /// The schema of its params.
@@ -45,6 +49,7 @@ pub struct TranslateTool {
 pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     TranslateTool {
         name: "translate.fetch_segment",
+        access: AccessKind::Read,
         summary: "Fetch everything a translation prompt for one segment needs: the \
                   source text, the unit outline, neighbouring segments, the texts \
                   already recorded, witness pointers, the sealed history of the \
@@ -71,6 +76,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.tm_search",
+        access: AccessKind::Read,
         summary: "Search the translation memory for sealed segments whose source \
                   resembles `text` in the same language pair (`source_lang` to \
                   `target_lang`). `score` is cosine similarity weighted by \
@@ -83,6 +89,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.list_pending",
+        access: AccessKind::Read,
         summary: "List the units of one book (`intake_id`) and target language that \
                   still carry draft or proposed segments, in unit order, each with \
                   its pending segment ids and counts, plus totals over the whole \
@@ -92,6 +99,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.plan",
+        access: AccessKind::Write,
         summary: "Plan the translation of one book (`intake_id`) into `target_lang`: one \
                   unit per chapter or section that directly holds text, one segment per \
                   paragraph, heading, footnote or caption; quotations and poems stay \
@@ -107,6 +115,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.resegment",
+        access: AccessKind::Write,
         summary: "Replace the virgin segments of one unit (`unit_id`), those never \
                   proposed, imported or re-sliced, with `new_spans`: each a start leaf \
                   and char offset and an end leaf and char offset over the unit's own \
@@ -118,6 +127,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.propose",
+        access: AccessKind::Write,
         summary: "Record one stage of a translation on a segment: `draft` with `text`, \
                   `reflection` with `notes` (free text or a review-note JSON array, plus \
                   an optional revised `text`), or `final` with `text`, which moves the \
@@ -129,6 +139,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.seal",
+        access: AccessKind::Write,
         summary: "Lock the final text of a proposed segment. `source_kind` names where the \
                   text came from (`human`, `llm-draft`, `llm-reflected`, `edited`, \
                   `imported`) and is derived from the segment's history when absent; \
@@ -142,6 +153,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.import",
+        access: AccessKind::Write,
         summary: "Fill the empty draft segments of one unit (`unit_id`) with an existing \
                   translation, one `fills` entry per segment, aligned by the caller. \
                   Each filled segment becomes proposed with `source_kind: imported` and \
@@ -151,6 +163,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.tm_rebuild",
+        access: AccessKind::Write,
         summary: "Rebuild the translation memory from every sealed segment of the \
                   library, or of one book with `intake_id`: drop the existing rows, \
                   embed each sealed segment's source text with the library's embedding \
@@ -164,6 +177,7 @@ pub const TRANSLATE_TOOLS: &[TranslateTool] = &[
     },
     TranslateTool {
         name: "translate.glossary_propose",
+        access: AccessKind::Write,
         summary: "Propose to the glossary. `mode: create_term` records a new source term \
                   (`scope`, `scope_ref`, `source_lang`, `source_term`, `term_kind`) with \
                   its first rendering into `target_lang` (`target_term`, absent for a \
@@ -216,7 +230,7 @@ fn parse<T: DeserializeOwned>(name: &'static str, params: Value) -> CallResult<T
     })
 }
 
-fn resolve(registry: &DaemonRegistry, library: Option<&str>) -> CallResult<Handle> {
+fn resolve(registry: &DaemonRegistry, library: &str) -> CallResult<Handle> {
     registry.get(library).map_err(|e| {
         TranslateCallError::Dispatch(DispatchError::Judged(error_class::from_registry(&e)))
     })
@@ -269,17 +283,21 @@ fn open_corpus(handle: &Handle) -> CallResult<Corpus> {
 }
 
 /// Run `tool` for a call carrying `params` and return its answer as
-/// JSON text. A read is attributed to nobody; a write runs in a write
-/// session attributed to [`Caller::mcp`].
+/// JSON text. A call naming no library is refused before anything else
+/// is read off its params, in the method dispatcher's words. A read is
+/// attributed to nobody; a write runs in a write session attributed to
+/// [`Caller::mcp`].
 pub(crate) async fn run(
     registry: &DaemonRegistry,
     tool: &'static TranslateTool,
     params: Value,
 ) -> CallResult<String> {
+    check_library_named(registry, tool.name, "library", Some(&params))
+        .map_err(TranslateCallError::Dispatch)?;
     match tool.name {
         "translate.fetch_segment" => {
             let args: translate::TranslateFetchSegmentArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, args.library.as_deref())?;
+            let handle = resolve(registry, &args.library)?;
             let ops = handle.ops();
             // The stores are released before the memory is consulted:
             // that lookup awaits the embedder, and the handles are not
@@ -313,7 +331,7 @@ pub(crate) async fn run(
         }
         "translate.tm_search" => {
             let args: translate::TranslateTmSearchArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, args.library.as_deref())?;
+            let handle = resolve(registry, &args.library)?;
             let ops = handle.ops();
             let stored_stamps = {
                 let translate_store = translate::probe_translate(&ops.translate_db_path())?;
@@ -327,7 +345,7 @@ pub(crate) async fn run(
         }
         "translate.list_pending" => {
             let args: translate::TranslateListPendingArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, args.library.as_deref())?;
+            let handle = resolve(registry, &args.library)?;
             let translate_store = translate::probe_translate(&handle.ops().translate_db_path())?;
             text(&translate::list_pending_logic(
                 translate_store.as_ref(),
@@ -336,7 +354,7 @@ pub(crate) async fn run(
         }
         "translate.plan" => {
             let args: translate_write::TranslatePlanArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, Some(&args.library))?;
+            let handle = resolve(registry, &args.library)?;
             in_session(registry, &handle, async move |handle, ctx| {
                 let translate = open_translate(handle)?;
                 let corpus = open_corpus(handle)?;
@@ -348,7 +366,7 @@ pub(crate) async fn run(
         }
         "translate.resegment" => {
             let args: translate_write::TranslateResegmentArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, Some(&args.library))?;
+            let handle = resolve(registry, &args.library)?;
             in_session(registry, &handle, async move |handle, ctx| {
                 let translate = open_translate(handle)?;
                 let corpus = open_corpus(handle)?;
@@ -360,7 +378,7 @@ pub(crate) async fn run(
         }
         "translate.propose" => {
             let args: translate_write::TranslateProposeArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, Some(&args.library))?;
+            let handle = resolve(registry, &args.library)?;
             in_session(registry, &handle, async move |handle, ctx| {
                 let translate = open_translate(handle)?;
                 text(&translate_write::propose_logic(&translate, ctx, &args)?)
@@ -369,7 +387,7 @@ pub(crate) async fn run(
         }
         "translate.seal" => {
             let args: translate_write::TranslateSealArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, Some(&args.library))?;
+            let handle = resolve(registry, &args.library)?;
             in_session(registry, &handle, async move |handle, ctx| {
                 let translate = open_translate(handle)?;
                 let ops = handle.ops();
@@ -388,7 +406,7 @@ pub(crate) async fn run(
         }
         "translate.import" => {
             let args: translate_write::TranslateImportArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, Some(&args.library))?;
+            let handle = resolve(registry, &args.library)?;
             in_session(registry, &handle, async move |handle, ctx| {
                 let translate = open_translate(handle)?;
                 text(&translate_write::import_logic(&translate, ctx, &args)?)
@@ -397,7 +415,7 @@ pub(crate) async fn run(
         }
         "translate.tm_rebuild" => {
             let args: translate_write::TranslateTmRebuildArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, Some(&args.library))?;
+            let handle = resolve(registry, &args.library)?;
             in_session(registry, &handle, async move |handle, ctx| {
                 let translate = open_translate(handle)?;
                 let ops = handle.ops();
@@ -413,7 +431,7 @@ pub(crate) async fn run(
         }
         "translate.glossary_propose" => {
             let args: translate_write::TranslateGlossaryProposeArgs = parse(tool.name, params)?;
-            let handle = resolve(registry, Some(&args.library))?;
+            let handle = resolve(registry, &args.library)?;
             in_session(registry, &handle, async move |handle, ctx| {
                 let translate = open_translate(handle)?;
                 text(&translate_write::glossary_propose_logic(

@@ -47,18 +47,10 @@ pub fn selection_origins(env: &EnvSnapshot) -> Vec<KnobOrigin> {
 
 /// The rows that are one library's, for the library `cfg` resolved to:
 /// how its root was chosen, where its backups go, the embed model its
-/// index profile declares, and its search preferences. `env` is the
-/// environment of the process serving it, which the first two read.
-pub fn library_origins(
-    env: &EnvSnapshot,
-    cfg: &Config,
-    profile_model: Option<&str>,
-) -> Vec<KnobOrigin> {
-    let get = |name: &str| env.get(name);
-    let mut rows = vec![
-        data_dir_row(get, env.dotenv(), Some(cfg)),
-        backup_dir_row(get, env.dotenv(), Some(cfg)),
-    ];
+/// index profile declares, and its search preferences. The backup row
+/// is the one `cfg` settled when it was resolved.
+pub fn library_origins(cfg: &Config, profile_model: Option<&str>) -> Vec<KnobOrigin> {
+    let mut rows = vec![data_dir_row(Some(cfg)), cfg.backup_dir_origin().clone()];
     rows.extend(
         LibraryConfig::resolve(&cfg.root_config, profile_model)
             .origins()
@@ -110,7 +102,7 @@ fn knob_origins_from(
     let mut rows = vec![
         crate::no_dotenv_knob(get(crate::NO_DOTENV_ENV)),
         crate::registry_knob(get(crate::REGISTRY_ENV), dotenv),
-        data_dir_row(&get, dotenv, root),
+        data_dir_row(root),
         crate::ollama_url_knob(get(crate::OLLAMA_URL_ENV), dotenv),
         backup_dir_row(&get, dotenv, root),
         crate::daemon_state_dir_knob(get(crate::DAEMON_STATE_DIR_ENV), dotenv),
@@ -263,35 +255,25 @@ fn override_site(name: &str) -> Option<&'static str> {
 }
 
 /// The data-root row. Either way it carries the whole ladder, so the
-/// places a root can be selected from are named whether or not one
-/// was.
-///
-/// Takes the dotenv record like every other row here: the ladder's
-/// environment rung is a variable, and which of the file and the shell
-/// set it is a question only the record can answer.
-fn data_dir_row(
-    get: impl Fn(&str) -> Option<String>,
-    dotenv: Option<DotenvSupply<'_>>,
-    root: Option<&Config>,
-) -> KnobOrigin {
-    let env = get(crate::DATA_DIR_ENV);
+/// place a root is selected from is named whether or not one was.
+fn data_dir_row(root: Option<&Config>) -> KnobOrigin {
     match root {
-        Some(cfg) => crate::data_dir_knob(cfg.data_dir(), cfg.source(), env, dotenv),
-        None => crate::unresolved_data_dir_knob(env, dotenv),
+        Some(cfg) => crate::data_dir_knob(cfg.data_dir(), cfg.source()),
+        None => crate::unresolved_data_dir_knob(),
     }
 }
 
-/// The backup-directory row. Its lower layer is derived from the data
-/// root, so with no root that layer has nothing to offer.
+/// The backup-directory row: the one a resolved root settled, or, with
+/// no root, the environment layer over a lower layer that has nothing
+/// to offer.
 fn backup_dir_row(
     get: impl Fn(&str) -> Option<String>,
     dotenv: Option<DotenvSupply<'_>>,
     root: Option<&Config>,
 ) -> KnobOrigin {
-    let env = get(crate::BACKUP_DIR_ENV);
     match root {
-        Some(cfg) => crate::backup_dir_knob(cfg.data_dir(), env, dotenv),
-        None => crate::unrooted_backup_dir_knob(env, dotenv),
+        Some(cfg) => cfg.backup_dir_origin().clone(),
+        None => crate::unrooted_backup_dir_knob(get(crate::BACKUP_DIR_ENV), dotenv),
     }
 }
 
@@ -464,24 +446,16 @@ mod tests {
 
     /// The data-root row is derived from the rung the resolution
     /// already recorded, so it and `library.info` cannot disagree
-    /// about which source won. Every variant maps, and the two registry
-    /// rungs stay distinguishable by site.
+    /// about which source won. Every variant maps, each to a site of
+    /// its own.
     #[test]
     fn every_resolution_source_maps_to_a_layer_and_a_distinct_site() {
         use crate::ResolutionSource::*;
-        let all = [
-            DataDirFlag,
-            LibraryFlag,
-            EnvVar,
-            PortableExeNeighbor,
-            RegistryDefault,
-            DefaultRegistryDefault,
-            Explicit,
-        ];
+        let all = [LibraryFlag, Explicit];
 
         let mut sites = Vec::new();
         for source in all {
-            let knob = crate::data_dir_knob(std::path::Path::new("/somewhere"), source, None, None);
+            let knob = crate::data_dir_knob(std::path::Path::new("/somewhere"), source);
             assert_eq!(knob.key, "data_dir");
             assert_eq!(
                 knob.value.as_deref(),
@@ -493,17 +467,6 @@ mod tests {
             assert_eq!(knob.site, site, "{source:?}");
             sites.push(site);
         }
-
-        assert_eq!(
-            RegistryDefault.as_layer().0,
-            DefaultRegistryDefault.as_layer().0,
-            "both registry rungs are the registry layer"
-        );
-        assert_ne!(
-            RegistryDefault.as_layer().1,
-            DefaultRegistryDefault.as_layer().1,
-            "the two registry rungs must stay distinguishable by site"
-        );
 
         let mut unique = sites.clone();
         unique.sort_unstable();
@@ -797,15 +760,11 @@ mod tests {
     /// `every_resolver_env_constant_reaches_a_row` verifies only that
     /// it is read.
     ///
-    /// Run against both root shapes. With a root resolved the data-root
-    /// row takes a different path, and that is the path where the
-    /// variable used to disappear.
+    /// Run against both root shapes: the rows a resolved root adds must
+    /// not crowd out a variable the process-level rows name.
     #[test]
     fn every_env_constant_is_named_by_some_row_chain_with_nothing_set() {
-        // A root the flag won, not the variable: that is the shape
-        // where the variable has no value of its own to carry and can
-        // fall out of the row unnoticed.
-        let resolved = root_resolved_by(crate::ResolutionSource::DataDirFlag, "/sandbox/root");
+        let resolved = root_resolved_by(crate::ResolutionSource::LibraryFlag, "/sandbox/root");
         for root in [None, Some(&resolved)] {
             let rows = knob_origins_from(|_| None, None, root, None);
             let sited: Vec<&str> = rows
@@ -825,28 +784,6 @@ mod tests {
         }
     }
 
-    /// The data-root row names the whole ladder even once a root is
-    /// resolved, so the variable an operator would reach for does not
-    /// vanish on exactly the machines where resolution succeeds.
-    #[test]
-    fn the_resolved_data_root_row_still_names_the_variable_that_can_set_it() {
-        let knob = crate::data_dir_knob(
-            std::path::Path::new("/somewhere"),
-            crate::ResolutionSource::DataDirFlag,
-            None,
-            None,
-        );
-
-        let sites: Vec<&str> = knob.chain.iter().map(|s| s.site.as_str()).collect();
-        assert!(
-            sites.contains(&crate::DATA_DIR_ENV),
-            "the resolved row dropped {}: {sites:?}",
-            crate::DATA_DIR_ENV
-        );
-        assert_eq!(knob.value.as_deref(), Some("/somewhere"));
-        assert_eq!(knob.layer, Layer::Flag);
-    }
-
     /// A resolved root, as the rows see it once resolution has recorded
     /// which rung spoke.
     fn root_resolved_by(source: crate::ResolutionSource, dir: &str) -> Config {
@@ -856,238 +793,8 @@ mod tests {
             source,
             root_config: RootConfig::default(),
             config_notices: Vec::new(),
-            shadowed_default: None,
-            library_identification: None,
-            unusable_registry: None,
+            backup_dir: crate::backup_dir_knob(std::path::Path::new(dir), None, None),
         }
-    }
-
-    /// A data root the file supplied is credited to the file, the way
-    /// every other knob it supplies already is.
-    ///
-    /// The variable and the file are indistinguishable by the time
-    /// resolution reads the environment, so a row naming the variable
-    /// sends an operator hunting through a shell that set nothing —
-    /// while the line that actually decided the root sits in a file the
-    /// row never mentions.
-    #[test]
-    fn a_data_root_the_dotenv_file_supplied_is_credited_to_the_file() {
-        let load = dotenv_load("/sandbox/.env", &[crate::DATA_DIR_ENV]);
-        let root = root_resolved_by(crate::ResolutionSource::EnvVar, "/sandbox/root");
-        let rows = knob_origins_from(
-            only(crate::DATA_DIR_ENV, "/sandbox/root"),
-            Some(load.supply()),
-            Some(&root),
-            None,
-        );
-        let data_dir = row(&rows, "data_dir");
-
-        assert_eq!(
-            data_dir.layer,
-            Layer::Dotenv,
-            "the file supplied the root but the row credits {} @ {}",
-            data_dir.layer.as_str(),
-            data_dir.site
-        );
-        assert_eq!(data_dir.site, "/sandbox/.env");
-        assert_eq!(data_dir.value.as_deref(), Some("/sandbox/root"));
-        assert!(
-            data_dir.chain.iter().any(|s| s.layer == Layer::Dotenv),
-            "the ladder never names the file: {:?}",
-            data_dir.chain
-        );
-    }
-
-    /// A file line the real environment beat is a losing layer, not an
-    /// absent one — the same claim
-    /// `a_dotenv_line_the_environment_beat_is_reported_as_shadowed`
-    /// makes for the variables, held here for the one rung of the
-    /// data-root ladder that is itself a variable.
-    #[test]
-    fn a_dotenv_data_root_line_the_environment_beat_is_reported_as_shadowed() {
-        let load = dotenv_eclipsed("/sandbox/.env", crate::DATA_DIR_ENV, "/sandbox/from-file");
-        let root = root_resolved_by(crate::ResolutionSource::EnvVar, "/sandbox/from-shell");
-        let rows = knob_origins_from(
-            only(crate::DATA_DIR_ENV, "/sandbox/from-shell"),
-            Some(load.supply()),
-            Some(&root),
-            None,
-        );
-        let data_dir = row(&rows, "data_dir");
-
-        assert_eq!(data_dir.layer, Layer::Environment);
-        assert_eq!(data_dir.value.as_deref(), Some("/sandbox/from-shell"));
-        assert!(
-            data_dir
-                .shadowed
-                .iter()
-                .any(|s| s.layer == Layer::Dotenv && s.value == "/sandbox/from-file"),
-            "the file's own root vanished from the row: {:?}",
-            data_dir.shadowed
-        );
-    }
-
-    /// An eclipsed data-root line is reported even when the environment
-    /// rung of the ladder took no value at all.
-    #[test]
-    fn an_eclipsed_data_root_line_is_reported_when_the_environment_rung_is_silent() {
-        let load = dotenv_eclipsed("/sandbox/.env", crate::DATA_DIR_ENV, "/sandbox/from-file");
-        let root = root_resolved_by(
-            crate::ResolutionSource::RegistryDefault,
-            "/sandbox/registry",
-        );
-        let rows = knob_origins_from(
-            only(crate::DATA_DIR_ENV, "  "),
-            Some(load.supply()),
-            Some(&root),
-            None,
-        );
-        let data_dir = row(&rows, "data_dir");
-
-        assert_eq!(data_dir.value.as_deref(), Some("/sandbox/registry"));
-        assert_eq!(data_dir.layer, Layer::Registry);
-        assert!(
-            data_dir.chain.iter().any(|s| s.layer == Layer::Dotenv),
-            "the ladder never names the file: {:?}",
-            data_dir.chain
-        );
-        assert!(
-            data_dir
-                .shadowed
-                .iter()
-                .any(|s| s.layer == Layer::Dotenv && s.value == "/sandbox/from-file"),
-            "the file's own root vanished from the row: {:?}",
-            data_dir.shadowed
-        );
-    }
-
-    /// The same claim on the path where a flag short-circuits the ladder
-    /// above the environment rung.
-    #[test]
-    fn an_eclipsed_data_root_line_is_reported_when_a_flag_won() {
-        let load = dotenv_eclipsed("/sandbox/.env", crate::DATA_DIR_ENV, "/sandbox/from-file");
-        let root = root_resolved_by(crate::ResolutionSource::DataDirFlag, "/sandbox/flag");
-        let rows = knob_origins_from(
-            only(crate::DATA_DIR_ENV, "/sandbox/from-shell"),
-            Some(load.supply()),
-            Some(&root),
-            None,
-        );
-        let data_dir = row(&rows, "data_dir");
-
-        assert_eq!(data_dir.value.as_deref(), Some("/sandbox/flag"));
-        assert_eq!(data_dir.layer, Layer::Flag);
-        assert!(
-            data_dir
-                .shadowed
-                .iter()
-                .any(|s| s.layer == Layer::Dotenv && s.value == "/sandbox/from-file"),
-            "the file's own root vanished from the row: {:?}",
-            data_dir.shadowed
-        );
-    }
-
-    /// A data-root variable a flag outranked is a losing layer, not an
-    /// absent one, on either flag. The variable is read, not computed,
-    /// so what it held is known whichever rung won.
-    #[test]
-    fn a_data_root_variable_a_flag_outranked_is_reported_as_shadowed() {
-        for source in [
-            crate::ResolutionSource::DataDirFlag,
-            crate::ResolutionSource::LibraryFlag,
-        ] {
-            let root = root_resolved_by(source, "/sandbox/flag");
-            let rows = knob_origins_from(
-                only(crate::DATA_DIR_ENV, "/sandbox/from-shell"),
-                None,
-                Some(&root),
-                None,
-            );
-            let data_dir = row(&rows, "data_dir");
-
-            assert_eq!(data_dir.value.as_deref(), Some("/sandbox/flag"));
-            assert_eq!(data_dir.layer, Layer::Flag, "{source:?}");
-            assert!(
-                data_dir
-                    .shadowed
-                    .iter()
-                    .any(|s| s.layer == Layer::Environment
-                        && s.site == crate::DATA_DIR_ENV
-                        && s.value == "/sandbox/from-shell"),
-                "{source:?}: the variable's own root vanished from the row: {:?}",
-                data_dir.shadowed
-            );
-        }
-    }
-
-    /// A data root the file supplied and a flag outranked is credited to
-    /// the file, not to a shell that set nothing. The loader wrote the
-    /// file's value into the environment, which is where `get` finds it.
-    #[test]
-    fn a_data_root_the_dotenv_file_supplied_is_reported_when_a_flag_won() {
-        let load = dotenv_load("/sandbox/.env", &[crate::DATA_DIR_ENV]);
-        let root = root_resolved_by(crate::ResolutionSource::LibraryFlag, "/sandbox/flag");
-        let rows = knob_origins_from(
-            only(crate::DATA_DIR_ENV, "/sandbox/from-file"),
-            Some(load.supply()),
-            Some(&root),
-            None,
-        );
-        let data_dir = row(&rows, "data_dir");
-
-        assert_eq!(data_dir.value.as_deref(), Some("/sandbox/flag"));
-        assert_eq!(data_dir.layer, Layer::Flag);
-        assert_eq!(
-            data_dir
-                .shadowed
-                .iter()
-                .map(|s| (s.layer, s.site.as_str(), s.value.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(Layer::Dotenv, "/sandbox/.env", "/sandbox/from-file")],
-            "the file's root is missing, or is credited to the shell"
-        );
-    }
-
-    /// A blank data-root variable offers nothing whichever rung won, so
-    /// reading it on every path adds no losing layer.
-    #[test]
-    fn a_blank_data_root_variable_a_flag_outranked_adds_no_layer() {
-        let root = root_resolved_by(crate::ResolutionSource::DataDirFlag, "/sandbox/flag");
-        let rows = knob_origins_from(only(crate::DATA_DIR_ENV, "  "), None, Some(&root), None);
-        let data_dir = row(&rows, "data_dir");
-
-        assert_eq!(data_dir.layer, Layer::Flag);
-        assert!(
-            data_dir.shadowed.is_empty(),
-            "a blank variable was reported as a value: {:?}",
-            data_dir.shadowed
-        );
-    }
-
-    /// The credit holds on the path where resolution failed: a root the
-    /// file pointed at and that does not exist is exactly the case an
-    /// operator is debugging, and sending them to the wrong file is
-    /// worst there.
-    #[test]
-    fn an_unresolved_data_root_the_dotenv_file_pointed_at_names_the_file() {
-        let load = dotenv_load("/sandbox/.env", &[crate::DATA_DIR_ENV]);
-        let rows = knob_origins_from(
-            only(crate::DATA_DIR_ENV, "/sandbox/nope"),
-            Some(load.supply()),
-            None,
-            None,
-        );
-        let data_dir = row(&rows, "data_dir");
-
-        assert_eq!(
-            data_dir.layer,
-            Layer::Dotenv,
-            "the failed resolution reports {} @ {}",
-            data_dir.layer.as_str(),
-            data_dir.site
-        );
-        assert_eq!(data_dir.site, "/sandbox/.env");
-        assert_eq!(data_dir.value.as_deref(), Some("/sandbox/nope"));
     }
 
     /// A dependency nothing holds still reports every place that was

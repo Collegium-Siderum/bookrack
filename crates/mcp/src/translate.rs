@@ -75,7 +75,8 @@ const REFS_MIN_SEVERITY: &str = "warn";
 /// addresses is given.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TranslateFetchSegmentArgs {
-    pub library: Option<String>,
+    /// The library to read. Required.
+    pub library: String,
     /// The segment to fetch.
     pub segment_id: Option<i64>,
     /// A corpus leaf to fetch the segment covering; the first of
@@ -271,7 +272,8 @@ pub struct TranslateFetchSegmentResult {
 /// Arguments for `translate.tm_search`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TranslateTmSearchArgs {
-    pub library: Option<String>,
+    /// The library whose memory to search. Required.
+    pub library: String,
     pub text: String,
     pub source_lang: String,
     pub target_lang: String,
@@ -290,7 +292,8 @@ pub struct TranslateTmSearchResult {
 /// Arguments for `translate.list_pending`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TranslateListPendingArgs {
-    pub library: Option<String>,
+    /// The library to read. Required.
+    pub library: String,
     pub intake_id: i64,
     pub target_lang: String,
 }
@@ -1352,7 +1355,7 @@ mod tests {
 
     fn fetch(segment_id: i64) -> TranslateFetchSegmentArgs {
         TranslateFetchSegmentArgs {
-            library: None,
+            library: "fixture".into(),
             segment_id: Some(segment_id),
             node_id: None,
             target_lang: None,
@@ -1363,7 +1366,7 @@ mod tests {
 
     fn by_node(node_id: NodeId, target_lang: &str) -> TranslateFetchSegmentArgs {
         TranslateFetchSegmentArgs {
-            library: None,
+            library: "fixture".into(),
             segment_id: None,
             node_id: Some(node_id.get()),
             target_lang: Some(target_lang.to_owned()),
@@ -2228,7 +2231,7 @@ mod tests {
         let got = list_pending_logic(
             Some(&translate),
             &TranslateListPendingArgs {
-                library: None,
+                library: "fixture".into(),
                 intake_id: 1,
                 target_lang: "zh".into(),
             },
@@ -2252,7 +2255,7 @@ mod tests {
         let err = list_pending_logic(
             Some(&translate),
             &TranslateListPendingArgs {
-                library: None,
+                library: "fixture".into(),
                 intake_id: 1,
                 target_lang: " ".into(),
             },
@@ -2271,7 +2274,7 @@ mod tests {
         limit: Option<u32>,
     ) -> TranslateTmSearchArgs {
         TranslateTmSearchArgs {
-            library: None,
+            library: "fixture".into(),
             text: text.into(),
             source_lang: source_lang.into(),
             target_lang: target_lang.into(),
@@ -2608,7 +2611,7 @@ mod tests {
         let got = list_pending_logic(
             translate.as_ref(),
             &TranslateListPendingArgs {
-                library: None,
+                library: "fixture".into(),
                 intake_id: 1,
                 target_lang: "zh".into(),
             },

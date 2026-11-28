@@ -1,100 +1,77 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Carries the invocation's `--library` onto the wire.
+//! Carries the invocation's `--library` onto the wire, and refuses a
+//! library-level call that names none before it is sent.
 //!
 //! A control-plane method either takes a library selection or it does
 //! not, and which one it is belongs to the handler that reads the
 //! parameter. The client therefore asks the runtime's method registry
-//! — [`library_key_for`] and [`refuses_library`] — rather than keeping
-//! a list of its own that would have to be corrected twice.
+//! — [`library_key_for`], [`requires_library`], and
+//! [`refuses_library`] — rather than keeping a list of its own that
+//! would have to be corrected twice.
 //!
-//! Three outcomes, one per row of that registry:
+//! Every call this client sends is a [`PreparedCall`], and the only way
+//! to get one is [`prepare`]. Four outcomes, one per row of that
+//! registry:
 //!
-//! * a method that takes a selection gets it injected under the key it
-//!   declares (`library` everywhere but `library.info`, whose own
-//!   `name` parameter predates the shared spelling);
+//! * a method that acts on one library gets the selection injected
+//!   under the key it declares (`library` everywhere but
+//!   `library.info`, whose own `name` parameter predates the shared
+//!   spelling), and is **refused** when the params end up naming none:
+//!   the daemon would refuse it anyway, and refusing here comes before
+//!   the connection, a confirmation prompt, or an event subscription;
+//! * a method whose library is optional — `doctor.gather` — gets the
+//!   selection when there is one and goes out without it otherwise;
 //! * a method that describes the process rather than a library —
 //!   `daemon.*`, the queue verbs, `logs.tail` — is left alone: the
 //!   selection is meaningless there, and meaningless is not the same
 //!   as wrong;
 //! * a method that answers about the daemon or about every library at
-//!   once is **refused**. Sending the call and letting the selection
-//!   evaporate would answer a question the operator did not ask.
+//!   once is **refused** when a selection is held. Sending the call and
+//!   letting the selection evaporate would answer a question the
+//!   operator did not ask.
 //!
 //! A selection the caller wrote out by hand always wins: the injection
 //! only fills a key that is absent, so `bookrack rpc call` stays an
-//! escape hatch rather than a surface with opinions.
+//! escape hatch rather than a surface with opinions. A method this
+//! build does not know is forwarded untouched.
+//!
+//! A command that acts on one library in this process, with no daemon,
+//! takes its library through [`offline_library`] or [`resolve_offline`]
+//! instead, and is refused in the same words when it names none.
 
 use std::sync::OnceLock;
 
-use bookrack_config::LibrarySelection;
+use bookrack_config::{
+    Config, ConfigError, DaemonConfig, DaemonFlags, EnvSnapshot, LibrarySelection,
+};
 use bookrack_core::{Problem, ProblemData};
-use bookrack_runtime::control::methods::{library_key_for, refuses_library};
+use bookrack_runtime::control::methods::{library_key_for, refuses_library, requires_library};
 use serde_json::Value;
 
 use crate::error::BookrackCliError;
 
-static PENDING: OnceLock<LibrarySelection> = OnceLock::new();
 static SELECTED: OnceLock<Option<Selected>> = OnceLock::new();
 
-/// The library a daemon-routed invocation acts on, once settled.
+/// The library a daemon-routed invocation acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
-    /// The name the daemon serves the library under: a registry name,
-    /// or the in-memory key of a root selected by path.
+    /// The registry name the daemon serves the library under.
     pub name: String,
-    /// Whether the selection is the root the daemon came up under,
-    /// reached by path. A process-level method reports on that very
-    /// root, so the selection is honoured by leaving such a call alone
-    /// rather than refusing it; a routed method still gets the name.
-    pub bring_up_root: bool,
 }
 
 impl Selected {
-    /// A selection by registry name, or by a path the registry claims.
+    /// A selection by registry name.
     pub fn named(name: impl Into<String>) -> Selected {
-        Selected {
-            name: name.into(),
-            bring_up_root: false,
-        }
-    }
-
-    /// A path selection the daemon answered is the root it came up
-    /// under, served as `name`.
-    pub fn bring_up_root(name: impl Into<String>) -> Selected {
-        Selected {
-            name: name.into(),
-            bring_up_root: true,
-        }
+        Selected { name: name.into() }
     }
 }
 
-/// Record what a daemon-routed invocation selected, before anything is
-/// known about which library that is. Installed at startup; read once a
-/// connection exists, by the client code that settles it into a name.
-///
-/// A locally resolving command installs nothing: its selection never
+/// Install the library this invocation names, once, before any call is
+/// prepared. A second call is ignored, mirroring [`crate::render::init`]:
+/// the selection is a property of the process, not of a call site. A
+/// locally resolving command installs nothing: its selection never
 /// travels.
-pub fn init_pending(selection: LibrarySelection) {
-    let _ = PENDING.set(selection);
-}
-
-/// The selection waiting to be settled, or `None` when this invocation
-/// installed none.
-pub fn pending() -> Option<&'static LibrarySelection> {
-    PENDING.get()
-}
-
-/// Install the library this invocation names, once, before any call
-/// goes out. A second call is ignored, mirroring [`crate::render::init`]:
-/// the selection is a property of the process, not of a call site.
-///
-/// A selection expressed as a path arrives here already translated:
-/// into the registry name that claims the root, or into the key the
-/// daemon serves the root under when no entry claims it. The
-/// translation is [`crate::path_sugar`] and the daemon's `status`; it
-/// happens once a connection exists, because its last question — is
-/// this a root you serve? — is the daemon's to answer.
 pub fn init(selected: Option<Selected>) {
     let _ = SELECTED.set(selected);
 }
@@ -104,53 +81,198 @@ pub fn selected() -> Option<&'static str> {
     selection().map(|s| s.name.as_str())
 }
 
-/// The settled selection, with how it was reached.
+/// The installed selection.
 fn selection() -> Option<&'static Selected> {
     SELECTED.get().and_then(|s| s.as_ref())
 }
 
-/// Apply the process-wide selection to one outgoing call.
-pub fn apply(method: &str, params: Value) -> Result<Value, BookrackCliError> {
-    apply_selection(selection(), method, params)
+/// One call ready to send: its method and its params, with the
+/// invocation's selection applied and the library rule checked.
+///
+/// Built only by [`prepare`], so a helper that takes one can rely on
+/// the refusal having happened already: whatever it does before sending
+/// — connect, ask for confirmation, subscribe — comes after.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedCall {
+    method: String,
+    params: Value,
 }
 
-/// [`apply`] against an explicit selection rather than the global one.
-pub fn apply_selection(
+impl PreparedCall {
+    /// The method the call goes to.
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    /// The params the call carries.
+    pub fn params(&self) -> &Value {
+        &self.params
+    }
+
+    /// The library the call names, when its method takes one and the
+    /// params carry it as a string.
+    pub fn library(&self) -> Option<&str> {
+        let key = library_key_for(&self.method)?;
+        self.params.get(key)?.as_str()
+    }
+
+    /// The call with `key` set to `value` in its params. The library key
+    /// is not one of them: what the call names was settled by
+    /// [`prepare`]. Params that are not an object are left as they are.
+    pub fn with(mut self, key: &str, value: Value) -> PreparedCall {
+        debug_assert!(
+            library_key_for(&self.method) != Some(key),
+            "the library of a prepared call is not rewritten"
+        );
+        if let Some(object) = self.params.as_object_mut() {
+            object.insert(key.to_string(), value);
+        }
+        self
+    }
+
+    /// A second call to the same method carrying `params` and the
+    /// library this one names: the execute leg of a two-step write,
+    /// which goes to the library its dry run named without settling the
+    /// selection again.
+    pub fn follow_up(&self, mut params: Value) -> PreparedCall {
+        if let (Some(key), Some(library)) = (library_key_for(&self.method), self.library())
+            && let Some(object) = params.as_object_mut()
+        {
+            object.insert(key.to_string(), Value::String(library.to_string()));
+        }
+        PreparedCall {
+            method: self.method.clone(),
+            params,
+        }
+    }
+
+    /// The method and the params, to send.
+    pub fn into_parts(self) -> (String, Value) {
+        (self.method, self.params)
+    }
+}
+
+/// Prepare one call under the process-wide selection.
+pub fn prepare(method: &str, params: Value) -> Result<PreparedCall, BookrackCliError> {
+    prepare_with(selection(), method, params)
+}
+
+/// [`prepare`] against an explicit selection rather than the global one.
+pub fn prepare_with(
     selected: Option<&Selected>,
     method: &str,
     mut params: Value,
-) -> Result<Value, BookrackCliError> {
-    let Some(selected) = selected else {
-        return Ok(params);
-    };
-    let name = selected.name.as_str();
-    if refuses_library(method) {
-        // A process-level method reports on the daemon, and the daemon
-        // is the one that came up on this root: the selection did not
-        // fall away, so the call goes out as written.
-        if selected.bring_up_root {
-            return Ok(params);
+) -> Result<PreparedCall, BookrackCliError> {
+    if let Some(selected) = selected {
+        if refuses_library(method) {
+            return Err(BookrackCliError::LibraryNotRoutable {
+                problem: not_routable(&selected.name, method),
+            });
         }
-        return Err(BookrackCliError::LibraryNotRoutable {
-            problem: not_routable(name, method),
+        if let Some(key) = library_key_for(method) {
+            if params.is_null() {
+                params = Value::Object(serde_json::Map::new());
+            }
+            // Params that are neither an object nor absent are the
+            // daemon's to reject; rewriting them here would replace its
+            // report with a different one.
+            if let Some(object) = params.as_object_mut() {
+                object
+                    .entry(key)
+                    .or_insert_with(|| Value::String(selected.name.clone()));
+            }
+        }
+    }
+    if requires_library(method)
+        && let Some(key) = library_key_for(method)
+        && !names_a_library(&params, key)
+    {
+        return Err(BookrackCliError::LibraryRequired {
+            problem: library_required(method, key),
         });
     }
-    let Some(key) = library_key_for(method) else {
-        return Ok(params);
-    };
-    if params.is_null() {
-        params = Value::Object(serde_json::Map::new());
+    Ok(PreparedCall {
+        method: method.to_string(),
+        params,
+    })
+}
+
+/// Whether `params` name a library under `key`, by the rule the daemon
+/// refuses with: absent, `null`, and empty are no name, and a value of
+/// any other shape is left for the daemon to judge.
+fn names_a_library(params: &Value, key: &str) -> bool {
+    match params.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(name)) => !name.is_empty(),
+        Some(_) => true,
     }
-    let Some(object) = params.as_object_mut() else {
-        // Neither an object nor absent: the daemon rejects the shape
-        // itself, and rewriting it here would replace that report with
-        // a different one.
-        return Ok(params);
-    };
-    object
-        .entry(key)
-        .or_insert_with(|| Value::String(name.to_string()));
-    Ok(params)
+}
+
+/// The refusal a library-level call that names no library earns.
+///
+/// This process holds no connection when it refuses, so the names it
+/// can offer are the registry's, through the listing command. The flag
+/// is the one the command spells the key with.
+fn library_required(method: &str, key: &str) -> Problem {
+    let flag = if key == "name" { "--name" } else { "--library" };
+    names_no_library(
+        format!(
+            "The `{method}` call behind it acts on one library, and the invocation names none."
+        ),
+        flag,
+    )
+}
+
+/// The three parts of a refusal for an invocation that names no
+/// library: `detail` says what needed one, the hint names `flag`.
+fn names_no_library(detail: String, flag: &str) -> Problem {
+    Problem {
+        summary: "this command names no library".to_string(),
+        data: ProblemData {
+            detail: Some(detail),
+            hint: Some(format!(
+                "Pass `{flag} <name>`; `bookrack libraries list` shows the registered names."
+            )),
+            retryable: false,
+        },
+    }
+}
+
+/// The library `command`, which acts on one library in this process,
+/// is run against: the invocation's `--library`. An invocation that
+/// names none is refused before anything is resolved, in the words a
+/// daemon-routed command is refused in.
+pub fn offline_library<'a>(
+    selection: &'a LibrarySelection,
+    command: &str,
+) -> Result<&'a str, BookrackCliError> {
+    selection
+        .library
+        .as_deref()
+        .ok_or_else(|| BookrackCliError::LibraryRequired {
+            problem: names_no_library(
+                format!("`bookrack {command}` acts on one library, and the invocation names none."),
+                "--library",
+            ),
+        })
+}
+
+/// [`offline_library`], resolved: the named library's configuration,
+/// against a daemon configuration resolved from this process's
+/// environment.
+pub fn resolve_offline(selection: &LibrarySelection, command: &str) -> eyre::Result<Config> {
+    let name = offline_library(selection, command)?;
+    // root identity: gated; every caller of resolve_offline carries its own marker
+    Ok(resolve_named(name)?)
+}
+
+/// Resolve the library registered as `name` against a daemon
+/// configuration resolved from this process's environment: the one
+/// resolution every command that reads a library in this process makes.
+pub fn resolve_named(name: &str) -> Result<Config, ConfigError> {
+    let daemon = DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default());
+    // root identity: gated; every caller of resolve_named carries its own marker
+    Config::resolve(name, &daemon)
 }
 
 /// The refusal a method that cannot take a selection earns.
@@ -192,22 +314,13 @@ mod tests {
         Some(Selected::named(name))
     }
 
-    /// The root the daemon came up under, selected by path, is the
-    /// subject of a process-level method already: the call goes out as
-    /// written. A routed method still gets the name, and a selection
-    /// reached any other way is refused as before.
-    #[test]
-    fn the_bring_up_root_passes_process_methods_through_and_names_routed_ones() {
-        let root = Selected::bring_up_root("default");
-        let params = apply_selection(Some(&root), "status", json!({}))
-            .expect("the bring-up root is what status reports on");
-        assert_eq!(params, json!({}));
-
-        let params = apply_selection(Some(&root), "library.info", json!({})).unwrap();
-        assert_eq!(params, json!({"name": "default"}));
-
-        apply_selection(Some(&Selected::named("default")), "status", json!({}))
-            .expect_err("a selection reached by name is still refused on status");
+    /// The params [`prepare_with`] would send.
+    fn sent(
+        selected: Option<&Selected>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BookrackCliError> {
+        prepare_with(selected, method, params).map(|call| call.params().clone())
     }
 
     /// The key comes from the registry, not from this module:
@@ -216,16 +329,16 @@ mod tests {
     /// hand-written key in the injector fail.
     #[test]
     fn injection_uses_the_key_the_registry_declares() {
-        let params = apply_selection(named("beta").as_ref(), "library.stats", json!({})).unwrap();
+        let params = sent(named("beta").as_ref(), "library.stats", json!({})).unwrap();
         assert_eq!(params, json!({"library": "beta"}));
 
-        let params = apply_selection(named("beta").as_ref(), "library.info", json!({})).unwrap();
+        let params = sent(named("beta").as_ref(), "library.info", json!({})).unwrap();
         assert_eq!(params, json!({"name": "beta"}));
     }
 
     #[test]
     fn null_params_become_an_object_so_the_selection_survives() {
-        let params = apply_selection(named("beta").as_ref(), "library.stats", Value::Null).unwrap();
+        let params = sent(named("beta").as_ref(), "library.stats", Value::Null).unwrap();
         assert_eq!(params, json!({"library": "beta"}));
     }
 
@@ -233,7 +346,7 @@ mod tests {
     /// already in the params is their decision and outranks the flag.
     #[test]
     fn a_hand_written_key_outranks_the_flag() {
-        let params = apply_selection(
+        let params = sent(
             named("beta").as_ref(),
             "library.stats",
             json!({"library": "alpha"}),
@@ -243,12 +356,14 @@ mod tests {
     }
 
     /// Process-facing methods are left exactly as they were: no
-    /// injection, no refusal.
+    /// injection, no refusal, with a selection or without one.
     #[test]
     fn process_methods_pass_through_untouched() {
         for method in ["queue.list", "daemon.version", "logs.tail"] {
-            let params = apply_selection(named("beta").as_ref(), method, json!({"n": 5})).unwrap();
-            assert_eq!(params, json!({"n": 5}), "{method} must not be rewritten");
+            for selected in [named("beta"), None] {
+                let params = sent(selected.as_ref(), method, json!({"n": 5})).unwrap();
+                assert_eq!(params, json!({"n": 5}), "{method} must not be rewritten");
+            }
         }
     }
 
@@ -258,7 +373,7 @@ mod tests {
     #[test]
     fn methods_that_cannot_route_are_refused_with_three_parts() {
         for method in ["status", "daemon.status", "library.list"] {
-            let err = apply_selection(named("beta").as_ref(), method, json!({}))
+            let err = sent(named("beta").as_ref(), method, json!({}))
                 .expect_err("{method} must refuse an explicit selection");
             let BookrackCliError::LibraryNotRoutable { problem } = err else {
                 panic!("{method} refused with the wrong variant");
@@ -286,19 +401,73 @@ mod tests {
     #[test]
     fn the_two_diagnostics_take_the_selection_under_library() {
         for method in ["doctor.gather", "diagnose.run"] {
-            let params = apply_selection(named("beta").as_ref(), method, Value::Null).unwrap();
+            let params = sent(named("beta").as_ref(), method, Value::Null).unwrap();
             assert_eq!(params, json!({"library": "beta"}), "{method}");
         }
     }
 
-    /// Without a `--library` nothing changes — including on the
-    /// methods that would otherwise refuse.
+    /// A method that acts on one library and ends up naming none is
+    /// refused here, and the hint names the flag that spells its key:
+    /// absent, `null`, and empty alike. `doctor.gather`, whose library
+    /// is optional, goes out unnamed.
     #[test]
-    fn no_selection_leaves_every_method_alone() {
-        for method in ["library.stats", "status", "diagnose.run"] {
-            let params = apply_selection(None, method, json!({"a": 1})).unwrap();
-            assert_eq!(params, json!({"a": 1}), "{method}");
+    fn a_library_level_call_naming_no_library_is_refused() {
+        for (method, params, flag) in [
+            ("library.stats", json!({}), "--library"),
+            ("library.stats", Value::Null, "--library"),
+            ("library.stats", json!({"library": null}), "--library"),
+            ("library.stats", json!({"library": ""}), "--library"),
+            ("diagnose.run", json!({"days": 3}), "--library"),
+            ("library.info", json!({}), "--name"),
+        ] {
+            let err = sent(None, method, params.clone())
+                .expect_err("a call naming no library must be refused");
+            let BookrackCliError::LibraryRequired { problem } = err else {
+                panic!("{method} {params} refused with the wrong variant");
+            };
+            assert_eq!(problem.summary, "this command names no library");
+            assert!(
+                problem
+                    .data
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains(method)),
+                "{problem:?}"
+            );
+            let hint = problem.data.hint.as_deref().unwrap_or("");
+            assert!(hint.contains(flag), "{method}: {hint}");
+            assert!(hint.contains("libraries list"), "{method}: {hint}");
         }
+        assert_eq!(
+            sent(None, "doctor.gather", Value::Null).unwrap(),
+            Value::Null
+        );
+        for written in [json!({"library": "alpha"}), json!({"library": 7})] {
+            assert_eq!(
+                sent(None, "library.stats", written.clone()).unwrap(),
+                written,
+                "a key the caller wrote is the daemon's to judge"
+            );
+        }
+    }
+
+    /// The execute leg goes to the library the dry run named, whatever
+    /// its own params say, and keeps them otherwise.
+    #[test]
+    fn a_follow_up_names_the_library_of_the_call_it_follows() {
+        let dry = prepare_with(named("beta").as_ref(), "remove", json!({"dry_run": true})).unwrap();
+        assert_eq!(dry.library(), Some("beta"));
+        let execute = dry.follow_up(json!({"yes": true, "plan_id": "p"}));
+        assert_eq!(execute.method(), "remove");
+        assert_eq!(
+            execute.params(),
+            &json!({"yes": true, "plan_id": "p", "library": "beta"})
+        );
+        let marked = dry.with("yes", json!(true));
+        assert_eq!(
+            marked.params(),
+            &json!({"dry_run": true, "library": "beta", "yes": true})
+        );
     }
 
     /// A name this build does not know is forwarded untouched: `rpc
@@ -306,8 +475,9 @@ mod tests {
     /// parameter for it would put words in the caller's mouth.
     #[test]
     fn an_unknown_method_is_neither_injected_nor_refused() {
-        let params =
-            apply_selection(named("beta").as_ref(), "library.no_such_method", json!({})).unwrap();
-        assert_eq!(params, json!({}));
+        for selected in [named("beta"), None] {
+            let params = sent(selected.as_ref(), "library.no_such_method", json!({})).unwrap();
+            assert_eq!(params, json!({}));
+        }
     }
 }

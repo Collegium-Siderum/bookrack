@@ -219,6 +219,6 @@ fn print_human(knobs: &[KnobOut<'_>], deps: &[DependencyOut<'_>]) {
     // the surface that reads it back is the profile one.
     println!(
         "Settings a built index carries, and the profile that stamped them: \
-         `bookrack index-profile current`."
+         `bookrack index-profile current --library <name>`."
     );
 }

@@ -17,14 +17,19 @@ use std::time::Duration;
 use bookrack_test_support::{DaemonProcess, EmbedFailure, EmbedStub, Sandbox, bookrack_cmd};
 use tokio::process::Command;
 
+/// The name each test registers the sandbox's data root under.
+const LIBRARY: &str = "main";
+
 /// Bring a daemon up on a scratch data root and run `args` through it,
 /// returning the client invocation's exit status and stderr.
 async fn client_stderr_against_daemon(args: &[&str]) -> (Option<i32>, String) {
     let sandbox = Sandbox::new();
+    sandbox.name_data_dir(LIBRARY);
     let lock_path = sandbox.tty_lock_path();
 
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
+            .library(LIBRARY)
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
@@ -35,7 +40,7 @@ async fn client_stderr_against_daemon(args: &[&str]) -> (Option<i32>, String) {
         .await
         .expect("bookrack run did not become ready");
 
-    let output = Command::from(bookrack_cmd!(&sandbox).build())
+    let output = Command::from(bookrack_cmd!(&sandbox).library(LIBRARY).build())
         .args(args)
         .output()
         .await
@@ -92,9 +97,15 @@ async fn reembed_against_a_failing_backend(failure: EmbedFailure) -> (Option<i32
     // A stub of this test's own: the switch below is flipped on it and
     // on nothing any other test in the binary is talking to.
     let stub = EmbedStub::start();
+    sandbox.name_data_dir(LIBRARY);
     let lock_path = sandbox.tty_lock_path();
 
-    let mut daemon_cmd = Command::from(bookrack_cmd!(&sandbox).ollama_url(stub.url()).build());
+    let mut daemon_cmd = Command::from(
+        bookrack_cmd!(&sandbox)
+            .library(LIBRARY)
+            .ollama_url(stub.url())
+            .build(),
+    );
     daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
@@ -110,7 +121,7 @@ async fn reembed_against_a_failing_backend(failure: EmbedFailure) -> (Option<i32
     // serves, and it leaves the chunk rows the re-embed below rewrites.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        let ingest = Command::from(bookrack_cmd!(&sandbox).build())
+        let ingest = Command::from(bookrack_cmd!(&sandbox).library(LIBRARY).build())
             .args(["ingest", book_path.to_str().expect("utf-8 path")])
             .output()
             .await
@@ -127,7 +138,7 @@ async fn reembed_against_a_failing_backend(failure: EmbedFailure) -> (Option<i32
     }
 
     stub.set_failure(failure);
-    let output = Command::from(bookrack_cmd!(&sandbox).build())
+    let output = Command::from(bookrack_cmd!(&sandbox).library(LIBRARY).build())
         .args(["vectors", "reembed", "--yes"])
         .output()
         .await
@@ -191,18 +202,29 @@ async fn a_json_run_reports_the_failure_as_one_parseable_object() {
     assert_eq!(code, Some(2));
 }
 
+/// A sandbox whose registry names `broken` at a path that is a file,
+/// not a directory, so resolving `--library broken` fails.
+fn registered_at_a_file() -> Sandbox {
+    let sandbox = Sandbox::new();
+    let not_a_dir = sandbox.path().join("not-a-directory");
+    std::fs::write(&not_a_dir, b"").expect("write file");
+    sandbox.write_registry(&format!(
+        "[libraries.broken]\ndata_dir = {:?}\n",
+        not_a_dir.display().to_string()
+    ));
+    sandbox
+}
+
 /// `doctor` draws its own table, so the reporter must stay out of the
 /// way. Adding a summary line — or, under `--json`, a whole second
 /// error object — would report the same failure twice.
 #[tokio::test]
 async fn a_self_reported_error_is_not_rendered_twice() {
-    let sandbox = Sandbox::new();
-    let not_a_dir = sandbox.path().join("not-a-directory");
-    std::fs::write(&not_a_dir, b"").expect("write file");
+    let sandbox = registered_at_a_file();
 
     for extra in [&[][..], &["--json"][..]] {
         let mut args: Vec<&str> = extra.to_vec();
-        args.extend_from_slice(&["--data-dir", not_a_dir.to_str().unwrap(), "doctor"]);
+        args.extend_from_slice(&["--library", "broken", "doctor"]);
         let output = Command::from(bookrack_cmd!(&sandbox).build())
             .args(&args)
             .output()
@@ -224,18 +246,17 @@ async fn a_self_reported_error_is_not_rendered_twice() {
 /// The three-part rendering only applies to failures the CLI
 /// classified. An unclassified one is, by construction, a suspected
 /// bug: collapsing it to a one-line summary would take away the cause
-/// chain that makes it reportable.
+/// chain that makes it reportable. An offline command resolving a root
+/// that is a file is one such failure.
 #[tokio::test]
 async fn an_unclassified_error_still_prints_the_full_cause_chain() {
-    let sandbox = Sandbox::new();
-    let not_a_dir = sandbox.path().join("not-a-directory");
-    std::fs::write(&not_a_dir, b"").expect("write file");
+    let sandbox = registered_at_a_file();
 
     let output = Command::from(bookrack_cmd!(&sandbox).build())
-        .args(["--data-dir", not_a_dir.to_str().unwrap(), "run"])
+        .args(["--library", "broken", "runs", "list"])
         .output()
         .await
-        .expect("run bookrack run");
+        .expect("run bookrack runs list");
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(

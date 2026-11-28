@@ -18,7 +18,7 @@ use std::time::Duration;
 use eyre::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::common::{build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_core::queue::QUEUE_SCHEMA_VERSION;
 use bookrack_test_support::{ProcessEnv, process_env};
 
@@ -66,7 +66,7 @@ const ID_PAPER: &str = "01890000-0000-7000-8000-000000000003";
 fn rule_row(id: &str, kind: &str, rule: &std::path::Path) -> Value {
     json!({
         "id": id,
-        "library": "",
+        "library": LIBRARY,
         "kind": kind,
         "priority": "normal",
         "op": {
@@ -180,7 +180,13 @@ async fn the_worker_carries_a_rule_job_through_the_book_pipeline() -> Result<()>
             "the failure says a rule is not a paper source: {paper}"
         );
 
-        let stats = call(&mut reader, &mut w, "library.stats", json!({})).await?;
+        let stats = call(
+            &mut reader,
+            &mut w,
+            "library.stats",
+            json!({ "library": LIBRARY }),
+        )
+        .await?;
         assert_eq!(
             stats["result"]["intake_count_by_format"]["rule-text"], 1,
             "the rule-built book is counted under its format: {stats}"
@@ -201,7 +207,7 @@ async fn the_worker_carries_a_rule_job_through_the_book_pipeline() -> Result<()>
             &mut reader,
             &mut w,
             "library.search",
-            json!({ "query": "the narrator sorted colours", "top_k": 5 }),
+            json!({ "library": LIBRARY, "query": "the narrator sorted colours", "top_k": 5 }),
         )
         .await?;
         let hits = found["result"].as_array().cloned().unwrap_or_default();

@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::params::*;
-use super::{MethodSpec, RoutedParams, Surface};
+use super::{Access, MethodSpec, RoutedParams, Selection, Surface};
 use crate::dto::writes::{
     AcknowledgeMetadataGapRequest, AddContributorOutcome, AddContributorRequest,
     ApproveMetadataRequest, ClearMetadataFieldRequest, ReauditMetadataRequest, ReauditOutcome,
@@ -100,6 +100,17 @@ where
     E: Embedder + Send + Sync + 'static,
 {
     let method = spec.wire_name(surface);
+    if let Selection::Routed {
+        control_key,
+        mcp_key,
+    } = spec.selection
+    {
+        let key = match surface {
+            Surface::ControlPlane => control_key,
+            Surface::Mcp => mcp_key,
+        };
+        check_library_named(ctx.registry, method, key, params.as_ref())?;
+    }
     let params = match params {
         None | Some(Value::Null) => json!({}),
         Some(value) => value,
@@ -517,10 +528,7 @@ where
             let region = Region::Reference {
                 book_slug: request.book_slug.clone(),
             };
-            let session = ctx
-                .registry
-                .begin_write(&handle, region, ctx.caller.clone())
-                .map_err(|busy| ops(OpsError::WriteBusy(busy)))?;
+            let session = begin_declared_write(ctx, spec, &handle, region)?;
             let receipt = session
                 .run_blocking(async move |s| writes::reference::set_overlay(s, &request))
                 .await
@@ -537,7 +545,7 @@ where
         | "metadata.approve"
         | "metadata.reject" => {
             let call = book_write(spec.name, method, surface, params)?;
-            book_metadata_write(ctx, surface, call).await
+            book_metadata_write(ctx, spec, surface, call).await
         }
         // Every row of the table has an arm above; the table's own test
         // drives each row through here.
@@ -552,10 +560,45 @@ struct NoBody {
     method: &'static str,
 }
 
+/// A write body asking for a session its row does not declare.
+#[derive(Debug, thiserror::Error)]
+enum AccessMismatch {
+    /// The row declares a read.
+    #[error("{method} is declared a read but opened a write session")]
+    DeclaredRead { method: &'static str },
+    /// The row declares a write over another kind of region.
+    #[error("{method} opened a write session over a region its row does not declare")]
+    OtherRegion { method: &'static str },
+}
+
+/// Open the write session `spec` declares, over `region`, attributed
+/// to the context's caller.
+///
+/// The row decides what may be locked; the body supplies the item. A
+/// row declaring a read, or a region of another kind than `region`, is
+/// a fault and opens nothing. The session takes the daemon's write
+/// mutex without waiting, so a concurrent write is answered busy.
+fn begin_declared_write<E: Embedder>(
+    ctx: &DispatchContext<'_, E>,
+    spec: &MethodSpec,
+    handle: &Arc<LibraryHandle<E>>,
+    region: Region,
+) -> Result<WriteSession<E>, DispatchError> {
+    let Access::Write { region: declared } = spec.access else {
+        return Err(fault(&AccessMismatch::DeclaredRead { method: spec.name }));
+    };
+    if !declared.matches_region(&region) {
+        return Err(fault(&AccessMismatch::OtherRegion { method: spec.name }));
+    }
+    ctx.registry
+        .begin_write(handle, region, ctx.caller.clone())
+        .map_err(|busy| ops(OpsError::WriteBusy(busy)))
+}
+
 /// A book-side metadata write as both surfaces ask for it: the library
 /// selector, the book, and what to do.
 struct BookWriteCall {
-    library: Option<String>,
+    library: String,
     book: i64,
     action: BookWrite,
 }
@@ -617,7 +660,7 @@ fn book_write(
                 reason: Some(p.reason),
                 confirmed: p.confirmed.unwrap_or(false),
             };
-            call(Some(p.library), p.intake_id, BookWrite::Set(request))
+            call(p.library, p.intake_id, BookWrite::Set(request))
         }
         (Surface::ControlPlane, "metadata.clear") => {
             let p: MetadataClearParams = parse(method, params)?;
@@ -635,7 +678,7 @@ fn book_write(
                 field: p.field,
                 reason: Some(p.reason),
             };
-            call(Some(p.library), p.intake_id, BookWrite::Clear(request))
+            call(p.library, p.intake_id, BookWrite::Clear(request))
         }
         (Surface::ControlPlane, "metadata.void") => {
             let p: MetadataVoidParams = parse(method, params)?;
@@ -653,7 +696,7 @@ fn book_write(
                 field: p.field,
                 reason: Some(p.reason),
             };
-            call(Some(p.library), p.intake_id, BookWrite::Void(request))
+            call(p.library, p.intake_id, BookWrite::Void(request))
         }
         (Surface::ControlPlane, "metadata.reaudit") => {
             let p: MetadataReauditParams = parse(method, params)?;
@@ -669,11 +712,7 @@ fn book_write(
             let request = ReauditMetadataRequest {
                 intake_id: p.intake_id,
             };
-            call(
-                Some(p.library),
-                p.intake_id,
-                BookWrite::Reaudit(request, None),
-            )
+            call(p.library, p.intake_id, BookWrite::Reaudit(request, None))
         }
         (Surface::ControlPlane, "metadata.contributor_add") => {
             let p: MetadataContributorAddParams = parse(method, params)?;
@@ -695,11 +734,7 @@ fn book_write(
                 nationality: p.nationality,
                 reason: Some(p.reason),
             };
-            call(
-                Some(p.library),
-                p.intake_id,
-                BookWrite::ContributorAdd(request),
-            )
+            call(p.library, p.intake_id, BookWrite::ContributorAdd(request))
         }
         (Surface::ControlPlane, "metadata.contributor_remove") => {
             let p: MetadataContributorRemoveParams = parse(method, params)?;
@@ -718,7 +753,7 @@ fn book_write(
                 reason: Some(p.reason),
             };
             call(
-                Some(p.library),
+                p.library,
                 p.intake_id,
                 BookWrite::ContributorRemove(request),
             )
@@ -737,7 +772,7 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(Some(p.library), p.intake_id, BookWrite::Ack(request))
+            call(p.library, p.intake_id, BookWrite::Ack(request))
         }
         (Surface::ControlPlane, "metadata.approve") => {
             let p: MetadataApproveParams = parse(method, params)?;
@@ -753,7 +788,7 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(Some(p.library), p.intake_id, BookWrite::Approve(request))
+            call(p.library, p.intake_id, BookWrite::Approve(request))
         }
         (Surface::ControlPlane, "metadata.reject") => {
             let p: MetadataRejectParams = parse(method, params)?;
@@ -769,32 +804,30 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(Some(p.library), p.intake_id, BookWrite::Reject(request))
+            call(p.library, p.intake_id, BookWrite::Reject(request))
         }
         _ => return Err(fault(&NoBody { method })),
     })
 }
 
-/// Run a book-side metadata write in a curation session over the book,
-/// attributed to the context's caller, and answer in `surface`'s shape.
+/// Run a book-side metadata write in the curation session `spec`
+/// declares over the book, attributed to the context's caller, and
+/// answer in `surface`'s shape.
 ///
-/// The session takes the daemon's write mutex without waiting, so a
-/// concurrent write is answered busy; the write runs on a blocking task,
-/// and the library is announced once it returns. A re-audit reads the
-/// overlays inside the session, from the library it writes, so an
-/// edited overlay applies to the next call without a remount.
+/// The write runs on a blocking task, and the library is announced once
+/// it returns. A re-audit reads the overlays inside the session, from
+/// the library it writes, so an edited overlay applies to the next call
+/// without a remount.
 async fn book_metadata_write<E>(
     ctx: &DispatchContext<'_, E>,
+    spec: &MethodSpec,
     surface: Surface,
     call: BookWriteCall,
 ) -> Result<Reply, DispatchError>
 where
     E: Embedder + Send + Sync + 'static,
 {
-    let handle = ctx
-        .registry
-        .get(call.library.as_deref())
-        .map_err(|e| registry(&e))?;
+    let handle = ctx.registry.get(&call.library).map_err(|e| registry(&e))?;
     if let BookWrite::Reaudit(_, Some(profile)) = &call.action {
         audit_overlay::require_known_profile(
             Some(profile.as_str()),
@@ -806,10 +839,7 @@ where
         kind: ItemKind::Book,
         intake_id: call.book,
     };
-    let session = ctx
-        .registry
-        .begin_write(&handle, region, ctx.caller.clone())
-        .map_err(|busy| ops(OpsError::WriteBusy(busy)))?;
+    let session = begin_declared_write(ctx, spec, &handle, region)?;
     let library = String::from(handle.name());
     let announced = library.clone();
     let action = call.action;
@@ -951,12 +981,36 @@ fn parse<T: DeserializeOwned>(method: &'static str, params: Value) -> Result<T, 
     })
 }
 
-/// The handle the params' selection routes to.
+/// Refuse a call to `method` whose params do not name the library it
+/// reads under `key`, before anything else is read off them. The
+/// refusal lists the libraries `registry` mounts. The host's own
+/// library-level methods are held to the same check, so both
+/// transports and both tables refuse in one wording.
+pub fn check_library_named<E: Embedder>(
+    registry: &LibraryRegistry<E>,
+    method: &'static str,
+    key: &'static str,
+    params: Option<&Value>,
+) -> Result<(), DispatchError> {
+    require_library(method, key, params, || {
+        registry
+            .list()
+            .map(|rows| rows.into_iter().map(|row| row.name).collect())
+            .unwrap_or_default()
+    })
+    .map_err(refused)
+}
+
+/// The handle the params' selection names. Every type this dispatcher
+/// parses requires its library and [`check_library_named`] has already
+/// refused a call naming none, so the selection is always a name here.
 fn resolve<E: Embedder, P: RoutedParams>(
     ctx: &DispatchContext<'_, E>,
     params: &P,
 ) -> Result<Arc<LibraryHandle<E>>, DispatchError> {
-    ctx.registry.get(params.library()).map_err(|e| registry(&e))
+    ctx.registry
+        .get(params.library().unwrap_or_default())
+        .map_err(|e| registry(&e))
 }
 
 /// Serialize `value` into both forms of a [`Reply`].

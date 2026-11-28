@@ -9,6 +9,8 @@
 //! the reranker stage talks to a loopback HTTP mock. No Ollama, no
 //! llama-server, no PDFium.
 
+mod common;
+
 use std::future::Future;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +24,6 @@ use bookrack_corpus::Corpus;
 use bookrack_embed::{Embedder, Result as EmbedResult};
 use bookrack_extract::{Biblio, Block, BlockKind, Extraction, Provenance, TextLayerQuality, Toc};
 use bookrack_ops::pipeline::book::{StructureParams, ingest_structure};
-use bookrack_ops::pipeline::common::stamps::current_index_stamps;
 use bookrack_ops::reads::search::{
     search, search_in_book, search_in_paper, search_paper, search_unified,
 };
@@ -30,7 +31,7 @@ use bookrack_ops::{Caller, Ops, OpsError, PapersPaths, RerankStage};
 use bookrack_query::{Library, QueryError, SearchOptions};
 use bookrack_rerank::RerankClient;
 use bookrack_search::SearchError;
-use bookrack_vectors::{ChunkRow, ChunkStore};
+use bookrack_vectors::ChunkRow;
 use tempfile::TempDir;
 
 const DIM: usize = 4;
@@ -207,9 +208,6 @@ async fn seed_store_with_model(
         &StructureParams::default(),
     )
     .expect("structure");
-    corpus
-        .reconcile_index_stamps(&current_index_stamps(model, DIM as u32))
-        .expect("stamp");
     let leaf = corpus
         .book_nodes(report.book_root_id)
         .expect("nodes")
@@ -217,9 +215,7 @@ async fn seed_store_with_model(
         .find(|n| n.node_type.is_prose_leaf())
         .expect("a prose leaf");
 
-    let store = ChunkStore::open_for_write(&lancedb_dir, DIM)
-        .await
-        .expect("store");
+    let store = common::stamp_and_open_chunks(&corpus, &lancedb_dir, model, DIM).await;
     let rows: Vec<ChunkRow> = chunks
         .iter()
         .enumerate()
@@ -291,13 +287,7 @@ async fn seed_multi_book_store(
             .expect("a prose leaf");
         leaves.insert(intake_id, leaf.node_id);
     }
-    corpus
-        .reconcile_index_stamps(&current_index_stamps(MODEL, DIM as u32))
-        .expect("stamp");
-
-    let store = ChunkStore::open_for_write(&lancedb_dir, DIM)
-        .await
-        .expect("store");
+    let store = common::stamp_and_open_chunks(&corpus, &lancedb_dir, MODEL, DIM).await;
     let rows: Vec<ChunkRow> = chunks
         .iter()
         .enumerate()

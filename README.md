@@ -15,8 +15,12 @@ one-shot subcommands, `bookrack list` / `find` / `search` across both
 pipelines and `bookrack show <kind>:<id>` for a single item,
 `bookrack rpc` for ad-hoc control-plane RPCs, and MCP. Books and
 academic papers live in two parallel stores under one data root and
-share the same MCP surface. Schema migrations and metadata workflows
-are still being hardened for production use.
+share the same MCP surface. One daemon serves any number of registered
+libraries and mounts, when it starts, those whose registry entry has
+`mount_at_start` on; a library is selected only by its name —
+`--library <name>` on the CLI, `library` on a control-plane or MCP
+call — and every call that acts on one names it. Schema migrations
+and metadata workflows are still being hardened for production use.
 
 ## Install
 
@@ -24,7 +28,7 @@ are still being hardened for production use.
    default is `qwen3-embedding:0.6b`; any Ollama-served embedding
    model works once configured.
 
-   ```
+   ```sh
    # https://ollama.com/download
    ollama serve &
    ollama pull qwen3-embedding:0.6b
@@ -51,7 +55,7 @@ are still being hardened for production use.
    macOS — the tarball holds a `Bookrack.app` bundle and the binaries
    live inside it:
 
-   ```
+   ```sh
    tar -xzf bookrack-*.tar.gz
    cd bookrack-*/Bookrack.app/Contents/Resources
    ./bookrack init
@@ -59,7 +63,7 @@ are still being hardened for production use.
 
    Linux:
 
-   ```
+   ```sh
    tar -xzf bookrack-*.tar.gz
    cd bookrack-*
    ./bookrack init
@@ -67,18 +71,20 @@ are still being hardened for production use.
 
    Windows (PowerShell):
 
-   ```
+   ```powershell
    Expand-Archive bookrack-*.zip -DestinationPath .
    cd bookrack-*
    .\bookrack.exe init
    ```
 
-   `init` is a five-step wizard: it picks a data root, checks the
-   PDFium library, probes Ollama, runs an end-to-end smoke test
-   against a tempdir, then writes the library's identity manifest
-   and a pointer in your platform's config directory, so any later
-   `bookrack` command finds the same data root without a `--data-dir`
-   flag. The pointer records where the data lives; it does not put
+   `init` is a five-step wizard: it picks a data root and the
+   library's name (the root's directory name unless you type another,
+   or pass `--name`), checks the PDFium library, probes Ollama, runs
+   an end-to-end smoke test against a tempdir, then writes the
+   library's identity manifest and a pointer in your platform's config
+   directory, so any later `bookrack` command finds the same library
+   by its name. The pointer
+   records where the data lives; it does not put
    `bookrack` on your `PATH`. Keep invoking it by path, or add its
    directory to `PATH` yourself.
 
@@ -101,14 +107,14 @@ are still being hardened for production use.
    only one through the interface. From a terminal, the equivalent
    is:
 
-   ```
+   ```sh
    xattr -dr com.apple.quarantine bookrack-*/
    ```
 
    Windows — choose "More info" then "Run anyway" when SmartScreen
    appears, or clear the tag before extracting:
 
-   ```
+   ```powershell
    Unblock-File bookrack-*.zip
    ```
 
@@ -119,31 +125,34 @@ are still being hardened for production use.
    second shell, submit work with the one-shot subcommands — `bookrack
    ingest` streams the queue worker's progress until the job lands,
    and `bookrack search` then ranks passages against a question and
-   prints each one cited by the item it came from.
+   prints each one cited by the item it came from. A command that acts
+   on a library names it with `--library`: `mylib` below stands for the
+   name `bookrack init` registered the library under, which its closing
+   screen prints.
 
    macOS / Linux:
 
-   ```
-   ./bookrack run                          # terminal 1: the daemon
-   ./bookrack ingest /path/to/book.epub    # terminal 2
-   ./bookrack search "your question"
+   ```sh
+   ./bookrack run                                          # terminal 1: the daemon
+   ./bookrack ingest --library mylib /path/to/book.epub    # terminal 2
+   ./bookrack search --library mylib "your question"
    ```
 
    Windows (PowerShell):
 
-   ```
+   ```powershell
    .\bookrack.exe run
-   .\bookrack.exe ingest path\to\book.epub
-   .\bookrack.exe search "your question"
+   .\bookrack.exe ingest --library mylib path\to\book.epub
+   .\bookrack.exe search --library mylib "your question"
    ```
 
    Submit a paper with `glean`, the paper-side counterpart of `ingest`;
    it follows the same control-plane streaming, and `--recursive`
    walks a directory and forwards every supported file it finds:
 
-   ```
-   ./bookrack glean /path/to/paper.pdf
-   ./bookrack glean --recursive /path/to/papers-dir/
+   ```sh
+   ./bookrack glean --library mylib /path/to/paper.pdf
+   ./bookrack glean --library mylib --recursive /path/to/papers-dir/
    ```
 
    Papers live in a second cluster (catalog, corpus, vector store,
@@ -162,7 +171,7 @@ default scope is `local` — the server is visible only inside the
 project the command is run from; pass `--scope user` to register it
 once for every project on the machine:
 
-```
+```sh
 # current project only (local scope, the default)
 claude mcp add --transport http bookrack http://127.0.0.1:8765/mcp
 
@@ -180,9 +189,11 @@ Pointers for specific clients are welcome via issues.
 ## Other ways to install
 
 **Portable** — drop a `bookrack-data/` directory next to the extracted
-binary. The wizard detects it and offers it as a default; the data
-root is then movable to any disk along with the tarball, no
-environment variable needed.
+binary. The wizard detects it: an empty one is offered as the data root
+to create, and one that already holds a library is offered for
+registration, so a library carried along with the tarball is set up on
+a new machine without being built again. Either way the library is then
+reached by its registry name, like any other.
 
 On macOS the binary lives inside `Bookrack.app`, so "next to the
 binary" is inside the bundle. Upgrading replaces the whole bundle, and
@@ -200,7 +211,7 @@ the bundle and let the pointer `init` writes find it.
 
 Clone the repo and build the binary:
 
-```
+```sh
 cargo build --release -p bookrack-cli
 ```
 
@@ -238,7 +249,7 @@ so the order matters.
    finds it with `bookrack libraries scan` and registers it again. Two
    things a root can leave outside itself: catalog snapshots, when
    `BOOKRACK_BACKUP_DIR` points elsewhere, and a `bookrack-data/`
-   directory beside the binary in a portable layout.
+   directory beside the binary when the library was created there.
 3. **Delete the per-user state.** With no `BOOKRACK_*` directory
    variable set:
 
@@ -283,15 +294,15 @@ the machine uses it.
 - **A managed, daemon-free registry** — `libraries` verbs register,
   detect, scan, and configure data roots with no daemon running; each
   root self-describes with an identity manifest.
-- **Many libraries, one daemon** — started through the registry, the
-  daemon mounts every registered library it can bring up: each answers
-  reads, and queue jobs route to their target library by name. A
-  library that cannot come up is skipped with its reason rather than
-  stopping the daemon. The set changes while it runs — `libraries
-  mount` and `libraries unmount` add and release a library without a
-  restart.
+- **Many libraries, one daemon** — the daemon mounts every registered
+  library marked to mount at start, or the one `--library` names: each
+  answers reads, and queue jobs route to their target library by name.
+  A library that cannot come up is skipped with its reason rather than
+  stopping the daemon, which comes up serving none when none does. The
+  set changes while it runs — `libraries mount` and `libraries unmount`
+  add and release a library without a restart.
 - **One-screen status** — `bookrack status` answers "is a daemon
-  running, which library does it serve, is it busy" in a single
+  running, which libraries does it serve, is it busy" in a single
   no-argument call, and through the exit code alone under `--quiet`.
 - **Scans and plain text, through a rule file** — an image-only scan
   lands on a durable worklist instead of failing. Run any OCR engine,

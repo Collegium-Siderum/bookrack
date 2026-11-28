@@ -27,7 +27,7 @@ nprobes = 40
 kind = "none"
 "#;
 
-/// The library the `bare` preset registers, as the default.
+/// The library the `bare` preset registers.
 pub const BARE_LIBRARY: &str = "alpha";
 
 /// Write the sandbox's index profile into `host/index-profiles/`.
@@ -37,12 +37,12 @@ pub fn write_profile(host: &Sandbox) -> io::Result<()> {
     std::fs::write(dir.join("sandbox-flat.toml"), PROFILE_SANDBOX_FLAT)
 }
 
-/// The `bare` preset: one empty root under `roots/`, registered as the
-/// default library. The binary under test initialises the root the first
-/// time it opens it; the tool only writes the registry, the same way the
-/// integration suites do.
+/// The `bare` preset: one empty root under `roots/`, registered as
+/// [`BARE_LIBRARY`] with a manifest. The binary under test initialises
+/// the root the first time it opens it; the tool only writes the
+/// registry and the manifest, the same way the integration suites do.
 pub fn bare(host: &Sandbox) -> io::Result<()> {
     let root = host.data_root(BARE_LIBRARY);
-    host.write_registry_entries(Some(BARE_LIBRARY), &[(BARE_LIBRARY, root.as_path())]);
+    host.write_registry_entries(&[(BARE_LIBRARY, root.as_path())]);
     Ok(())
 }

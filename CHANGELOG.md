@@ -108,11 +108,11 @@ release workflow extracts the matching section verbatim from this file.
   book loop: plan, work the pending units one agent session each, apply
   the review tier at the end of a unit, and stop when the token budget
   for a chapter or the book is spent; the brief states the defaults of
-  650,000 tokens per chapter and 2,000,000 per book. The skeletons are English, with
-  the ten rules of the prompt contract as fixed headings; a translation
-  prompt is written in its target language, so the dispatcher's first
-  task for a language is to render them into it under the library's
-  data root, where a person may edit the rendering.
+  650,000 tokens per chapter and 2,000,000 per book. The skeletons are
+  English, with the ten rules of the prompt contract as fixed headings;
+  a translation prompt is written in its target language, so the
+  dispatcher's first task for a language is to render them into it
+  under the library's data root, where a person may edit the rendering.
 
 - **translate: new crate with the `translate.db` schema.** The
   translation working store arrives as a schema-only foundation:
@@ -166,6 +166,94 @@ release workflow extracts the matching section verbatim from this file.
   the translation store's canonical location beside the other
   per-library databases; no new environment knob.
 
+- **`daemon.methods` lists the host paths each method takes.** Every
+  row gains `locations`, an array of `{ key, access }`: the params keys
+  through which the caller names a path on the daemon's host, and
+  whether the method reads (`read`) or writes (`write`) there. It is
+  empty for a method that takes none; seven methods take one —
+  `library.create` and `library.fork` the root they write,
+  `ingest.submit` and `glean.submit` the files they read, `dryrun` and
+  `papers.dryrun` the source they read and the report they write, and
+  `diagnose.run` the bundle it writes. `bookrack rpc list` prints the
+  keys after each such method, as `(out:write)`. The reference now
+  defines `kind`: a `read` opens no write session and opens the
+  library's stores read-only, though it may still record its call and
+  write its own artifacts; whether a method touches the host's files is
+  what `locations` says. See [control-plane.md](docs/control-plane.md).
+- **`bookrack init --name <name>` names the library it creates.**
+  Without it the library takes the data root's directory name, which an
+  interactive run offers on Enter. A library name is a letter or a
+  digit followed by letters, digits, `-`, `_`, and `.` (any Unicode
+  letter or digit counts), so a command naming it runs as typed; `init`
+  refuses any other name, and one the registry already gives to another
+  root, with exit `2` and `--name` in the hint. The closing screen
+  reads `Registered "<name>" in <registry>`, and the first steps it
+  prints name that library.
+- **`library.create` creates a library on a running daemon.** A
+  control-plane write taking `name`, an absolute `root`, and an optional
+  `index_profile`. It judges the root, the name, and the profile the way
+  `bookrack init` does, before anything is written, and refuses with
+  `-32602` and the next step; then it creates the skeleton and the
+  identity manifest, registers the library in the registry the daemon
+  reads, and mounts it. The reply carries `name`, `data_dir`, `uuid`,
+  `registry`, and `mounted`; a mount that fails leaves the library
+  created and registered, with `mounted: false` and the `reason` the
+  mount gave, which a call naming the library reads too. A write that
+  fails takes back what the call wrote. No MCP tool is added. See
+  [control-plane.md](docs/control-plane.md).
+- **`bookrack init` with a daemon running creates the library through
+  it.** The wizard sends `library.create` once its checks and its smoke
+  run pass, so the library is served before the wizard closes; with no
+  daemon running it creates the library itself, as before, and the
+  library mounts at the next start. The closing screen says which —
+  `The running daemon serves it now.` or `The daemon is not running; it
+  serves the library once started.` — and with a daemon running, its
+  next steps start from the first ingest instead of `bookrack run`. The
+  close of a library beside the binary registered by the wizard reads
+  the same way.
+- **`libraries add --repoint` moves a registered library to a new
+  root.** `bookrack libraries add <name> <path> --repoint` points the
+  entry `<name>` at `<path>` when the root's identity manifest records
+  the uuid the entry caches. Only the entry's data root changes, with
+  `mount_at_start` when `--mount-at-start` or `--no-mount-at-start`
+  names it; every other field, and every key this build does not know,
+  stays. A name the registry does not carry, an entry that caches no
+  uuid, a root with no manifest, and one recording another uuid are each
+  refused with exit `2` and the condition that does not hold, and so is
+  a library a running daemon serves, with `libraries unmount` in the
+  hint. Answering `move` to a uuid clash moves the entry the same way.
+- **`libraries add --mount` asks a running daemon to serve what it
+  registered.** With a daemon running, the library is mounted once the
+  entry is written, and the command says `the running daemon serves it
+  now`; with none, it says when the library is served — at the next
+  start, or through `libraries mount` when `mount_at_start` is off. A
+  mount the daemon refuses leaves the library registered and exits with
+  the daemon's refusal.
+- **`bookrack libraries reissue <name>` writes a lost identity manifest
+  back.** For a data root that still holds the library's data and no
+  longer carries `bookrack-library.toml`: the manifest is rewritten from
+  the registry entry — the uuid it caches, so the library keeps its
+  identity, with its kind, description, creation time, and index
+  profile — and the entry caches what the manifest now records. An
+  entry that caches no uuid gets a new one, asked first unless `--yes`;
+  a creation time it does not cache is the first intake's; a profile it
+  does not cache is read off the stored vectors, and the command is
+  refused with `--index-profile <name>` in the hint when that does not
+  settle one. On a root that carries its manifest, `--index-profile`
+  names back a profile the manifest lost, when the stored vectors match
+  it; anything else is refused. Runs with no daemon in between, under
+  the root's lock; a library a running daemon serves, a root holding no
+  library data, and a read-only root are refused with exit `2`. See
+  [operating.md](docs/operating.md), *A library whose manifest is gone*.
+- **A registry entry carries `mount_at_start`.** `bookrack libraries
+  add` and `libraries register` take `--no-mount-at-start`, which writes
+  `mount_at_start = false` on the entry, and `--mount-at-start`, which
+  removes it; an entry without the key reads as `true`. Running either
+  command again on the entry with neither flag, and every other registry
+  write, keeps the entry's value. `libraries list` shows a
+  `mount_at_start` column, and `--json` carries the field on every
+  entry. A daemon started with no library named mounts the entries
+  whose `mount_at_start` is on.
 - **`bookrack setup` installs the native components this build
   manages.** `bookrack setup pdfium` and `bookrack setup reranker`
   download, verify, and place the pinned PDFium library and the pinned
@@ -262,6 +350,224 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **A registry names no default library — breaking.** A registry's
+  `default = "<name>"` selects nothing any more: a command that acts on
+  one library and names none is refused, whatever the key says. The
+  commands that act on one library in the calling process are refused
+  the way the daemon-routed ones are — `runs`, `retrieval`, `distill
+  build`, `verify` and `list`, `index-profile current` and `apply`
+  (`--dry-run` included), and the `doctor` repairs
+  `--close-abandoned-runs` and `--rename-envelopes` — with exit `2`,
+  `this command names no library`, and `--library` in the hint, before
+  anything is installed or a daemon is probed. `ingest --rule --dry-run`
+  and `distill lint` still run without one, and `doctor` and `config
+  effective` report on the process, as before. Every reader of the
+  registry reports the key as one it ignores: `libraries list` on
+  stderr, `config effective` in a new `registry_notices` section (always
+  present in `--json`, as `kind`, `key`, `help`), `bookrack doctor` in a
+  `registry` warning row, and the daemon in its log when it starts.
+  Every registry write keeps the key as written, for an older build that
+  shares the file, and `libraries remove` drops one that names the
+  removed entry. `libraries add`, `register`, `fork`, and `bookrack
+  init` no longer make the first library the default, and `libraries
+  scan --register` no longer asks for one. Two
+  entries on one root are claimed in name order at start, where the
+  default used to claim its root first (`docs/UPGRADE.md`, *A registry
+  names no default library*).
+- **The backup directory is settled when a library is resolved.**
+  `BOOKRACK_BACKUP_DIR` is read once, as the library is resolved — by
+  the daemon at mount, by an offline command at its start — instead of
+  at every snapshot, so the `backup_dir` row of `config effective` and
+  `daemon.config` is the value the snapshots use; its `read_at` reads
+  `during_resolution`.
+- **A hint that gives a command acting on one library names the
+  library.** Where the message knows the library, it is the library's
+  own name; where it does not, `--library <name>`. A hint pointing at a
+  command by name alone is unchanged.
+- **Every library-level call names its library — breaking.** A control
+  plane method or MCP tool that acts on one library requires it —
+  `library`, or `name` for the control plane's `library.info` — and a
+  call whose params lack it, carry `null`, or carry an empty string is
+  answered `-32602`, `this call names no library`, the mounted libraries
+  in the hint, before the method runs. One mounted library is no
+  exception. Each library
+  tool's input schema lists `library` as required. A CLI command that
+  acts on one library is refused without `--library` in the same terms,
+  exit `2`, before it connects, asks for a confirmation, or subscribes
+  to events, so the refusal comes whether or not a daemon is running;
+  `libraries info` takes `--name` too. `doctor.gather` is the one
+  method whose library is optional: named, it reports that library;
+  unnamed, the process alone. `daemon.methods` lists its selection as
+  `optional`. The first-run steps, the wizard's closing screen, and the
+  examples in `--help` name the library (`docs/UPGRADE.md`, *Every
+  library-level call names its library*).
+- **`bookrack init` offers to register a library already beside the
+  binary.** When the `bookrack-data/` directory next to the binary
+  carries an identity manifest, the interactive wizard offers to
+  register it under the name the manifest carries; accepting writes the
+  registry entry, asks a running daemon to mount it, and ends the
+  wizard, with no probe, smoke run, or new library. A name that already
+  registers another root, or an identity the registry records under
+  another name, is refused with exit `2` and the command that resolves
+  it, and the registry is left as it was. Declining goes on to the root
+  question, and the directory is no longer its default. A run with
+  `--non-interactive` or `--data-dir` is never offered the registration.
+- **`libraries add`, `libraries register`, and `libraries fork` hold a
+  name to the library-name rule `bookrack init` keeps.** A name that
+  breaks it — given, or taken from the root's manifest or its directory
+  — is refused with exit `2`, the rule in the detail, and a way to name
+  the library in the hint, before a manifest or an entry is written;
+  `libraries scan --register` skips such a root with a warning, and the
+  wizard's registration of a library beside the binary refuses one with
+  `libraries register --name` in the hint. `libraries fork` used to
+  refuse only a blank name. An entry an earlier build wrote under such
+  a name still reads, and `libraries add` or `register` run at its own
+  root updates it.
+- **`libraries add` no longer rewrites an entry that names another root
+  — breaking.** A name the registry gives to another root is refused
+  whether it is given (`add <name>`, `register --name`) or derived from
+  the root, where only a derived name used to be. A root carrying the
+  uuid the entry caches is a uuid clash, offered as a move (`libraries
+  add <name> <path> --repoint`) or a copy registered under another name
+  with `--new-uuid`; any other root — another uuid, or none on either
+  side to compare — is refused with exit `2` and `the name "<name>"
+  already registers another library`, before a manifest is written. A
+  script that moved a library with `libraries add <name> <new path>`
+  adds `--repoint` (`docs/UPGRADE.md`, *A moved library is
+  repointed*). `--new-uuid` under a taken name is refused before
+  the root's manifest is re-minted. The commands a uuid clash prints
+  take the form of the verb that was run, and run as printed; a root
+  the registry already records under another name is refused as
+  already registered, with no offer to re-mint its identity.
+- **A registered root reached by another path is the library registered
+  there.** `libraries add` and `register` compare roots as the daemon
+  does, through symlinks and mount aliases: another spelling of a
+  registered root updates that entry in place and keeps the path it
+  records, where a derived name used to be refused as taken.
+- **What `libraries add`, `register`, and `remove` say about a running
+  daemon follows what it serves.** `add` and `register` name `libraries
+  mount` only when a running daemon does not serve the library, and
+  `remove` says a daemon keeps serving it only when one does; with no
+  daemon running, neither says anything about one.
+- **A hint that points a moved library at its new root gives
+  `--repoint`.** The reasons for a library whose root is not a
+  directory, the wizard's refusal of a library beside the binary whose
+  identity is registered, and `doctor`'s note on a root inside the
+  application bundle name `libraries add <name> <path> --repoint`.
+- **A root that has lost its identity manifest is told apart from a
+  volume that is not connected.** A registered root with no manifest is
+  judged by what else it holds. With no library data — no `catalog.db`
+  and no `papers_catalog.db` — it is refused as before, its hint now
+  only to reconnect the volume; holding library data, it is refused as
+  `its identity manifest is missing`, with `bookrack libraries reissue
+  <name>` in the hint. The daemon, `libraries mount`, the commands that
+  write to a library with no daemon, and `doctor`'s registry rows all
+  judge it so. A library's name is double-quoted in all three identity
+  refusals.
+- **An entry's cached uuid no longer decides whether a root with no
+  manifest is checked — breaking.** An entry caching no uuid over a
+  writable root with no manifest used to be served as it was, an empty
+  root as an empty library; it is now judged like any other. A root
+  holding library data and no manifest that the process cannot write —
+  a read-only volume registered without one — passes the identity
+  check whether or not the entry caches a uuid, where a cached uuid used
+  to refuse it, and `doctor --library <name>` reports it with an
+  `identity: unverified` row.
+- **A library that lost its index-profile reference is refused as
+  such.** A library whose manifest and registry entry name no profile,
+  and whose stored vectors were built with another model or width than
+  a library with none embeds at, is refused naming the profiles that
+  match the vectors and `bookrack libraries reissue <name>
+  --index-profile <profile>`, where it used to be refused as a stamp
+  mismatch pointing at a rebuild. A default library behind on a chunk
+  or normalize stamp is a stamp mismatch as before.
+- **A root registered under another name is refused by every registry
+  writer.** `libraries add` and `register` refuse it with or without
+  `--new-uuid`, which used to re-mint the registered library's
+  identity; `libraries scan --register` skips it as `already registered
+  as '<name>'`; and the setup wizard refuses to register a library
+  beside the binary that is registered under another name, naming it,
+  where it used to offer `--repoint` and `--new-uuid`.
+- **`bookrack init` refuses a root it cannot create a library at
+  before it probes anything.** A root carrying an identity manifest,
+  readable or not, or the catalog of either side (`catalog.db`,
+  `papers_catalog.db`) is refused with `bookrack libraries register
+  <root>` in the hint, and a root a registry entry already names, under
+  any name, with `libraries remove` in the hint. These refusals and the
+  name refusals exit `2` once the data root and the name are settled,
+  before the PDFium step, and leave the root and the registry as they
+  were; the same judgement runs again just before the writes. A root
+  that already carried a manifest used to keep it and be registered as
+  `default`, a root holding only a papers catalog was taken as new, and
+  the name `default` was overwritten whatever root it named. A host
+  where neither `BOOKRACK_REGISTRY` nor the platform config directory
+  names a registry is refused before the first question, where `init`
+  used to create the library and then warn that it was not registered.
+- **Each library takes its own reranker backend when it mounts.** The
+  daemon brought up one reranker stage for the whole mounted set, from
+  the registry default's profile: a library whose profile declared
+  another stage was skipped, and a reranker that could not start
+  refused the whole start. A library whose profile declares a reranker
+  now takes its backend when it is mounted, at start or through
+  `library.mount`, and gives it back when it is unmounted; one whose
+  backend cannot be had is skipped with the reason and the daemon
+  serves the rest. The reason reads `cannot mount library "<name>"`
+  when the model or `llama-server` is not installed, with `bookrack
+  setup reranker` in the hint, or when the supervised server serves
+  another model, with the library holding it in the hint; it reads
+  `could not mount library "<name>"`, retryable, when the backend does
+  not come up or the operator's server does not answer. Libraries with
+  and without a reranker are served together, libraries declaring one
+  model share its server, and each is reranked to its own profile's
+  window. The supervised `llama-server` starts when the first library
+  declaring its model mounts and stops once the last is unmounted, and
+  it serves one model at a time. `library.unmount` replies once the
+  library's hold on its backend is given back. `bookrack doctor`,
+  answered by a daemon, reports the server serving the library's model.
+- **A daemon starts with the libraries marked to mount, or with
+  none.** `bookrack run` with no library named mounts every registry
+  entry whose `mount_at_start` is on, and `bookrack --library <name>
+  run` mounts that library alone; each registered library a start
+  leaves out is listed as not mounted, reading `this start mounted only
+  "<name>"` or `mount_at_start is off for "<name>"` with `bookrack
+  libraries mount <name>` as its hint, and a queued job against it is
+  failed with that reason. No library stops a start any more: a start
+  whose every library fails, or whose registry lists none, comes up
+  serving none, each failed library on the record with its reason and
+  the mount, and when nothing is registered the line after the ready
+  line says how to add a library. Two starts are refused instead, in
+  three parts at exit `2`: one whose registry file cannot be read, and
+  one naming a library the registry does not carry — both exited `1`
+  with a bare error chain. With no registry file, `bookrack run` offers
+  the setup wizard only on a terminal, then starts whatever the answer;
+  off a terminal it used to exit `1`. Any library unmounts now, the one
+  the daemon was started with and the last one included, which leaves
+  the daemon serving none. A queued job that names no library, written
+  by a build before jobs carried one, is failed at start with `this job
+  names no library; submit it again with --library <name>` instead of
+  being routed to the registry default.
+- **`bookrack status` reports the libraries a daemon serves, not one
+  library.** The card lists every served library under
+  `library.served`, a single one included, beside the libraries it does
+  not serve; a daemon serving none
+  shows `(none)`, with `libraries register` and `libraries mount` in
+  the hint. A daemon too old to report the served set gets a card
+  without the `library` section and a hint naming both versions.
+- **`bookrack doctor` and `config effective` report on the process
+  when no library is named.** With no `--library`, `doctor` used to
+  fail on
+  a `data root (none configured)` row and judge the embed model of a
+  library nobody chose. It now leaves out every library-level row — the
+  data root and its stores, `config.toml`, open runs, free disk, the
+  embed model — and reports the process and the registry: the Ollama row
+  says only whether the address answers, and warns rather than fails
+  when it does not. A registry that does not exist yet, or lists no
+  library, is one `OK` row naming `bookrack init`. The report exits `0`
+  unless a process row fails. The `retired variables` row now appears
+  whether or not a library resolved. `config effective` prints its
+  report with no problem at its head, a `data_dir` row noted `no library
+  named`, and exits `0`; a library that is named and does not resolve
+  is still exit `2`.
 - **The `library.show_metadata_report` and
   `library.show_paper_metadata_report` reports grade under the
   library's overlays, on both surfaces.** The book report graded
@@ -560,9 +866,9 @@ release workflow extracts the matching section verbatim from this file.
   operator-run server.** `BOOKRACK_RERANKER_MODEL` was the one way to
   hand the supervised llama-server a model file the installer does not
   know. A profile naming such a model now needs a rerank server the
-  operator runs, named by `BOOKRACK_RERANKER_URL`; the refusal at
-  start, the `reranker model` row of `bookrack doctor`, and the note
-  `index-profile` prints all say so.
+  operator runs, named by `BOOKRACK_RERANKER_URL`; the reason a library
+  declaring it is not mounted, the `reranker model` row of `bookrack
+  doctor`, and the note `index-profile` prints all say so.
 - **A source build finds PDFium through `bookrack setup pdfium`.** The
   test suite follows the same search: a test that needs PDFium reads
   the managed directory, skips visibly when the library is absent, and
@@ -593,6 +899,14 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Deprecated
 
+- **`bookrack init --force`** has no effect: a root that already holds
+  a library is refused with or without it, and `bookrack libraries
+  register` brings such a library in. The flag is hidden from `--help`,
+  prints a warning saying so, and is removed in the next minor release.
+- **`bookrack libraries default`** is refused: exit `2`, `there is no
+  default library any more`, with `--library` and `--mount-at-start` in
+  the hint, and the registry is left as it was. The subcommand is hidden
+  from `--help` and removed in the next minor release.
 - **`bookrack doctor --install-pdfium` and `--install-reranker`** are
   replaced by `bookrack setup pdfium` and `bookrack setup reranker`.
   Each still runs the same install before the report, and prints a
@@ -617,6 +931,13 @@ release workflow extracts the matching section verbatim from this file.
   retired.** A set one is ignored and listed under `retired_variables`.
   Set the value per library with `bookrack libraries config <name>
   search.top_k=<n>` or `search.weak_threshold=<x>`.
+- **`BOOKRACK_DATA_DIR` is retired.** A library is selected by its
+  registry name: a set variable selects nothing, is listed under
+  `retired_variables`, and is reported by `bookrack doctor` and in the
+  daemon's log at start. A root it used to select is registered once
+  with `bookrack libraries register <path>`, then named with
+  `--library <name>` (`docs/UPGRADE.md`, *A library selected by its
+  path*).
 - **`BOOKRACK_PDFIUM_LIB`, `BOOKRACK_LLAMA_SERVER_BIN`,
   `BOOKRACK_RERANKER_MODEL`, and `BOOKRACK_REQUIRE_PDFIUM` are
   retired.** A set one is ignored and listed under `retired_variables`;
@@ -632,6 +953,19 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **A library the daemon stopped serving is named as not mounted, with
+  why.** A library taken out with `bookrack libraries unmount`, or one
+  a runtime `libraries mount` refused, was answered as an unknown name
+  (`no library named "<name>"`) by every call naming it, and was missing
+  from the `unmounted` list of `bookrack status` and `session.info`.
+  Both are now recorded like a library bring-up skipped: a call naming
+  one answers `-32010` with the reason — `unmounted by the operator`, or
+  the refused mount's own reason and hint, replacing any recorded
+  before — and the `libraries mount` command. A library removed from
+  the registry while the daemon runs no longer stays on that list until
+  a restart; a registry file that cannot be read leaves the list as it
+  was. The `status` card's hint for such a library no longer asks to
+  fix something first.
 - **A search reports its own embed round trip and its stores with the
   code each failure takes elsewhere.** Every failure a search met while
   embedding its query, recalling, or citing answered `-32603` and
@@ -777,6 +1111,49 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Removed
 
+- **The registry default.** The control plane loses
+  `library.set_default` (`-32601`, as for any method this build does
+  not serve). `daemon.status` and `status`'s `served` rows lose
+  `default`, `library.list` its `default`, and the MCP `session.info`
+  tool `default_library` and each library's `default`. `bookrack status
+  --json` loses `library.default_library`, its human card the
+  `(default)` mark, and the card a stopped daemon gets replaces
+  `registry.default` with `registry.registered` and
+  `registry.mount_at_start`, the counts of registered libraries and of
+  those a daemon mounts when it starts. `libraries list` loses its
+  `default` column and `--json` its `is_default`, `libraries add
+  --json` its `default`, and `index-profile current --json` its
+  `registered`, which every library a command can name now is.
+- **Routing a call that names no library.** No call goes to the
+  registry default or to the only mounted library on its own: the
+  refusal that named the mounted libraries with `-32010` when a call
+  naming none could not be routed is gone with the route, and a call
+  naming none is `-32602` (see *Changed*).
+- **The library a daemon came up under.** `daemon.status` loses
+  `library` and `data_dir`, and its `served` rows lose `primary`: a
+  daemon is not identified by a library it serves, and which daemon
+  answers is its identity fields. `bookrack status --json` loses
+  `library.name`, `library.data_dir`, `library.chunks`,
+  `library.books_ready`, `library.disk`, and `library.unreadable`;
+  `bookrack libraries info --name <name>` reports one library's counts
+  and stores. `library.info` loses `resolution_source`. The
+  `events.subscribe` snapshot bundle loses `library.changed`, which
+  stays an event: the mounted set arrives as `library.list`. A queue
+  file an earlier build kept under a library's root as
+  `.bookrack-queue.json` is no longer moved into the daemon state
+  directory (`docs/UPGRADE.md`, *A queue file under a library's root*).
+- **Selecting a library by its path.** The global `--data-dir` flag is
+  gone: given before or after a subcommand it is an unknown argument
+  (exit `2`). `bookrack init --data-dir` and `bookrack libraries fork
+  --data-dir` keep their own flag, which names the root they create. A
+  `bookrack-data/` directory beside the binary is no longer served
+  without being registered. A daemon no longer registers the root it
+  was started on, so `daemon.status` loses `auto_registered` and the
+  `bookrack status` card its `registered_at_startup` row; `library.info`
+  no longer carries `shadowed_default` or `library_identification`,
+  which only a root selected by path produced. A root an earlier build
+  reached by path and that is not registered is registered once with
+  `bookrack libraries register <path>`.
 - **`BOOKRACK_VECTORS_BYPASS_ANN`, `BOOKRACK_VECTORS_NPROBES`, and
   `BOOKRACK_VECTORS_REFINE_FACTOR` are retired.** The ANN search
   overrides travel on a search request (`bypass_index`, `nprobes`,
@@ -1132,7 +1509,8 @@ release workflow extracts the matching section verbatim from this file.
   PDF parsed after the upgrade, without re-ingesting. Chromium rates
   CVE-2026-17875 Medium, counting on the sandbox Chrome runs PDFium
   in; bookrack parses PDFs with no sandbox around them. The same move
-  clears eleven more advisories, none of which bookrack reaches. CVE-2026-18012, CVE-2026-121166, and
+  clears eleven more advisories, none of which bookrack reaches.
+  CVE-2026-18012, CVE-2026-121166, and
   CVE-2026-113022 belong to the JavaScript and XFA layers, which the
   non-V8 archives do not compile or leave as empty stubs, as does
   CVE-2026-10002 (`cjs_field`). CVE-2026-87585, CVE-2026-93381,
@@ -1206,7 +1584,8 @@ release workflow extracts the matching section verbatim from this file.
 - **Terminal queue jobs can be retried.** The new control-plane method
   `queue.retry` flips `failed`, `needs_ocr`, or `cancelled` rows back
   to `pending` in place — one row by its id or any part of it, or
-  every row in one state — clearing the previous run's error and timestamps, so the
+  every row in one state — clearing the previous run's error and
+  timestamps, so the
   worker re-runs them as fresh submissions. Nothing else in the queue
   document moves, and a paused queue holds the rows until `resume`.
   `bookrack queue retry` is the verb: with no flag it retries every
@@ -2908,7 +3287,6 @@ release workflow extracts the matching section verbatim from this file.
   On locally resolving commands (`run`, `init`, `runs`, `retrieval`,
   `distill`, offline `doctor`, `index-profile` reads) a path is
   unchanged: it switches the root, and the registry has no say.
-
 
 - **`papers metadata contributor-remove` names the paper the row
   belongs to.** The command took the contributor row's surrogate id
@@ -4687,7 +5065,8 @@ release workflow extracts the matching section verbatim from this file.
   `index-profile current` reports no stamp mismatch — that line compares
   the profile against the vectors you already have, which is the question
   that matters — before you drop the override.
-  [`docs/UPGRADE.md`](docs/UPGRADE.md) has the per-library steps. After removal, a `config.toml` still carrying the
+  [`docs/UPGRADE.md`](docs/UPGRADE.md) has the per-library steps. After
+  removal, a `config.toml` still carrying the
   key will fail loudly rather than resolve a model you did not ask for.
   The `BOOKRACK_SEARCH_*` and embed-batching variables are unaffected:
   they configure a process, not a library.

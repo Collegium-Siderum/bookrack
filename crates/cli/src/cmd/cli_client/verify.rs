@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use bookrack_cli::error::BookrackCliError;
-use bookrack_cli::library_param;
+use bookrack_cli::library_param::{self, prepare};
 use bookrack_cli::render::ctx;
 use bookrack_runtime::cmd::verify::{PipelineFindings, VerifyReport};
 use eyre::{Context, Result};
@@ -23,8 +23,9 @@ use serde_json::Value;
 use super::helpers;
 
 pub async fn run(runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare("verify.run", Value::Null)?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let value = helpers::dispatch(&client, "verify.run", Value::Null).await?;
+    let value = helpers::dispatch(&client, call).await?;
     let report: VerifyReport =
         serde_json::from_value(value.clone()).context("decode verify.run response")?;
     if ctx().is_json() {
@@ -110,7 +111,8 @@ pub fn render(report: &VerifyReport, library: Option<&str>) -> String {
         let _ = writeln!(out, "  none of its databases is on disk;");
         let _ = writeln!(
             out,
-            "  run `bookrack ingest <path>` to create them, then verify again."
+            "  run `bookrack ingest <path> --library {}` to create them, then verify again.",
+            library.unwrap_or("<name>")
         );
         return out;
     }

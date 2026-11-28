@@ -83,7 +83,7 @@ async fn run(spawn: Spawn, args: &[&str]) -> (Option<i32>, String, String) {
 async fn a_dimension_left_divergent_is_reported_with_both_values() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root(LIBRARY);
-    let registry = sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
+    let registry = sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
     let profiles = registry
         .parent()
         .expect("the registry has a parent")
@@ -94,7 +94,6 @@ async fn a_dimension_left_divergent_is_reported_with_both_values() {
 
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
@@ -111,7 +110,7 @@ async fn a_dimension_left_divergent_is_reported_with_both_values() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (code, _, stderr) = run(
-            bookrack_cmd!(&sandbox).without_data_dir(),
+            bookrack_cmd!(&sandbox).library(LIBRARY),
             &["ingest", book_arg],
         )
         .await;
@@ -137,7 +136,7 @@ async fn a_dimension_left_divergent_is_reported_with_both_values() {
     }
 
     let (code, stdout, stderr) = run(
-        bookrack_cmd!(&sandbox).without_data_dir(),
+        bookrack_cmd!(&sandbox),
         &[
             "--library",
             LIBRARY,
@@ -154,7 +153,7 @@ async fn a_dimension_left_divergent_is_reported_with_both_values() {
     assert!(!stdout.contains("vectors drop"), "{stdout}");
 
     let (code, stdout, stderr) = run(
-        bookrack_cmd!(&sandbox).without_data_dir(),
+        bookrack_cmd!(&sandbox),
         &[
             "--library",
             LIBRARY,

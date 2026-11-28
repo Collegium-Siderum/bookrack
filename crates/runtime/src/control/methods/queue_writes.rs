@@ -7,9 +7,8 @@
 //! queue document, or both, and emits a single
 //! [`crate::control::events::Event::QueueTick`] so connected clients
 //! observe the new state without polling. The handlers reuse the same
-//! [`crate::queue::cancel_all_pending`] primitive that the in-process
-//! REPL `queue clear` once called directly, keeping the trim semantics
-//! in one place: only `Pending` rows are turned into `Cancelled`; rows
+//! [`crate::queue::cancel_all_pending`] primitive, keeping the trim
+//! semantics in one place: only `Pending` rows are turned into `Cancelled`; rows
 //! already `Running`, `Done`, `Failed`, or `Cancelled` are left alone.
 //! `queue.retry` goes through [`mutate_jobs_and_persist`], the same
 //! persist-or-roll-back path `ingest.cancel` takes.
@@ -148,7 +147,7 @@ pub async fn retry(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
             let mut not_mounted = None;
             let mut fault = None;
             let outcome = retry_terminal(guard, &selector, |library| {
-                match ctx.registry.get(Some(library)) {
+                match ctx.registry.get(library) {
                     Ok(_) => true,
                     Err(
                         e @ (RegistryError::LibraryUnknown { .. }
@@ -200,11 +199,11 @@ pub async fn retry(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
 
 /// The refusal of a retry naming job `id`, whose row is against
 /// `library`, which `cause` says the registry does not serve. The
-/// summary names the job and the library; the detail is the bring-up
-/// reason for a library bring-up skipped, and the mounted names for one
-/// the registry does not carry. The hint names the mount and the retry
-/// once each: a skip's own hint already closes with the mount, so only
-/// the retry follows it.
+/// summary names the job and the library; the detail is the recorded
+/// reason for a library the daemon recorded as not served, and the
+/// mounted names for one the registry does not carry. The hint names
+/// the mount and the retry once each: a record's own hint already
+/// closes with the mount, so only the retry follows it.
 fn unmounted_retry(id: &str, library: &str, cause: Option<&RegistryError>) -> Problem {
     let next =
         format!("`bookrack libraries mount {library}`, then `bookrack queue retry --job {id}`.");
@@ -213,10 +212,7 @@ fn unmounted_retry(id: &str, library: &str, cause: Option<&RegistryError>) -> Pr
     ));
     match cause {
         Some(RegistryError::LibraryUnmounted { reason, .. }) => {
-            let detail = match &reason.data.detail {
-                Some(detail) => format!("Bring-up skipped it: {}. {detail}", reason.summary),
-                None => format!("Bring-up skipped it: {}.", reason.summary),
-            };
+            let detail = bookrack_ops::registry::not_mounted_detail(reason);
             let hint = match &reason.data.hint {
                 Some(hint) => {
                     format!("{hint} Once it is mounted, run `bookrack queue retry --job {id}`.")
@@ -338,7 +334,7 @@ pub(super) fn enqueue_against<T>(
     enqueue: impl FnOnce(&mut QueueState) -> T,
 ) -> Result<(T, QueueTick), RpcError> {
     mutate_jobs_and_persist(&ctx.queue_state, &ctx.queue_state_path, |guard| {
-        ctx.registry.get(Some(library)).map_err(registry_err)?;
+        ctx.registry.get(library).map_err(registry_err)?;
         Ok(enqueue(guard))
     })
 }
@@ -610,7 +606,7 @@ mod tests {
     /// A `job_id` retry of a row whose library is not mounted is refused
     /// with `INVALID_LIBRARY` and changes nothing. The refusal names the
     /// job and the library rather than calling the library unknown,
-    /// carries the bring-up reason when there is one, and its hint names
+    /// carries the recorded reason when there is one, and its hint names
     /// the mount once and the retry once: after the record's own hint,
     /// which already closes with the mount, only the retry is added.
     #[tokio::test]

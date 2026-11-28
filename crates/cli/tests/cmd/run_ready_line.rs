@@ -42,28 +42,24 @@ async fn the_ready_line_is_unchanged_and_skipped_libraries_follow_it() {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let _held = bookrack_session::RootLock::acquire(&beta, std::process::id(), "test")
         .expect("hold the beta root");
     let lock_path = sandbox.tty_lock_path();
 
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
-    daemon_cmd.args(["--library", "alpha", "run"]);
+    daemon_cmd.arg("run");
     let daemon = DaemonProcess::spawn(daemon_cmd)
         .expect("spawn bookrack run")
         .wait_ready(&lock_path, Duration::from_secs(20))
         .await
         .expect("bookrack run did not become ready");
     // The skipped library's reason names who holds its root.
-    let status = Command::from(bookrack_cmd!(&sandbox).without_data_dir().build())
+    let status = Command::from(bookrack_cmd!(&sandbox).build())
         .args(["rpc", "call", "daemon.status"])
         .output()
         .await
@@ -80,7 +76,7 @@ async fn the_ready_line_is_unchanged_and_skipped_libraries_follow_it() {
         "the reason's detail names the holder: {beta_row}"
     );
 
-    let output = Command::from(bookrack_cmd!(&sandbox).without_data_dir().build())
+    let output = Command::from(bookrack_cmd!(&sandbox).build())
         .arg("quit")
         .output()
         .await

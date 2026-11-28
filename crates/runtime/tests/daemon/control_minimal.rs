@@ -29,12 +29,11 @@ use bookrack_test_support::{ProcessEnv, process_env};
 /// order. Pinned literally so a channel added to or removed from the
 /// runtime's `SNAPSHOT_CHANNELS` fails here until the control-plane
 /// contract moves with it.
-const SNAPSHOT_CONTRACT: [&str; 7] = [
+const SNAPSHOT_CONTRACT: [&str; 6] = [
     "daemon.state",
     "queue.list",
     "queue.tick",
     "library.list",
-    "library.changed",
     "mcp.availability",
     "daemon.version",
 ];

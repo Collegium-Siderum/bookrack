@@ -33,11 +33,15 @@ struct World {
     beta: PathBuf,
 }
 
-/// Which of the two refusals a staged root earns.
+/// Which of the three refusals a staged root earns.
 #[derive(Debug, Clone, Copy)]
 enum Fault {
-    /// The root carries no manifest.
-    NoManifest,
+    /// The root carries neither a manifest nor library data: a volume
+    /// that is not connected.
+    Disconnected,
+    /// The root holds library data and no manifest: the manifest is
+    /// gone.
+    Lost,
     /// The root's manifest records another uuid.
     AnotherUuid,
 }
@@ -45,13 +49,27 @@ enum Fault {
 impl Fault {
     fn summary(self, library: &str) -> String {
         match self {
-            Fault::NoManifest => format!(
-                "cannot write to library '{library}': its data root carries no identity manifest"
+            Fault::Disconnected => format!(
+                "cannot write to library \"{library}\": its data root carries no identity manifest"
             ),
+            Fault::Lost => {
+                format!("cannot write to library \"{library}\": its identity manifest is missing")
+            }
             Fault::AnotherUuid => format!(
-                "cannot write to library '{library}': the identity manifest at its data root \
+                "cannot write to library \"{library}\": the identity manifest at its data root \
                  records another uuid"
             ),
+        }
+    }
+
+    /// The repair the hint opens with.
+    fn repair(self, library: &str) -> String {
+        match self {
+            Fault::Disconnected => "Reconnect the volume that holds it.".to_string(),
+            Fault::Lost => {
+                format!("Rewrite it from the registry with `bookrack libraries reissue {library}`.")
+            }
+            Fault::AnotherUuid => format!("If this root is \"{library}\""),
         }
     }
 }
@@ -94,7 +112,6 @@ impl World {
     /// alone.
     fn run(&self, args: &[&str]) -> Output {
         bookrack_cmd!(&self.sandbox)
-            .without_data_dir()
             .build()
             .args(args)
             .stdin(Stdio::null())
@@ -185,6 +202,10 @@ impl World {
             .find_map(|line| line.strip_prefix("  hint: "))
             .unwrap_or_else(|| panic!("no hint line; stderr:\n{stderr}"));
         assert!(
+            hint.starts_with(&fault.repair(library)),
+            "the hint opens with the repair: {hint}"
+        );
+        assert!(
             hint.ends_with(". Then run this command again."),
             "the hint closes with the retry: {hint}"
         );
@@ -227,7 +248,7 @@ fn purge_refuses_an_empty_mount_point_and_leaves_no_lock() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.run(PURGE_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -245,7 +266,7 @@ fn purge_refuses_a_root_whose_manifest_is_gone() {
     world.unidentified_alpha();
     let before = world.snapshot();
     let out = world.run(PURGE_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Lost);
 }
 
 #[test]
@@ -254,7 +275,7 @@ fn purge_refuses_a_missing_root_before_locking() {
     world.missing_alpha();
     let before = world.snapshot();
     let out = world.run(PURGE_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -279,7 +300,7 @@ fn config_edit_refuses_an_empty_mount_point() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.run(EDIT_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -288,7 +309,7 @@ fn config_edit_does_not_create_a_missing_root() {
     world.missing_alpha();
     let before = world.snapshot();
     let out = world.run(EDIT_ALPHA);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -311,7 +332,7 @@ fn config_index_profile_does_not_mint_on_an_empty_mount_point() {
         "alpha",
         "index_profile=qwen3-0.6b-default",
     ]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -355,7 +376,7 @@ fn distill_build_refuses_an_empty_mount_point() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.distill(&["--library", "alpha"], &[]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -377,36 +398,6 @@ fn distill_dry_run_refuses_another_librarys_root() {
 }
 
 #[test]
-fn distill_build_refuses_a_path_selected_empty_mount_point() {
-    let world = World::new();
-    world.empty_alpha();
-    let before = world.snapshot();
-    let out = world.distill(&["--data-dir", path(&world.alpha)], &[]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
-}
-
-/// The manifest at alpha's root names beta, which the registry records
-/// at beta's own root, so resolving the path names no library: the
-/// gate finds alpha's entry by the path instead.
-#[test]
-fn distill_build_refuses_a_path_selected_root_holding_another_librarys_manifest() {
-    let world = World::new();
-    world.foreign_alpha();
-    let before = world.snapshot();
-    let out = world.distill(&["--data-dir", path(&world.alpha)], &[]);
-    world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
-}
-
-#[test]
-fn distill_build_still_writes_an_unregistered_path_root() {
-    let world = World::new();
-    let anon = world.sandbox.data_root("anon");
-    let out = world.distill(&["--data-dir", path(&anon)], &[]);
-    assert_success(&out, "distill build into an unregistered root");
-    assert!(anon.join("reference.db").exists(), "the build writes there");
-}
-
-#[test]
 fn distill_build_still_writes_a_root_that_carries_its_identity() {
     let world = World::new();
     let out = world.distill(&["--library", "alpha"], &[]);
@@ -420,7 +411,7 @@ fn close_abandoned_runs_refuses_an_empty_mount_point() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.repair("--close-abandoned-runs");
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -429,20 +420,6 @@ fn close_abandoned_runs_refuses_another_librarys_root() {
     world.foreign_alpha();
     let before = world.snapshot();
     let out = world.repair("--close-abandoned-runs");
-    world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
-}
-
-#[test]
-fn close_abandoned_runs_refuses_a_path_selected_root_holding_another_librarys_manifest() {
-    let world = World::new();
-    world.foreign_alpha();
-    let before = world.snapshot();
-    let out = world.run(&[
-        "--data-dir",
-        path(&world.alpha),
-        "doctor",
-        "--close-abandoned-runs",
-    ]);
     world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
 }
 
@@ -494,7 +471,7 @@ fn apply_refuses_to_mint_on_an_empty_mount_point() {
     world.empty_alpha();
     let before = world.snapshot();
     let out = world.apply(&["--library", "alpha"], &["--yes"]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
+    world.assert_refused(&before, &out, "alpha", Fault::Disconnected);
 }
 
 #[test]
@@ -515,18 +492,6 @@ fn apply_dry_run_refuses_another_librarys_root() {
     world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
 }
 
-/// Resolved by path, the root names no library, so the declaration
-/// would carry no registered uuid either: only the gate stands between
-/// the command and beta's manifest.
-#[test]
-fn apply_refuses_a_path_selected_root_holding_another_librarys_manifest() {
-    let world = World::new();
-    world.foreign_alpha();
-    let before = world.snapshot();
-    let out = world.apply(&["--data-dir", path(&world.alpha)], &["--yes"]);
-    world.assert_refused(&before, &out, "alpha", Fault::AnotherUuid);
-}
-
 /// The stamped corpus makes the plan non-empty, which would otherwise
 /// go on to look for a daemon to execute it.
 #[test]
@@ -535,19 +500,7 @@ fn apply_refuses_a_root_whose_manifest_is_gone() {
     world.unidentified_alpha();
     let before = world.snapshot();
     let out = world.apply(&["--library", "alpha"], &["--yes"]);
-    world.assert_refused(&before, &out, "alpha", Fault::NoManifest);
-}
-
-#[test]
-fn apply_still_declares_on_an_unregistered_root() {
-    let world = World::new();
-    let anon = world.sandbox.data_root("anon");
-    let out = world.apply(&["--data-dir", path(&anon)], &["--yes"]);
-    assert_success(&out, "apply on an unregistered root");
-    assert!(
-        anon.join(MANIFEST_FILENAME).exists(),
-        "the declaration mints a manifest for a root no entry claims"
-    );
+    world.assert_refused(&before, &out, "alpha", Fault::Lost);
 }
 
 #[test]

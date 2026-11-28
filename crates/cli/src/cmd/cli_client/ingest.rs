@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 use bookrack_audit_profile::{AuditData, AuditProfile, HeadingPatterns};
 use bookrack_cli::daemon_call::DEFAULT_AWAIT_STALL_TIMEOUT;
 use bookrack_cli::error::BookrackCliError;
+use bookrack_cli::library_param::prepare;
 use bookrack_cli::render::human::basename_or_dash;
 use bookrack_cli::render::progress::SurfaceKind;
 use bookrack_cli_grammar::IngestArgs;
-use bookrack_config::{Config, ConfigError, LibrarySelection};
+use bookrack_config::LibrarySelection;
 use bookrack_core::Explain;
 use bookrack_ops::audit_overlay;
 use bookrack_ops::rule::RuleDryrunReport;
@@ -38,17 +39,6 @@ pub async fn run(
     runtime_dir: Option<PathBuf>,
     audit_profile: Option<String>,
 ) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
-
-    // Subscribe before issuing the RPC so `queue.tick` events fired
-    // by the worker between submit-ack and the wait loop's first
-    // `recv` cannot slip past us.
-    let rx = client
-        .subscribe()
-        .await
-        .map_err(eyre::Report::from)
-        .map_err(|e| e.wrap_err("subscribe to control-plane events"))?;
-
     // The grammar admits exactly one of the two forms.
     let (mut params, submitted) = match (&args.rule, &args.path) {
         (Some(rule), _) => {
@@ -78,7 +68,19 @@ pub async fn run(
     if let Some(level) = args.priority {
         params["priority"] = serde_json::Value::String(level);
     }
-    let response = helpers::dispatch(&client, "ingest.submit", params).await?;
+    let call = prepare("ingest.submit", params)?;
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+
+    // Subscribe before issuing the RPC so `queue.tick` events fired
+    // by the worker between submit-ack and the wait loop's first
+    // `recv` cannot slip past us; after preparing it, so a submit the
+    // client refuses subscribes to nothing.
+    let rx = client
+        .subscribe()
+        .await
+        .map_err(eyre::Report::from)
+        .map_err(|e| e.wrap_err("subscribe to control-plane events"))?;
+    let response = helpers::dispatch(&client, call).await?;
     let job_ids = helpers::extract_job_ids(&response);
     let label = basename_or_dash(submitted.to_str());
 
@@ -111,9 +113,9 @@ enum AuditRules {
 /// produce as a book.
 ///
 /// Runs in this process. The audit profile, audit data, and heading
-/// patterns are the selected library's when a selection resolves and
-/// its overlay directory exists, and the shipped ones otherwise;
-/// a selection that names a library and resolves nowhere is an error.
+/// patterns are the named library's when the invocation names one and
+/// its overlay directory exists, and the shipped ones otherwise; a
+/// name that resolves nowhere is an error.
 /// No database is opened and nothing is written.
 pub fn dry_run(
     selection: &LibrarySelection,
@@ -132,11 +134,12 @@ pub fn dry_run(
         problem: refusal.explain(),
     })?;
 
-    // root identity: read-only
-    let cfg = match Config::resolve(selection) {
-        Ok(cfg) => Some(cfg),
-        Err(ConfigError::MissingDataDir) => None,
-        Err(e) => return Err(e).context("resolve configuration"),
+    let cfg = match selection.library.as_deref() {
+        Some(library) => Some(
+            // root identity: read-only
+            bookrack_cli::library_param::resolve_named(library).context("resolve configuration")?,
+        ),
+        None => None,
     };
     let overlay = cfg.as_ref().filter(|cfg| cfg.audit_rules_dir().is_dir());
     let (rules, data, profile, headings) = match overlay {

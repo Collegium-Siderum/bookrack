@@ -19,7 +19,7 @@ use eyre::Result;
 /// Run `config effective` with the given extra arguments and
 /// environment, returning the raw output.
 async fn run(sandbox: &Sandbox, args: &[&str], extra: &[(&str, &str)]) -> Result<Output> {
-    let mut spawn = bookrack_cmd!(sandbox).without_data_dir();
+    let mut spawn = bookrack_cmd!(sandbox);
     for (key, value) in extra {
         spawn = spawn.extra_env(key, value);
     }
@@ -44,6 +44,16 @@ fn report(out: &Output) -> Result<serde_json::Value> {
             String::from_utf8_lossy(&out.stderr),
         )
     })
+}
+
+/// Register `name` at a data root that does not exist, so `--library
+/// <name>` selects it and resolution fails on the directory check.
+fn register_missing_root(sandbox: &Sandbox, name: &str) {
+    let missing = sandbox.path().join("nope");
+    sandbox.write_registry(&format!(
+        "[libraries.{name}]\ndata_dir = {:?}\n",
+        missing.display().to_string()
+    ));
 }
 
 /// The rows of a parsed report.
@@ -84,13 +94,10 @@ fn foreign_status(report: &serde_json::Value, key: &str) -> Option<String> {
 #[tokio::test]
 async fn the_report_names_the_process_variables_dotenv_set_outside_the_prefix() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = sandbox.data_root("main");
     std::fs::write(
         sandbox.cwd().join(".env"),
-        format!(
-            "BOOKRACK_DATA_DIR={}\nHTTP_PROXY=http://127.0.0.1:9\nNO_COLOR=from-the-file\n",
-            root.display()
-        ),
+        "BOOKRACK_OLLAMA_URL=http://127.0.0.1:9\nHTTP_PROXY=http://127.0.0.1:9\n\
+         NO_COLOR=from-the-file\n",
     )?;
     let env = [("NO_COLOR", "from-the-environment")];
 
@@ -110,7 +117,7 @@ async fn the_report_names_the_process_variables_dotenv_set_outside_the_prefix() 
     assert!(
         !foreign(&report)
             .iter()
-            .any(|e| e["key"] == "BOOKRACK_DATA_DIR"),
+            .any(|e| e["key"] == "BOOKRACK_OLLAMA_URL"),
         "a knob with a row of its own must not be repeated as a foreign \
          variable: {report}"
     );
@@ -136,13 +143,9 @@ async fn the_report_names_the_process_variables_dotenv_set_outside_the_prefix() 
 #[tokio::test]
 async fn a_prefixed_variable_no_knob_reads_is_listed_with_its_source() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = sandbox.data_root("main");
     std::fs::write(
         sandbox.cwd().join(".env"),
-        format!(
-            "BOOKRACK_DATA_DIR={}\nBOOKRACK_FROM_THE_FILE=1\nBOOKRACK_SERACH_TOP_K=9\n",
-            root.display()
-        ),
+        "BOOKRACK_FROM_THE_FILE=1\nBOOKRACK_SERACH_TOP_K=9\n",
     )?;
     let env = [("BOOKRACK_SERACH_TOP_K", "7")];
 
@@ -172,76 +175,6 @@ async fn a_prefixed_variable_no_knob_reads_is_listed_with_its_source() -> Result
     Ok(())
 }
 
-/// A data root that `--library` outranked is reported as a losing layer
-/// holding what it named, credited to whichever of the environment and
-/// `.env` set it. Run through the binary because the `.env` half rests
-/// on the loader having written the file's value into the process
-/// environment, which only a real load shows.
-#[tokio::test]
-async fn a_data_root_a_flag_outranked_is_reported_where_it_was_set() -> Result<()> {
-    for from_file in [false, true] {
-        let sandbox = Sandbox::new();
-        let a = sandbox.data_root("a");
-        let b = sandbox.data_root("b");
-        sandbox.write_registry_entries(None, &[("a", &a), ("b", &b)]);
-        let outranked = a.display().to_string();
-        let env: Vec<(&str, &str)> = if from_file {
-            std::fs::write(
-                sandbox.cwd().join(".env"),
-                format!("BOOKRACK_DATA_DIR={outranked}\n"),
-            )?;
-            Vec::new()
-        } else {
-            vec![("BOOKRACK_DATA_DIR", outranked.as_str())]
-        };
-        let (layer, site_suffix) = if from_file {
-            ("dotenv", "/.env")
-        } else {
-            ("environment", "BOOKRACK_DATA_DIR")
-        };
-
-        let report = report(&run(&sandbox, &["--json", "--library", "b"], &env).await?)?;
-        let data_dir = row(&report, "data_dir").expect("no data_dir row");
-        assert_eq!(data_dir["layer"], "flag", "{data_dir}");
-        assert!(
-            data_dir["value"]
-                .as_str()
-                .is_some_and(|v| v == b.display().to_string()),
-            "the flag's root did not win: {data_dir}"
-        );
-        let shadowed: Vec<(String, bool, String)> = data_dir["shadowed"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|s| {
-                (
-                    s["layer"].as_str().unwrap_or_default().to_string(),
-                    s["site"].as_str().is_some_and(|x| x.ends_with(site_suffix)),
-                    s["value"].as_str().unwrap_or_default().to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            shadowed,
-            vec![(layer.to_string(), true, outranked.clone())],
-            "set in the {layer} layer, the outranked root is missing or misplaced: {data_dir}"
-        );
-
-        let human = run(&sandbox, &["--library", "b"], &env).await?;
-        let text = String::from_utf8_lossy(&human.stdout);
-        assert!(
-            text.lines().any(|l| l.contains("data_dir")
-                && l.contains("<-")
-                && l.contains(layer)
-                && l.contains(&outranked)),
-            "the human report omits what the JSON one carries:\n{text}"
-        );
-    }
-
-    Ok(())
-}
-
 /// A variable outside the admitted set is read out of the file and
 /// then dropped, rather than installed in the process.
 ///
@@ -254,19 +187,16 @@ async fn a_data_root_a_flag_outranked_is_reported_where_it_was_set() -> Result<(
 #[tokio::test]
 async fn a_variable_outside_the_admitted_set_never_reaches_the_process() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = sandbox.data_root("main");
     let evil_home = sandbox.path().join("evil-home");
     let evil_xdg = sandbox.path().join("evil-xdg");
     std::fs::write(
         sandbox.cwd().join(".env"),
         format!(
-            "BOOKRACK_DATA_DIR={}
-HOME={}
+            "HOME={}
 XDG_DATA_HOME={}
 CI=1
              EXAMPLE_FOREIGN_KNOB=from-the-file
 ",
-            root.display(),
             evil_home.display(),
             evil_xdg.display(),
         ),
@@ -284,7 +214,6 @@ CI=1
         "XDG_DATA_HOME"
     };
     let spawn = bookrack_cmd!(&sandbox)
-        .without_data_dir()
         .without_env("CI")
         .without_env("EXAMPLE_FOREIGN_KNOB")
         .without_env(bookrack_config::DAEMON_STATE_DIR_ENV)
@@ -436,13 +365,9 @@ async fn the_native_search_ignores_the_retired_override_variables() -> Result<()
 #[tokio::test]
 async fn an_admitted_variable_outside_the_prefix_still_reaches_the_process() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = sandbox.data_root("main");
     std::fs::write(
         sandbox.cwd().join(".env"),
-        format!(
-            "BOOKRACK_DATA_DIR={}\nHTTP_PROXY=http://127.0.0.1:9\n",
-            root.display()
-        ),
+        "HTTP_PROXY=http://127.0.0.1:9\n",
     )?;
 
     let out = run(&sandbox, &["--json"], &[]).await?;
@@ -464,13 +389,8 @@ async fn an_admitted_variable_outside_the_prefix_still_reaches_the_process() -> 
 #[tokio::test]
 async fn the_table_survives_a_data_root_that_does_not_exist() -> Result<()> {
     let sandbox = Sandbox::new();
-    let missing = sandbox.path().join("nope");
-    let out = run(
-        &sandbox,
-        &["--json"],
-        &[("BOOKRACK_DATA_DIR", &missing.display().to_string())],
-    )
-    .await?;
+    register_missing_root(&sandbox, "ghost");
+    let out = run(&sandbox, &["--json", "--library", "ghost"], &[]).await?;
 
     assert_eq!(
         out.status.code(),
@@ -512,6 +432,44 @@ async fn the_table_survives_a_data_root_that_does_not_exist() -> Result<()> {
     Ok(())
 }
 
+/// No library named and nothing selecting one is not a failed
+/// resolution: the report comes out with no problem stated, the
+/// `data_dir` row says no library was named, and the command passes.
+/// A name the registry does not carry is still the failure it was.
+#[tokio::test]
+async fn config_effective_with_no_library_named_exits_zero() -> Result<()> {
+    let sandbox = Sandbox::new();
+
+    let out = run(&sandbox, &["--json"], &[]).await?;
+    let report = report(&out)?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "no library named is not an error; stderr={} report={report}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        report["problem"].is_null(),
+        "no library was asked for, so nothing failed to resolve: {report}"
+    );
+    let data_dir = row(&report, "data_dir").expect("the data_dir row is present");
+    assert!(data_dir["value"].is_null(), "{data_dir}");
+    assert_eq!(data_dir["note"], "no library named", "{data_dir}");
+
+    let human = run(&sandbox, &[], &[]).await?;
+    assert_eq!(human.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        text.contains("data_dir  !  no library named"),
+        "the human report does not say no library was named:\n{text}"
+    );
+
+    let out = run(&sandbox, &["--json", "--library", "ghost"], &[]).await?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!self::report(&out)?["problem"].is_null());
+    Ok(())
+}
+
 /// Two libraries do not bleed into each other: the row reports the
 /// value of the root actually selected, and names which root that was.
 #[tokio::test]
@@ -521,7 +479,7 @@ async fn a_library_scoped_row_names_the_root_it_was_read_from() -> Result<()> {
     let b = sandbox.data_root("b");
     std::fs::write(a.join("config.toml"), "[search]\ntop_k = 5\n")?;
     std::fs::write(b.join("config.toml"), "[search]\ntop_k = 7\n")?;
-    sandbox.write_registry_entries(None, &[("a", &a), ("b", &b)]);
+    sandbox.write_registry_entries(&[("a", &a), ("b", &b)]);
 
     let out = run(&sandbox, &["--json", "--library", "b"], &[]).await?;
     let report = report(&out)?;
@@ -548,18 +506,16 @@ async fn a_library_scoped_row_names_the_root_it_was_read_from() -> Result<()> {
 #[tokio::test]
 async fn the_human_and_json_renderings_agree_on_the_winner() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = sandbox.data_root("main");
+    let root = sandbox.name_data_dir("main");
     std::fs::write(root.join("config.toml"), "[search]\ntop_k = 11\n")?;
-    let env = [("BOOKRACK_DATA_DIR", root.display().to_string())];
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-    let json = report(&run(&sandbox, &["--json"], &env).await?)?;
+    let json = report(&run(&sandbox, &["--json", "--library", "main"], &[]).await?)?;
     let json_value = row(&json, "search.top_k").expect("no search.top_k row")["value"]
         .as_str()
         .expect("value is not a string")
         .to_string();
 
-    let human = run(&sandbox, &[], &env).await?;
+    let human = run(&sandbox, &["--library", "main"], &[]).await?;
     let text = String::from_utf8_lossy(&human.stdout);
     let line = text
         .lines()
@@ -579,13 +535,8 @@ async fn the_human_and_json_renderings_agree_on_the_winner() -> Result<()> {
 #[tokio::test]
 async fn quiet_prints_nothing_and_still_signals() -> Result<()> {
     let sandbox = Sandbox::new();
-    let missing = sandbox.path().join("nope");
-    let out = run(
-        &sandbox,
-        &["--quiet"],
-        &[("BOOKRACK_DATA_DIR", &missing.display().to_string())],
-    )
-    .await?;
+    register_missing_root(&sandbox, "ghost");
+    let out = run(&sandbox, &["--quiet", "--library", "ghost"], &[]).await?;
 
     assert_eq!(out.status.code(), Some(2));
     assert!(
@@ -603,13 +554,9 @@ async fn quiet_prints_nothing_and_still_signals() -> Result<()> {
 #[tokio::test]
 async fn a_retired_variable_is_reported_as_retired_and_not_as_unclaimed() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = sandbox.data_root("main");
     std::fs::write(
         sandbox.cwd().join(".env"),
-        format!(
-            "BOOKRACK_DATA_DIR={}\nBOOKRACK_VECTORS_REFINE_FACTOR=3\n",
-            root.display()
-        ),
+        "BOOKRACK_VECTORS_REFINE_FACTOR=3\n",
     )?;
     let env = [("BOOKRACK_VECTORS_NPROBES", "8")];
 
@@ -683,7 +630,7 @@ async fn two_libraries_keep_their_own_top_k_under_one_environment() -> Result<()
     let sandbox = Sandbox::new();
     let a = sandbox.data_root("a");
     let b = sandbox.data_root("b");
-    sandbox.write_registry_entries(None, &[("a", &a), ("b", &b)]);
+    sandbox.write_registry_entries(&[("a", &a), ("b", &b)]);
     std::fs::write(a.join("config.toml"), "[search]\ntop_k = 2\n")?;
     let env = [("BOOKRACK_SEARCH_TOP_K", "9")];
 
@@ -710,14 +657,13 @@ async fn two_libraries_keep_their_own_top_k_under_one_environment() -> Result<()
 #[tokio::test]
 async fn a_retired_ollama_url_in_config_toml_is_not_used() -> Result<()> {
     let sandbox = Sandbox::new();
-    let root = sandbox.data_root("main");
+    let root = sandbox.name_data_dir("main");
     std::fs::write(
         root.join("config.toml"),
         "ollama_url = \"http://library-host:1\"\n",
     )?;
-    let data_dir = root.display().to_string();
 
-    let out = run(&sandbox, &["--data-dir", &data_dir, "--json"], &[]).await?;
+    let out = run(&sandbox, &["--library", "main", "--json"], &[]).await?;
     let report = report(&out)?;
     let url = row(&report, "ollama_url").expect("ollama_url row");
     assert_eq!(

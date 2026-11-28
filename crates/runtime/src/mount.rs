@@ -7,24 +7,33 @@
 //! module runs the same sequence one library at a time afterwards:
 //! resolve the library's configuration through the registry, refuse a
 //! root that does not carry the identity the entry cached, refuse a
-//! root another mount already claims, refuse a set that would disagree
-//! on the reranker stage, probe the embed backend, take the root's
-//! exclusive lock, open the handle, and put it in the registry.
+//! root another mount already claims, probe the embed backend, take the
+//! root's exclusive lock, take the library's reranker slot, open the
+//! handle, and put it in the registry.
+//!
+//! Both directions keep the registry's record of the libraries it does
+//! not serve current: an unmount records the library as unmounted by
+//! the operator, and a refused mount records its reason, replacing the
+//! one the record held. A call naming the library then reads why it is
+//! not served rather than finding the name unknown.
 //!
 //! The root lock travels as the handle's
 //! [`bookrack_ops::registry::MountGuard`], so unmounting hands the lock
 //! to the last caller still holding the handle rather than dropping it
-//! the moment the name leaves the registry.
+//! the moment the name leaves the registry. The reranker slot travels as
+//! the registry entry's [`bookrack_ops::registry::MountLease`] instead:
+//! unmounting hands it back at once, and the caller gives it up.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bookrack_config::{Config, DaemonConfig, LibrarySelection};
+use bookrack_config::{Config, DaemonConfig};
 use bookrack_core::Problem;
 use bookrack_embed::OllamaEmbedClient;
-use bookrack_ops::RerankStage;
-use bookrack_ops::registry::{LibraryHandle, LibraryRegistry, MountGuard, RegistryError};
+use bookrack_ops::registry::{
+    LibraryRegistry, MountGuard, MountLease, Mounted, RegistryError, UnmountedLibrary,
+};
 use bookrack_session::{RootLock, is_root_lock_conflict, root_lock_path};
 
 use crate::backend_probe::PreflightRefusal;
@@ -55,8 +64,8 @@ pub enum MountRefusal {
     Registry(#[from] RegistryError),
 
     /// A consistency check refused the mount: a root another mounted
-    /// library already claims, a reranker stage the set disagrees on,
-    /// or an embed backend that cannot serve.
+    /// library already claims, an embed backend that cannot serve, or a
+    /// reranker backend that cannot be had.
     #[error("library '{library}': {}", .problem.summary)]
     Refused {
         /// The library the check refused.
@@ -91,14 +100,10 @@ impl From<PreflightRefusal> for MountRefusal {
 /// What an unmount has to know about the daemon around it.
 ///
 /// Read by the handler from its own context and passed in, rather than
-/// reached for here: the mounter owns the registry, and the two facts
-/// below belong to the bring-up snapshot and the queue, which it does
-/// not.
+/// reached for here: the mounter owns the registry, and the fact below
+/// belongs to the queue, which it does not.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UnmountFacts<'a> {
-    /// The library this daemon came up under, `None` for a root
-    /// selected by path — which has no registry name to be.
-    pub primary: Option<&'a str>,
+pub struct UnmountFacts {
     /// How many jobs against the library are pending or running.
     pub queued_jobs: usize,
 }
@@ -140,11 +145,11 @@ impl Drop for MountedSet {
 /// The daemon-side capability to change the mounted set.
 ///
 /// Holds what a mount needs and a [`crate::control::methods::MethodContext`]
-/// does not carry on its own: the reranker stage handles are cloned
-/// from, and the registry itself.
+/// does not carry on its own: the reranker slots a library takes its
+/// backend from, and the registry itself.
 pub struct Mounter {
     registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
-    rerank_stage: Option<RerankStage>,
+    rerank_slots: Arc<crate::rerank_slots::RerankSlots>,
     daemon_config: Arc<DaemonConfig>,
 }
 
@@ -152,19 +157,19 @@ impl Mounter {
     /// Bind a mounter to the registry it maintains.
     pub fn new(
         registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
-        rerank_stage: Option<RerankStage>,
+        rerank_slots: Arc<crate::rerank_slots::RerankSlots>,
         daemon_config: Arc<DaemonConfig>,
     ) -> Mounter {
         Mounter {
             registry,
-            rerank_stage,
+            rerank_slots,
             daemon_config,
         }
     }
 
     /// Whether `name` is in the mounted set right now.
     pub fn is_mounted(&self, name: &str) -> bool {
-        self.registry.get(Some(name)).is_ok()
+        self.registry.get(name).is_ok()
     }
 
     /// Open a registered library and add it to the served set.
@@ -176,10 +181,22 @@ impl Mounter {
     /// skip; the control plane closes it with the mount command when it
     /// maps the refusal. `name` must already be in the
     /// on-disk registry: resolution goes through
-    /// [`Config::resolve`]'s named-selection branch, which outranks
-    /// `BOOKRACK_DATA_DIR`, so the root is the one the registry
-    /// declares even on a machine that sets the variable.
+    /// [`Config::resolve`]'s named-selection branch, so the root is the
+    /// one the registry declares.
+    ///
+    /// A refusal of a registered library is recorded as the reason it
+    /// is not served, worded as the control plane answers the mount;
+    /// see [`Self::record_refusal`].
     pub async fn mount(&self, name: &str) -> Result<(), MountRefusal> {
+        let result = self.open_and_mount(name).await;
+        if let Err(refusal) = &result {
+            self.record_refusal(name, refusal);
+        }
+        result
+    }
+
+    /// The steps of [`Self::mount`], each refusing on its own.
+    async fn open_and_mount(&self, name: &str) -> Result<(), MountRefusal> {
         if self.is_mounted(name) {
             return Err(RegistryError::AlreadyMounted {
                 name: name.to_string(),
@@ -193,107 +210,106 @@ impl Mounter {
         };
         let cfg = Arc::new(
             // root identity: mount-checked; verify_registered_identity below
-            Config::resolve(&LibrarySelection {
-                data_dir: None,
-                library: Some(name.to_string()),
-            })
-            .map_err(unresolvable)?,
+            Config::resolve(name, &self.daemon_config).map_err(unresolvable)?,
         );
         if let Some(entry) = crate::identity_check::registry_entry(name).map_err(unresolvable)? {
             crate::identity_check::verify_registered_identity(&entry, cfg.data_dir())
-                .map_err(|fault| fault.refusal())?;
+                .map_err(|fault| fault.refusal())?
+                .log_if_unverified(name, cfg.data_dir());
         }
 
         self.claim_root(name, &cfg)?;
         let mounts = [(name.to_string(), Arc::clone(&cfg))];
-        // The already-mounted set agreed on a reranker stage at
-        // bring-up; the new library has to agree with it too, and a
-        // disagreement refuses the mount rather than restarting a
-        // backend the serving libraries did not ask to have restarted.
-        self.agree_on_reranker(name, &cfg)?;
         crate::backend_probe::preflight_embed_backends(&mounts, &self.daemon_config).await?;
 
         let guard = self.lock_root(name, &cfg)?;
-        let handle = crate::daemon::build_library_handle(
+        let acquired = self
+            .rerank_slots
+            .acquire_for(name, &cfg)
+            .await
+            .map_err(|problem| MountRefusal::Refused {
+                library: name.to_string(),
+                problem,
+            })?;
+        // From here on a failure gives the slot back before it returns.
+        let handle = match crate::daemon::build_library_handle(
             cfg,
             &self.daemon_config,
             name,
-            self.rerank_stage.as_ref(),
+            acquired.as_ref().map(|acquired| &acquired.stage),
             guard,
         )
-        .await?;
-        self.registry.mount(handle)?;
+        .await
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                if let Some(acquired) = acquired {
+                    self.rerank_slots.release(acquired.lease).await;
+                }
+                return Err(err.into());
+            }
+        };
+        let entry = Mounted {
+            handle,
+            lease: acquired.map(|acquired| acquired.lease.into_mount_lease()),
+        };
+        if let Err((err, lease)) = self.registry.mount_leased(entry) {
+            if let Some(lease) = lease {
+                self.rerank_slots.release_mount_lease(lease).await;
+            }
+            return Err(err.into());
+        }
         Ok(())
     }
 
-    /// Take a library out of the served set and hand its handle back.
+    /// Record why a mount of `name` was refused, replacing whatever the
+    /// record held for the library, so a call naming it reads this
+    /// mount's reason. A refusal the registry worded — the name is
+    /// already mounted — records nothing, and neither does a name the
+    /// registry file does not carry, or a file that cannot be read: such
+    /// a name is an unknown library and stays one.
+    fn record_refusal(&self, name: &str, refusal: &MountRefusal) {
+        let Some(reason) = crate::control::error_map::mount_record_reason(name, refusal) else {
+            return;
+        };
+        let Ok(Some(entry)) = crate::identity_check::registry_entry(name) else {
+            return;
+        };
+        let record = UnmountedLibrary::new(name, entry.data_dir, reason);
+        if let Err(err) = self.registry.record_unmounted(record) {
+            tracing::warn!(
+                library = %name,
+                error = %bookrack_core::error_chain(&err),
+                "could not record why a mount was refused",
+            );
+        }
+    }
+
+    /// Take a library out of the served set and hand its entry back.
     ///
     /// Dropping the returned handle asks for the root lock to be
     /// released; the release itself happens when the last caller still
-    /// holding that handle is done with it.
+    /// holding that handle is done with it. The lease is the caller's
+    /// to give up with [`Self::release`], outside any lock it holds:
+    /// giving up the last lease on a backend waits for it to stop.
     ///
-    /// Three libraries are refused, each because unmounting it would
-    /// leave the daemon describing something it no longer serves:
+    /// Any library unmounts, the last one too: a daemon serving none
+    /// is a legal state. One is refused: a library with **queued
+    /// work** — a pending or running job against it would burn on the
+    /// next pull, and the operator would see a failed ingest rather
+    /// than a refused unmount.
     ///
-    /// * the **primary** — the daemon's identity is a bring-up fact, so
-    ///   the `status` card would go on naming a library that left;
-    /// * the **last mounted library** — a daemon serves at least one;
-    /// * a library with **queued work** — a pending or running job
-    ///   against it would burn on the next pull, and the operator would
-    ///   see a failed ingest rather than a refused unmount.
-    ///
-    /// The registry default is not protected: the registry routes an
-    /// unnamed call by what is mounted, and refuses it while the
-    /// declared default is not, so taking the default out costs the
-    /// unnamed route rather than breaking it.
+    /// The library leaves the served set and enters the record of
+    /// unserved libraries in one step, as unmounted by the operator.
     pub fn unmount(
         &self,
         name: &str,
-        facts: UnmountFacts<'_>,
-    ) -> Result<Arc<LibraryHandle<OllamaEmbedClient>>, MountRefusal> {
+        facts: UnmountFacts,
+    ) -> Result<Mounted<OllamaEmbedClient>, MountRefusal> {
         // Resolve first: a name the daemon does not serve gets the
-        // "unknown library" refusal rather than one of the three below,
-        // which would describe a library that is not there.
-        self.registry
-            .get(Some(name))
-            .map_err(MountRefusal::Registry)?;
-
-        if facts.primary == Some(name) {
-            return Err(MountRefusal::Refused {
-                library: name.to_string(),
-                problem: Problem::new("cannot unmount the library the daemon came up under")
-                    .detail(
-                        "The daemon's identity — what `bookrack status` reports as its \
-                         library and data root — is fixed at bring-up, so unmounting this \
-                         one would leave the status card describing a library that is no \
-                         longer served."
-                            .to_string(),
-                    )
-                    .hint(
-                        "Stop the daemon with `bookrack quit` and start it under another \
-                         library; changing which library a daemon is identified by means \
-                         changing the daemon."
-                            .to_string(),
-                    ),
-            });
-        }
-
-        if self.registry.len() == 1 {
-            return Err(MountRefusal::Refused {
-                library: name.to_string(),
-                problem: Problem::new("cannot unmount the last mounted library")
-                    .detail(
-                        "A daemon serves at least one library; with this one gone it would \
-                         answer for none."
-                            .to_string(),
-                    )
-                    .hint(
-                        "Use `bookrack quit` to stop the daemon, or mount another library \
-                         first with `bookrack libraries mount <name>`."
-                            .to_string(),
-                    ),
-            });
-        }
+        // "unknown library" refusal rather than the one below, which
+        // would describe a library that is not there.
+        self.registry.get(name).map_err(MountRefusal::Registry)?;
 
         // Pending and running both, not running alone: a pending job
         // left behind starts after the handle is gone and fails, which
@@ -316,7 +332,9 @@ impl Mounter {
             });
         }
 
-        Ok(self.registry.unmount(name)?)
+        Ok(self
+            .registry
+            .unmount_and_record(name, crate::unmounted::unmounted_by_operator(name))?)
     }
 
     /// Refuse a root another mounted library already serves, with the
@@ -340,24 +358,9 @@ impl Mounter {
         Ok(())
     }
 
-    /// Refuse a library whose index profile resolves to a different
-    /// reranker stage than the mounted set already agreed on. One
-    /// backend serves every mounted library, so the alternative is
-    /// degrading libraries that are already being served.
-    fn agree_on_reranker(&self, name: &str, cfg: &Arc<Config>) -> Result<(), MountRefusal> {
-        let mut mounts: Vec<(String, Arc<Config>)> = self
-            .registry
-            .list()
-            .map_err(MountRefusal::Registry)?
-            .into_iter()
-            .filter_map(|row| {
-                let handle = self.registry.get(Some(&row.name)).ok()?;
-                Some((row.name, handle.cfg_arc()))
-            })
-            .collect();
-        mounts.push((name.to_string(), Arc::clone(cfg)));
-        crate::rerank_supervisor::agreed_reranker_config(&mounts)?;
-        Ok(())
+    /// Give up the lease an unmount handed back.
+    pub async fn release(&self, lease: MountLease) {
+        self.rerank_slots.release_mount_lease(lease).await;
     }
 
     /// Take the data root's exclusive lock, or explain who holds it.
@@ -429,7 +432,7 @@ fn canonical(root: &std::path::Path) -> PathBuf {
 mod tests {
     use super::*;
     use bookrack_ops::Ops;
-    use bookrack_ops::registry::JobTemplates;
+    use bookrack_ops::registry::{JobTemplates, LibraryHandle};
 
     /// A catalog-only handle whose mount guard is the real root lock
     /// on `dir`, so releasing it is observable as the lock becoming
@@ -456,18 +459,16 @@ mod tests {
         )
     }
 
-    /// `Drop` walks the registry's listing. A listing that treated an
-    /// unroutable unnamed call as its own failure would return early on
-    /// a two-library set with no default and leave both roots locked.
+    /// `Drop` walks the registry's listing and unmounts every library on
+    /// it, releasing each root's lock.
     #[test]
-    fn dropping_the_mounted_set_unmounts_every_library_without_a_default() {
+    fn dropping_the_mounted_set_unmounts_every_library() {
         let a = tempfile::tempdir().expect("tempdir");
         let b = tempfile::tempdir().expect("tempdir");
-        let registry = LibraryRegistry::from_handles(
-            [locked_handle("a", a.path()), locked_handle("b", b.path())],
-            None,
-        )
-        .expect("two libraries, no default");
+        let registry = LibraryRegistry::from_handles([
+            locked_handle("a", a.path()),
+            locked_handle("b", b.path()),
+        ]);
         let observer = Arc::clone(&registry);
 
         drop(MountedSet::new(registry));
@@ -482,33 +483,31 @@ mod tests {
         }
     }
 
-    /// A one-library daemon keeps its library: with no default rule to
-    /// catch it, the last mounted library has a refusal of its own.
+    /// The last mounted library unmounts like any other: a daemon
+    /// serving none is a legal state, and the library is on the record
+    /// as unmounted by the operator.
     #[test]
-    fn unmount_refuses_the_last_mounted_library() {
+    fn the_last_mounted_library_unmounts() {
         let only = tempfile::tempdir().expect("tempdir");
-        let registry = LibraryRegistry::from_handles([locked_handle("only", only.path())], None)
-            .expect("one library");
+        let registry = LibraryRegistry::from_handles([locked_handle("only", only.path())]);
+        let daemon = crate::cmd::test_fixtures::test_daemon();
         let mounter = Mounter::new(
             Arc::clone(&registry),
-            None,
-            Arc::new(crate::cmd::test_fixtures::test_daemon()),
+            crate::rerank_slots::RerankSlots::new(
+                &daemon.reranker,
+                only.path().to_path_buf(),
+                None,
+            ),
+            Arc::new(daemon),
         );
-        let facts = UnmountFacts {
-            primary: None,
-            queued_jobs: 0,
-        };
-        match mounter.unmount("only", facts) {
-            Err(MountRefusal::Refused { library, problem }) => {
-                assert_eq!(library, "only");
-                assert!(problem.summary.contains("last"), "{}", problem.summary);
-                let hint = problem.data.hint.expect("hint");
-                assert!(hint.contains("bookrack quit"), "{hint}");
-                assert!(hint.contains("libraries mount"), "{hint}");
-            }
-            Err(other) => panic!("expected a refusal, got {other:?}"),
-            Ok(_) => panic!("the last mounted library must not unmount"),
-        }
-        assert_eq!(registry.len(), 1, "a refused unmount changes nothing");
+        let facts = UnmountFacts { queued_jobs: 0 };
+        let entry = mounter
+            .unmount("only", facts)
+            .unwrap_or_else(|err| panic!("the last mounted library unmounts: {err:?}"));
+        assert_eq!(entry.handle.name(), "only");
+        assert!(registry.is_empty(), "the daemon serves none");
+        let unmounted = registry.unmounted().expect("read the record");
+        assert_eq!(unmounted.len(), 1);
+        assert_eq!(unmounted[0].reason().summary, "unmounted by the operator");
     }
 }

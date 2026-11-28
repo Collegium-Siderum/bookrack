@@ -15,9 +15,10 @@
 
 // Parallel implementation: control-intake.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bookrack_ops::audit_overlay::require_known_profile;
+use bookrack_ops::methods::HostPath;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,25 +29,24 @@ use crate::control::events::Event;
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::queue::{self, Priority};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct IngestSubmitParams {
     /// The files to ingest, one job each. Absent in the rule form.
     #[serde(default)]
-    paths: Vec<PathBuf>,
+    paths: Vec<HostPath>,
     /// A rule file to ingest as one book, in place of `paths`. An
     /// absolute path.
     #[serde(default)]
-    rule: Option<PathBuf>,
+    rule: Option<HostPath>,
     /// The scan PDF the rule's text was produced from. An absolute
     /// path; only with `rule`.
     #[serde(default)]
-    source: Option<PathBuf>,
+    source: Option<HostPath>,
     /// Accept rule text that leaves pages of `source` uncovered. Only
     /// with `source`.
     #[serde(default)]
     allow_partial: bool,
-    #[serde(default)]
-    library: Option<String>,
+    library: String,
     #[serde(default)]
     priority: Option<PriorityRepr>,
     #[serde(default)]
@@ -72,7 +72,13 @@ pub struct IngestSubmitParams {
     audit_profile: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+bookrack_ops::located_params!(IngestSubmitParams {
+    paths: read,
+    rule: read,
+    source: read,
+});
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PriorityRepr {
     Low,
@@ -113,20 +119,20 @@ pub async fn submit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
         bookrack_audit_profile::ALL_BUILT_IN_NAMES,
     )
     .map_err(ops_err)?;
-    let library = super::resolve_submit_target(ctx, parsed.library.as_deref())?;
+    let library = super::resolve_submit_target(ctx, parsed.library.as_str())?;
     let priority = parsed
         .priority
         .take()
         .map(PriorityRepr::into_priority)
         .unwrap_or_default();
     if let Some(rule) = parsed.rule.clone() {
-        return submit_rule(ctx, rule, parsed, library, priority).await;
+        return submit_rule(ctx, rule.into_path_buf(), parsed, library, priority).await;
     }
     // Paths that arrive without a directory walk are checked against the
     // extractor's allowlist up front, so an unsupported file is refused
     // here instead of becoming a job that fails at EXTRACT. Walked paths
     // are already filtered by `collect_supported_files`.
-    let check = |path: &PathBuf| -> Result<(), RpcError> {
+    let check = |path: &Path| -> Result<(), RpcError> {
         queue::check_extension_supported(path).map_err(|msg| RpcError::new(INVALID_PARAMS, msg))
     };
     let expanded: Vec<PathBuf> = if parsed.recursive {
@@ -139,7 +145,7 @@ pub async fn submit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
                 out.append(&mut found);
             } else {
                 check(path)?;
-                out.push(path.clone());
+                out.push(path.as_path().to_path_buf());
             }
         }
         out
@@ -147,7 +153,11 @@ pub async fn submit(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
         for path in &parsed.paths {
             check(path)?;
         }
-        parsed.paths.clone()
+        parsed
+            .paths
+            .iter()
+            .map(|path| path.as_path().to_path_buf())
+            .collect()
     };
     if expanded.is_empty() {
         return Err(RpcError::new(
@@ -249,7 +259,7 @@ async fn submit_rule(
     library: String,
     priority: Priority,
 ) -> Result<Value, RpcError> {
-    let handle = super::select_library(ctx, Some(&library))?;
+    let handle = super::select_library(ctx, &library)?;
     let (checked_rule, checked_source) = (rule.clone(), parsed.source.clone());
     tokio::task::spawn_blocking(move || {
         handle.check_rule_submission(&checked_rule, checked_source.as_deref())
@@ -261,7 +271,7 @@ async fn submit_rule(
         queue::enqueue_rule(
             guard,
             rule,
-            parsed.source,
+            parsed.source.map(HostPath::into_path_buf),
             parsed.allow_partial,
             &library,
             priority,

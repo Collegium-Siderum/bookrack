@@ -30,8 +30,8 @@
 //! * `library.metadata.reaudit` and `library.show_metadata_report`
 //!   grade under the library's audit overlays, read when the call
 //!   arrives;
-//! * `session.info` lists each mounted library with its own root and
-//!   default mark, and its default name follows the registry's pointer;
+//! * `session.info` lists each mounted library with its own root, and
+//!   names no default;
 //! * `session.queue_status` filters `recent` on a state before capping
 //!   it, counts the whole queue, refuses a state no job can be in, and
 //!   carries a failure's cause as the job recorded it;
@@ -46,20 +46,22 @@
 //! The registry carries two libraries on two roots so a card whose
 //! identity and counts came from different libraries is observable.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bookrack_catalog::{Catalog, IntakeStatus, NewIntake};
-use bookrack_config::{Config, LibrarySelection};
+use bookrack_config::{Config, DaemonConfig, DaemonFlags, EnvSnapshot};
 use bookrack_core::queue::{IngestJob, JobOp, JobState, Priority, QueueJob, QueueState};
 use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_extract::{Biblio, Block, BlockKind, Extraction, Provenance, TextLayerQuality, Toc};
 use bookrack_extract::{envelope_filename, write_envelope};
-use bookrack_mcp::ProcessEndpoints;
+use bookrack_mcp::{ProcessEndpoints, TRANSLATE_TOOLS};
 use bookrack_obs::LogStreamHandle;
+use bookrack_ops::methods::AccessKind;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSink, WriteIntent};
 use bookrack_ops::{Caller, Ops};
@@ -75,14 +77,13 @@ use tokio::time::timeout;
 
 struct Fixture {
     _tmp: tempfile::TempDir,
-    /// Root of the default library, `fixture`.
+    /// Root of the first registered library, `fixture`.
     root: PathBuf,
     /// Root of the second registered library, `second`.
     second_root: PathBuf,
     catalog_db: PathBuf,
     intake_id: i64,
-    /// The registry `serve` routes through, held so a test can move the
-    /// default pointer while the server runs.
+    /// The registry `serve` routes through.
     registry: Arc<LibraryRegistry<OllamaEmbedClient>>,
     /// What the registry's sessions told their host.
     changes: Arc<RecordingSink>,
@@ -94,7 +95,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Seed a one-book catalog under the default library's root, add an
+    /// Seed a one-book catalog under the first library's root, add an
     /// empty second library on its own root, boot `serve` on an
     /// ephemeral port, and wait until the listener accepts.
     async fn start() -> Fixture {
@@ -114,13 +115,10 @@ impl Fixture {
             // under a lock so concurrent fixtures see their own entries.
             static REGISTRY: Mutex<()> = Mutex::new(());
             let _guard = REGISTRY.lock().expect("registry lock");
-            sandbox.write_registry_entries(
-                Some("fixture"),
-                &[
-                    ("fixture", root.as_path()),
-                    ("second", second_root.as_path()),
-                ],
-            );
+            sandbox.write_registry_entries(&[
+                ("fixture", root.as_path()),
+                ("second", second_root.as_path()),
+            ]);
             (resolve("fixture"), resolve("second"))
         };
         let catalog_db = root.join("catalog.db");
@@ -143,10 +141,8 @@ impl Fixture {
         let changes = Arc::new(RecordingSink::default());
         let registry = LibraryRegistry::from_handles_with_sink(
             [handle("fixture", cfg), handle("second", second_cfg)],
-            Some("fixture".into()),
             Arc::clone(&changes) as Arc<dyn ChangeSink>,
-        )
-        .expect("two-library registry");
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -239,7 +235,7 @@ impl Fixture {
         intake_id
     }
 
-    /// Write `contents` as `file` under the default library's
+    /// Write `contents` as `file` under the first library's
     /// `audit-rules/` overlay directory.
     fn write_audit_rule(&self, file: &str, contents: &str) {
         let rules = self.root.join("audit-rules");
@@ -348,13 +344,65 @@ fn new_term() -> CallToolRequestParams {
     )
 }
 
-/// Every translate write tool takes the daemon's write mutex: while
-/// another session holds it each one is refused as retryable, and none
-/// of them creates the translation store. Once the session ends a
-/// write lands inside a session of its own, which starts and ends
-/// without announcing the library.
+/// One call of each translate read tool against the default library,
+/// with params that deserialize.
+fn translate_reads() -> Vec<CallToolRequestParams> {
+    vec![
+        call(
+            "translate.fetch_segment",
+            serde_json::json!({ "library": "fixture", "segment_id": 1 }),
+        ),
+        call(
+            "translate.tm_search",
+            serde_json::json!({
+                "library": "fixture",
+                "text": "a lantern",
+                "source_lang": "en",
+                "target_lang": "zh",
+            }),
+        ),
+        call(
+            "translate.list_pending",
+            serde_json::json!({ "library": "fixture", "intake_id": 1, "target_lang": "zh" }),
+        ),
+    ]
+}
+
+/// The names `calls` address.
+fn names_of(calls: &[CallToolRequestParams]) -> BTreeSet<String> {
+    calls.iter().map(|call| call.name.to_string()).collect()
+}
+
+/// The translate tools the table declares `kind`.
+fn translate_tools_declared(kind: AccessKind) -> BTreeSet<String> {
+    TRANSLATE_TOOLS
+        .iter()
+        .filter(|tool| tool.access == kind)
+        .map(|tool| tool.name.to_owned())
+        .collect()
+}
+
+/// A translate tool takes the daemon's write mutex exactly when the
+/// table declares it a write. While another session holds the mutex
+/// every declared write is refused as retryable and creates nothing,
+/// and every declared read is served. Once the session ends a write
+/// lands inside a session of its own, which starts and ends without
+/// announcing the library.
 #[tokio::test]
-async fn a_translate_write_is_busy_while_another_write_session_is_open() {
+async fn a_translate_tool_takes_the_write_mutex_as_its_table_row_declares() {
+    let reads = translate_reads();
+    let writes = translate_writes();
+    assert_eq!(
+        names_of(&reads),
+        translate_tools_declared(AccessKind::Read),
+        "one read call per translate tool the table declares read"
+    );
+    assert_eq!(
+        names_of(&writes),
+        translate_tools_declared(AccessKind::Write),
+        "one write call per translate tool the table declares write"
+    );
+
     let fx = Fixture::start().await;
     let client = fx.connect().await;
     let translate_db = bookrack_config::translate_db_in(&fx.root);
@@ -364,7 +412,18 @@ async fn a_translate_write_is_busy_while_another_write_session_is_open() {
         .begin_host_write(Caller::cli(), "fixture", None)
         .expect("hold the write mutex");
     fx.changes.take();
-    for request in translate_writes() {
+    for request in reads {
+        let name = request.name.to_string();
+        if let Err(err) = client.call_tool(request).await {
+            let refused = rpc_error(err);
+            assert_ne!(
+                refused.code,
+                ErrorCode(BUSY),
+                "{name} is declared read and must not wait for the write mutex: {refused:?}"
+            );
+        }
+    }
+    for request in writes {
         let name = request.name.to_string();
         let busy = rpc_error(
             client
@@ -471,10 +530,10 @@ impl ChangeSink for RecordingSink {
 /// each library it serves.
 fn resolve(name: &str) -> Arc<Config> {
     Arc::new(
-        Config::resolve(&LibrarySelection {
-            data_dir: None,
-            library: Some(name.to_string()),
-        })
+        Config::resolve(
+            name,
+            &DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default()),
+        )
         .expect("resolve a registered library"),
     )
 }
@@ -654,7 +713,10 @@ async fn a_tool_call_round_trips_and_is_attributed_to_the_mcp_surface() {
     let client = fx.connect().await;
 
     let result = client
-        .call_tool(call("library.stats", serde_json::json!({})))
+        .call_tool(call(
+            "library.stats",
+            serde_json::json!({ "library": "fixture" }),
+        ))
         .await
         .expect("library.stats");
     let body = body_json(&result);
@@ -687,7 +749,7 @@ async fn show_book_reads_an_unknown_intake_as_a_null_body() {
     let result = client
         .call_tool(call(
             "library.show_book",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
         ))
         .await
         .expect("library.show_book");
@@ -714,7 +776,7 @@ async fn a_passage_read_of_the_reference_kind_is_invalid_params() {
             std::time::Duration::from_secs(10),
             client.call_tool(call(
                 tool,
-                serde_json::json!({ "node_id": 1, "kind": "reference" }),
+                serde_json::json!({ "library": "fixture", "node_id": 1, "kind": "reference" }),
             )),
         )
         .await
@@ -731,6 +793,104 @@ async fn a_passage_read_of_the_reference_kind_is_invalid_params() {
             "{tool}"
         );
     }
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// A tool call naming no library is refused as bad params, with the
+/// mounted libraries in the hint: a library-level tool always names
+/// its library.
+#[tokio::test]
+async fn a_tool_call_naming_no_library_is_invalid_params_with_the_mounted_names() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    for (tool, arguments) in [
+        ("library.search", serde_json::json!({ "query": "almanac" })),
+        ("library.stats", serde_json::json!({})),
+        ("library.info", serde_json::json!({ "library": "" })),
+    ] {
+        let err = client
+            .call_tool(call(tool, arguments))
+            .await
+            .expect_err("a call naming no library must be refused");
+        let data = rpc_error(err);
+        assert_eq!(
+            data.code,
+            ErrorCode::INVALID_PARAMS,
+            "{tool}: {}",
+            data.message
+        );
+        assert_eq!(data.message, "this call names no library", "{tool}");
+        let problem: bookrack_core::ProblemData =
+            serde_json::from_value(data.data.expect("data slot filled")).expect("ProblemData");
+        let detail = problem.detail.unwrap_or_default();
+        assert!(detail.contains("`library`"), "{tool}: {detail}");
+        let hint = problem.hint.unwrap_or_default();
+        for name in ["fixture", "second"] {
+            assert!(
+                hint.contains(name),
+                "{tool}: the hint must offer {name}: {hint}"
+            );
+        }
+    }
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// A translate tool call naming no library — the key absent, `null`, or
+/// an empty string — is refused as bad params with the mounted
+/// libraries in the hint, as a library tool's is, before the tool
+/// takes the write mutex or opens a store.
+#[tokio::test]
+async fn a_translate_tool_call_naming_no_library_is_invalid_params_with_the_mounted_names() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+    let translate_db = bookrack_config::translate_db_in(&fx.root);
+
+    for request in translate_reads().into_iter().chain(translate_writes()) {
+        let name = request.name.to_string();
+        for library in [None, Some(serde_json::Value::Null), Some("".into())] {
+            let mut request = request.clone();
+            let arguments = request.arguments.as_mut().expect("tool arguments");
+            match &library {
+                None => arguments.remove("library"),
+                Some(value) => arguments.insert("library".to_owned(), value.clone()),
+            };
+            let err = client
+                .call_tool(request)
+                .await
+                .expect_err("a call naming no library must be refused");
+            let data = rpc_error(err);
+            assert_eq!(
+                data.code,
+                ErrorCode::INVALID_PARAMS,
+                "{name} with library {library:?}: {}",
+                data.message
+            );
+            assert_eq!(
+                data.message, "this call names no library",
+                "{name} with library {library:?}"
+            );
+            let problem: bookrack_core::ProblemData =
+                serde_json::from_value(data.data.expect("data slot filled")).expect("ProblemData");
+            let detail = problem.detail.unwrap_or_default();
+            assert!(detail.contains("`library`"), "{name}: {detail}");
+            let hint = problem.hint.unwrap_or_default();
+            for mounted in ["fixture", "second"] {
+                assert!(
+                    hint.contains(mounted),
+                    "{name}: the hint must offer {mounted}: {hint}"
+                );
+            }
+        }
+    }
+    assert!(
+        !translate_db.exists(),
+        "a call naming no library must not have created a translation store"
+    );
 
     let _ = client.cancel().await;
     fx.stop().await;
@@ -1021,11 +1181,14 @@ async fn library_info_reports_the_selected_librarys_identity() {
         "the card reports another library's root: {body}"
     );
 
-    // Without a selector the card describes the default library.
+    // Named back to the first library, the card follows the name.
     let result = client
-        .call_tool(call("library.info", serde_json::json!({})))
+        .call_tool(call(
+            "library.info",
+            serde_json::json!({ "library": "fixture" }),
+        ))
         .await
-        .expect("library.info for the default library");
+        .expect("library.info for the fixture library");
     let body = body_json(&result);
     assert_eq!(body["library_name"].as_str(), Some("fixture"), "{body}");
     assert_eq!(
@@ -1039,60 +1202,34 @@ async fn library_info_reports_the_selected_librarys_identity() {
 }
 
 /// `session.info` lists every mounted library as a row carrying its own
-/// root and default mark, and names the default from that same set. A
-/// card with one top-level root beside a default name that follows the
-/// registry's pointer pairs two libraries once the pointer moves off
-/// the library the daemon came up on.
+/// root, and names no default anywhere: no row is marked, and the card
+/// carries no default name beside the rows.
 #[tokio::test]
-async fn session_info_rows_carry_each_librarys_root_and_follow_the_default() {
+async fn session_info_rows_carry_each_librarys_root_and_no_default() {
     let fx = Fixture::start().await;
     let client = fx.connect().await;
 
-    let before = body_json(
+    let card = body_json(
         &client
             .call_tool(call("session.info", serde_json::json!({})))
             .await
-            .expect("session.info before the default moves"),
+            .expect("session.info"),
     );
-    fx.registry
-        .set_default("second")
-        .expect("move the default pointer");
-    let after = body_json(
-        &client
-            .call_tool(call("session.info", serde_json::json!({})))
-            .await
-            .expect("session.info after the default moves"),
-    );
-    let both = format!("before: {before}\nafter: {after}");
-
     assert!(
-        after.get("data_dir").is_none(),
-        "the card carries a root outside the library rows:\n{both}"
+        card.get("data_dir").is_none(),
+        "the card carries a root outside the library rows: {card}"
     );
+    assert!(card.get("default_library").is_none(), "{card}");
     let root = fx.root.display().to_string();
     let second_root = fx.second_root.display().to_string();
     assert_eq!(
-        before["libraries"],
+        card["libraries"],
         serde_json::json!([
-            { "name": "fixture", "data_dir": root, "default": true },
-            { "name": "second", "data_dir": second_root, "default": false },
+            { "name": "fixture", "data_dir": root },
+            { "name": "second", "data_dir": second_root },
         ]),
-        "rows before the default moves:\n{both}"
+        "{card}"
     );
-    assert_eq!(
-        before["default_library"].as_str(),
-        Some("fixture"),
-        "{both}"
-    );
-    assert_eq!(
-        after["libraries"],
-        serde_json::json!([
-            { "name": "fixture", "data_dir": root, "default": false },
-            { "name": "second", "data_dir": second_root, "default": true },
-        ]),
-        "rows after the default moves:\n{both}"
-    );
-    assert_eq!(after["default_library"].as_str(), Some("second"), "{both}");
 
     let _ = client.cancel().await;
     fx.stop().await;
@@ -1362,7 +1499,7 @@ async fn search_distinguishes_caller_input_from_environmental_faults() {
     let err = client
         .call_tool(call(
             "library.search",
-            serde_json::json!({ "query": "q", "kind": "papers" }),
+            serde_json::json!({ "library": "fixture", "query": "q", "kind": "papers" }),
         ))
         .await
         .expect_err("an unknown kind must be rejected");
@@ -1371,7 +1508,10 @@ async fn search_distinguishes_caller_input_from_environmental_faults() {
     // A catalog-only handle has no warm search backend: the same tool
     // with valid arguments fails as an internal (environmental) error.
     let err = client
-        .call_tool(call("library.search", serde_json::json!({ "query": "q" })))
+        .call_tool(call(
+            "library.search",
+            serde_json::json!({ "library": "fixture", "query": "q" }),
+        ))
         .await
         .expect_err("search without a backend must fail");
     assert_eq!(rpc_error(err).code, ErrorCode::INTERNAL_ERROR);
@@ -1393,7 +1533,7 @@ async fn find_books_filters_on_the_requested_lifecycle_statuses() {
     let result = client
         .call_tool(call(
             "library.find_books",
-            serde_json::json!({ "statuses": ["embedded"] }),
+            serde_json::json!({ "library": "fixture", "statuses": ["embedded"] }),
         ))
         .await
         .expect("find_books with a status filter");
@@ -1434,7 +1574,7 @@ async fn find_books_lists_the_scans_awaiting_text() {
     let result = client
         .call_tool(call(
             "library.find_books",
-            serde_json::json!({ "awaiting_text": true }),
+            serde_json::json!({ "library": "fixture", "awaiting_text": true }),
         ))
         .await
         .expect("find_books with awaiting_text");
@@ -1462,7 +1602,7 @@ async fn find_books_refuses_a_status_no_book_can_be_in() {
     let err = client
         .call_tool(call(
             "library.find_books",
-            serde_json::json!({ "statuses": ["embeded"] }),
+            serde_json::json!({ "library": "fixture", "statuses": ["embeded"] }),
         ))
         .await
         .expect_err("a misspelled status must be rejected");
@@ -1501,7 +1641,7 @@ async fn list_metadata_refuses_a_confidence_grade_no_audit_writes() {
     let err = client
         .call_tool(call(
             "library.list_metadata",
-            serde_json::json!({ "confidence_in": ["quite-sure"] }),
+            serde_json::json!({ "library": "fixture", "confidence_in": ["quite-sure"] }),
         ))
         .await
         .expect_err("a confidence grade outside the audit's set must be rejected");
@@ -1526,7 +1666,7 @@ async fn list_metadata_refuses_a_confidence_grade_no_audit_writes() {
     let err = client
         .call_tool(call(
             "library.list_metadata",
-            serde_json::json!({ "review_status_in": ["maybe"] }),
+            serde_json::json!({ "library": "fixture", "review_status_in": ["maybe"] }),
         ))
         .await
         .expect_err("a review status outside the set must be rejected");
@@ -1773,7 +1913,6 @@ async fn session_info_reports_the_daemons_identity() {
     for kept in [
         "uptime_seconds",
         "libraries",
-        "default_library",
         "unmounted",
         "mcp_addr",
         "ollama_url",
@@ -1785,7 +1924,7 @@ async fn session_info_reports_the_daemons_identity() {
     }
     assert_eq!(
         body.as_object().map(|o| o.len()),
-        Some(12),
+        Some(11),
         "session.info carries a field outside the contract: {body}"
     );
 }
@@ -1931,7 +2070,10 @@ async fn an_object_answer_carries_structured_content_and_a_null_or_array_one_doe
     let client = fx.connect().await;
 
     let stats = client
-        .call_tool(call("library.stats", serde_json::json!({})))
+        .call_tool(call(
+            "library.stats",
+            serde_json::json!({ "library": "fixture" }),
+        ))
         .await
         .expect("library.stats");
     let text = stats.content[0]
@@ -1958,7 +2100,7 @@ async fn an_object_answer_carries_structured_content_and_a_null_or_array_one_doe
     let found = client
         .call_tool(call(
             "library.show_metadata_report",
-            serde_json::json!({ "intake_id": book }),
+            serde_json::json!({ "library": "fixture", "intake_id": book }),
         ))
         .await
         .expect("library.show_metadata_report");
@@ -1968,15 +2110,15 @@ async fn an_object_answer_carries_structured_content_and_a_null_or_array_one_doe
     for (tool, arguments) in [
         (
             "library.show_book",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
         ),
         (
             "library.show_audit_trail",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
         ),
         (
             "library.show_audit_trail",
-            serde_json::json!({ "intake_id": fx.intake_id }),
+            serde_json::json!({ "library": "fixture", "intake_id": fx.intake_id }),
         ),
     ] {
         let result = client
@@ -2030,20 +2172,24 @@ async fn a_per_request_client_sees_output_schemas_and_structured_content_on_obje
     );
 
     for (tool, arguments, carries) in [
-        ("library.stats", serde_json::json!({}), true),
+        (
+            "library.stats",
+            serde_json::json!({ "library": "fixture" }),
+            true,
+        ),
         (
             "library.show_book",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
             false,
         ),
         (
             "library.show_pipeline_trail",
-            serde_json::json!({ "intake_id": 999_999 }),
+            serde_json::json!({ "library": "fixture", "intake_id": 999_999 }),
             false,
         ),
         (
             "library.show_audit_trail",
-            serde_json::json!({ "intake_id": fx.intake_id }),
+            serde_json::json!({ "library": "fixture", "intake_id": fx.intake_id }),
             false,
         ),
     ] {
@@ -2087,7 +2233,7 @@ async fn the_book_report_grades_under_the_librarys_audit_profile_overlay() {
     let report = || {
         call(
             "library.show_metadata_report",
-            serde_json::json!({ "intake_id": book }),
+            serde_json::json!({ "library": "fixture", "intake_id": book }),
         )
     };
     let title_flags = |body: &serde_json::Value| -> Vec<String> {
@@ -2134,7 +2280,7 @@ async fn params_that_do_not_fit_a_tool_are_invalid_params_under_its_name() {
     for (tool, arguments) in [
         (
             "library.show_book",
-            serde_json::json!({ "intake_id": "one" }),
+            serde_json::json!({ "library": "fixture", "intake_id": "one" }),
         ),
         ("session.logs_tail", serde_json::json!({ "n": "three" })),
     ] {

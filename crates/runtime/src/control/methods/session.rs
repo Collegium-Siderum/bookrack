@@ -24,7 +24,7 @@ use bookrack_obs::{LogEvent, LogStreamHandle};
 use bookrack_ops::dto::UnknownFilterValue;
 use bookrack_ops::methods::dispatch::Reply;
 use bookrack_ops::methods::params::ParamsError;
-use bookrack_ops::methods::{SchemaFn, input_schema, output_schema};
+use bookrack_ops::methods::{AccessKind, SchemaFn, input_schema, output_schema};
 use bookrack_ops::registry::RegistryError;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -92,13 +92,10 @@ pub struct SessionInfoResult {
     /// Every library this session has mounted, one row each, sorted by
     /// name.
     pub libraries: Vec<SessionLibrary>,
-    /// Name of the row in `libraries` marked `default` — the library a
-    /// tool call without a `library` selector resolves to — or empty
-    /// when no row carries the mark.
-    pub default_library: String,
-    /// The registered libraries bring-up did not mount, one row each,
-    /// sorted by name, each with its root and the reason; empty when
-    /// every registered library came up. Read in the same instant as
+    /// The registered libraries the daemon does not serve — skipped at
+    /// bring-up, unmounted, or refused by a mount — one row each, sorted
+    /// by name, each with its root and the reason; empty when there are
+    /// none. Read in the same instant as
     /// `libraries`, so no name appears in both.
     pub unmounted: Vec<SessionUnmounted>,
     /// MCP listener address (`host:port`), or `disabled` when the
@@ -108,10 +105,8 @@ pub struct SessionInfoResult {
     pub ollama_url: String,
 }
 
-/// One mounted library in a [`SessionInfoResult`]. The control plane's
-/// `status.served` rows carry the same three fields plus a `primary`
-/// bit, which an MCP client has no use for: it reaches a library by
-/// name or through the default.
+/// One mounted library in a [`SessionInfoResult`], with the same two
+/// fields the control plane's `status.served` rows carry.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionLibrary {
     /// The library's registered short name.
@@ -119,9 +114,6 @@ pub struct SessionLibrary {
     /// The library's own data root (rendered), taken from its handle's
     /// configuration.
     pub data_dir: String,
-    /// Whether this is the library a tool call without a `library`
-    /// selector resolves to.
-    pub default: bool,
 }
 
 /// One registered library the daemon did not mount, as `session.info`
@@ -132,7 +124,7 @@ pub struct SessionUnmounted {
     pub name: String,
     /// The data root the registry records for it (rendered).
     pub data_dir: String,
-    /// Why bring-up did not mount it.
+    /// Why the daemon does not serve it.
     pub reason: SessionProblem,
 }
 
@@ -268,6 +260,11 @@ pub struct SessionTool {
     pub name: &'static str,
     /// What the tool does, as an MCP client reads it in the tool list.
     pub summary: &'static str,
+    /// What the tool does to the daemon's state, on the storage axis the
+    /// library methods declare theirs on: no session tool opens a
+    /// library write session, and `session.shutdown` alone writes, by
+    /// ending the daemon.
+    pub access: AccessKind,
     /// The schema of its params.
     pub input_schema: SchemaFn,
     /// The schema of its answer.
@@ -278,16 +275,17 @@ pub struct SessionTool {
 pub const SESSION_TOOLS: &[SessionTool] = &[
     SessionTool {
         name: "session.info",
+        access: AccessKind::Read,
         summary: "Daemon runtime summary: bookrack version, uptime, the libraries \
-                  this session has mounted (each with its data root and whether \
-                  it is the default), the registered libraries it did not mount \
-                  (each with its data root and the reason), the default library, \
+                  this session has mounted (each with its data root), the registered \
+                  libraries it did not mount (each with its data root and the reason), \
                   MCP listener address, and Ollama endpoint.",
         input_schema: input_schema::<SessionInfoParams>,
         output_schema: output_schema::<SessionInfoResult>,
     },
     SessionTool {
         name: "session.logs_tail",
+        access: AccessKind::Read,
         summary: "Return the most recent N log events from the daemon's in-memory \
                   ring buffer (oldest first within the returned slice). N defaults \
                   to 100 and is capped server-side at 1024.",
@@ -296,6 +294,7 @@ pub const SESSION_TOOLS: &[SessionTool] = &[
     },
     SessionTool {
         name: "session.queue_status",
+        access: AccessKind::Read,
         summary: "Snapshot of the ingest queue: counts by lifecycle state across the \
                   whole queue, plus the most recently enqueued jobs (newest first, \
                   capped at 10). `state` lists only jobs in that state, so \
@@ -309,6 +308,7 @@ pub const SESSION_TOOLS: &[SessionTool] = &[
     },
     SessionTool {
         name: "session.shutdown",
+        access: AccessKind::Write,
         summary: "Ask the daemon to perform a graceful shutdown. Returns immediately \
                   after firing the shutdown signal; the listener and queue worker \
                   then wind down asynchronously.",
@@ -404,12 +404,10 @@ fn reply<T: Serialize>(tool: &'static str, value: &T) -> Result<Reply, SessionEr
 }
 
 /// The daemon's runtime summary: its identity, the libraries mounted
-/// and not mounted, the default, and the two endpoints of the process.
+/// and not mounted, and the two endpoints of the process.
 ///
-/// One registry read yields the mounted rows, the default name, and
-/// the unmounted rows, so a default pointer moved mid-call cannot leave
-/// the card naming one default and marking another, and a mount landing
-/// mid-call cannot list one name twice.
+/// One registry read yields the mounted and the unmounted rows, so a
+/// mount landing mid-call cannot list one name twice.
 pub fn info(
     registry: &DaemonRegistry,
     identity: &DaemonIdentity,
@@ -424,7 +422,6 @@ pub fn info(
         .map(|s| SessionLibrary {
             name: s.name,
             data_dir: format!("{}", s.data_dir.display()),
-            default: s.is_default,
         })
         .collect();
     let unmounted: Vec<SessionUnmounted> = snapshot
@@ -441,11 +438,6 @@ pub fn info(
             },
         })
         .collect();
-    let default_library = libraries
-        .iter()
-        .find(|row| row.default)
-        .map(|row| row.name.clone())
-        .unwrap_or_default();
     Ok(SessionInfoResult {
         instance_id: identity.instance_id.clone(),
         version: identity.version.clone(),
@@ -455,7 +447,6 @@ pub fn info(
         started_at: identity.started_at.clone(),
         uptime_seconds: started_at.elapsed().as_secs(),
         libraries,
-        default_library,
         unmounted,
         mcp_addr: String::from(mcp_addr),
         ollama_url: String::from(ollama_url),
@@ -718,10 +709,10 @@ mod tests {
         assert!(saw_stopping, "stopping was published");
     }
 
-    /// The card lists the mounted library as the default and carries the
-    /// two endpoints it was handed.
+    /// The card lists the mounted library, names no default anywhere,
+    /// and carries the two endpoints it was handed.
     #[test]
-    fn the_session_card_lists_the_mounted_default_and_the_endpoints() {
+    fn the_session_card_lists_the_mounted_library_and_the_endpoints() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_method_context(dir.path(), Some("alpha"));
         let card = info(
@@ -733,9 +724,9 @@ mod tests {
         )
         .expect("the card");
         let value: Value = serde_json::to_value(&card).expect("serialize");
-        assert_eq!(value["default_library"], "alpha", "{value}");
+        assert!(value.get("default_library").is_none(), "{value}");
         assert_eq!(value["libraries"][0]["name"], "alpha", "{value}");
-        assert_eq!(value["libraries"][0]["default"], true, "{value}");
+        assert!(value["libraries"][0].get("default").is_none(), "{value}");
         assert_eq!(value["mcp_addr"], "127.0.0.1:9", "{value}");
         assert_eq!(value["instance_id"], ctx.identity.instance_id, "{value}");
     }

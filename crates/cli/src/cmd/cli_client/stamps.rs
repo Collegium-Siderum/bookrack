@@ -6,13 +6,16 @@ use bookrack_cli_grammar::StampsAction;
 use eyre::Result;
 use serde_json::Value;
 
+use bookrack_cli::library_param::prepare;
+
 use super::helpers;
 use super::vectors::library_of;
 
 pub async fn run(action: StampsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     let StampsAction::Reconcile = action;
-    let reply = helpers::call_with_progress_value(client, "stamps.reconcile", Value::Null).await?;
+    let call = prepare("stamps.reconcile", Value::Null)?;
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let reply = helpers::call_with_progress_value(client, call).await?;
     helpers::emit_outcome(&reply, reconcile_sentence(&reply));
     Ok(())
 }

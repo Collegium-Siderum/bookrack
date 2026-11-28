@@ -158,9 +158,13 @@ async fn every_settled_job_announces_its_library_and_a_pending_cancel_does_not()
         .await?;
         let resp = recv(&mut obs).await?;
         assert_eq!(resp["result"]["subscribed"], Value::Bool(true), "{resp}");
-        // Drain the snapshot bundle so only live broadcasts remain.
-        for _ in 0..7 {
-            let _ = recv(&mut obs).await?;
+        // Drain the snapshot bundle, whose last channel is `daemon.version`,
+        // so only live broadcasts remain.
+        loop {
+            let frame = recv(&mut obs).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut r, mut w) = connect(&sock).await?;
@@ -177,7 +181,7 @@ async fn every_settled_job_announces_its_library_and_a_pending_cancel_does_not()
             &mut w,
             4,
             "ingest.submit",
-            json!({ "paths": [cancelled_book] }),
+            json!({ "library": library, "paths": [cancelled_book] }),
         )
         .await?;
         let cancelled = job_id(&submitted)?;
@@ -193,14 +197,26 @@ async fn every_settled_job_announces_its_library_and_a_pending_cancel_does_not()
 
         // Four jobs the worker settles, one outcome each.
         let legs: [(&str, Value, &str); 4] = [
-            ("ingest.submit", json!({ "paths": [book] }), "done"),
             (
                 "ingest.submit",
-                json!({ "paths": [book] }),
+                json!({ "library": library, "paths": [book] }),
+                "done",
+            ),
+            (
+                "ingest.submit",
+                json!({ "library": library, "paths": [book] }),
                 "skipped_duplicate",
             ),
-            ("glean.submit", json!({ "paths": [paper] }), "done"),
-            ("glean.submit", json!({ "paths": [absent_paper] }), "failed"),
+            (
+                "glean.submit",
+                json!({ "library": library, "paths": [paper] }),
+                "done",
+            ),
+            (
+                "glean.submit",
+                json!({ "library": library, "paths": [absent_paper] }),
+                "failed",
+            ),
         ];
         for (n, (method, params, state)) in legs.into_iter().enumerate() {
             let submitted = call(&mut r, &mut w, 10 + n as u64, method, params).await?;

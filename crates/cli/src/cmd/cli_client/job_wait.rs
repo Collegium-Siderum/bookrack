@@ -15,6 +15,7 @@
 use std::time::{Duration, Instant};
 
 use bookrack_cli::error::BookrackCliError;
+use bookrack_cli::library_param::prepare;
 use bookrack_cli::render::job_report::{JobOutcomeRecord, JobOutcomeReport, JobOutcomeState};
 use bookrack_cli::render::progress::Surface;
 use bookrack_control_client::{ControlClient, ControlError, Event};
@@ -46,7 +47,7 @@ impl WaitSource for Daemon<'_> {
     }
 
     async fn list(&self) -> Result<Value> {
-        helpers::dispatch(self.0, "queue.list", Value::Null).await
+        helpers::dispatch(self.0, prepare("queue.list", Value::Null)?).await
     }
 
     async fn worker_enabled(&self) -> Result<bool> {

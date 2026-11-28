@@ -19,7 +19,7 @@ use crate::common::{Reader, Writer, connect, join_with_deadline, recv, send};
 
 /// Two initialized roots, both registered, `alpha` the default.
 fn world() -> (&'static Sandbox, PathBuf, PathBuf) {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     for root in [&alpha, &beta] {
@@ -31,10 +31,7 @@ fn world() -> (&'static Sandbox, PathBuf, PathBuf) {
             bookrack_corpus::Corpus::open_for_write(&root.join(db)).expect("seed corpus");
         }
     }
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     (sandbox, alpha, beta)
 }
 
@@ -53,7 +50,7 @@ async fn start(runtime_root: &Path, extra: &[(&str, &str)]) -> Result<DaemonRunt
     for (name, value) in extra {
         env = env.with_var(*name, *value);
     }
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.daemon_config = DaemonConfig::resolve(
         &env,
         &DaemonFlags {

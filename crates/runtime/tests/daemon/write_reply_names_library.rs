@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A write that goes through the daemon's write mutex names, in its
+//! success reply, the library it acted on.
+//!
+//! The name is the one the call's `library` parameter carries. Two
+//! libraries, both served, so a reply that named another library than
+//! the one it was given is observable. The embedder probe daemon
+//! bring-up performs is answered by `bookrack_test_support::EmbedStub`,
+//! so no Ollama daemon is required.
+
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use bookrack_catalog::{Catalog, NewIntake};
+use bookrack_core::ItemKind;
+use bookrack_runtime::{DaemonRuntime, RuntimeOpts};
+use bookrack_test_support::{ProcessEnv, Sandbox, process_env};
+use eyre::{ContextCompat, Result};
+use serde_json::{Value, json};
+
+use crate::common::{Reader, Writer, connect, join_with_deadline, recv, send};
+
+/// The data roots of the two registered libraries.
+struct Roots {
+    alpha: PathBuf,
+}
+
+/// Isolate the process and seed a two-library registry, `alpha` and
+/// `beta`, each with its own data root under the sandbox.
+fn world() -> &'static Roots {
+    static ROOTS: OnceLock<Roots> = OnceLock::new();
+    let sandbox: &Sandbox = process_env(ProcessEnv::daemon());
+    ROOTS.get_or_init(|| {
+        let alpha = sandbox.data_root("alpha-root");
+        let beta = sandbox.data_root("beta-root");
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
+        Roots { alpha }
+    })
+}
+
+/// Bring the daemon up serving `alpha` and `beta`.
+async fn start_beside_beta(runtime_root: &Path) -> Result<DaemonRuntime> {
+    let mut opts = RuntimeOpts::headless(None);
+    opts.spawn_queue_worker = true;
+    opts.runtime_dir = Some(runtime_root.to_path_buf());
+    let runtime = DaemonRuntime::start(opts).await?;
+    assert_eq!(runtime.registry.len(), 2);
+    Ok(runtime)
+}
+
+async fn call(
+    reader: &mut Reader,
+    w: &mut Writer,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    send(w, &req.to_string()).await?;
+    recv(reader).await
+}
+
+/// The `result` of a call that must succeed.
+async fn ok_result(
+    reader: &mut Reader,
+    w: &mut Writer,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let resp = call(reader, w, id, method, params).await?;
+    assert!(resp["error"].is_null(), "{method} failed: {resp}");
+    Ok(resp["result"].clone())
+}
+
+/// A planning write answers with its plan and with the library it was
+/// planned against: the one it named, for each of the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planning_write_names_the_library_it_was_given() -> Result<()> {
+    world();
+    let runtime_root = tempfile::tempdir()?;
+    let runtime = start_beside_beta(runtime_root.path()).await?;
+    let sock = runtime.control_sock.path.clone();
+    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
+
+    let driver = tokio::spawn(async move {
+        let (mut reader, mut w) = connect(&sock).await?;
+        let mut id = 0u64;
+
+        // Control: the daemon serves both, so a wrong answer below is the
+        // reply's doing and not the fixture's.
+        id += 1;
+        let status = ok_result(&mut reader, &mut w, id, "daemon.status", Value::Null).await?;
+        let served = status["served"]
+            .as_array()
+            .with_context(|| format!("status carries no served rows: {status}"))?;
+        assert_eq!(served.len(), 2, "{status}");
+
+        for library in ["alpha", "beta"] {
+            id += 1;
+            let named = ok_result(
+                &mut reader,
+                &mut w,
+                id,
+                "corpus.rebuild",
+                json!({ "dry_run": true, "library": library }),
+            )
+            .await?;
+            assert_eq!(
+                named["library"], library,
+                "a named write must name the library it was given: {named}"
+            );
+            assert!(
+                named["plan_id"].is_string(),
+                "the reply keeps the fields it had: {named}"
+            );
+        }
+
+        id += 1;
+        let _ = call(&mut reader, &mut w, id, "daemon.shutdown", Value::Null).await?;
+        Ok::<(), eyre::Report>(())
+    });
+
+    join_with_deadline(runtime, repl_handle, driver).await
+}
+
+/// A metadata write answers with the library it acted on beside `ok`
+/// and the audit row it wrote, a row the named library's catalog holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_write_carries_the_library_and_its_audit_row() -> Result<()> {
+    let roots = world();
+    let runtime_root = tempfile::tempdir()?;
+    let runtime = start_beside_beta(runtime_root.path()).await?;
+    let book = Catalog::open_for_write_unbacked(&roots.alpha.join("catalog.db"))?
+        .register_intake(
+            ItemKind::Book,
+            &NewIntake::new("sha-write-reply").format("epub"),
+        )?
+        .into_intake()
+        .intake_id;
+    let alpha_catalog = roots.alpha.join("catalog.db");
+    let sock = runtime.control_sock.path.clone();
+    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
+
+    let driver = tokio::spawn(async move {
+        let (mut reader, mut w) = connect(&sock).await?;
+
+        let reply = ok_result(
+            &mut reader,
+            &mut w,
+            1,
+            "metadata.ack",
+            json!({ "book": book, "reason": "the gap is known", "library": "alpha" }),
+        )
+        .await?;
+        assert_eq!(reply["ok"], Value::Bool(true), "{reply}");
+        assert_eq!(reply["library"], "alpha", "{reply}");
+        let audit_id = reply["audit_id"]
+            .as_i64()
+            .with_context(|| format!("no audit_id: {reply}"))?;
+        assert!(
+            Catalog::open_for_write_unbacked(&alpha_catalog)?
+                .recent_metadata_audit("", 1000)?
+                .iter()
+                .any(|row| row.audit_id == audit_id),
+            "the reply's audit_id must name a row of the library it acted on: {reply}"
+        );
+
+        let _ = call(&mut reader, &mut w, 2, "daemon.shutdown", Value::Null).await?;
+        Ok::<(), eyre::Report>(())
+    });
+
+    join_with_deadline(runtime, repl_handle, driver).await
+}

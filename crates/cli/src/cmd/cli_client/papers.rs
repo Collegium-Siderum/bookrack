@@ -7,10 +7,11 @@
 //! `papers.export_csl` read; `remove` calls the `papers.remove`
 //! write.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bookrack_cli::daemon_call::DEFAULT_AWAIT_STALL_TIMEOUT;
 use bookrack_cli::error::BookrackCliError;
+use bookrack_cli::library_param::prepare;
 use bookrack_cli::render::confirm::ConfirmMode;
 use bookrack_cli::render::human::truncate_to;
 use bookrack_cli::render::progress::SurfaceKind;
@@ -59,7 +60,7 @@ async fn metadata(
     default_audit_profile: Option<String>,
 ) -> Result<()> {
     use bookrack_cli_grammar::PapersMetadataAction;
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let runtime_dir = runtime_dir.as_deref();
     match action {
         PapersMetadataAction::Reaudit {
             intake_id,
@@ -70,8 +71,7 @@ async fn metadata(
                 params["audit_profile"] = Value::String(name);
             }
             let response =
-                helpers::call_with_progress_value(client, "papers.metadata.reaudit", params)
-                    .await?;
+                helpers::send(runtime_dir, prepare("papers.metadata.reaudit", params)?).await?;
             let verdict = response
                 .get("verdict")
                 .and_then(Value::as_str)
@@ -112,7 +112,7 @@ async fn metadata(
                 params["reason"] = Value::String(reason);
             }
             let response =
-                helpers::call_with_progress_value(client, "papers.metadata.set", params).await?;
+                helpers::send(runtime_dir, prepare("papers.metadata.set", params)?).await?;
             emit_metadata_outcome(
                 &response,
                 format!("Set {field} on paper {intake_id} to {value:?}."),
@@ -129,7 +129,7 @@ async fn metadata(
                 params["reason"] = Value::String(reason);
             }
             let response =
-                helpers::call_with_progress_value(client, "papers.metadata.clear", params).await?;
+                helpers::send(runtime_dir, prepare("papers.metadata.clear", params)?).await?;
             let removed = response
                 .get("removed")
                 .and_then(Value::as_bool)
@@ -152,13 +152,13 @@ async fn metadata(
                 params["reason"] = Value::String(reason);
             }
             let response =
-                helpers::call_with_progress_value(client, "papers.metadata.void", params).await?;
+                helpers::send(runtime_dir, prepare("papers.metadata.void", params)?).await?;
             emit_metadata_outcome(&response, format!("Voided {field} on paper {intake_id}."));
             Ok(())
         }
         PapersMetadataAction::Ack { intake_id, reason } => {
             review_status_call(
-                client,
+                runtime_dir,
                 "papers.metadata.ack",
                 intake_id,
                 Some(reason),
@@ -168,7 +168,7 @@ async fn metadata(
         }
         PapersMetadataAction::Approve { intake_id, reason } => {
             review_status_call(
-                client,
+                runtime_dir,
                 "papers.metadata.approve",
                 intake_id,
                 reason,
@@ -178,7 +178,7 @@ async fn metadata(
         }
         PapersMetadataAction::Reject { intake_id, reason } => {
             review_status_call(
-                client,
+                runtime_dir,
                 "papers.metadata.reject",
                 intake_id,
                 Some(reason),
@@ -188,7 +188,7 @@ async fn metadata(
         }
         PapersMetadataAction::Reopen { intake_id, reason } => {
             review_status_call(
-                client,
+                runtime_dir,
                 "papers.metadata.reopen",
                 intake_id,
                 reason,
@@ -222,10 +222,9 @@ async fn metadata(
             if let Some(reason) = reason {
                 params["reason"] = Value::String(reason);
             }
-            let response = helpers::call_with_progress_value(
-                client,
-                "papers.metadata.contributor_add",
-                params,
+            let response = helpers::send(
+                runtime_dir,
+                prepare("papers.metadata.contributor_add", params)?,
             )
             .await?;
             let id = response.get("contributor_id").and_then(Value::as_i64);
@@ -248,10 +247,9 @@ async fn metadata(
             if let Some(reason) = reason {
                 params["reason"] = Value::String(reason);
             }
-            let response = helpers::call_with_progress_value(
-                client,
-                "papers.metadata.contributor_remove",
-                params,
+            let response = helpers::send(
+                runtime_dir,
+                prepare("papers.metadata.contributor_remove", params)?,
             )
             .await?;
             let removed = response
@@ -270,7 +268,7 @@ async fn metadata(
 }
 
 async fn review_status_call(
-    client: std::sync::Arc<bookrack_control_client::ControlClient>,
+    runtime_dir: Option<&Path>,
     method: &str,
     intake_id: i64,
     reason: Option<String>,
@@ -280,7 +278,7 @@ async fn review_status_call(
     if let Some(reason) = reason {
         params["reason"] = Value::String(reason);
     }
-    let response = helpers::call_with_progress_value(client, method, params).await?;
+    let response = helpers::send(runtime_dir, prepare(method, params)?).await?;
     emit_metadata_outcome(
         &response,
         format!("Paper {intake_id} review status is now {pretty_status}."),
@@ -305,13 +303,12 @@ fn name_library(response: &Value, sentence: String) -> String {
 }
 
 async fn dryrun(args: PapersDryrunArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     let params = json!({
         "path": args.path,
         "out": args.out,
         "no_chunk": args.no_chunk,
     });
-    let value = helpers::call_with_progress_value(client, "papers.dryrun", params).await?;
+    let value = helpers::send(runtime_dir.as_deref(), prepare("papers.dryrun", params)?).await?;
     let outcome: bookrack_runtime::cmd::papers_dryrun::PapersDryrunRunOutcome =
         serde_json::from_value(value)
             .map_err(|e| eyre::eyre!("papers.dryrun response did not match: {e}"))?;
@@ -319,7 +316,6 @@ async fn dryrun(args: PapersDryrunArgs, runtime_dir: Option<PathBuf>) -> Result<
 }
 
 async fn corpus(action: PapersCorpusAction, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     match action {
         PapersCorpusAction::Rebuild {
             include_vectors,
@@ -328,41 +324,41 @@ async fn corpus(action: PapersCorpusAction, runtime_dir: Option<PathBuf>) -> Res
             dry_run,
             yes,
         } => {
-            let selectors = json!({
-                "include_vectors": include_vectors,
-                "paper": paper,
-                "stale_only": stale_only,
-            });
+            let call = prepare(
+                "papers.corpus_rebuild",
+                json!({
+                    "include_vectors": include_vectors,
+                    "paper": paper,
+                    "stale_only": stale_only,
+                }),
+            )?;
             let prompt = if include_vectors {
                 "About to overwrite papers_corpus.db node rows for the intakes\n\
                  above, then re-embed each paper's abstract into lancedb_papers.\n\
                  This is irreversible (the existing corpus tree is replaced).\n\
                  Type 'yes' to continue: "
+                    .to_string()
             } else {
-                "About to overwrite papers_corpus.db node rows for the intakes\n\
-                 above. lancedb_papers will retain its current chunks; the\n\
-                 index_meta build stamps are re-stamped from the existing chunks\n\
-                 so search can continue to run. Re-embed with\n\
-                 `bookrack papers vectors reembed` if you bumped the chunking\n\
-                 or normalization algorithm. This is irreversible (the existing\n\
-                 corpus tree is replaced).\n\
-                 Type 'yes' to continue: "
+                format!(
+                    "About to overwrite papers_corpus.db node rows for the intakes\n\
+                     above. lancedb_papers will retain its current chunks; the\n\
+                     index_meta build stamps are re-stamped from the existing chunks\n\
+                     so search can continue to run. Re-embed with\n\
+                     `bookrack papers vectors reembed --library {}` if you bumped the\n\
+                     chunking or normalization algorithm. This is irreversible (the\n\
+                     existing corpus tree is replaced).\n\
+                     Type 'yes' to continue: ",
+                    call.library().unwrap_or("<name>")
+                )
             };
-            helpers::run_pinned_destructive(
-                client,
-                "papers.corpus_rebuild",
-                selectors,
-                dry_run,
-                yes,
-                prompt,
-            )
-            .await
+            let client = helpers::connect(runtime_dir.as_deref()).await?;
+            helpers::run_pinned_destructive(client, call, dry_run, yes, &prompt).await
         }
     }
 }
 
 async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let runtime_dir = runtime_dir.as_deref();
     match action {
         PapersVectorsAction::Rebuild {
             kind,
@@ -381,15 +377,16 @@ async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> R
                 "refine_factor": refine_factor,
             });
             let reply =
-                helpers::call_with_progress_value(client, "papers.vectors_rebuild", params).await?;
+                helpers::send(runtime_dir, prepare("papers.vectors_rebuild", params)?).await?;
             helpers::emit_outcome(&reply, super::vectors::rebuild_sentence(&reply));
             Ok(())
         }
         PapersVectorsAction::Drop { yes } => {
+            let call = prepare("papers.vectors_drop", json!({}))?;
+            let client = helpers::connect(runtime_dir).await?;
             helpers::run_destructive(
                 client,
-                "papers.vectors_drop",
-                json!({}),
+                call,
                 yes,
                 false,
                 DestructivePrompt {
@@ -410,14 +407,17 @@ async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> R
             dry_run,
             yes,
         } => {
-            let selectors = json!({
-                "paper": paper,
-                "stale_only": stale_only,
-            });
+            let call = prepare(
+                "papers.vectors_reembed",
+                json!({
+                    "paper": paper,
+                    "stale_only": stale_only,
+                }),
+            )?;
+            let client = helpers::connect(runtime_dir).await?;
             helpers::run_pinned_destructive(
                 client,
-                "papers.vectors_reembed",
-                selectors,
+                call,
                 dry_run,
                 yes,
                 "About to delete-and-rewrite the paper chunk rows above.\n\
@@ -428,10 +428,11 @@ async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> R
             .await
         }
         PapersVectorsAction::Reset { yes, resume } => {
+            let call = prepare("papers.vectors_reset", json!({ "resume": resume }))?;
+            let client = helpers::connect(runtime_dir).await?;
             helpers::run_destructive(
                 client,
-                "papers.vectors_reset",
-                json!({ "resume": resume }),
+                call,
                 yes,
                 resume,
                 DestructivePrompt {
@@ -450,12 +451,10 @@ async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> R
 }
 
 async fn stamps(action: PapersStampsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     match action {
         PapersStampsAction::Reconcile => {
-            let reply =
-                helpers::call_with_progress_value(client, "papers.stamps_reconcile", json!({}))
-                    .await?;
+            let call = prepare("papers.stamps_reconcile", json!({}))?;
+            let reply = helpers::send(runtime_dir.as_deref(), call).await?;
             helpers::emit_outcome(&reply, super::stamps::reconcile_sentence(&reply));
             Ok(())
         }
@@ -463,15 +462,17 @@ async fn stamps(action: PapersStampsAction, runtime_dir: Option<PathBuf>) -> Res
 }
 
 async fn remove(args: PapersRemoveArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare(
+        "papers.remove",
+        json!({
+            "intake_id": args.intake_id,
+            "sha": args.sha,
+        }),
+    )?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let selectors = json!({
-        "intake_id": args.intake_id,
-        "sha": args.sha,
-    });
     helpers::run_pinned_destructive(
         client,
-        "papers.remove",
-        selectors,
+        call,
         args.dry_run,
         args.yes,
         "About to delete this paper from every store. This is\n\
@@ -508,17 +509,6 @@ pub async fn glean(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Resu
     } else {
         vec![args.path]
     };
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
-
-    // Subscribe before issuing the RPC so `queue.tick` events fired
-    // by the worker between submit-ack and the wait loop's first
-    // `recv` cannot slip past us.
-    let rx = client
-        .subscribe()
-        .await
-        .map_err(eyre::Report::from)
-        .map_err(|e| e.wrap_err("subscribe to control-plane events"))?;
-
     let mut params = json!({
         "paths": paths,
         "force": args.force,
@@ -526,7 +516,19 @@ pub async fn glean(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Resu
     if let Some(level) = args.priority {
         params["priority"] = Value::String(level);
     }
-    let response = helpers::dispatch(&client, "glean.submit", params).await?;
+    let call = prepare("glean.submit", params)?;
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+
+    // Subscribe before issuing the RPC so `queue.tick` events fired
+    // by the worker between submit-ack and the wait loop's first
+    // `recv` cannot slip past us; after preparing it, so a submit the
+    // client refuses subscribes to nothing.
+    let rx = client
+        .subscribe()
+        .await
+        .map_err(eyre::Report::from)
+        .map_err(|e| e.wrap_err("subscribe to control-plane events"))?;
+    let response = helpers::dispatch(&client, call).await?;
     let job_ids = helpers::extract_job_ids(&response);
 
     if args.no_wait || job_ids.is_empty() {
@@ -546,18 +548,18 @@ pub async fn glean(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Resu
 }
 
 async fn list(args: PapersListArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     let params = json!({
         "limit": args.limit,
         "offset": args.offset,
     });
-    let response = helpers::dispatch(&client, "library.list_papers", params).await?;
+    let call = prepare("library.list_papers", params)?;
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let response = helpers::dispatch(&client, call).await?;
     emit_paper_list(&response);
     Ok(())
 }
 
 async fn find(args: PapersFindArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
     let mut params = json!({
         "title_substring": args.title,
         "contributor_name": args.contributor,
@@ -577,21 +579,19 @@ async fn find(args: PapersFindArgs, runtime_dir: Option<PathBuf>) -> Result<()> 
     if !args.status.is_empty() {
         params["statuses"] = Value::from(args.status.clone());
     }
-    let response = helpers::dispatch(&client, "library.find_papers", params).await?;
+    let call = prepare("library.find_papers", params)?;
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let response = helpers::dispatch(&client, call).await?;
     emit_paper_list(&response);
     Ok(())
 }
 
 async fn show(intake_id: i64, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare("library.show_paper", json!({ "intake_id": intake_id }))?;
+    let library = call.library().map(String::from);
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let response = helpers::dispatch(
-        &client,
-        "library.show_paper",
-        json!({ "intake_id": intake_id }),
-    )
-    .await?;
+    let response = helpers::dispatch(&client, call).await?;
     if show::is_null(&response) {
-        let library = helpers::answering_library(&client).await;
         return Err(BookrackCliError::ItemNotFound {
             problem: show::not_found_problem(&TypedItemId::Paper(intake_id), library.as_deref()),
         }
@@ -757,33 +757,21 @@ pub(super) fn format_paper_detail(response: &Value) -> String {
 }
 
 async fn toc(intake_id: i64, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare("library.show_paper_toc", json!({ "intake_id": intake_id }))?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    helpers::call_and_print(
-        &client,
-        "library.show_paper_toc",
-        json!({ "intake_id": intake_id }),
-    )
-    .await
+    helpers::call_and_print(&client, call).await
 }
 
 async fn export_csl(intake_id: i64, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare("papers.export_csl", json!({ "intake_id": intake_id }))?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    helpers::call_and_print(
-        &client,
-        "papers.export_csl",
-        json!({ "intake_id": intake_id }),
-    )
-    .await
+    helpers::call_and_print(&client, call).await
 }
 
 async fn source(intake_id: i64, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare("papers.fetch_source", json!({ "intake_id": intake_id }))?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    helpers::call_and_print(
-        &client,
-        "papers.fetch_source",
-        json!({ "intake_id": intake_id }),
-    )
-    .await
+    helpers::call_and_print(&client, call).await
 }
 
 #[cfg(test)]

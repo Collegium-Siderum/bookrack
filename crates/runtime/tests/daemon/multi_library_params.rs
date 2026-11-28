@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Ingest parameters follow the job's target library, not the
-//! bring-up-selected one.
+//! Ingest parameters follow the job's target library, not another
+//! mounted one.
 //!
 //! Two libraries, both agreeing on the reranker stage so bring-up
 //! proceeds, disagreeing on everything a job carries: `alpha` (the
-//! registry default, and so the primary) declares the stub's alternate
+//! registry default) declares the stub's alternate
 //! embedding model and an `audit-rules/` overlay that switches the
 //! metadata audit off; `beta` declares neither. A book submitted to
 //! `beta` must be ingested under `beta`'s model and `beta`'s overlay.
@@ -81,7 +81,7 @@ const AUDIT_OFF_OVERLAY: &str = "schema_version = 1\naudit_enabled = false\n";
 /// deviations, `beta` carries neither.
 fn world() -> &'static Sandbox {
     static SEEDED: OnceLock<()> = OnceLock::new();
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox = process_env(ProcessEnv::daemon());
     SEEDED.get_or_init(|| {
         let profiles = sandbox.path().join("index-profiles");
         std::fs::create_dir_all(&profiles).expect("profile directory");
@@ -93,10 +93,7 @@ fn world() -> &'static Sandbox {
 
         let alpha = sandbox.data_root("alpha-root");
         let beta = sandbox.data_root("beta-root");
-        sandbox.write_registry_entries(
-            Some("alpha"),
-            &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-        );
+        sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
 
         // Only alpha deviates: its own model, and its own audit rules.
         set_manifest_index_profile(
@@ -146,7 +143,7 @@ async fn drain_until_done(reader: &mut Reader, job_id: &str, timeout: Duration) 
 ///
 /// Two independent assertions on one ingest, because the two follow
 /// from one defect — the parameters a job runs under came from the
-/// primary's configuration:
+/// registry default's configuration:
 ///
 /// - the index stamp written into `beta`'s corpus names `beta`'s
 ///   embedding model, not `alpha`'s. This is the destructive half: the
@@ -165,7 +162,7 @@ async fn a_job_targeting_a_library_runs_under_that_librarys_parameters() -> Resu
     std::fs::write(&book_path, BOOK_TEXT)?;
     let beta_root = sandbox.data_root("beta-root");
 
-    let mut opts = bookrack_runtime::RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = bookrack_runtime::RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = bookrack_runtime::DaemonRuntime::start(opts).await?;
@@ -224,7 +221,7 @@ async fn a_job_targeting_a_library_runs_under_that_librarys_parameters() -> Resu
         .with_context(|| "beta's corpus carries no embed stamp after an ingest")?;
     assert_eq!(
         model, DEFAULT_EMBED_MODEL,
-        "beta's index stamp must name beta's own embedding model, not the primary's",
+        "beta's index stamp must name beta's own embedding model, not alpha's",
     );
 
     // Paths 2/3: the audit ran, because beta declares no overlay
@@ -243,7 +240,7 @@ async fn a_job_targeting_a_library_runs_under_that_librarys_parameters() -> Resu
 }
 
 /// `library.info { name }` answers with that library's identity, not
-/// the primary's.
+/// the registry default's.
 ///
 /// The counts on the card already come from the named library's
 /// handle; the static half — root, name, and configured embedding
@@ -258,7 +255,7 @@ async fn the_status_card_reports_the_named_librarys_identity() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
     let beta_root = sandbox.data_root("beta-root");
 
-    let mut opts = bookrack_runtime::RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = bookrack_runtime::RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = bookrack_runtime::DaemonRuntime::start(opts).await?;
     let sock = runtime.control_sock.path.clone();
@@ -312,7 +309,7 @@ async fn the_status_card_reports_the_named_librarys_identity() -> Result<()> {
 ///
 /// The second half is the same question from the other side: a library
 /// name the registry does not know must be refused as caller input,
-/// not silently ignored on the way to the primary.
+/// not silently ignored on the way to the registry default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_method_acts_on_the_library_its_parameter_names() -> Result<()> {
     let sandbox = world();
@@ -323,7 +320,7 @@ async fn a_write_method_acts_on_the_library_its_parameter_names() -> Result<()> 
     let alpha_root = sandbox.data_root("alpha-root");
     let beta_root = sandbox.data_root("beta-root");
 
-    let mut opts = bookrack_runtime::RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = bookrack_runtime::RuntimeOpts::headless(None);
     // `dryrun` is queue-bound; a headless daemon without a worker
     // short-circuits it before the handler runs.
     opts.spawn_queue_worker = true;
@@ -359,7 +356,7 @@ async fn a_write_method_acts_on_the_library_its_parameter_names() -> Result<()> 
         assert_eq!(
             resp["error"]["code"].as_i64(),
             Some(-32010),
-            "an unknown library must be refused, not routed to the primary: {resp}"
+            "an unknown library must be refused, not routed to the registry default: {resp}"
         );
 
         send(
@@ -379,7 +376,7 @@ async fn a_write_method_acts_on_the_library_its_parameter_names() -> Result<()> 
     );
     assert!(
         !alpha_root.join("dryruns").exists(),
-        "the dry run landed in the primary's root instead of the named library's",
+        "the dry run landed in alpha's root instead of the named library's",
     );
     Ok(())
 }
@@ -399,7 +396,7 @@ async fn a_write_announces_the_library_it_changed() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
     let _ = sandbox.data_root("beta-root");
 
-    let mut opts = bookrack_runtime::RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = bookrack_runtime::RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = bookrack_runtime::DaemonRuntime::start(opts).await?;
@@ -414,11 +411,9 @@ async fn a_write_announces_the_library_it_changed() -> Result<()> {
         )
         .await?;
         let _ = recv(&mut obs_reader).await?;
-        // Drain the snapshot bundle, which carries a `library.changed`
-        // of its own — the primary, by design, since a fresh
-        // subscriber has not yet seen any write. `daemon.version` is
-        // its last channel, so draining to it leaves only live
-        // broadcasts without pinning the bundle's size.
+        // Drain the snapshot bundle. `daemon.version` is its last
+        // channel, so draining to it leaves only live broadcasts without
+        // pinning the bundle's size.
         loop {
             let frame = recv(&mut obs_reader).await?;
             if frame["params"]["channel"].as_str() == Some("daemon.version") {

@@ -13,14 +13,19 @@
 //!   undeclared. The schema reader below implements the keywords the
 //!   derived schemas use and reports any other keyword as a violation,
 //!   so a schema it cannot read fails the check instead of passing it;
+//! * no published tool takes a host path: no input schema carries a
+//!   `format: "host-path"` key;
 //! * `docs/control-plane.md` documents, between its `control-methods`
 //!   anchors, exactly the methods `daemon.methods` lists, and between its
 //!   `mcp-tools` anchors exactly the tools the server publishes, each
-//!   once.
+//!   once, split between `mcp-tools-read` and `mcp-tools-write` as the
+//!   tables declare each tool's storage class.
 //!
 //! The fixture is one library holding a book, a paper, and a reference
 //! store, so the list answers carry rows for the schema reader to
 //! descend into.
+
+mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -29,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bookrack_catalog::{Catalog, NewIntake, NewPublicationAttrs};
-use bookrack_config::{Config, DEFAULT_EMBED_MODEL, LibrarySelection};
+use bookrack_config::{Config, DEFAULT_EMBED_MODEL, DaemonConfig, DaemonFlags, EnvSnapshot};
 use bookrack_core::ItemKind;
 use bookrack_core::queue::{IngestJob, JobOp, JobState, Priority, QueueJob, QueueState};
 use bookrack_embed::OllamaEmbedClient;
@@ -37,13 +42,16 @@ use bookrack_extract::{Biblio, Block, BlockKind, Extraction, Provenance, TextLay
 use bookrack_extract::{envelope_filename, write_envelope};
 use bookrack_mcp::{ProcessEndpoints, TRANSLATE_TOOLS};
 use bookrack_obs::LogStreamHandle;
-use bookrack_ops::methods::{LIBRARY_METHODS, Output};
+use bookrack_ops::methods::{
+    AccessKind, LIBRARY_METHODS, Output, Selection, host_path_keys_in_schema,
+};
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::{Ops, PapersPaths};
 use bookrack_refs::{NewBook, NewEntry, Refs};
 use bookrack_runtime::control::methods::method_signatures;
 use bookrack_runtime::control::methods::session::SESSION_TOOLS;
 use bookrack_test_support::{EmbedStub, ProcessEnv, process_env};
+use common::declared_tools;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, JsonObject};
 use rmcp::service::{RoleClient, RunningService};
@@ -84,12 +92,12 @@ impl Fixture {
             // under a lock so concurrent fixtures see their own entry.
             static REGISTRY: Mutex<()> = Mutex::new(());
             let _guard = REGISTRY.lock().expect("registry lock");
-            sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
+            sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
             Arc::new(
-                Config::resolve(&LibrarySelection {
-                    data_dir: None,
-                    library: Some(LIBRARY.to_string()),
-                })
+                Config::resolve(
+                    LIBRARY,
+                    &DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default()),
+                )
                 .expect("resolve the fixture library"),
             )
         };
@@ -148,11 +156,8 @@ impl Fixture {
                 papers_dir: cfg.papers_dir(),
             },
         );
-        let registry = LibraryRegistry::from_handles(
-            [LibraryHandle::new(LIBRARY, Arc::clone(&cfg), ops)],
-            Some(LIBRARY.into()),
-        )
-        .expect("one-library registry");
+        let registry =
+            LibraryRegistry::from_handles([LibraryHandle::new(LIBRARY, Arc::clone(&cfg), ops)]);
 
         let queue_state = Arc::new(Mutex::new(QueueState::default()));
         queue_state
@@ -257,6 +262,12 @@ async fn the_published_tools_are_the_two_tables_row_for_row() {
         .expect("tools/list")
         .into_iter()
         .map(|tool| {
+            let host_paths = host_path_keys_in_schema(&tool.input_schema);
+            assert!(
+                host_paths.is_empty(),
+                "{} takes host paths over MCP: {host_paths:?}",
+                tool.name
+            );
             let description = tool.description.as_deref().unwrap_or_default();
             let input = (*tool.input_schema).clone();
             let output = tool.output_schema.as_ref().map(|schema| (**schema).clone());
@@ -331,6 +342,55 @@ async fn the_published_tools_are_the_two_tables_row_for_row() {
     fx.stop().await;
 }
 
+/// Every library tool an MCP client is shown lists its library key as
+/// required: an agent reads the schema before it calls, and a tool that
+/// refuses a call naming no library must not advertise the key as
+/// optional. A translate tool acts on one library under `library`.
+#[tokio::test]
+async fn every_library_tool_requires_its_library_key() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+
+    let published: BTreeMap<String, Value> = client
+        .list_all_tools()
+        .await
+        .expect("tools/list")
+        .into_iter()
+        .map(|tool| {
+            (
+                tool.name.to_string(),
+                Value::Object((*tool.input_schema).clone()),
+            )
+        })
+        .collect();
+    let mut optional = Vec::new();
+    for spec in LIBRARY_METHODS {
+        let Some(name) = spec.mcp_name else { continue };
+        let Selection::Routed { mcp_key, .. } = spec.selection else {
+            continue;
+        };
+        let schema = &published[name];
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        if !required.iter().any(|key| key == mcp_key) {
+            optional.push(format!("{name}.{mcp_key}"));
+        }
+    }
+    for tool in TRANSLATE_TOOLS {
+        let schema = &published[tool.name];
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        if !required.iter().any(|key| key == "library") {
+            optional.push(format!("{}.library", tool.name));
+        }
+    }
+    assert!(
+        optional.is_empty(),
+        "library tools whose schema leaves the library optional: {optional:?}"
+    );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
 /// The structured content of a successful call, which a tool that
 /// publishes an output schema must carry.
 async fn structured_answer(
@@ -357,10 +417,10 @@ async fn every_answer_of_a_tool_with_an_output_schema_is_an_instance_of_it() {
 
     let mut answers: Vec<(&str, Value)> = Vec::new();
     for (name, arguments) in [
-        ("library.info", json!({})),
-        ("library.stats", json!({})),
-        ("library.categories", json!({})),
-        ("library.vectors_status", json!({})),
+        ("library.info", json!({ "library": LIBRARY })),
+        ("library.stats", json!({ "library": LIBRARY })),
+        ("library.categories", json!({ "library": LIBRARY })),
+        ("library.vectors_status", json!({ "library": LIBRARY })),
         (
             "library.metadata.reaudit",
             json!({ "intake_id": book, "library": LIBRARY }),
@@ -379,17 +439,26 @@ async fn every_answer_of_a_tool_with_an_output_schema_is_an_instance_of_it() {
                 "reason": "parity", "library": LIBRARY,
             }),
         ),
-        ("library.list_books", json!({})),
+        ("library.list_books", json!({ "library": LIBRARY })),
         (
             "library.find_books",
-            json!({ "title_substring": "Almanac" }),
+            json!({ "title_substring": "Almanac", "library": LIBRARY }),
         ),
-        ("library.list_metadata", json!({})),
-        ("library.list_pending_reviews", json!({})),
-        ("library.list_papers", json!({})),
-        ("library.find_papers", json!({ "title_substring": "Tides" })),
-        ("library.list_paper_metadata", json!({})),
-        ("library.list_paper_pending_reviews", json!({})),
+        ("library.list_metadata", json!({ "library": LIBRARY })),
+        (
+            "library.list_pending_reviews",
+            json!({ "library": LIBRARY }),
+        ),
+        ("library.list_papers", json!({ "library": LIBRARY })),
+        (
+            "library.find_papers",
+            json!({ "title_substring": "Tides", "library": LIBRARY }),
+        ),
+        ("library.list_paper_metadata", json!({ "library": LIBRARY })),
+        (
+            "library.list_paper_pending_reviews",
+            json!({ "library": LIBRARY }),
+        ),
     ] {
         answers.push((name, structured_answer(&client, name, arguments).await));
     }
@@ -435,7 +504,7 @@ async fn every_answer_of_a_tool_with_an_output_schema_is_an_instance_of_it() {
         ),
         (
             "reference.lookup",
-            json!({ "book": "book_a", "entry_key": "smith" }),
+            json!({ "book": "book_a", "entry_key": "smith", "library": LIBRARY }),
         ),
         (
             "reference.overlay_set",
@@ -482,7 +551,7 @@ async fn the_schema_reader_refuses_what_a_schema_does_not_admit() {
     let client = fx.connect().await;
     let schemas = output_schemas(&client).await;
 
-    let stats = structured_answer(&client, "library.stats", json!({})).await;
+    let stats = structured_answer(&client, "library.stats", json!({ "library": LIBRARY })).await;
     let stats_schema = &schemas["library.stats"];
     assert_eq!(
         schema_violations(stats_schema, &stats),
@@ -498,7 +567,8 @@ async fn the_schema_reader_refuses_what_a_schema_does_not_admit() {
         "an answer without the required `{required}` passed"
     );
 
-    let books = structured_answer(&client, "library.list_books", json!({})).await;
+    let books =
+        structured_answer(&client, "library.list_books", json!({ "library": LIBRARY })).await;
     let books_schema = &schemas["library.list_books"];
     assert_eq!(
         schema_violations(books_schema, &books),
@@ -703,6 +773,17 @@ fn the_mcp_section_documents_every_published_tool() {
         .map(|tool| tool.name)
         .collect();
     assert_same_names(&documented, &published, "mcp-tools", "published");
+}
+
+#[test]
+fn the_mcp_section_splits_read_and_write_tools_as_the_tables_do() {
+    for (anchor, kind) in [
+        ("mcp-tools-read", AccessKind::Read),
+        ("mcp-tools-write", AccessKind::Write),
+    ] {
+        let documented = documented_names(CONTROL_PLANE_DOC, anchor);
+        assert_same_names(&documented, &declared_tools(kind), anchor, "declared so");
+    }
 }
 
 fn assert_same_names(

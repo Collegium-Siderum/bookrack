@@ -19,7 +19,7 @@ use std::time::Duration;
 use eyre::{Context, Result};
 use serde_json::Value;
 
-use crate::common::{await_channel, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, await_channel, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -47,8 +47,11 @@ async fn ingest_submit_broadcasts_queue_tick_to_subscribers() -> Result<()> {
         assert_eq!(resp["result"]["subscribed"], Value::Bool(true), "{resp}");
         // Drain the snapshot bundle so the queue.tick awaited below is
         // the submit broadcast, not the pre-submit snapshot.
-        for _ in 0..7 {
-            let _ = recv(&mut obs_reader).await?;
+        loop {
+            let frame = recv(&mut obs_reader).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut wr_reader, mut wr_w) = connect(&sock).await?;
@@ -64,11 +67,13 @@ async fn ingest_submit_broadcasts_queue_tick_to_subscribers() -> Result<()> {
         let pause = recv(&mut wr_reader).await?;
         assert_eq!(pause["result"]["paused"], Value::Bool(true), "{pause}");
 
-        send(
-            &mut wr_w,
-            r#"{"jsonrpc":"2.0","id":3,"method":"ingest.submit","params":{"paths":["/tmp/phase2-fixture.txt"]}}"#,
-        )
-        .await?;
+        let submit = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "ingest.submit",
+            "params": { "library": LIBRARY, "paths": ["/tmp/phase2-fixture.txt"] },
+        });
+        send(&mut wr_w, &submit.to_string()).await?;
         let submit = recv(&mut wr_reader).await?;
         assert!(submit["result"]["job_ids"].is_array(), "{submit}");
 
@@ -120,7 +125,7 @@ async fn a_write_is_refused_while_another_holds_the_write_mutex() -> Result<()> 
     // scheduling.
     let held = runtime
         .registry
-        .begin_host_write(bookrack_ops::Caller::control_plane(), "default", None)
+        .begin_host_write(bookrack_ops::Caller::control_plane(), LIBRARY, None)
         .expect("hold the write mutex");
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
 
@@ -131,11 +136,16 @@ async fn a_write_is_refused_while_another_holds_the_write_mutex() -> Result<()> 
         // With the mutex held it must come back refused — and it must
         // come back at all: the contract is to refuse a concurrent
         // writer, not to queue it behind the holder.
-        send(
-            &mut writer,
-            r#"{"jsonrpc":"2.0","id":10,"method":"vectors.drop","params":{"yes":true}}"#,
-        )
-        .await?;
+        let drop_vectors = |id: u64| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "vectors.drop",
+                "params": { "library": LIBRARY, "yes": true },
+            })
+            .to_string()
+        };
+        send(&mut writer, &drop_vectors(10)).await?;
         let refused = recv(&mut reader).await?;
         assert_eq!(
             refused["error"]["code"].as_i64(),
@@ -156,11 +166,7 @@ async fn a_write_is_refused_while_another_holds_the_write_mutex() -> Result<()> 
         // refuses on its own terms — a different code, raised from
         // inside `run_write` rather than at its gate.
         drop(held);
-        send(
-            &mut writer,
-            r#"{"jsonrpc":"2.0","id":11,"method":"vectors.drop","params":{"yes":true}}"#,
-        )
-        .await?;
+        send(&mut writer, &drop_vectors(11)).await?;
         let admitted = recv(&mut reader).await?;
         assert_ne!(
             admitted["error"]["code"].as_i64(),
@@ -234,23 +240,23 @@ async fn an_unknown_audit_profile_is_refused_at_every_entry_point() -> Result<()
         let cases: Vec<(&str, Value)> = vec![
             (
                 "dryrun",
-                serde_json::json!({"path": scan_path, "audit_profile": "strictt"}),
+                serde_json::json!({"library": LIBRARY, "path": scan_path, "audit_profile": "strictt"}),
             ),
             (
                 "ingest.submit",
-                serde_json::json!({"paths": [scan_path], "audit_profile": "strictt"}),
+                serde_json::json!({"library": LIBRARY, "paths": [scan_path], "audit_profile": "strictt"}),
             ),
             (
                 "ingest.submit",
-                serde_json::json!({"rule": rule, "audit_profile": "strictt"}),
+                serde_json::json!({"library": LIBRARY, "rule": rule, "audit_profile": "strictt"}),
             ),
             (
                 "metadata.reaudit",
-                serde_json::json!({"book": 1, "audit_profile": "strictt"}),
+                serde_json::json!({"library": LIBRARY, "book": 1, "audit_profile": "strictt"}),
             ),
             (
                 "papers.metadata.reaudit",
-                serde_json::json!({"intake_id": 1, "audit_profile": "strictt"}),
+                serde_json::json!({"library": LIBRARY, "intake_id": 1, "audit_profile": "strictt"}),
             ),
         ];
 
@@ -302,7 +308,7 @@ async fn an_unknown_audit_profile_is_refused_at_every_entry_point() -> Result<()
             "jsonrpc": "2.0",
             "id": 20,
             "method": "dryrun",
-            "params": {"path": empty_path, "audit_profile": "strict"},
+            "params": {"library": LIBRARY, "path": empty_path, "audit_profile": "strict"},
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;

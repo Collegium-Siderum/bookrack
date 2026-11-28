@@ -4,12 +4,10 @@
 //!
 //! Each library is an independent data root — its own intake store,
 //! databases, and vector store. The registry gives those roots short
-//! names so a caller can select one with `--library <name>` instead of
-//! re-exporting the data-root variable. The file lives at the
-//! platform-default path `bookrack init` writes, unless the
-//! `BOOKRACK_REGISTRY` environment variable overrides it; it is
-//! optional, and a caller resolving through an explicit data-root path
-//! never needs one.
+//! names, and a caller selects one with `--library <name>`: a root is
+//! reached through its registry entry, never by its path. The file
+//! lives at the platform-default path `bookrack init` writes, unless the
+//! `BOOKRACK_REGISTRY` environment variable overrides it.
 //!
 //! An entry is read in one of two forms, and both parse in every
 //! version of bookrack: a bare string is the legacy format and stays
@@ -21,8 +19,6 @@
 //! string entries in place.
 //!
 //! ```toml
-//! default = "prod"
-//!
 //! [libraries.prod]
 //! data_dir = "/abs/path/to/prod-root"
 //! kind     = "prod"
@@ -36,11 +32,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// A parsed registry: named libraries and an optional default.
+/// A parsed registry: named libraries, and the retired `default` key
+/// when the file still carries one.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Registry {
-    /// Library used when no `--library`, `--data-dir`, or data-root
-    /// variable selects one. Optional.
+    /// The `default = "<name>"` an older build wrote. It selects
+    /// nothing: it is read so the registry's readers can report it.
     #[serde(default)]
     pub default: Option<String>,
     /// Named libraries, each mapping to an absolute data root in one of
@@ -93,6 +90,15 @@ pub struct RegistryEntryTable {
     /// Stable library uuid, cached from the identity manifest.
     #[serde(default)]
     pub uuid: Option<String>,
+    /// Whether a daemon mounts the library when it starts. Absent means
+    /// it does: only `false` is ever written.
+    #[serde(default = "mounts_at_start")]
+    pub mount_at_start: bool,
+}
+
+/// The value of an entry's `mount_at_start` when the key is absent.
+fn mounts_at_start() -> bool {
+    true
 }
 
 /// What a library is for. Advisory today; carried so tooling can
@@ -195,6 +201,15 @@ impl RawRegistryEntry {
             RawRegistryEntry::Table(t) => t.uuid.as_deref(),
         }
     }
+
+    /// Whether a daemon mounts the library when it starts. A legacy
+    /// bare-path entry, and a table without the key, say it does.
+    pub fn mount_at_start(&self) -> bool {
+        match self {
+            RawRegistryEntry::Path(_) => true,
+            RawRegistryEntry::Table(t) => t.mount_at_start,
+        }
+    }
 }
 
 /// Parse a registry from TOML text. Pure: takes the text, touches no
@@ -203,9 +218,90 @@ pub fn parse_registry(text: &str) -> Result<Registry, toml::de::Error> {
     toml::from_str(text)
 }
 
+/// What a library name is made of, for a detail line to state.
+pub const LIBRARY_NAME_RULE: &str =
+    "a letter or a digit, followed by letters, digits, `-`, `_`, and `.`";
+
+/// Why a string cannot name a library. `Display` reads after the name:
+/// `cannot name a library "x": <reason>`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LibraryNameError {
+    /// The name is the empty string.
+    #[error("the name is empty")]
+    Empty,
+    /// The first character is neither a letter nor a digit.
+    #[error("it starts with {0:?}")]
+    BadStart(char),
+    /// A later character is none of a letter, a digit, `-`, `_`, `.`.
+    #[error("it contains {0:?}")]
+    BadChar(char),
+}
+
+/// Judge whether `name` can name a library: [`LIBRARY_NAME_RULE`],
+/// where a letter or a digit is any Unicode alphanumeric character.
+///
+/// Such a name needs no quoting on a command line, cannot be read as a
+/// flag, and holds no whitespace or control character, so a command
+/// printed with it runs as printed.
+pub fn validate_library_name(name: &str) -> Result<(), LibraryNameError> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(LibraryNameError::Empty);
+    };
+    if !first.is_alphanumeric() {
+        return Err(LibraryNameError::BadStart(first));
+    }
+    match chars.find(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))) {
+        Some(bad) => Err(LibraryNameError::BadChar(bad)),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_name_is_a_letter_or_digit_then_letters_digits_and_three_marks() {
+        for name in [
+            "alpha",
+            "7days",
+            "my-lib_2.0",
+            "A",
+            // Letters outside ASCII are letters.
+            "\u{3b1}\u{3b2}\u{3b3}",
+            "caf\u{e9}-1",
+        ] {
+            assert_eq!(validate_library_name(name), Ok(()), "{name:?}");
+        }
+        for (name, refusal) in [
+            ("", LibraryNameError::Empty),
+            (".shelf", LibraryNameError::BadStart('.')),
+            ("-x", LibraryNameError::BadStart('-')),
+            ("_x", LibraryNameError::BadStart('_')),
+            (" x", LibraryNameError::BadStart(' ')),
+            ("my lib", LibraryNameError::BadChar(' ')),
+            ("a/b", LibraryNameError::BadChar('/')),
+            ("tab\there", LibraryNameError::BadChar('\t')),
+            ("x'", LibraryNameError::BadChar('\'')),
+            ("trailing ", LibraryNameError::BadChar(' ')),
+        ] {
+            assert_eq!(validate_library_name(name), Err(refusal), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_refusal_reads_after_the_name_and_shows_the_character() {
+        assert_eq!(LibraryNameError::Empty.to_string(), "the name is empty");
+        assert_eq!(
+            LibraryNameError::BadStart('.').to_string(),
+            "it starts with '.'"
+        );
+        assert_eq!(
+            LibraryNameError::BadChar('\n').to_string(),
+            "it contains '\\n'"
+        );
+    }
 
     #[test]
     fn parses_the_table_entry_form() {

@@ -6,8 +6,7 @@
 
 // Parallel implementation: control-dryrun.
 
-use std::path::PathBuf;
-
+use bookrack_ops::methods::HostPath;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -16,18 +15,21 @@ use crate::cmd::papers_dryrun;
 use crate::control::error_map::{handler_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PapersDryrunParams {
-    path: PathBuf,
+    path: HostPath,
     #[serde(default)]
-    out: Option<PathBuf>,
+    out: Option<HostPath>,
     #[serde(default)]
     no_chunk: bool,
-    /// The library this call acts on. Absent means the library a call
-    /// naming none is routed to: `select_library`'s rule.
-    #[serde(default)]
-    library: Option<String>,
+    /// The library this call acts on.
+    library: String,
 }
+
+bookrack_ops::located_params!(PapersDryrunParams {
+    path: read,
+    out: write,
+});
 
 pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: PapersDryrunParams = match params {
@@ -43,7 +45,7 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
     };
     let handle = ctx
         .registry
-        .get(parsed.library.as_deref())
+        .get(parsed.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     run_dry_run(ctx, &handle, async move |_session| {

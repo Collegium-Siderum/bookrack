@@ -21,7 +21,7 @@ use std::time::Duration;
 use eyre::{Context, Result};
 use serde_json::Value;
 
-use crate::common::{await_channel, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, await_channel, build_opts, connect, join_with_deadline, recv, send};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -49,8 +49,11 @@ async fn pause_resume_clear_round_trip_through_control_plane() -> Result<()> {
         assert_eq!(resp["result"]["subscribed"], Value::Bool(true), "{resp}");
         // Drain the snapshot bundle so the ticks awaited below are the
         // mutation broadcasts, not the pre-mutation snapshot.
-        for _ in 0..7 {
-            let _ = recv(&mut obs_reader).await?;
+        loop {
+            let frame = recv(&mut obs_reader).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut wr_reader, mut wr_w) = connect(&sock).await?;
@@ -78,18 +81,19 @@ async fn pause_resume_clear_round_trip_through_control_plane() -> Result<()> {
 
         // Submit two ingest jobs. With the worker paused, both stay
         // pending so queue.clear has rows to trim.
-        send(
-            &mut wr_w,
-            r#"{"jsonrpc":"2.0","id":11,"method":"ingest.submit","params":{"paths":["/tmp/queue-lifecycle-a.epub"]}}"#,
-        )
-        .await?;
-        let _ = recv(&mut wr_reader).await?;
-        send(
-            &mut wr_w,
-            r#"{"jsonrpc":"2.0","id":12,"method":"ingest.submit","params":{"paths":["/tmp/queue-lifecycle-b.epub"]}}"#,
-        )
-        .await?;
-        let _ = recv(&mut wr_reader).await?;
+        for (id, path) in [
+            (11, "/tmp/queue-lifecycle-a.epub"),
+            (12, "/tmp/queue-lifecycle-b.epub"),
+        ] {
+            let submit = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "ingest.submit",
+                "params": { "library": LIBRARY, "paths": [path] },
+            });
+            send(&mut wr_w, &submit.to_string()).await?;
+            let _ = recv(&mut wr_reader).await?;
+        }
 
         // queue.list reflects paused=true and shows the pending rows.
         send(

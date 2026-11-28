@@ -764,8 +764,11 @@ fn a_bare_sandbox_runs_a_command() {
         bookrack_config::list_libraries_at(&world.host().join("registry.toml")).expect("registry");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "alpha");
-    assert!(entries[0].is_default);
     assert_eq!(entries[0].data_dir, world.host().join("roots/alpha"));
+    let manifest = bookrack_config::load_manifest(&world.host().join("roots/alpha"))
+        .expect("manifest parses")
+        .expect("the bare root carries a manifest");
+    assert_eq!(entries[0].uuid.as_deref(), Some(manifest.uuid.as_str()));
 }
 
 // The in-process Session

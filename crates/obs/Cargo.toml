@@ -18,7 +18,7 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Broadcast channel + ring buffer that fan out log events to live
-# subscribers (`session.logs_tail`, the SSE endpoint, REPL `:logs tail`).
+# subscribers (`session.logs_tail`, `logs.tail`, the SSE endpoint).
 tokio = { workspace = true, features = ["sync"] }
 # JSON Schema derives behind the `schema` feature.
 schemars = { workspace = true, optional = true }

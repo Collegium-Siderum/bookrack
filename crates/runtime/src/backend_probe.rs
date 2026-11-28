@@ -15,7 +15,7 @@
 //! [`bookrack_embed::EmbedError`] keeps its own wording.
 
 use bookrack_core::{Explain, Problem};
-use bookrack_embed::{DEFAULT_PROBE_TIMEOUT, ProbeReport, probe_ollama, pull_command};
+use bookrack_embed::{DEFAULT_PROBE_TIMEOUT, probe_ollama, pull_command};
 
 /// What a probe of the embed backend found.
 ///
@@ -50,26 +50,55 @@ pub enum EmbedBackendState {
     },
 }
 
-/// Probe `base_url` and judge it against `model`.
-pub async fn check_embed_backend(base_url: &str, model: &str) -> EmbedBackendState {
+/// What a probe of the embed backend found, judged against no model:
+/// whether anything answers at the address, before any library says
+/// which model it embeds with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbedDaemonState {
+    /// The daemon answered.
+    Reachable {
+        /// Every model tag the daemon reported.
+        models: Vec<String>,
+    },
+    /// Nothing answered within the probe timeout.
+    Unreachable,
+    /// Something answered, but not Ollama — or the HTTP client could
+    /// not be built at all.
+    ProbeFailed {
+        /// The probe's own error text.
+        reason: String,
+    },
+}
+
+/// Probe `base_url` without judging it against a model.
+pub async fn check_embed_daemon(base_url: &str) -> EmbedDaemonState {
     match probe_ollama(base_url).await {
-        Ok(report) if report.reachable => classify_reachable(report, model),
-        Ok(_) => EmbedBackendState::Unreachable,
-        Err(e) => EmbedBackendState::ProbeFailed {
+        Ok(report) if report.reachable => EmbedDaemonState::Reachable {
+            models: report.models,
+        },
+        Ok(_) => EmbedDaemonState::Unreachable,
+        Err(e) => EmbedDaemonState::ProbeFailed {
             reason: e.to_string(),
         },
     }
 }
 
-fn classify_reachable(report: ProbeReport, model: &str) -> EmbedBackendState {
-    if report.models.iter().any(|m| m == model) {
-        EmbedBackendState::Ready {
-            models: report.models,
-        }
+/// Probe `base_url` and judge it against `model`.
+pub async fn check_embed_backend(base_url: &str, model: &str) -> EmbedBackendState {
+    match check_embed_daemon(base_url).await {
+        EmbedDaemonState::Reachable { models } => classify_reachable(models, model),
+        EmbedDaemonState::Unreachable => EmbedBackendState::Unreachable,
+        EmbedDaemonState::ProbeFailed { reason } => EmbedBackendState::ProbeFailed { reason },
+    }
+}
+
+fn classify_reachable(models: Vec<String>, model: &str) -> EmbedBackendState {
+    if models.iter().any(|m| m == model) {
+        EmbedBackendState::Ready { models }
     } else {
         EmbedBackendState::ModelMissing {
             model: model.to_string(),
-            available: report.models,
+            available: models,
         }
     }
 }
@@ -81,7 +110,7 @@ impl EmbedBackendState {
     }
 }
 
-/// Bring-up's refusal to start against an unusable embed backend.
+/// A mount refused because its library's embed backend cannot serve.
 ///
 /// Carries the rendered [`Problem`] rather than a flat string so the
 /// CLI can hand it to the same three-part reporter every other
@@ -96,14 +125,12 @@ pub struct PreflightRefusal {
     pub problem: Problem,
 }
 
-/// Check every distinct `(base_url, model)` pair the mount plan will
-/// use, and refuse on the first unusable one.
+/// Check every distinct `(base_url, model)` pair the mounts will use,
+/// and refuse on the first unusable one.
 ///
-/// Per mount, not once for the primary library: each mount resolves
-/// its own effective embed configuration, so a registry with several
-/// entries can legitimately point at different models or different
-/// Ollama hosts. Checking only the primary would pass and then let
-/// bring-up fail on library six anyway.
+/// Per mount: each mount resolves its own effective embed
+/// configuration, so a registry with several entries can legitimately
+/// point at different models or different Ollama hosts.
 pub async fn preflight_embed_backends(
     mounts: &[(String, std::sync::Arc<bookrack_config::Config>)],
     daemon: &bookrack_config::DaemonConfig,
@@ -164,7 +191,7 @@ impl Explain for EmbedBackendState {
             // Present tense, and the same repair fragment `doctor`
             // puts in its table cell.
             EmbedBackendState::ModelMissing { model, available } => Problem::new(format!(
-                "cannot start: the model {model:?} is not available on the Ollama daemon"
+                "cannot mount: the model {model:?} is not available on the Ollama daemon"
             ))
             .detail(if available.is_empty() {
                 "The daemon holds no models at all.".to_string()
@@ -186,7 +213,7 @@ impl Explain for EmbedBackendState {
                 .retryable(true),
 
             EmbedBackendState::ProbeFailed { reason } => {
-                Problem::new("cannot start: the embed endpoint did not answer as Ollama")
+                Problem::new("cannot mount: the embed endpoint did not answer as Ollama")
                     .detail(format!("{reason}."))
                     .hint(
                         "Check that BOOKRACK_OLLAMA_URL names an Ollama daemon and not \

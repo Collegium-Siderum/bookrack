@@ -18,7 +18,7 @@ use eyre::Result;
 
 /// Run `config knobs` with the given extra arguments and environment.
 async fn run(sandbox: &Sandbox, args: &[&str], extra: &[(&str, &str)]) -> Result<Output> {
-    let mut spawn = bookrack_cmd!(sandbox).without_data_dir();
+    let mut spawn = bookrack_cmd!(sandbox);
     for (key, value) in extra {
         spawn = spawn.extra_env(key, value);
     }
@@ -99,12 +99,11 @@ async fn the_inventory_reports_the_default_not_the_environment() -> Result<()> {
 async fn a_broken_data_root_does_not_reach_the_inventory() -> Result<()> {
     let sandbox = Sandbox::new();
     let missing = sandbox.path().join("nope");
-    let out = run(
-        &sandbox,
-        &["--json"],
-        &[("BOOKRACK_DATA_DIR", &missing.display().to_string())],
-    )
-    .await?;
+    sandbox.write_registry(&format!(
+        "[libraries.ghost]\ndata_dir = {:?}\n",
+        missing.display().to_string()
+    ));
+    let out = run(&sandbox, &["--json", "--library", "ghost"], &[]).await?;
 
     assert_eq!(
         out.status.code(),
@@ -122,8 +121,8 @@ async fn a_broken_data_root_does_not_reach_the_inventory() -> Result<()> {
     assert!(
         data_dir["settable_at"]
             .as_array()
-            .is_some_and(|sites| sites.iter().any(|s| s["site"] == "BOOKRACK_DATA_DIR")),
-        "the inventory drops the variable that selects a root: {data_dir}"
+            .is_some_and(|sites| sites.iter().any(|s| s["site"] == "--library")),
+        "the inventory drops the flag that selects a root: {data_dir}"
     );
 
     Ok(())

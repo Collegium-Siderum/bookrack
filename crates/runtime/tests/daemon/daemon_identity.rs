@@ -71,7 +71,7 @@ async fn identity_of_one_start() -> Result<DaemonIdentity> {
         send(&mut writer, r#"{"jsonrpc":"2.0","id":2,"method":"status"}"#).await?;
         let status = recv(&mut reader).await?;
         assert_eq!(identity_fields(&status["result"], "status"), own_fields);
-        for kept in ["state", "queue_pending", "library", "data_dir", "served"] {
+        for kept in ["state", "queue_pending", "served", "unmounted"] {
             assert!(
                 status["result"].get(kept).is_some(),
                 "status lost `{kept}`: {status}"

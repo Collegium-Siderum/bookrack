@@ -4,11 +4,14 @@
 //! a spec from [`LIBRARY_METHODS`], a surface, a caller, and the call's
 //! params as JSON.
 //!
-//! The fixture mounts one library, `alpha`, with a catalog-only book
-//! side and a papers backend, so both report reads, the book-side
-//! metadata writes, and the registry's routing can run without an
-//! embedding service.
+//! The fixture mounts one library, `alpha`, with a warm book side and a
+//! warm papers backend over a constant-vector embedder, so the reads,
+//! the searches, the book-side metadata writes, and the registry's
+//! routing all run without an embedding service.
 
+mod common;
+
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use bookrack_catalog::{Catalog, NewIntake, NewOverride, NewPublicationAttrs};
 use bookrack_config::Config;
 use bookrack_core::ItemKind;
+use bookrack_corpus::{Corpus, NewNode, NodeId, NodeType};
 use bookrack_embed::{Embedder, Result as EmbedResult};
 use bookrack_extract::{
     Biblio, Block, BlockKind, Extraction, Provenance, TextLayerQuality, Toc, envelope_filename,
@@ -25,16 +29,25 @@ use bookrack_ops::error_class::ErrorKind;
 use bookrack_ops::methods::dispatch::{
     DispatchContext, DispatchError, HostContext, Reply, dispatch,
 };
-use bookrack_ops::methods::{LIBRARY_METHODS, Surface, library_method};
+use bookrack_ops::methods::{
+    Access, LIBRARY_METHODS, MethodSpec, RegionKind, Selection, Surface, library_method,
+};
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSink, Region, WriteIntent};
 use bookrack_ops::{Caller, Ops, PapersPaths};
+use bookrack_refs::{NewBook, NewEntry, Refs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// A constant-vector embedder, so the fixture opens a warm papers
-/// library without a live embedding service.
+/// The width of the fixture's vectors.
+const DIM: usize = 8;
+
+/// The embedding model both sides of the fixture serve and stamp.
+const MODEL: &str = "fake-model";
+
+/// A constant-vector embedder, so the fixture opens warm libraries
+/// without a live embedding service.
 struct Fake;
 
 impl Embedder for Fake {
@@ -43,18 +56,31 @@ impl Embedder for Fake {
         texts: &[String],
     ) -> impl Future<Output = EmbedResult<Vec<Vec<f32>>>> + Send {
         let n = texts.len();
-        async move { Ok(vec![vec![0.25f32; 8]; n]) }
+        async move { Ok(vec![vec![0.25f32; DIM]; n]) }
     }
 }
 
-/// The libraries a sink heard announced, in order.
+/// What a sink heard: the write sessions opened, and the libraries
+/// announced, each in order.
 #[derive(Default)]
-struct Announced(Mutex<Vec<String>>);
+struct RecordedSink {
+    started: Mutex<Vec<WriteIntent>>,
+    announced: Mutex<Vec<String>>,
+}
 
-impl ChangeSink for Announced {
-    fn exclusive_write_started(&self, _intent: &WriteIntent) {}
+impl RecordedSink {
+    /// The sessions opened since the last call, oldest first.
+    fn take_started(&self) -> Vec<WriteIntent> {
+        std::mem::take(&mut *self.started.lock().unwrap())
+    }
+}
+
+impl ChangeSink for RecordedSink {
+    fn exclusive_write_started(&self, intent: &WriteIntent) {
+        self.started.lock().unwrap().push(intent.clone());
+    }
     fn library_changed(&self, library: &str) {
-        self.0.lock().unwrap().push(library.to_owned());
+        self.announced.lock().unwrap().push(library.to_owned());
     }
     fn exclusive_write_ended(&self, _intent: &WriteIntent) {}
 }
@@ -72,9 +98,6 @@ impl HostContext for Host {
         Ok(LibraryInfoContext {
             data_dir: cfg.data_dir().display().to_string(),
             library_name: Some("alpha".to_owned()),
-            resolution_source: "explicit".to_owned(),
-            shadowed_default: None,
-            library_identification: None,
             ollama_url: "http://127.0.0.1:9".to_owned(),
             embed_model_configured: "test-model".to_owned(),
             mcp_addr: "disabled".to_owned(),
@@ -87,7 +110,41 @@ struct Fixture {
     root: PathBuf,
     handle: Arc<LibraryHandle<Fake>>,
     registry: Arc<LibraryRegistry<Fake>>,
-    announced: Arc<Announced>,
+    sink: Arc<RecordedSink>,
+}
+
+/// The items [`Fixture::seed_targets`] puts on file, one of each kind a
+/// method of the table addresses.
+struct Targets {
+    /// A book with a cached extraction and a title override.
+    book: i64,
+    /// The book's one chapter: an organizing node.
+    chapter: NodeId,
+    /// The chapter's one paragraph: a leaf with a TOC position.
+    paragraph: NodeId,
+    /// A paper with a cached extraction and an archived source PDF.
+    paper: i64,
+}
+
+/// `params` with the fixture's library under the key `name` reads it
+/// from on `surface`, unless that key is already there.
+fn named(name: &str, surface: Surface, mut params: Value) -> Value {
+    let spec = library_method(name).unwrap_or_else(|| panic!("{name} is in the table"));
+    let Selection::Routed {
+        control_key,
+        mcp_key,
+    } = spec.selection
+    else {
+        return params;
+    };
+    let key = match surface {
+        Surface::ControlPlane => control_key,
+        Surface::Mcp => mcp_key,
+    };
+    if let Some(body) = params.as_object_mut() {
+        body.entry(key).or_insert_with(|| json!("alpha"));
+    }
+    params
 }
 
 impl Fixture {
@@ -96,23 +153,17 @@ impl Fixture {
         let root = tmp.path().to_path_buf();
         std::fs::create_dir_all(root.join("books")).expect("books dir");
         std::fs::create_dir_all(root.join("papers")).expect("papers dir");
-        Catalog::open_for_write_unbacked(&root.join("catalog.db")).expect("seed catalog");
-        Catalog::open_for_write_unbacked(&root.join("papers_catalog.db"))
-            .expect("seed paper catalog");
-        bookrack_corpus::Corpus::open_for_write(&root.join("papers_corpus.db"))
-            .expect("seed paper corpus");
-        let papers_library = bookrack_query::Library::open(
-            root.join("papers_corpus.db"),
-            root.join("papers_catalog.db"),
-            &root.join("lancedb_papers"),
-            Fake,
-            "fake-model".to_owned(),
-            5,
+        let library = open_side(&root, "catalog.db", "corpus.db", "lancedb").await;
+        let papers_library = open_side(
+            &root,
+            "papers_catalog.db",
+            "papers_corpus.db",
+            "lancedb_papers",
         )
         .await
-        .expect("open papers library")
         .with_kind(ItemKind::Paper);
-        let ops = Ops::catalog_only(
+        let ops = Ops::with_library(
+            library,
             root.join("corpus.db"),
             root.join("catalog.db"),
             &root.join("lancedb"),
@@ -129,24 +180,100 @@ impl Fixture {
             },
         );
         let handle = LibraryHandle::new("alpha", Arc::new(Config::new(root.clone())), ops);
-        let announced = Arc::new(Announced::default());
+        let sink = Arc::new(RecordedSink::default());
         let registry = LibraryRegistry::from_handles_with_sink(
             [Arc::clone(&handle)],
-            Some("alpha".to_owned()),
-            Arc::clone(&announced) as Arc<dyn ChangeSink>,
-        )
-        .expect("a one-library registry");
+            Arc::clone(&sink) as Arc<dyn ChangeSink>,
+        );
         Fixture {
             _tmp: tmp,
             root,
             handle,
             registry,
-            announced,
+            sink,
         }
     }
 
-    /// Run the method the control plane calls `name` on `surface`.
+    /// Put one item of each kind the table's methods address on file: a
+    /// book with one chapter holding one paragraph, a paper whose source
+    /// PDF is archived, and a reference book `book_a` holding the entry
+    /// `smith`.
+    fn seed_targets(&self) -> Targets {
+        let book = self.seed_placeholder_book("sha-target-book");
+        let mut corpus = Corpus::open_for_write(&self.root.join("corpus.db")).expect("corpus");
+        let (chapter, paragraph) = seed_one_chapter(&mut corpus, book);
+
+        let paper = self.seed_placeholder_paper("sha-target-paper");
+        let mut corpus =
+            Corpus::open_for_write(&self.root.join("papers_corpus.db")).expect("paper corpus");
+        seed_one_chapter(&mut corpus, paper);
+        let source = self.root.join("papers").join("source.pdf");
+        std::fs::write(&source, b"%PDF-1.4\n").expect("source pdf");
+        Catalog::open_for_write_unbacked(&self.root.join("papers_catalog.db"))
+            .expect("open paper catalog")
+            .set_source_pdf_path(ItemKind::Paper, paper, &source.to_string_lossy())
+            .expect("source pdf path");
+
+        let cfg = Config::new(self.root.clone());
+        let refs = Refs::open_for_write(&cfg.reference_db(), &cfg.backup_dir()).expect("refs");
+        refs.upsert_book(&NewBook {
+            book_slug: "book_a".to_owned(),
+            schema_name: "name_translation".to_owned(),
+            schema_version: 1,
+            parser_version: "0.1.0".to_owned(),
+            title_zh: "book a".to_owned(),
+            title_en: None,
+            edition: None,
+            publisher: None,
+            year: None,
+            isbn: None,
+            authority_rank: 10,
+            built_at: "2026-06-25T00:00:00Z".to_owned(),
+            intake_id: None,
+        })
+        .expect("reference book");
+        refs.upsert_entry(&NewEntry {
+            book_slug: "book_a".to_owned(),
+            entry_key: "smith".to_owned(),
+            headword: "smith".to_owned(),
+            aliases: vec![],
+            payload: json!({ "country": "USA" }),
+            fts_text: "smith".to_owned(),
+            source: json!({ "book_slug": "book_a", "page": 1 }),
+            quality_flags: vec![],
+        })
+        .expect("reference entry");
+
+        Targets {
+            book,
+            chapter,
+            paragraph,
+            paper,
+        }
+    }
+
+    /// Run the method the control plane calls `name` on `surface`,
+    /// naming the fixture's library under the surface's own key unless
+    /// `params` already carry that key.
     async fn call(
+        &self,
+        name: &str,
+        surface: Surface,
+        caller: &Caller,
+        params: Value,
+    ) -> Result<Reply, DispatchError> {
+        self.call_with_host(
+            name,
+            surface,
+            caller,
+            named(name, surface, params),
+            &Host { fail: false },
+        )
+        .await
+    }
+
+    /// [`Self::call`] with `params` sent as they are.
+    async fn call_raw(
         &self,
         name: &str,
         surface: Surface,
@@ -212,6 +339,66 @@ impl Fixture {
             .expect("attrs");
         intake_id
     }
+}
+
+/// Open one side of the library under `root` warm: its catalog and
+/// corpus created, the corpus stamped for [`MODEL`] at [`DIM`], and an
+/// empty chunk table, so a search finds the store it expects and no
+/// passage in it.
+async fn open_side(
+    root: &Path,
+    catalog: &str,
+    corpus: &str,
+    lancedb: &str,
+) -> bookrack_query::Library<Fake> {
+    Catalog::open_for_write_unbacked(&root.join(catalog)).expect("seed catalog");
+    let seeded = Corpus::open_for_write(&root.join(corpus)).expect("seed corpus");
+    common::stamp_and_open_chunks(&seeded, &root.join(lancedb), MODEL, DIM).await;
+    drop(seeded);
+    bookrack_query::Library::open(
+        root.join(corpus),
+        root.join(catalog),
+        &root.join(lancedb),
+        Fake,
+        MODEL.to_owned(),
+        5,
+    )
+    .await
+    .expect("open library")
+}
+
+/// Seed the structure of `intake_id` in `corpus`: a work holding one
+/// chapter, which holds one paragraph at TOC position 0. Returns the
+/// chapter's and the paragraph's ids.
+fn seed_one_chapter(corpus: &mut Corpus, intake_id: i64) -> (NodeId, NodeId) {
+    let partition = corpus.allocate_partition(intake_id).expect("partition");
+    let root = partition.book_root_id;
+    corpus
+        .insert_node(
+            &NewNode::root(root, NodeType::Work)
+                .title("A Sample Work")
+                .toc_span(0, 0),
+        )
+        .expect("work");
+    let ids = corpus.allocate_node_ids(partition.idx, 2).expect("ids");
+    let (chapter, paragraph) = (ids[0], ids[1]);
+    corpus
+        .insert_node(
+            &NewNode::child(chapter, root, root, 0, 1, NodeType::Chapter)
+                .title("Chapter One")
+                .toc_span(0, 0),
+        )
+        .expect("chapter");
+    let text = "Some sample prose.";
+    corpus
+        .insert_node(
+            &NewNode::child(paragraph, chapter, root, 0, 2, NodeType::Paragraph)
+                .text(text)
+                .text_stats(text.chars().count() as i64, 1)
+                .toc_span(0, 0),
+        )
+        .expect("paragraph");
+    (chapter, paragraph)
 }
 
 /// Register an intake of `kind` and write its cached extraction under
@@ -506,7 +693,7 @@ async fn a_book_write_answers_in_each_surfaces_shape_and_records_its_caller() {
     }
 
     assert_eq!(
-        *fx.announced.0.lock().unwrap(),
+        *fx.sink.announced.lock().unwrap(),
         vec!["alpha".to_owned(), "alpha".to_owned()],
         "each write announces its library once"
     );
@@ -651,15 +838,18 @@ async fn the_library_card_routes_by_each_surfaces_key_and_asks_the_host() {
     );
     assert_eq!(refused.kind, ErrorKind::InvalidLibrary);
     // MCP reads `library`, so a `name` is an unknown field and the call
-    // routes to the default.
-    fx.call(
-        "library.info",
-        Surface::Mcp,
-        &Caller::mcp(),
-        json!({ "name": "ghost" }),
-    )
-    .await
-    .expect("the default library's card");
+    // names no library.
+    let refused = judged(
+        fx.call_raw(
+            "library.info",
+            Surface::Mcp,
+            &Caller::mcp(),
+            json!({ "name": "ghost" }),
+        )
+        .await,
+    );
+    assert_eq!(refused.kind, ErrorKind::InvalidParams);
+    assert_eq!(refused.problem.summary, "this call names no library");
     let refused = judged(
         fx.call(
             "library.info",
@@ -676,7 +866,7 @@ async fn the_library_card_routes_by_each_surfaces_key_and_asks_the_host() {
             "library.info",
             Surface::Mcp,
             &Caller::mcp(),
-            json!({}),
+            json!({ "library": "alpha" }),
             &Host { fail: true },
         )
         .await
@@ -689,6 +879,39 @@ async fn the_library_card_routes_by_each_surfaces_key_and_asks_the_host() {
             panic!("the host's failure was judged here: {classified:?}")
         }
         Ok(reply) => panic!("the card must fail: {}", reply.text),
+    }
+}
+
+/// Every method of the table refuses a call that names no library on
+/// either surface, before it reads anything else off the params: a
+/// call whose other params are wrong too is refused for the library.
+#[tokio::test]
+async fn every_method_refuses_a_call_naming_no_library() {
+    let fx = Fixture::build().await;
+    for spec in LIBRARY_METHODS {
+        for surface in [Surface::ControlPlane, Surface::Mcp] {
+            if surface == Surface::Mcp && spec.mcp_name.is_none() {
+                continue;
+            }
+            for params in [json!({}), json!({ "library": "", "name": "" })] {
+                let refused = judged(
+                    fx.call_raw(spec.name, surface, &Caller::mcp(), params)
+                        .await,
+                );
+                assert_eq!(refused.kind, ErrorKind::InvalidParams, "{}", spec.name);
+                assert_eq!(
+                    refused.problem.summary, "this call names no library",
+                    "{} on {surface:?}",
+                    spec.name
+                );
+                assert_eq!(
+                    refused.problem.data.hint.as_deref(),
+                    Some("Name the library this call acts on; mounted: alpha."),
+                    "{}",
+                    spec.name
+                );
+            }
+        }
     }
 }
 
@@ -810,5 +1033,195 @@ async fn a_metadata_listing_refuses_a_filter_value_outside_the_vocabulary() {
             "{method}: {}",
             refused.problem.summary
         );
+    }
+}
+
+/// Every method of the table, in the order
+/// [`every_library_method_honours_its_declared_access_and_region`] calls
+/// them: a write that needs an earlier one's row runs after it.
+const EVERY_METHOD: [&str; 40] = [
+    "library.info",
+    "library.stats",
+    "library.categories",
+    "library.list_books",
+    "library.find_books",
+    "library.show_book",
+    "library.show_toc",
+    "library.read_context",
+    "library.read_span",
+    "library.show_metadata_audit",
+    "library.show_metadata_report",
+    "library.list_metadata",
+    "library.list_pending_reviews",
+    "library.show_audit_trail",
+    "library.show_pipeline_trail",
+    "library.list_papers",
+    "library.find_papers",
+    "library.show_paper",
+    "library.show_paper_toc",
+    "library.show_paper_metadata_report",
+    "library.show_paper_audit_trail",
+    "library.list_paper_metadata",
+    "library.list_paper_pending_reviews",
+    "papers.export_csl",
+    "papers.fetch_source",
+    "library.search",
+    "library.search_in_book",
+    "library.search_in_paper",
+    "library.vectors_status",
+    "reference.lookup",
+    "reference.overlay_set",
+    "metadata.set",
+    "metadata.clear",
+    "metadata.void",
+    "metadata.reaudit",
+    "metadata.contributor_add",
+    "metadata.contributor_remove",
+    "metadata.ack",
+    "metadata.approve",
+    "metadata.reject",
+];
+
+/// Control-plane params that make the method `name` succeed against
+/// `targets`. `contributor` is the row `metadata.contributor_add`
+/// created, once it has run.
+fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Value {
+    let book = targets.book;
+    let paper = targets.paper;
+    match name {
+        "library.show_book"
+        | "library.show_toc"
+        | "library.show_metadata_audit"
+        | "library.show_metadata_report"
+        | "library.show_audit_trail"
+        | "library.show_pipeline_trail" => json!({ "intake_id": book }),
+        "library.show_paper"
+        | "library.show_paper_toc"
+        | "library.show_paper_metadata_report"
+        | "library.show_paper_audit_trail"
+        | "papers.export_csl"
+        | "papers.fetch_source" => json!({ "intake_id": paper }),
+        "library.read_context" => {
+            json!({ "kind": "book", "node_id": targets.paragraph.get() })
+        }
+        "library.read_span" => json!({ "kind": "book", "node_id": targets.chapter.get() }),
+        "library.search" => json!({ "query": "sample" }),
+        "library.search_in_book" => json!({ "intake_id": book, "query": "sample" }),
+        "library.search_in_paper" => json!({ "intake_id": paper, "query": "sample" }),
+        "reference.lookup" => json!({ "book": "book_a", "entry_key": "smith" }),
+        "reference.overlay_set" => json!({
+            "book_slug": "book_a",
+            "entry_key": "smith",
+            "overlay": { "country": "UK" },
+            "reason": "test",
+        }),
+        "metadata.set" => json!({ "book": book, "field": "publisher", "value": "Press" }),
+        "metadata.clear" => json!({ "book": book, "field": "publisher" }),
+        "metadata.void" => json!({ "book": book, "field": "subtitle" }),
+        "metadata.reaudit" | "metadata.approve" => json!({ "book": book }),
+        "metadata.contributor_add" => json!({ "book": book, "role": "author", "name": "Ada" }),
+        "metadata.contributor_remove" => json!({
+            "book": book,
+            "contributor_id": contributor.expect("metadata.contributor_add ran first"),
+        }),
+        "metadata.ack" => json!({ "book": book, "reason": "checked" }),
+        "metadata.reject" => json!({ "book": book, "reason": "rejected" }),
+        _ => json!({}),
+    }
+}
+
+/// Every method of the table runs to an answer against the fixture
+/// when its params are valid, no item read answers `null`, and each
+/// does to the stores what its row declares: a read opens no write
+/// session, and a write opens exactly one, over a region of the kind
+/// its row names. An answer that is not a refusal or an early return
+/// makes this a check on each method's own body.
+#[tokio::test]
+async fn every_library_method_honours_its_declared_access_and_region() {
+    let fx = Fixture::build().await;
+    let targets = fx.seed_targets();
+    let listed: BTreeSet<_> = LIBRARY_METHODS.iter().map(|spec| spec.name).collect();
+    assert_eq!(
+        EVERY_METHOD.iter().copied().collect::<BTreeSet<_>>(),
+        listed,
+        "the walk below names every row of the table"
+    );
+
+    let mut contributor = None;
+    for name in EVERY_METHOD {
+        let params = valid_params(name, &targets, contributor);
+        let reply = fx
+            .call(
+                name,
+                Surface::ControlPlane,
+                &Caller::control_plane(),
+                params,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name} must answer: {e:?}"));
+        assert_ne!(reply.value, Value::Null, "{name} found what it addresses");
+        let started = fx.sink.take_started();
+        match library_method(name).expect("a table row").access {
+            Access::Read => assert!(
+                started.is_empty(),
+                "{name} is declared a read and opened {started:?}"
+            ),
+            Access::Write { region } => {
+                assert_eq!(started.len(), 1, "{name} opened {started:?}");
+                assert!(
+                    region.matches_region(&started[0].region),
+                    "{name} is declared a write over {region:?} and opened {:?}",
+                    started[0].region
+                );
+            }
+        }
+        if name == "metadata.contributor_add" {
+            contributor = reply.value["contributor_id"].as_i64();
+        }
+    }
+}
+
+/// A write branch opens its session only over the region its row
+/// declares. Run under a row declaring a read, or a write over the
+/// other region, each write branch fails as a fault and opens no
+/// session.
+#[tokio::test]
+async fn a_write_branch_refuses_a_mismatched_declared_access() {
+    let fx = Fixture::build().await;
+    let targets = fx.seed_targets();
+    for name in ["reference.overlay_set", "metadata.set"] {
+        let row = library_method(name).expect("a table row");
+        let Access::Write { region } = row.access else {
+            panic!("{name} is declared a write");
+        };
+        let other = if region == RegionKind::Curation {
+            RegionKind::Reference
+        } else {
+            RegionKind::Curation
+        };
+        for access in [Access::Read, Access::Write { region: other }] {
+            let spec = MethodSpec { access, ..*row };
+            let ctx = DispatchContext {
+                registry: &fx.registry,
+                caller: &Caller::control_plane(),
+                host: &Host { fail: false },
+            };
+            let params = named(
+                name,
+                Surface::ControlPlane,
+                valid_params(name, &targets, None),
+            );
+            let refused = judged(dispatch(&ctx, &spec, Surface::ControlPlane, Some(params)).await);
+            assert_eq!(
+                refused.kind,
+                ErrorKind::Internal,
+                "{name} under {access:?}: {}",
+                refused.problem.summary
+            );
+            assert!(
+                fx.sink.take_started().is_empty(),
+                "{name} under {access:?} opened a session"
+            );
+        }
     }
 }

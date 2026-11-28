@@ -30,11 +30,9 @@ directory, and an MCP client holds a URL — so none of them move.
    The release notes name any row of the matrix below that applies.
 5. Delete the old directory. The one thing that does live beside a
    binary is a portable layout, `bookrack-data/` next to it: move the
-   directory beside the new binary first, then update the registry
-   entry `init` wrote for it, which still names the old path —
-   `bookrack libraries remove <name>` forgets the entry without touching
-   data, and `bookrack libraries register <new path>` records the new
-   one under the name in its manifest.
+   directory beside the new binary first, then point the registry
+   entry `init` wrote for it, which still names the old path, at the new
+   one with `bookrack libraries add <name> <new path> --repoint`.
 
 ### A moved PDFium build
 
@@ -66,6 +64,120 @@ directory it searched.
 
 Restart the daemon afterwards. Once a load has failed, a running daemon
 does not try again.
+
+### A library selected by its path
+
+From 0.15.0 a library is selected by its registry name alone. The global
+`--data-dir` flag is gone, `BOOKRACK_DATA_DIR` is retired and ignored,
+and a `bookrack-data/` directory beside the binary is no longer served
+unless it is registered. A root an earlier build reached that way and
+the registry does not carry has to be registered once before the new
+build serves it: `bookrack libraries register <path>` records it under
+the name its manifest carries. Earlier builds registered such a root
+themselves when a daemon started on it, so `bookrack libraries list`
+usually shows it already.
+
+A launcher or service unit that exported the variable now starts the
+daemon on the registry's libraries instead of that root: name the
+library with `--library <name>` on its command line, then unset the
+variable.
+
+### Which libraries a start mounts
+
+From 0.15.0 `bookrack run` with no library named mounts every
+registered library whose `mount_at_start` is on — every entry, until
+`bookrack libraries add <name> <path> --no-mount-at-start` turns one off
+— and `bookrack --library <name> run` mounts that library alone, where
+an earlier build mounted every registered library either way. A
+launcher that passes `--library` to `run` and expects the rest to be
+served drops the flag. A start no longer fails because a library
+cannot come up: the daemon serves the rest, or none, and `bookrack
+status` names each library it does not serve with the reason.
+
+### Every library-level call names its library
+
+From 0.15.0 nothing is routed to a library the call did not name. A
+command that acts on one library — `search`, `list`, `show`, `ingest`,
+the `metadata`, `vectors`, and `papers` verbs, `verify`, `diagnose`,
+`remove` — takes `--library <name>` and is refused with exit code 2
+without it, before it connects to the daemon, where an earlier build
+sent it to the registry default or to the only served library.
+`libraries info` takes the name as `--name` as well, and `doctor`
+without a library reports the process alone. A script or shell alias
+that ran such a command bare adds the flag.
+
+Over the control socket and MCP, every library-level method and tool
+requires its library — `library`, or `name` for the control plane's
+`library.info` — and answers a call naming none with `-32602`, the
+mounted libraries in the hint, where an earlier build routed it. Each
+library tool's published input schema lists `library` as required, so
+an agent reading the schema learns the change from it; an agent prompt
+or client configuration that relied on the default names the library
+on every call. `daemon.methods` files `doctor.gather` under a new
+selection, `optional`.
+
+### A registry names no default library
+
+From 0.15.0 a registry's `default = "<name>"` selects nothing. The
+commands that act on one library in the calling process — `runs`,
+`retrieval`, `distill build`, `verify` and `list`, `index-profile
+current` and `apply`, the `doctor` repairs — take `--library <name>` as
+the daemon-routed ones do, and are refused with exit code 2 without it,
+where an earlier build resolved the registry's default. Which libraries
+a daemon mounts when it starts is each entry's `mount_at_start`
+(*Which libraries a start mounts* above), never the default.
+
+Nothing needs rewriting: the key is left where it is, reported by
+`libraries list`, `config effective`, `doctor`, and the daemon's log as
+a key this build ignores, and kept by every registry write, so an older
+build sharing the registry still finds its default. Delete the line by
+hand once no older build reads the file. `bookrack libraries default`
+is refused for this release and removed in the next; a script that ran
+it drops the call. The control plane no longer serves
+`library.set_default` (`-32601`), and the `default` marks are gone from
+`daemon.status`, `library.list`, the MCP `session.info` tool,
+`bookrack status`, and `libraries list`; a client that read the default
+from one of them names the library it wants instead.
+
+### A moved library is repointed
+
+From 0.15.0 `bookrack libraries add <name> <path>` no longer rewrites
+an entry that records another root. A library that moved — its root
+copied or remounted at a new path, carrying the manifest it had — is
+pointed at the new path with `bookrack libraries add <name> <path>
+--repoint`, which checks that the root's manifest records the uuid the
+entry caches and changes nothing but the path. A script that moved an
+entry by running `add` on the new path adds `--repoint`; one that
+registered a copy under the original's name registers it under another
+name with `--new-uuid`.
+
+### A root with no manifest
+
+From 0.15.0 a registered root that carries no identity manifest is
+judged by what it holds, whatever its entry caches. An entry with no
+cached uuid over an empty root, which earlier builds served as an empty
+library, is refused as a volume that is not connected; one over a root
+holding library data is refused as a lost manifest, and `bookrack
+libraries reissue <name>` writes the manifest back — under a new uuid,
+asked first, since the entry caches none. A read-only root holding
+library data passes the identity check unverified whether or not its
+entry caches a uuid. A library that runs under an index profile only the registry
+cache named keeps running; one whose reference is gone from both is
+refused until `libraries reissue <name> --index-profile <profile>`
+names it back.
+
+### A queue file under a library's root
+
+Builds before 0.10.0 kept the ingest queue as `.bookrack-queue.json`
+under the served library's data root, and later builds moved it into
+the daemon state directory when the daemon started. From 0.15.0 nothing
+moves it: the daemon reads `queue.json` in its state directory alone. A
+root that still holds `.bookrack-queue.json` beside a state directory
+holding no `queue.json` has its file moved there by hand, renamed
+`queue.json`, before the daemon starts — `bookrack doctor` names the
+directory in its `daemon state` row — or deleted to start with an empty
+queue. A job in such a file that names no library is failed when the
+daemon starts; submit it again with `--library <name>`.
 
 ## Compatibility model in one paragraph
 
@@ -152,7 +264,8 @@ they carry no runbook step:
   daemon stopped — loads as `failed`, naming the retired hold, and
   `bookrack queue retry` runs it as a plain ingest; every other job
   keeps its record and loses only the field (see *Retiring the
-  metadata hold* below). Version 8 splits a job row into what every job has — `id`, `library`,
+  metadata hold* below). Version 8 splits a job row into what every job
+  has — `id`, `library`,
   `kind`, `priority`, the lifecycle fields — and an `op` object holding
   what one operation reads: for `"type": "ingest"`, the `path`, `force`,
   `hold_for_metadata`, and `audit_profile` that sat on the row itself
@@ -244,9 +357,11 @@ the extraction alone. When they differ, or the envelope is missing,
 unreadable, recorded for another source or intake, older than the
 stamp, or cannot be rewritten, the full pipeline runs: the corpus tree
 and the chunks are derived afresh, a chunk whose text is unchanged
-keeps the vector already stored for it, and the rest are embedded. Any other stale row — a
+keeps the vector already stored for it, and the rest are embedded. Any
+other stale row — a
 book in another state or with another stamp behind as well, or a
-paper — runs the full pipeline without the comparison. Pointing `--recursive` at the original source directory
+paper — runs the full pipeline without the comparison. Pointing
+`--recursive` at the original source directory
 therefore refreshes every stale file under it: the files whose stamps
 are current finish as `skipped_duplicate` jobs without doing any work. One
 exception: a paper in which no abstract was found has no chunk, and
@@ -274,9 +389,9 @@ file as `source_path`.
 A stale book's job ends `done` whether the run only advanced the stamp
 or went through the full pipeline; when the comparison ran, the book's
 pipeline trail carries an `extract` / `compare` row naming which.
-`rpc` does not read the global `--library`, so the library goes in the
-params; an omitted one is routed like any call that names no library
-(see *Unnamed calls* in [control-plane.md](control-plane.md)):
+The library goes in the params or in `--library`; a call naming none
+is refused (see *Library-level calls name their library* in
+[control-plane.md](control-plane.md)):
 `bookrack rpc call library.show_pipeline_trail '{"intake_id":<id>,"library":"<name>"}'`.
 
 The intake is keyed on the file's SHA-256, so the refresh needs the
@@ -290,7 +405,8 @@ that is `approved`, `acknowledged`, or `rejected` keeps that status, its
 reviewer, and its review time; the new run replaces only the audit
 report in the review row's notes. A row still `pending` is re-stamped
 instead, its reviewer naming the latest run's audit profile. A
-`--force` re-ingest behaves the same way. The verdict is not checked against the new extraction, so it
+`--force` re-ingest behaves the same way. The verdict is not checked
+against the new extraction, so it
 stands even where the new extractor changed the record that was
 reviewed — compare the refreshed report with the record to find those.
 `bookrack papers metadata reopen <id>` returns a paper to the review
@@ -524,19 +640,19 @@ A reference in the root's `config.toml` does not. That key is retired:
 it is ignored, and `bookrack doctor` names it in its `config.toml` row
 until the line goes. One offline verb clears it:
 
-```
+```sh
 bookrack libraries config <name> --unset index_profile
 ```
 
 To move a library's reference to its new home, declare it once:
 
-```
+```sh
 bookrack index-profile apply <profile> --library <name>
 ```
 
 or, without the reconciliation plan,
 
-```
+```sh
 bookrack libraries config <name> index_profile=<profile>
 ```
 
@@ -575,7 +691,7 @@ home and the command that deletes the line.
 
 One offline verb clears them:
 
-```
+```sh
 bookrack libraries config <name> --unset mcp_addr --unset log_directive
 ```
 
@@ -617,8 +733,8 @@ shows as `extracted` in the `status` column of `bookrack list`, and
 `book_state_counts_by_stage.metadata`. To finish it, ingest the same
 source again, from the path the book was ingested from:
 
-```
-bookrack ingest <path>
+```sh
+bookrack --library <name> ingest <path>
 ```
 
 The source is already registered and not yet embedded, so the run
@@ -777,21 +893,19 @@ The recommended path. The old library stays intact while a trial
 clone runs against the new model.
 
 ```sh
-# with the daemon running on the source library:
-bookrack libraries fork trial --data-dir /abs/path/to/trial
+# with the daemon serving the source library, <name>:
+bookrack libraries fork trial --data-dir /abs/path/to/trial --library <name>
 bookrack quit
 # point the clone at a profile declaring the new model (offline):
 bookrack libraries config trial index_profile=qwen3-4b-quality
 # restart against the clone:
 bookrack --library trial run
 # from a second shell; type RESET at the prompt (--yes skips it):
-bookrack vectors reset
+bookrack vectors reset --library trial
 # evaluate the clone, compare with the original library
 # decide:
-#   keep the new model: rm -rf <old data root>, point the registry's
-#     default at 'trial'
-#   discard: rm -rf /abs/path/to/trial, remove the trial entry from
-#     the registry
+#   keep the new model: bookrack libraries remove <name> --purge
+#   discard: bookrack libraries remove trial --purge
 ```
 
 `fork` hardlinks the envelope store (`books/`) by default, so the
@@ -809,7 +923,7 @@ bookrack libraries config <name> index_profile=qwen3-4b-quality
 # restart the daemon so it picks the declaration up:
 bookrack quit && bookrack run
 # from a second shell; type RESET at the prompt (--yes skips it):
-bookrack vectors reset
+bookrack vectors reset --library <name>
 # restart the daemon once the reset completes
 ```
 

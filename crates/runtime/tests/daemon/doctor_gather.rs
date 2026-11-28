@@ -16,11 +16,11 @@ use bookrack_runtime::doctor::{Report, Row, Status, gather};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 /// Every row label, in report order, for a data root nothing has been
-/// ingested into and a registry with no entries. The registry and
-/// index-profile sections contribute rows only for registered
-/// libraries, and the reranker section only for a profile that
-/// enables one; the built-in default does not.
-const BARE_ROOT_LABELS: [&str; 20] = [
+/// ingested into, registered as the only library and selected by name.
+/// The index-profile section contributes rows only for a library that
+/// declares a profile, and the reranker section only for a profile that
+/// enables one; the built-in default does neither.
+const BARE_ROOT_LABELS: [&str; 21] = [
     "report by",
     "data root",
     "PDFium library",
@@ -38,8 +38,23 @@ const BARE_ROOT_LABELS: [&str; 20] = [
     "disk free",
     "daemon state",
     "queue snapshot",
+    "registry",
     "Ollama daemon",
     "embed model",
+    "MCP endpoint",
+];
+
+/// Every row label, in report order, when no library is named and the
+/// registry holds none: the process rows and the registry's, and an
+/// embed backend probed for reachability with no model to ask about.
+const UNNAMED_LABELS: [&str; 8] = [
+    "report by",
+    "PDFium library",
+    "fd limit",
+    "daemon state",
+    "queue snapshot",
+    "registry",
+    "Ollama daemon",
     "MCP endpoint",
 ];
 
@@ -58,10 +73,11 @@ const STORE_LABELS: [&str; 10] = [
     "queue snapshot",
 ];
 
+/// Register `data_dir` and select it by name.
 fn selection(data_dir: &Path) -> LibrarySelection {
+    crate::common::register_library(data_dir);
     LibrarySelection {
-        data_dir: Some(data_dir.to_path_buf()),
-        library: None,
+        library: Some(crate::common::LIBRARY.to_string()),
     }
 }
 
@@ -98,6 +114,20 @@ async fn gather_assembles_every_section_in_report_order() {
 }
 
 #[tokio::test]
+async fn gather_with_no_library_named_reports_the_process_and_the_registry_only() {
+    process_env(ProcessEnv::daemon());
+    let runtime_dir = tempfile::tempdir().expect("tempdir");
+
+    let report = gather(&LibrarySelection::default(), Some(runtime_dir.path())).await;
+
+    assert_eq!(labels(&report), UNNAMED_LABELS, "{report:?}");
+    for label in ["Ollama daemon", "registry"] {
+        let r = row(&report, label);
+        assert!(matches!(r.status, Status::Ok { .. }), "{r:?}");
+    }
+}
+
+#[tokio::test]
 async fn gather_on_a_bare_root_materialises_nothing_and_fails_no_store_row() {
     let sandbox = process_env(ProcessEnv::daemon());
     let root = tempfile::tempdir().expect("tempdir");
@@ -106,8 +136,12 @@ async fn gather_on_a_bare_root_materialises_nothing_and_fails_no_store_row() {
     let report = gather(&selection(root.path()), Some(runtime_dir.path())).await;
 
     // Every store was looked for; none was brought into being, and
-    // the daemon's queue document was not written either.
-    assert_eq!(entries(root.path()), Vec::<String>::new());
+    // the daemon's queue document was not written either. The manifest
+    // is the registration's, written before the gather ran.
+    assert_eq!(
+        entries(root.path()),
+        vec![bookrack_config::MANIFEST_FILENAME.to_string()]
+    );
     assert!(
         !sandbox.daemon_state_dir().join("queue.json").exists(),
         "reading the queue snapshot must not create it"

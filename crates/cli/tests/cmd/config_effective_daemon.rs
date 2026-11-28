@@ -23,23 +23,18 @@ fn two_library_world() -> Sandbox {
     let sandbox = Sandbox::new();
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     sandbox
 }
 
 /// A daemon over the registry, started with `extra` in its environment.
 async fn daemon(sandbox: &Sandbox, extra: &[(&str, &str)]) -> DaemonProcess {
-    let mut spawn = bookrack_cmd!(sandbox)
-        .without_data_dir()
-        .ollama_url(EmbedStub::shared().url());
+    let mut spawn = bookrack_cmd!(sandbox).ollama_url(EmbedStub::shared().url());
     for (name, value) in extra {
         spawn = spawn.extra_env(name, value);
     }
     let mut cmd = Command::from(spawn.build());
-    cmd.args(["--library", "alpha", "run"]);
+    cmd.arg("run");
     DaemonProcess::spawn(cmd)
         .expect("spawn bookrack run")
         .wait_ready(&sandbox.tty_lock_path(), Duration::from_secs(20))
@@ -52,7 +47,6 @@ async fn daemon(sandbox: &Sandbox, extra: &[(&str, &str)]) -> DaemonProcess {
 async fn bookrack(sandbox: &Sandbox, args: &[&str]) -> Output {
     Command::from(
         bookrack_cmd!(sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     )
@@ -180,18 +174,10 @@ async fn a_row_the_snapshot_lacks_is_shown_from_this_shell_and_marked() {
     let text = String::from_utf8_lossy(&mounted.stdout);
     assert_eq!(shell_rows(&text), ["confirm.timeout_secs"], "{text}");
 
-    // A root the daemon does not serve: its library rows are this
-    // shell's too.
-    let unserved = bookrack(
-        &sandbox,
-        &[
-            "--data-dir",
-            &stranger.display().to_string(),
-            "config",
-            "effective",
-        ],
-    )
-    .await;
+    // A library registered after the daemon came up, which it does not
+    // serve: its library rows are this shell's too.
+    bookrack_test_support::register_root(&sandbox.registry_path(), "stranger", &stranger);
+    let unserved = bookrack(&sandbox, &["--library", "stranger", "config", "effective"]).await;
     let text = String::from_utf8_lossy(&unserved.stdout);
     assert_eq!(
         shell_rows(&text),
@@ -313,7 +299,7 @@ async fn config_effective_under_a_running_daemon_resolves_the_library_the_flag_n
     std::fs::write(beta.join("config.toml"), "[search]\ntop_k = 3\n").expect("write config");
     stand_in
         .sandbox
-        .write_registry_entries(None, &[("beta", beta.as_path())]);
+        .write_registry_entries(&[("beta", beta.as_path())]);
 
     let out = stand_in
         .run(&["--library", "beta", "--json", "config", "effective"])
@@ -346,11 +332,10 @@ async fn config_effective_under_a_running_daemon_resolves_the_library_the_flag_n
 #[tokio::test]
 async fn an_older_daemon_without_the_method_degrades_to_the_shell_report() {
     let stand_in = StandIn::start("0.14.0", &[], method_not_found());
-    let root = stand_in.sandbox.data_root("main");
-    let data_dir = root.display().to_string();
+    stand_in.sandbox.name_data_dir("main");
 
     let out = stand_in
-        .run(&["--data-dir", &data_dir, "--json", "config", "effective"])
+        .run(&["--library", "main", "--json", "config", "effective"])
         .await;
     assert_eq!(out.status.code(), Some(0));
     let report = json_of(&out);
@@ -365,7 +350,7 @@ async fn an_older_daemon_without_the_method_degrades_to_the_shell_report() {
     );
 
     let human = stand_in
-        .run(&["--data-dir", &data_dir, "config", "effective"])
+        .run(&["--library", "main", "config", "effective"])
         .await;
     let text = String::from_utf8_lossy(&human.stdout);
     assert!(

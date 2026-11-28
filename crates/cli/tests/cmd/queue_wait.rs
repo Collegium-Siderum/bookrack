@@ -84,7 +84,7 @@ fn seeded_document() -> Value {
 
 /// Run one client command and return its exit code, stdout and stderr.
 async fn client(sandbox: &Sandbox, args: &[&str]) -> (Option<i32>, String, String) {
-    let output = Command::from(bookrack_cmd!(sandbox).without_data_dir().build())
+    let output = Command::from(bookrack_cmd!(sandbox).build())
         .args(args)
         .output()
         .await
@@ -131,7 +131,7 @@ fn ids_and_states(report: &Value) -> Vec<(String, String)> {
 async fn wait_reports_ended_and_awaited_jobs_through_the_command_entry() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root(LIBRARY);
-    sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
+    sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
     std::fs::write(
         sandbox.daemon_state_dir().join("queue.json"),
         serde_json::to_vec(&seeded_document()).expect("serialise the seed"),
@@ -140,7 +140,6 @@ async fn wait_reports_ended_and_awaited_jobs_through_the_command_entry() {
 
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
@@ -236,8 +235,17 @@ async fn wait_reports_ended_and_awaited_jobs_through_the_command_entry() {
     // for a stall.
     let source = sandbox.path().join("nowhere.epub");
     let started = Instant::now();
-    let (code, stdout, stderr) =
-        client(&sandbox, &["--json", "ingest", source.to_str().unwrap()]).await;
+    let (code, stdout, stderr) = client(
+        &sandbox,
+        &[
+            "--json",
+            "--library",
+            LIBRARY,
+            "ingest",
+            source.to_str().unwrap(),
+        ],
+    )
+    .await;
     assert_eq!(code, Some(2), "{stderr}");
     assert!(
         started.elapsed() < Duration::from_secs(10),

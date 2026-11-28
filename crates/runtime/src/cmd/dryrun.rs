@@ -34,9 +34,8 @@ pub(crate) const DRYRUN_KEEP: usize = 5;
 /// What the dryrun produced. Returned from [`run`] so the caller can
 /// render its own summary line and decide what to stream where; the
 /// JSONL itself always lives on disk under
-/// `<data_root>/dryruns/...` or `out`, regardless of whether the
-/// caller is a CLI client, the legacy in-process REPL, or the
-/// control-plane handler.
+/// `<data_root>/dryruns/...` or `out`, whichever caller drove the
+/// run.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DryrunRunOutcome {
     pub jsonl_path: PathBuf,
@@ -191,10 +190,8 @@ fn log_book(rec: &DryrunBookReport) {
     );
 }
 
-/// Render the aggregate summary to stderr. Shared by the legacy
-/// in-process REPL caller and the control-plane client, so a
-/// dryrun's tail line looks the same regardless of which path
-/// fired it.
+/// Render the aggregate summary to stderr, the tail line
+/// [`render_outcome`] ends with.
 pub fn print_summary_to_stderr(summary: &DryrunSummary) {
     eprintln!();
     eprintln!("--- summary ---");

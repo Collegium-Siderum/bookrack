@@ -24,12 +24,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bookrack_config::{Config, LibrarySelection};
+use bookrack_config::{Config, DaemonConfig, DaemonFlags, EnvSnapshot};
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_mcp::ProcessEndpoints;
 use bookrack_obs::LogStreamHandle;
-use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::{Caller, Ops};
 use bookrack_refs::{NewBook, NewEntry, Refs};
@@ -75,22 +74,18 @@ impl Fixture {
         let (with_cfg, without_cfg) = {
             static REGISTRY: Mutex<()> = Mutex::new(());
             let _guard = REGISTRY.lock().expect("registry lock");
-            sandbox.write_registry_entries(
-                Some("with"),
-                &[
-                    ("with", with_root.as_path()),
-                    ("without", without_root.as_path()),
-                ],
-            );
+            sandbox.write_registry_entries(&[
+                ("with", with_root.as_path()),
+                ("without", without_root.as_path()),
+            ]);
             (resolve("with"), resolve("without"))
         };
         seed(&with_cfg.reference_db());
 
-        let registry = LibraryRegistry::from_handles(
-            [handle("with", with_cfg), handle("without", without_cfg)],
-            Some("with".into()),
-        )
-        .expect("two-library registry");
+        let registry = LibraryRegistry::from_handles([
+            handle("with", with_cfg),
+            handle("without", without_cfg),
+        ]);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -154,7 +149,7 @@ impl Fixture {
         let state = Arc::new(DaemonStateFlag::new(DaemonState::Idle));
         MethodContext {
             registry: self.registry.clone(),
-            info_context: info_context(&self.with_root, self.addr),
+            mcp_addr: self.addr.to_string(),
             queue_state: self.queue_state.clone(),
             queue_state_path: self.with_root.join("queue.json"),
             event_stream: EventStreamHandle::new(8, state),
@@ -165,12 +160,9 @@ impl Fixture {
                 &bookrack_config::EnvSnapshot::default(),
                 &bookrack_config::DaemonFlags::default(),
             )),
-            selection: LibrarySelection::default(),
-            library_name: "with".to_string(),
-            auto_registered: Vec::new(),
             mcp_tools: Arc::new(Vec::new()),
             queue_worker_enabled: false,
-            rerank_supervisor: None,
+            rerank_slots: None,
             control_socket: None,
             queue_paused: Arc::new(AtomicBool::new(false)),
             log_stream: LogStreamHandle::new(8, 8),
@@ -209,25 +201,12 @@ impl Fixture {
     }
 }
 
-fn info_context(root: &Path, addr: SocketAddr) -> LibraryInfoContext {
-    LibraryInfoContext {
-        data_dir: root.display().to_string(),
-        library_name: Some("with".to_string()),
-        resolution_source: "test fixture".to_string(),
-        shadowed_default: None,
-        library_identification: None,
-        ollama_url: "http://127.0.0.1:1".to_string(),
-        embed_model_configured: "unused".to_string(),
-        mcp_addr: addr.to_string(),
-    }
-}
-
 fn resolve(name: &str) -> Arc<Config> {
     Arc::new(
-        Config::resolve(&LibrarySelection {
-            data_dir: None,
-            library: Some(name.to_string()),
-        })
+        Config::resolve(
+            name,
+            &DaemonConfig::resolve(&EnvSnapshot::capture(), &DaemonFlags::default()),
+        )
         .expect("resolve a registered library"),
     )
 }

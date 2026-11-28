@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `bookrack index-profile apply` executes a plan on a library named by
-//! any of the three selectors: `--library`, `--data-dir`, and the
-//! data-root variable.
+//! `bookrack index-profile apply` executes a plan on a library named
+//! with `--library`.
 //!
 //! Executing a plan connects to the daemon and reads `status` for the
 //! worker flag and the queue depth before anything is rendered. `status`
@@ -115,7 +114,7 @@ async fn run(spawn: Spawn, args: &[&str]) -> (Option<i32>, String, String) {
 async fn apply_executes_under_each_library_selector() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root(LIBRARY);
-    let registry = sandbox.write_registry_entries(Some(LIBRARY), &[(LIBRARY, root.as_path())]);
+    let registry = sandbox.write_registry_entries(&[(LIBRARY, root.as_path())]);
     let profiles = registry
         .parent()
         .expect("the registry has a parent")
@@ -126,7 +125,6 @@ async fn apply_executes_under_each_library_selector() {
 
     let mut daemon_cmd = Command::from(
         bookrack_cmd!(&sandbox)
-            .without_data_dir()
             .ollama_url(EmbedStub::shared().url())
             .build(),
     );
@@ -145,7 +143,7 @@ async fn apply_executes_under_each_library_selector() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (code, _, stderr) = run(
-            bookrack_cmd!(&sandbox).without_data_dir(),
+            bookrack_cmd!(&sandbox).library(LIBRARY),
             &["ingest", book_arg],
         )
         .await;
@@ -159,24 +157,11 @@ async fn apply_executes_under_each_library_selector() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    let root_arg = root.to_str().expect("utf-8 path");
-    let cases: [(&str, Spawn, Vec<&str>); 3] = [
-        (
-            "--library",
-            bookrack_cmd!(&sandbox).without_data_dir(),
-            vec!["--library", LIBRARY],
-        ),
-        (
-            "--data-dir",
-            bookrack_cmd!(&sandbox).without_data_dir(),
-            vec!["--data-dir", root_arg],
-        ),
-        (
-            "the data-root variable",
-            bookrack_cmd!(&sandbox).data_dir(&root),
-            vec![],
-        ),
-    ];
+    let cases: [(&str, Spawn, Vec<&str>); 1] = [(
+        "--library",
+        bookrack_cmd!(&sandbox),
+        vec!["--library", LIBRARY],
+    )];
     for (selector, spawn, mut args) in cases {
         restore_default_model(&sandbox).await;
         assert_plan_is_reset_then_drop(&sandbox, selector).await;
@@ -203,7 +188,7 @@ async fn apply_executes_under_each_library_selector() {
     // The library already runs the profile and was told: nothing to
     // execute, and no note.
     let (code, stdout, stderr) = run(
-        bookrack_cmd!(&sandbox).without_data_dir(),
+        bookrack_cmd!(&sandbox),
         &[
             "--library",
             LIBRARY,
@@ -225,7 +210,7 @@ async fn apply_executes_under_each_library_selector() {
     for mode in ["--quiet", "--json"] {
         restore_default_model(&sandbox).await;
         let (code, stdout, stderr) = run(
-            bookrack_cmd!(&sandbox).without_data_dir(),
+            bookrack_cmd!(&sandbox),
             &[
                 mode,
                 "--library",
@@ -240,7 +225,7 @@ async fn apply_executes_under_each_library_selector() {
         assert_eq!(code, Some(0), "{mode}: {stderr}");
         assert!(!stdout.contains(NOTE), "{mode}: {stdout}");
         let (_, stdout, _) = run(
-            bookrack_cmd!(&sandbox).without_data_dir(),
+            bookrack_cmd!(&sandbox),
             &[
                 "--library",
                 LIBRARY,
@@ -267,13 +252,13 @@ async fn apply_executes_under_each_library_selector() {
 /// the next apply has a reset to run.
 async fn restore_default_model(sandbox: &Sandbox) {
     let (code, _, stderr) = run(
-        bookrack_cmd!(sandbox).without_data_dir(),
+        bookrack_cmd!(sandbox),
         &["libraries", "config", LIBRARY, "--unset", "index_profile"],
     )
     .await;
     assert_eq!(code, Some(0), "drop the reference: {stderr}");
     let (code, _, stderr) = run(
-        bookrack_cmd!(sandbox).without_data_dir(),
+        bookrack_cmd!(sandbox),
         &["--library", LIBRARY, "vectors", "reset", "--yes"],
     )
     .await;
@@ -286,7 +271,7 @@ async fn restore_default_model(sandbox: &Sandbox) {
 /// never reach the daemon.
 async fn assert_plan_is_reset_then_drop(sandbox: &Sandbox, selector: &str) {
     let (code, stdout, stderr) = run(
-        bookrack_cmd!(sandbox).without_data_dir(),
+        bookrack_cmd!(sandbox),
         &[
             "--library",
             LIBRARY,

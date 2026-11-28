@@ -155,7 +155,7 @@ fi
 #     allowed only as the sole file of its spec, and those are listed
 #     below, so a new one is a review rather than a habit.
 grouped_crates='runtime cli'
-flat_ok='crates/runtime/tests/wizard_registry_env.rs crates/cli/tests/doctor_library_routing.rs'
+flat_ok='crates/runtime/tests/wizard_registry_env.rs'
 for crate in $grouped_crates; do
   for file in $(git ls-files "crates/$crate/tests/*.rs" | grep -vE "^crates/$crate/tests/[^/]+/"); do
     case " $flat_ok " in
@@ -185,6 +185,8 @@ if [ -f "$denylist" ] && command -v perl >/dev/null 2>&1; then
   escaped=$(git grep -lE '\\u\{?[0-9a-fA-F]' -- \
     '*.rs' '*.toml' '*.md' '*.ts' '*.svelte' '*.json' '*.html' '*.css' '*.js' || true)
   if [ -n "$escaped" ]; then
+    # The single-quoted argument is a Perl program; perl expands it.
+    # shellcheck disable=SC2016
     hits=$(printf '%s\n' "$escaped" | xargs perl -CSD -ne '
         $raw = $_;
         s/\\{1,2}u\{([0-9a-fA-F]{1,6})\}/chr(hex($1))/ge;

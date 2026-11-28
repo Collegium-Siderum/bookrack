@@ -2,8 +2,9 @@
 
 //! The sandbox tool against the real `bookrack` binary, driven in
 //! process through `Session`: a real daemon comes up and is judged ready
-//! the tool's way, a placed `.env` reaches it, the `rpc` whitelist is
-//! all reads, and a stopped daemon's leftover lock still passes.
+//! the tool's way, a placed `.env` reaches it, `rpc call` reaches any
+//! method whose params stay inside the host, and a stopped daemon's
+//! leftover lock still passes.
 
 #![cfg(unix)]
 
@@ -13,7 +14,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bookrack_test_support::tool::argv::READ_ONLY_RPC;
 use bookrack_test_support::tool::exec::{DaemonStart, ExecOpts};
 use bookrack_test_support::tool::{Class, CreateOpts, Preset, Session, SessionOpts, Source};
 use bookrack_test_support::{StubSpec, bookrack_bin};
@@ -136,25 +136,96 @@ async fn a_real_dotenv_reaches_the_daemon() {
     );
 }
 
+/// `rpc call` reaches any method whose params stay inside the host
+/// tree: a library read, the queue verbs, a diagnose bundle landing in
+/// the cwd, and a name the daemon does not serve, which the daemon
+/// itself refuses. A path in the params that leaves the host trips T8
+/// before the command runs.
 #[tokio::test]
-async fn every_whitelisted_rpc_method_is_a_read() {
+async fn sandbox_rpc_call_admits_reads_writes_and_unknown_methods_inside_host() {
     let mut world = World::new().await;
     world
         .session
         .daemon_start(DaemonStart::library("alpha"))
         .await
         .unwrap_or_else(|o| panic!("start: {o:?}"));
-    let methods = world
-        .exec_json("m", &["rpc", "call", "daemon.methods"])
+
+    let page = world
+        .exec_json(
+            "r1",
+            &[
+                "rpc",
+                "call",
+                "library.find_books",
+                r#"{"library":"alpha"}"#,
+            ],
+        )
         .await;
-    let rows = methods["methods"].as_array().expect("methods array");
-    for name in READ_ONLY_RPC {
-        let row = rows
-            .iter()
-            .find(|r| r["name"] == name)
-            .unwrap_or_else(|| panic!("{name} is not a method the daemon answers"));
-        assert_eq!(row["kind"], "read", "{name} is not a read");
+    assert!(page["books"].is_array(), "{page}");
+    for (cell, verb, paused) in [("r2", "queue.pause", true), ("r3", "queue.resume", false)] {
+        world.exec_json(cell, &["rpc", "call", verb]).await;
+        let queue = world
+            .exec_json(&format!("{cell}q"), &["rpc", "call", "queue.list"])
+            .await;
+        assert_eq!(queue["paused"], paused, "after {verb}: {queue}");
     }
+
+    let bundle = world
+        .exec_json(
+            "r4",
+            &[
+                "rpc",
+                "call",
+                "diagnose.run",
+                r#"{"library":"alpha","out":"diag.tar.gz"}"#,
+            ],
+        )
+        .await;
+    let inside = world.host().join("cwd/diag.tar.gz");
+    assert!(
+        inside.is_file(),
+        "no bundle at {}: {bundle}",
+        inside.display()
+    );
+
+    let escape = world.root.path().join("escape.tar.gz");
+    let params = format!(r#"{{"library":"alpha","out":"{}"}}"#, escape.display());
+    let tripped = world
+        .session
+        .exec(
+            &["rpc", "call", "diagnose.run", &params].map(Into::into),
+            ExecOpts::cell("r5"),
+        )
+        .await
+        .expect_err("a bundle outside the host trips T8");
+    assert_eq!(tripped.class, Class::Refused, "{tripped:?}");
+    assert!(format!("{tripped:?}").contains("T8"), "{tripped:?}");
+    assert!(
+        !escape.exists(),
+        "the refused call wrote {}",
+        escape.display()
+    );
+
+    let unknown = world
+        .session
+        .exec(
+            &["rpc", "call", "library.set_default", r#"{"name":"alpha"}"#].map(Into::into),
+            ExecOpts::cell("r6"),
+        )
+        .await
+        .unwrap_or_else(|o| panic!("an unknown method passes T8: {o:?}"));
+    assert_eq!(
+        unknown.outcome.class,
+        Class::Exited,
+        "{:?}",
+        unknown.outcome
+    );
+    assert_ne!(unknown.outcome.code, Some(0), "{:?}", unknown.outcome);
+    let stderr = std::fs::read_to_string(world.dir().join("cells/r6/stderr")).unwrap_or_default();
+    assert!(
+        stderr.contains("unknown method: library.set_default"),
+        "the daemon refuses the name: {stderr}"
+    );
     world.stop().await;
 }
 

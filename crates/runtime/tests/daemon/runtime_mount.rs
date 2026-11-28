@@ -27,12 +27,12 @@ use crate::common::{Reader, Writer, connect, join_with_deadline, recv, send};
 /// Only `alpha` is registered at bring-up; the second root exists on
 /// disk but has no entry yet.
 fn world() -> (&'static Sandbox, PathBuf, PathBuf) {
-    let sandbox = process_env(ProcessEnv::daemon().without_data_dir());
+    let sandbox = process_env(ProcessEnv::daemon());
     let alpha = sandbox.data_root("alpha-root");
     let beta = sandbox.data_root("beta-root");
     initialize(&alpha);
     initialize(&beta);
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
     (sandbox, alpha, beta)
 }
 
@@ -50,11 +50,11 @@ fn initialize(root: &Path) {
 
 /// Add `beta` to the on-disk registry after the daemon is already up.
 fn register_beta(sandbox: &Sandbox, alpha: &Path, beta: &Path) {
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha), ("beta", beta)]);
+    sandbox.write_registry_entries(&[("alpha", alpha), ("beta", beta)]);
 }
 
 async fn start(runtime_root: &Path) -> Result<DaemonRuntime> {
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    let mut opts = RuntimeOpts::headless(None);
     opts.runtime_dir = Some(runtime_root.to_path_buf());
     DaemonRuntime::start(opts).await
 }
@@ -71,7 +71,7 @@ async fn mount_serves_a_library_registered_after_bring_up() -> Result<()> {
     // The daemon came up before the entry existed, so it is not serving
     // it — without this the mount below could be a no-op and still pass.
     assert!(
-        runtime.registry.get(Some("beta")).is_err(),
+        runtime.registry.get("beta").is_err(),
         "the fixture has to start with beta registered but unmounted",
     );
 
@@ -186,10 +186,7 @@ async fn mount_refuses_a_root_another_mount_already_claims() -> Result<()> {
     let runtime_root = tempfile::tempdir()?;
     let runtime = start(runtime_root.path()).await?;
     // `twin` names the root `alpha` is already served from.
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("twin", alpha.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("twin", alpha.as_path())]);
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
@@ -242,10 +239,7 @@ async fn unmount_releases_the_data_root_lock() -> Result<()> {
 
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime = start(runtime_root.path()).await?;
 
     // Held while served, so the release below is a change of state and
@@ -301,11 +295,8 @@ async fn unmount_releases_the_data_root_lock() -> Result<()> {
 async fn unmount_refuses_a_library_with_queued_work() -> Result<()> {
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
-    let mut opts = RuntimeOpts::headless(None, Some("alpha".to_string()));
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
+    let mut opts = RuntimeOpts::headless(None);
     opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = DaemonRuntime::start(opts).await?;
@@ -372,44 +363,15 @@ async fn unmount_refuses_a_library_with_queued_work() -> Result<()> {
     join_with_deadline(runtime, repl_handle, driver).await
 }
 
-/// The two libraries a daemon cannot stop serving without contradicting
-/// what it reports: the one an unnamed call resolves to, and the one it
-/// is identified by. The fixture comes up under `beta` while the
-/// registry's default is `alpha`, so the two refusals land on different
-/// libraries and neither can stand in for the other.
-/// The refusal that names the bring-up selection, on `resp`.
-fn assert_refused_as_primary(resp: &Value) {
-    let message = resp["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("came up under"),
-        "the primary's refusal has to say it is the bring-up selection: {resp}"
-    );
-    let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
-    assert!(
-        hint.contains("bookrack quit"),
-        "the primary's refusal points at restarting the daemon: {resp}"
-    );
-}
-
-/// The registry default is not protected from unmounting: once it is
+/// The registry default unmounts like any other library; once it is
 /// gone, an unnamed call is refused rather than routed to whatever is
-/// left. The library the daemon came up under still is protected.
+/// left. The last library unmounts too, and the daemon serves none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
+async fn unmount_takes_the_default_and_then_the_last_library() -> Result<()> {
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
-    let mut opts = RuntimeOpts::headless(None, Some("beta".to_string()));
-    opts.runtime_dir = Some(runtime_root.path().to_path_buf());
-    let runtime = DaemonRuntime::start(opts).await?;
-    assert_eq!(
-        runtime.registry.get(None)?.name(),
-        "alpha",
-        "the default has to differ from the primary for this test to discriminate",
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
+    let runtime = start(runtime_root.path()).await?;
 
     let sock = runtime.control_sock.path.clone();
     let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
@@ -418,14 +380,7 @@ async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
         let (mut reader, mut w) = connect(&sock).await?;
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":1,"method":"library.unmount","params":{"name":"beta"}}"#,
-        )
-        .await?;
-        assert_refused_as_primary(&recv(&mut reader).await?);
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"library.unmount","params":{"name":"alpha"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"library.unmount","params":{"name":"alpha"}}"#,
         )
         .await?;
         let resp = recv(&mut reader).await?;
@@ -435,85 +390,41 @@ async fn unmount_takes_the_default_but_refuses_the_primary() -> Result<()> {
             "the registry default unmounts like any other library: {resp}"
         );
 
-        // The declared default is no longer mounted, so an unnamed call
-        // is refused instead of landing on the one library left.
+        // An unnamed call is refused rather than landing on the one
+        // library left, and the refusal offers that library by name.
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":3,"method":"library.info"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"library.info"}"#,
         )
         .await?;
         let resp = recv(&mut reader).await?;
         assert_eq!(
             resp["error"]["code"].as_i64(),
-            Some(-32010),
+            Some(-32602),
             "an unnamed call must not fall back to the remaining library: {resp}"
         );
         let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
-        assert!(hint.contains("--library"), "{resp}");
+        assert!(hint.contains("mounted: beta"), "{resp}");
 
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":4,"method":"library.unmount","params":{"name":"beta"}}"#,
-        )
-        .await?;
-        assert_refused_as_primary(&recv(&mut reader).await?);
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":5,"method":"library.list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"library.unmount","params":{"name":"beta"}}"#,
         )
         .await?;
         let resp = recv(&mut reader).await?;
-        assert_eq!(library_names(&resp)?, ["beta"], "{resp}");
+        assert_eq!(
+            resp["result"]["ok"],
+            Value::Bool(true),
+            "the last mounted library unmounts: {resp}"
+        );
 
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":99,"method":"daemon.shutdown"}"#,
-        )
-        .await?;
-        let _ = recv(&mut reader).await?;
-        Ok::<(), eyre::Report>(())
-    });
-    join_with_deadline(runtime, repl_handle, driver).await
-}
-
-/// A root selected by path is the library the daemon came up under
-/// too, under its in-memory key; mounting a registered library beside
-/// it does not make it unmountable.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unmount_refuses_the_path_selected_root_the_daemon_came_up_under() -> Result<()> {
-    let (sandbox, alpha, beta) = world();
-    register_beta(sandbox, &alpha, &beta);
-    let anonymous = tempfile::tempdir()?;
-    let runtime_root = tempfile::tempdir()?;
-    let mut opts = RuntimeOpts::headless(Some(anonymous.path().to_path_buf()), None);
-    opts.runtime_dir = Some(runtime_root.path().to_path_buf());
-    let runtime = DaemonRuntime::start(opts).await?;
-    assert_eq!(
-        runtime.registry.len(),
-        1,
-        "a path-selected root is served alone"
-    );
-
-    let sock = runtime.control_sock.path.clone();
-    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
-
-    let driver = tokio::spawn(async move {
-        let (mut reader, mut w) = connect(&sock).await?;
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":1,"method":"library.mount","params":{"name":"beta"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"library.list"}"#,
         )
         .await?;
         let resp = recv(&mut reader).await?;
-        assert_eq!(resp["result"]["ok"], Value::Bool(true), "{resp}");
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"library.unmount","params":{"name":"default"}}"#,
-        )
-        .await?;
-        assert_refused_as_primary(&recv(&mut reader).await?);
+        assert!(library_names(&resp)?.is_empty(), "{resp}");
 
         send(
             &mut w,
@@ -572,9 +483,8 @@ async fn announced_until_resumed(reader: &mut Reader) -> Result<Vec<String>> {
     }
 }
 
-/// Forking used to leave the operator with a library the daemon could
-/// not see until it was restarted; the clone is served on the same
-/// call now, and announced beside the library it was forked from.
+/// A fork's clone is served on the same call, without a restart, and
+/// announced beside the library it was forked from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forked_library_is_served_without_a_restart() -> Result<()> {
     let (_sandbox, _alpha, _beta) = world();
@@ -597,6 +507,7 @@ async fn a_forked_library_is_served_without_a_restart() -> Result<()> {
                 "new_name": "clone",
                 "data_dir": clone_root,
                 "yes": true,
+                "library": "alpha",
             },
         });
         send(&mut w, &request.to_string()).await?;
@@ -671,14 +582,11 @@ async fn a_forked_library_is_served_without_a_restart() -> Result<()> {
 async fn fork_reports_when_the_new_library_could_not_be_mounted() -> Result<()> {
     let (sandbox, alpha, beta) = world();
     let runtime_root = tempfile::tempdir()?;
-    sandbox.write_registry_entries(
-        Some("alpha"),
-        &[("alpha", alpha.as_path()), ("beta", beta.as_path())],
-    );
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
     let runtime = start(runtime_root.path()).await?;
     // Somebody else edits the registry: `beta` is served but no longer
     // registered, so its name is free as far as `fork` can tell.
-    sandbox.write_registry_entries(Some("alpha"), &[("alpha", alpha.as_path())]);
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path())]);
 
     let clone_parent = tempfile::tempdir()?;
     let clone_root = clone_parent.path().join("beta-clone-root");
@@ -696,6 +604,7 @@ async fn fork_reports_when_the_new_library_could_not_be_mounted() -> Result<()> 
                 "new_name": "beta",
                 "data_dir": clone_root,
                 "yes": true,
+                "library": "alpha",
             },
         });
         send(&mut w, &request.to_string()).await?;
@@ -742,79 +651,6 @@ async fn fork_reports_when_the_new_library_could_not_be_mounted() -> Result<()> 
         assert!(
             root.ends_with("beta-root"),
             "the failed mount displaced the library already serving that name: {resp}"
-        );
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":99,"method":"daemon.shutdown"}"#,
-        )
-        .await?;
-        let _ = recv(&mut reader).await?;
-        Ok::<(), eyre::Report>(())
-    });
-    join_with_deadline(runtime, repl_handle, driver).await
-}
-
-/// Moving the default pointer at a library the daemon is not serving
-/// used to be refused, which meant the pointer could only ever move
-/// between whatever happened to be mounted. It mounts the target
-/// instead, so the daemon serves what it is about to route unnamed
-/// calls to.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn set_default_mounts_a_registered_but_unmounted_library() -> Result<()> {
-    let (sandbox, alpha, beta) = world();
-    let runtime_root = tempfile::tempdir()?;
-    let runtime = start(runtime_root.path()).await?;
-    register_beta(sandbox, &alpha, &beta);
-    assert!(
-        runtime.registry.get(Some("beta")).is_err(),
-        "the fixture has to start with beta registered but unmounted",
-    );
-
-    let sock = runtime.control_sock.path.clone();
-    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
-
-    let driver = tokio::spawn(async move {
-        let (mut reader, mut w) = connect(&sock).await?;
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":1,"method":"library.set_default","params":{"name":"beta"}}"#,
-        )
-        .await?;
-        let resp = recv(&mut reader).await?;
-        assert!(
-            resp["error"].is_null(),
-            "a registered library the daemon had not mounted was refused: {resp}"
-        );
-
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"library.list"}"#,
-        )
-        .await?;
-        let resp = recv(&mut reader).await?;
-        let mut names = library_names(&resp)?;
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            ["alpha", "beta"],
-            "the new default has to be served, not just pointed at: {resp}"
-        );
-
-        // An unnamed read resolves to it, which is the whole meaning of
-        // the pointer having moved.
-        send(
-            &mut w,
-            r#"{"jsonrpc":"2.0","id":3,"method":"library.info"}"#,
-        )
-        .await?;
-        let resp = recv(&mut reader).await?;
-        let root = resp["result"]["data_dir"]
-            .as_str()
-            .ok_or_else(|| eyre!("library.info carries no data_dir: {resp}"))?;
-        assert!(
-            root.ends_with("beta-root"),
-            "an unnamed call still resolves to the old default: {resp}"
         );
 
         send(

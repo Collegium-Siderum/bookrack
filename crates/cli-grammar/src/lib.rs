@@ -11,7 +11,10 @@ pub mod first_steps;
 #[doc(hidden)]
 pub mod help_gate;
 
-pub use first_steps::{FIRST_STEPS, FirstStep, first_step_lines};
+pub use first_steps::{
+    EXAMPLE_LIBRARY, FIRST_STEPS, FirstStep, first_step_lines, first_step_lines_for,
+    next_step_lines_for,
+};
 
 /// Renders a leaf's `Examples:` block for `#[command(after_long_help = ...)]`.
 ///
@@ -346,14 +349,14 @@ pub struct DryrunArgs {
 pub enum DistillAction {
     /// Build distilled entries for the books reachable from `<PATHS>`.
     #[command(after_long_help = crate::examples![
-        "distill build /path/to/book.epub",
-        "distill build /path/to/book.epub --dry-run",
+        "distill build /path/to/book.epub --library demo",
+        "distill build /path/to/book.epub --dry-run --library demo",
     ])]
     Build(DistillBuildArgs),
     /// Re-run distill in memory and diff against the live database.
     #[command(after_long_help = crate::examples![
-        "distill verify /path/to/book.epub",
         "distill verify /path/to/book.epub --library demo",
+        "distill verify /path/to/books --recursive --library demo",
     ])]
     Verify(DistillVerifyArgs),
     /// Validate each `book.toml` against the catalogs statically and
@@ -368,8 +371,8 @@ pub enum DistillAction {
     Lint(DistillLintArgs),
     /// List the registered reference books and their entry counts.
     #[command(after_long_help = crate::examples![
-        "distill list",
-        "distill list --json",
+        "distill list --library demo",
+        "distill list --json --library demo",
     ])]
     List(DistillListArgs),
 }
@@ -457,8 +460,8 @@ pub struct DistillListArgs {}
 pub enum RunsAction {
     /// List recent `pipeline_runs` rows.
     #[command(after_long_help = crate::examples![
-        "runs list",
-        "runs list --last 20",
+        "runs list --library demo",
+        "runs list --last 20 --library demo",
     ])]
     List {
         /// Cap the result to the most recent N runs. Default is no cap.
@@ -474,8 +477,8 @@ pub enum RunsAction {
     /// The summary's verdict, flag, and coverage distributions render
     /// as horizontal histograms.
     #[command(after_long_help = crate::examples![
-        "runs show ingest-20260101T000000Z-a1b2c3d4",
-        "runs show ingest-20260101T000000Z-a1b2c3d4 --json",
+        "runs show ingest-20260101T000000Z-a1b2c3d4 --library demo",
+        "runs show ingest-20260101T000000Z-a1b2c3d4 --json --library demo",
     ])]
     Show {
         /// The `pipeline_runs.pipeline_run_id` to show. The composite
@@ -492,8 +495,8 @@ pub enum RunsAction {
 pub enum RetrievalAction {
     /// List recent retrieval calls.
     #[command(after_long_help = crate::examples![
-        "retrieval list",
-        "retrieval list --corpus-fingerprint a1b2c3d4e5f60718",
+        "retrieval list --library demo",
+        "retrieval list --corpus-fingerprint a1b2c3d4e5f60718 --library demo",
     ])]
     List {
         /// Cap the result to the most recent N calls. Default is no cap.
@@ -507,8 +510,8 @@ pub enum RetrievalAction {
     /// Show one retrieval call by id: call metadata and its hits in
     /// rank order.
     #[command(after_long_help = crate::examples![
-        "retrieval show 42",
-        "retrieval show 42 --json",
+        "retrieval show 42 --library demo",
+        "retrieval show 42 --json --library demo",
     ])]
     Show {
         /// The `mcp_tool_calls.call_id` the retrieval was logged under.
@@ -516,16 +519,16 @@ pub enum RetrievalAction {
     },
 }
 
-/// Metadata-side write commands. Lives in the grammar crate so the
-/// binary and the REPL client parse them alike; each becomes a call to
+/// Metadata-side write commands, parsed in the grammar crate; each
+/// becomes a call to
 /// the daemon's `metadata.*` method of the same name.
 // Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum WriteMetadataAction {
     /// Set (or change) one metadata field's value.
     #[command(after_long_help = crate::examples![
-        "metadata set 12 --field title --value \"Sample Title\"",
-        "metadata set 12 --field title --value \"Sample Title\" --confirmed",
+        "metadata set 12 --field title --value \"Sample Title\" --library demo",
+        "metadata set 12 --field title --value \"Sample Title\" --confirmed --library demo",
     ])]
     Set {
         /// The intake id of the book.
@@ -551,7 +554,7 @@ pub enum WriteMetadataAction {
     },
     /// Clear an override, falling back to the extracted base value.
     #[command(after_long_help = crate::examples![
-        "metadata clear 12 --field title",
+        "metadata clear 12 --field title --library demo",
         "metadata clear 12 --field publisher --library demo",
     ])]
     Clear {
@@ -571,8 +574,8 @@ pub enum WriteMetadataAction {
     /// The field reads as absent until a correct value is set. `clear`
     /// removes the suppression.
     #[command(after_long_help = crate::examples![
-        "metadata void 12 --field publisher",
-        "metadata void 12 --field publisher --json",
+        "metadata void 12 --field publisher --library demo",
+        "metadata void 12 --field publisher --json --library demo",
     ])]
     Void {
         /// The intake id of the book.
@@ -600,8 +603,8 @@ pub enum WriteMetadataAction {
     /// Adds a row with origin `user`, appended after the role's existing
     /// contributors. User rows survive a re-ingest.
     #[command(after_long_help = crate::examples![
-        "metadata contributor-add 12 --role author --name \"Doe, Jane\"",
-        "metadata contributor-add 12 --role author --name \"Doe, Jane\" --json",
+        "metadata contributor-add 12 --role author --name \"Doe, Jane\" --library demo",
+        "metadata contributor-add 12 --role author --name \"Doe, Jane\" --json --library demo",
     ])]
     ContributorAdd {
         /// The intake id of the book.
@@ -627,8 +630,8 @@ pub enum WriteMetadataAction {
     /// whatever its origin — this is the path for stripping a wrong
     /// extracted attribution.
     #[command(after_long_help = crate::examples![
-        "metadata contributor-remove 12 --contributor-id 7",
         "metadata contributor-remove 12 --contributor-id 7 --library demo",
+        "metadata contributor-remove 12 --contributor-id 7 --library demo --json",
     ])]
     ContributorRemove {
         /// The intake id of the book.
@@ -835,7 +838,7 @@ pub enum RpcAction {
     /// method's params and response.
     #[command(after_long_help = crate::examples![
         "rpc call daemon.version",
-        "rpc call library.info {}",
+        "rpc call library.info --library demo",
     ])]
     Call {
         /// Namespaced method name, e.g. `library.show_book`.
@@ -922,22 +925,22 @@ fn book_intake_id(raw: &str) -> Result<i64, String> {
 pub enum PapersAction {
     /// List papers in catalog order, paginated.
     #[command(after_long_help = crate::examples![
-        "papers list",
-        "papers list --limit 20",
+        "papers list --library demo",
+        "papers list --limit 20 --library demo",
     ])]
     List(PapersListArgs),
     /// Find papers by title substring, contributor, year, venue, or
     /// DOI.
     #[command(after_long_help = crate::examples![
-        "papers find --title \"Sample Title\"",
-        "papers find --contributor \"Doe, Jane\"",
+        "papers find --title \"Sample Title\" --library demo",
+        "papers find --contributor \"Doe, Jane\" --library demo",
     ])]
     Find(PapersFindArgs),
     /// Print the full bibliographic record of one paper by intake id.
     #[command(after_long_help = crate::examples![
-        "papers show 101",
-        "papers show 101 --json",
-        "papers show paper:101",
+        "papers show 101 --library demo",
+        "papers show 101 --json --library demo",
+        "papers show paper:101 --library demo",
     ])]
     Show {
         /// The intake id of the paper.
@@ -946,9 +949,9 @@ pub enum PapersAction {
     },
     /// Print the table of contents of one paper.
     #[command(after_long_help = crate::examples![
-        "papers toc 101",
-        "papers toc 101 --json",
-        "papers toc paper:101",
+        "papers toc 101 --library demo",
+        "papers toc 101 --json --library demo",
+        "papers toc paper:101 --library demo",
     ])]
     Toc {
         /// The intake id of the paper.
@@ -958,9 +961,9 @@ pub enum PapersAction {
     /// Project one paper's stored bibliographic row onto CSL-JSON and
     /// print it to stdout.
     #[command(after_long_help = crate::examples![
-        "papers export-csl 101",
         "papers export-csl 101 --library demo",
-        "papers export-csl paper:101",
+        "papers export-csl 101 --library demo --json",
+        "papers export-csl paper:101 --library demo",
     ])]
     ExportCsl {
         /// The intake id of the paper.
@@ -973,9 +976,9 @@ pub enum PapersAction {
     /// bytes are not streamed — open the path with the platform's own
     /// tools.
     #[command(after_long_help = crate::examples![
-        "papers source 101",
-        "papers source 101 --json",
-        "papers source paper:101",
+        "papers source 101 --library demo",
+        "papers source 101 --json --library demo",
+        "papers source paper:101 --library demo",
     ])]
     Source {
         /// The intake id of the paper.
@@ -988,9 +991,9 @@ pub enum PapersAction {
     /// partition, the envelope file, and the archived source PDF.
     /// Audit trail rows are preserved.
     #[command(after_long_help = crate::examples![
-        "papers remove 101",
-        "papers remove --sha a1b2c3d4 --yes",
-        "papers remove paper:101 --dry-run",
+        "papers remove 101 --library demo",
+        "papers remove --sha a1b2c3d4 --yes --library demo",
+        "papers remove paper:101 --dry-run --library demo",
     ])]
     Remove(PapersRemoveArgs),
     /// Write the paper-side corpus.
@@ -1025,8 +1028,8 @@ pub enum PapersAction {
     /// stats. The real catalog, corpus, and vector store are not
     /// touched.
     #[command(after_long_help = crate::examples![
-        "papers dryrun /path/to/paper.pdf",
-        "papers dryrun /path/to/papers-dir/ --stdout",
+        "papers dryrun /path/to/paper.pdf --library demo",
+        "papers dryrun /path/to/papers-dir/ --stdout --library demo",
     ])]
     Dryrun(PapersDryrunArgs),
     /// Curate the paper-side metadata.
@@ -1051,8 +1054,8 @@ pub enum PapersMetadataAction {
     /// base attrs, contributors, and review status all stay as they
     /// are.
     #[command(after_long_help = crate::examples![
-        "papers metadata reaudit 101",
-        "papers metadata reaudit 101 --audit-profile strict",
+        "papers metadata reaudit 101 --library demo",
+        "papers metadata reaudit 101 --audit-profile strict --library demo",
     ])]
     Reaudit {
         /// The intake id of the paper to re-audit.
@@ -1065,8 +1068,8 @@ pub enum PapersMetadataAction {
     },
     /// Override one field on a paper's effective record.
     #[command(after_long_help = crate::examples![
-        "papers metadata set 101 --field title --value \"Sample Title\"",
-        "papers metadata set 101 --field title --value \"Sample Title\" --confirmed",
+        "papers metadata set 101 --field title --value \"Sample Title\" --library demo",
+        "papers metadata set 101 --field title --value \"Sample Title\" --confirmed --library demo",
     ])]
     Set {
         /// Intake id of the paper.
@@ -1090,7 +1093,7 @@ pub enum PapersMetadataAction {
     /// Remove an override on one field, reverting to the extracted
     /// value.
     #[command(after_long_help = crate::examples![
-        "papers metadata clear 101 --field title",
+        "papers metadata clear 101 --field title --library demo",
         "papers metadata clear 101 --field publisher --library demo",
     ])]
     Clear {
@@ -1107,8 +1110,8 @@ pub enum PapersMetadataAction {
     },
     /// Set an override that deliberately voids one field's value.
     #[command(after_long_help = crate::examples![
-        "papers metadata void 101 --field publisher",
-        "papers metadata void 101 --field publisher --json",
+        "papers metadata void 101 --field publisher --library demo",
+        "papers metadata void 101 --field publisher --json --library demo",
     ])]
     Void {
         /// Intake id of the paper.
@@ -1125,8 +1128,8 @@ pub enum PapersMetadataAction {
     /// Acknowledge a flagged paper without changing its metadata —
     /// move the review row to `acknowledged`.
     #[command(after_long_help = crate::examples![
-        "papers metadata ack 101 --reason \"venue lists no DOI\"",
         "papers metadata ack 101 --reason \"venue lists no DOI\" --library demo",
+        "papers metadata ack 101 --reason \"venue lists no DOI\" --library demo --json",
     ])]
     Ack {
         /// Intake id of the paper.
@@ -1138,8 +1141,8 @@ pub enum PapersMetadataAction {
     },
     /// Approve a paper's metadata as correct.
     #[command(after_long_help = crate::examples![
-        "papers metadata approve 101",
-        "papers metadata approve 101 --json",
+        "papers metadata approve 101 --library demo",
+        "papers metadata approve 101 --json --library demo",
     ])]
     Approve {
         /// Intake id of the paper.
@@ -1151,8 +1154,8 @@ pub enum PapersMetadataAction {
     },
     /// Reject a paper's metadata as wrong.
     #[command(after_long_help = crate::examples![
-        "papers metadata reject 101 --reason \"wrong source file\"",
         "papers metadata reject 101 --reason \"wrong source file\" --library demo",
+        "papers metadata reject 101 --reason \"wrong source file\" --library demo --json",
     ])]
     Reject {
         /// Intake id of the paper.
@@ -1165,8 +1168,8 @@ pub enum PapersMetadataAction {
     /// Move a previously approved / rejected paper back to
     /// `pending`.
     #[command(after_long_help = crate::examples![
-        "papers metadata reopen 101",
-        "papers metadata reopen 101 --json",
+        "papers metadata reopen 101 --library demo",
+        "papers metadata reopen 101 --json --library demo",
     ])]
     Reopen {
         /// Intake id of the paper.
@@ -1178,8 +1181,8 @@ pub enum PapersMetadataAction {
     },
     /// Add a contributor row to a paper.
     #[command(after_long_help = crate::examples![
-        "papers metadata contributor-add 101 --role author --name \"Doe, Jane\"",
-        "papers metadata contributor-add 101 --role author --name \"Doe, Jane\" --json",
+        "papers metadata contributor-add 101 --role author --name \"Doe, Jane\" --library demo",
+        "papers metadata contributor-add 101 --role editor --name \"Doe, Jane\" --library demo",
     ])]
     ContributorAdd {
         /// Intake id of the paper.
@@ -1208,8 +1211,8 @@ pub enum PapersMetadataAction {
     },
     /// Remove a contributor row by id.
     #[command(after_long_help = crate::examples![
-        "papers metadata contributor-remove 101 --contributor-id 7",
         "papers metadata contributor-remove 101 --contributor-id 7 --library demo",
+        "papers metadata contributor-remove 101 --contributor-id 7 --library demo --json",
     ])]
     ContributorRemove {
         /// Intake id of the paper the row belongs to.
@@ -1235,8 +1238,8 @@ pub enum PapersCorpusAction {
     /// Intakes whose envelope is missing, mismatched, or corrupt are
     /// reported but skipped.
     #[command(after_long_help = crate::examples![
-        "papers corpus rebuild",
-        "papers corpus rebuild --paper 101 --dry-run",
+        "papers corpus rebuild --library demo",
+        "papers corpus rebuild --paper 101 --dry-run --library demo",
     ])]
     Rebuild {
         /// After the corpus tree is rebuilt, also re-embed every
@@ -1273,8 +1276,8 @@ pub enum PapersCorpusAction {
 pub enum PapersVectorsAction {
     /// Build or rebuild the ANN index over `lancedb_papers`.
     #[command(after_long_help = crate::examples![
-        "papers vectors rebuild",
         "papers vectors rebuild --library demo",
+        "papers vectors rebuild --library demo --json",
     ])]
     Rebuild {
         /// IVF family — `ivf-flat`, `ivf-sq`, `ivf-pq`, `ivf-hnsw-flat`,
@@ -1310,8 +1313,8 @@ pub enum PapersVectorsAction {
     /// Peer of the book-side `vectors drop`; the daemon rejects the
     /// call without `--yes`.
     #[command(after_long_help = crate::examples![
-        "papers vectors drop",
-        "papers vectors drop --yes",
+        "papers vectors drop --library demo",
+        "papers vectors drop --yes --library demo",
     ])]
     Drop {
         /// Skip the destructive-action confirmation prompt.
@@ -1323,8 +1326,8 @@ pub enum PapersVectorsAction {
     /// Reads the existing chunk rows back from `lancedb_papers`, drops
     /// their vectors, and rewrites them under the active embedder.
     #[command(after_long_help = crate::examples![
-        "papers vectors reembed",
-        "papers vectors reembed --paper 101 --dry-run",
+        "papers vectors reembed --library demo",
+        "papers vectors reembed --paper 101 --dry-run --library demo",
     ])]
     Reembed {
         /// Restrict the reembed to one paper intake id.
@@ -1350,8 +1353,8 @@ pub enum PapersVectorsAction {
     /// and the abstract chunks are re-derived with the env-configured
     /// embedding model.
     #[command(after_long_help = crate::examples![
-        "papers vectors reset",
-        "papers vectors reset --yes",
+        "papers vectors reset --library demo",
+        "papers vectors reset --yes --library demo",
     ])]
     Reset {
         /// Skip the destructive-action confirmation prompt.
@@ -1375,8 +1378,8 @@ pub enum PapersStampsAction {
     ///
     /// The stamps land in `papers_corpus.db`'s `index_meta`.
     #[command(after_long_help = crate::examples![
-        "papers stamps reconcile",
         "papers stamps reconcile --library demo",
+        "papers stamps reconcile --library demo --json",
     ])]
     Reconcile,
 }

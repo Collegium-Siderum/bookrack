@@ -40,8 +40,8 @@ const FINISHED_AT: &str = "2026-01-02T03:05:05Z";
 const FAILURE_TEXT: &str =
     "ingest: registry-mediated ingest: reading the source file failed: no such file";
 
-/// The name a root selected by path is served under.
-const SERVED_LIBRARY: &str = "default";
+/// The name the test's data root is registered and served under.
+const SERVED_LIBRARY: &str = crate::common::LIBRARY;
 
 fn row(id: &str, state: &str, error: Option<&str>, merged_into: Option<i64>) -> Value {
     let terminal = state != "pending";
@@ -135,8 +135,11 @@ async fn retry_flips_terminal_rows_in_place_and_the_worker_reruns_them() -> Resu
         // worker's own start-up tick carries the same count and may
         // land before or after this point, so the tick awaited below
         // is matched on its value rather than on frame position.
-        for _ in 0..7 {
-            let _ = recv(&mut obs_reader).await?;
+        loop {
+            let frame = recv(&mut obs_reader).await?;
+            if frame["params"]["channel"].as_str() == Some("daemon.version") {
+                break;
+            }
         }
 
         let (mut reader, mut writer) = connect(&sock).await?;

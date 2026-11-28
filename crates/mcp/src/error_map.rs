@@ -267,47 +267,43 @@ mod tests {
         assert_eq!(mapped.code, ErrorCode::INTERNAL_ERROR, "{}", mapped.message);
     }
 
-    /// An unnamed tool call the daemon cannot route names a library the
-    /// agent has to choose: the invalid-library code the control plane
-    /// answers with, with the `library` argument as the next step in
-    /// the data slot.
+    /// A tool call naming no library is the agent's input to fix: the
+    /// parameter code the control plane answers with, and the mounted
+    /// libraries as the next step in the data slot.
     #[test]
-    fn an_unroutable_unnamed_call_is_invalid_library_with_a_hint() {
-        let err = registry_err(&RegistryError::UnnamedAmbiguous {
-            mounted: vec!["alpha".into(), "beta".into()],
-            default: Some("gamma".into()),
-        });
-        assert_eq!(err.code, ErrorCode(INVALID_LIBRARY), "{}", err.message);
+    fn a_call_naming_no_library_is_invalid_params_with_the_mounted_names() {
+        let refused = bookrack_ops::methods::params::require_library(
+            "library.search",
+            "library",
+            None,
+            || vec!["alpha".into(), "beta".into()],
+        )
+        .expect_err("no name");
+        let err = dispatch_error_to_mcp(DispatchError::Judged(error_class::from_params(&refused)));
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{}", err.message);
+        assert_eq!(err.message, "this call names no library");
         let data = problem_data(&err);
         assert!(
-            data.hint
-                .as_deref()
-                .unwrap_or("")
-                .contains("`library` argument"),
-            "hint: {:?}",
-            data.hint
-        );
-        assert!(
-            data.detail.as_deref().unwrap_or("").contains("gamma"),
+            data.detail.as_deref().unwrap_or("").contains("`library`"),
             "detail: {:?}",
             data.detail
+        );
+        assert!(
+            data.hint.as_deref().unwrap_or("").contains("alpha, beta"),
+            "hint: {:?}",
+            data.hint
         );
     }
 
     /// Every registry refusal takes the code the control plane gives it:
-    /// a library the agent named or must name is invalid library, an
-    /// empty registry is the caller's input, and a poisoned lock is a
-    /// fault.
+    /// a library the agent named is invalid library, and a poisoned lock
+    /// is a fault.
     #[test]
     fn registry_refusals_take_the_control_planes_codes() {
         for e in [
             RegistryError::LibraryUnknown {
                 name: "ghost".into(),
                 available: vec!["alpha".into()],
-            },
-            RegistryError::UnnamedAmbiguous {
-                mounted: vec!["alpha".into(), "beta".into()],
-                default: None,
             },
             RegistryError::LibraryUnmounted {
                 name: "beta".into(),
@@ -317,15 +313,8 @@ mod tests {
             let err = registry_err(&e);
             assert_eq!(err.code, ErrorCode(INVALID_LIBRARY), "{}", err.message);
         }
-        let empty = registry_err(&RegistryError::Empty);
-        assert_eq!(empty.code, ErrorCode::INVALID_PARAMS, "{}", empty.message);
-        for poisoned in [
-            RegistryError::DefaultLockPoisoned,
-            RegistryError::LibsLockPoisoned,
-        ] {
-            let err = registry_err(&poisoned);
-            assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{}", err.message);
-        }
+        let err = registry_err(&RegistryError::LibsLockPoisoned);
+        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{}", err.message);
     }
 
     /// The reference tools' failures: caller input, a store this build

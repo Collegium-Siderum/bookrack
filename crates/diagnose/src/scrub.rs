@@ -58,7 +58,7 @@ pub struct Scrubber {
 
 impl Scrubber {
     /// Build a scrubber for the live bundle. `data_dir_path` is the
-    /// configured BOOKRACK_DATA_DIR; `home_dir_path` is `$HOME` (or
+    /// resolved library's data root; `home_dir_path` is `$HOME` (or
     /// platform equivalent). Either may be `None` if the host did not
     /// expose one — the scrubber simply skips that substitution.
     ///
