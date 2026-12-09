@@ -692,6 +692,12 @@ async fn connect(lancedb_dir: &Path) -> Result<lancedb::Connection> {
         .await?)
 }
 
+/// Whether `dir` is a directory with no entries. A path that cannot be
+/// listed reads as not empty, so the open that follows reports why.
+fn dir_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 impl ChunkReader {
     /// Open the existing chunks table under `lancedb_dir`, or return
     /// `None` if no such table is on disk.
@@ -704,10 +710,11 @@ impl ChunkReader {
     /// newer binary refuses the open.
     pub async fn open(lancedb_dir: &Path) -> Result<Option<ChunkReader>> {
         ensure_lance_env();
-        // `lancedb::connect` materializes the directory it is pointed at,
-        // even when the table is missing. Short-circuit so a read-only
+        // `lancedb::connect` materializes the directory it is pointed at
+        // and lays out a `__manifest/` inside an existing empty one, even
+        // when the table is missing. Short-circuit both so a read-only
         // probe never leaves a half-built lancedb layout on disk.
-        if !lancedb_dir.exists() {
+        if !lancedb_dir.exists() || dir_is_empty(lancedb_dir) {
             return Ok(None);
         }
         let stored_min_reader = meta::load(lancedb_dir)?.and_then(|m| m.min_reader_version);
@@ -1537,6 +1544,23 @@ mod tests {
         assert!(
             !lancedb_dir.exists(),
             "a read-only probe must not leave a half-built lancedb layout on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_existing_directory_leaves_no_lancedb_manifest_on_read_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lancedb_dir = dir.path().join("lancedb");
+        std::fs::create_dir(&lancedb_dir).expect("create empty lancedb dir");
+        let opened = ChunkReader::open(&lancedb_dir).await.expect("open reader");
+        assert!(opened.is_none(), "an empty dir must read as None");
+        let left: Vec<_> = std::fs::read_dir(&lancedb_dir)
+            .expect("list lancedb dir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "a read-only probe of an empty dir must leave it empty, found {left:?}"
         );
     }
 

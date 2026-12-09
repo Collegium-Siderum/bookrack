@@ -797,6 +797,12 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **Reading a vector directory that holds nothing leaves it empty.** A
+  read-only look at a `lancedb/` or `lancedb_papers/` directory that
+  existed but was empty — `library.info`, a search, a vector
+  maintenance plan — had LanceDB lay out a `__manifest/` inside it.
+  Such a directory now reads as holding no vector table and is left as
+  it was.
 - **A library the daemon stopped serving is named as not mounted, with
   why.** A library taken out with `bookrack libraries unmount`, or one
   a runtime `libraries mount` refused, was answered as an unknown name
