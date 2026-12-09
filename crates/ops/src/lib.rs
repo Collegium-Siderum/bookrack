@@ -50,6 +50,10 @@ use bookrack_rerank::RerankClient;
 
 pub use crate::pipeline::book::{AuditData, AuditProfile};
 pub use bookrack_extract::pdfium_pin::PDFIUM_RELEASE_TAG;
+/// The extractor's surface a host reaches through ops: the formats an
+/// intake accepts, the envelope file naming, and the PDFium build this
+/// binary is pinned to.
+pub use bookrack_extract::{SUPPORTED_EXTENSIONS, envelope, pdfium_pin};
 pub use bookrack_metadata::paper::{
     ALL_BUILT_IN_NAMES as PAPER_AUDIT_BUILT_IN_NAMES, PROFILE_DEFAULT as PAPER_PROFILE_DEFAULT,
     PROFILE_STRICT as PAPER_PROFILE_STRICT, PROFILE_TRUST_SOURCE as PAPER_PROFILE_TRUST_SOURCE,

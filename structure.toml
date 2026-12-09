@@ -84,18 +84,6 @@ reason = "transitional"
 exit = "command bodies live in ops, and store facts are read through ops"
 
 [[edge]]
-from = "runtime"
-to = "metadata"
-reason = "transitional"
-exit = "command bodies live in ops, and store facts are read through ops"
-
-[[edge]]
-from = "runtime"
-to = "extract"
-reason = "transitional"
-exit = "ops re-exports the PDFium pin and the envelope reader"
-
-[[edge]]
 from = "metadata"
 to = "catalog"
 reason = "transitional"
@@ -167,14 +155,6 @@ paths = [
 ]
 reason = "transitional"
 exit = "store facts are read through ops"
-
-[[file]]
-paths = [
-  "crates/runtime/src/pdfium_install.rs",
-  "crates/runtime/src/queue.rs",
-]
-reason = "transitional"
-exit = "ops re-exports the PDFium pin and the envelope reader"
 
 # Direct dependencies on a text library outside the text crate.
 

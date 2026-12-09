@@ -415,7 +415,7 @@ fn scan_envelopes(
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(bookrack_extract::envelope::ENVELOPE_FILE_SUFFIX))
+                .is_some_and(|n| n.ends_with(bookrack_ops::envelope::ENVELOPE_FILE_SUFFIX))
         })
         .collect();
     // Deterministic order so `--dry-run` and the real run agree.
@@ -431,13 +431,13 @@ fn scan_envelopes(
             continue;
         }
         let stem = basename
-            .strip_suffix(bookrack_extract::envelope::ENVELOPE_FILE_SUFFIX)
+            .strip_suffix(bookrack_ops::envelope::ENVELOPE_FILE_SUFFIX)
             .unwrap_or(basename);
         let intake_id: i64 = match stem.parse() {
             Ok(n) => n,
             Err(_) => continue,
         };
-        let to_name = bookrack_extract::envelope_filename(kind, intake_id);
+        let to_name = bookrack_ops::envelope::envelope_filename(kind, intake_id);
         let to = from.with_file_name(&to_name);
         let action = RenameAction {
             kind: kind.as_scope_str().to_string(),
@@ -560,7 +560,7 @@ fn data_root_status(source: &str, bundle: Option<&Path>) -> Status {
 
 fn push_pdfium_row(rows: &mut Vec<Row>) {
     let filename = pdfium_library_filename();
-    let location = locate_pdfium(bookrack_extract::pdfium_pin::PDFIUM_RELEASE_TAG);
+    let location = locate_pdfium(bookrack_ops::pdfium_pin::PDFIUM_RELEASE_TAG);
     let flat = bookrack_config::pdfium_managed_root()
         .map(|root| root.join(filename))
         .filter(|path| path.is_file());
