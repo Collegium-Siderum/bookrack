@@ -559,17 +559,18 @@ impl BuiltStamps {
 
 /// The index stamps recorded in the corpus database at `corpus_db`.
 /// `Ok(None)` means the database file does not exist (no index has
-/// been built); `Err` carries a human-readable reason when the file
-/// exists but cannot be opened — corruption, a newer schema, or a
-/// lock — so callers can tell "unbuilt" from "unreadable" instead of
-/// collapsing both into a skipped check. A database that opens but
-/// carries no stamps returns an unstamped record, not `Ok(None)`.
+/// been built); `Err` carries the open failure's cause chain,
+/// flattened, when the file exists but cannot be opened — corruption,
+/// a newer schema, or a lock — so callers can tell "unbuilt" from
+/// "unreadable" instead of collapsing both into a skipped check. A
+/// database that opens but carries no stamps returns an unstamped
+/// record, not `Ok(None)`.
 pub fn built_stamps(corpus_db: &Path) -> Result<Option<BuiltStamps>, String> {
     if !corpus_db.exists() {
         return Ok(None);
     }
     let stamps = Corpus::open_read_only(corpus_db)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| bookrack_core::error_chain(&e))?
         .read_raw_stamps();
     Ok(Some(BuiltStamps {
         embed_model: stamps.embed_model,
@@ -978,7 +979,13 @@ mod tests {
         // error with a reason, not a silent "unbuilt".
         let garbage = dir.path().join("garbage.db");
         std::fs::write(&garbage, b"not a database").expect("write garbage");
-        assert!(built_stamps(&garbage).is_err());
+        let reason = built_stamps(&garbage).expect_err("a garbage file is unreadable");
+        // The corpus error is a wrapper variant; SQLite's own message is
+        // its source and only survives if the chain was flattened.
+        assert!(
+            reason.contains("file is not a database"),
+            "the reason did not carry SQLite's reason: {reason}"
+        );
 
         // Freshly created corpus: opens, carries an unstamped record.
         let real = dir.path().join("real.db");

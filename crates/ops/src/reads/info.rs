@@ -12,7 +12,7 @@ use std::path::Path;
 
 use bookrack_catalog::Catalog;
 use bookrack_config::Config;
-use bookrack_corpus::Corpus;
+use bookrack_corpus::{Corpus, CorpusError};
 use bookrack_embed::Embedder;
 use bookrack_vectors::{AnnConfig, ChunkReader};
 
@@ -48,8 +48,9 @@ pub struct LibraryInfoContext {
 /// counts, disk sizes) so the card stays informational on a half-built
 /// library. Store-open failures are health signals, not counts: a
 /// database or vector store that exists but cannot be read reports the
-/// reason in the `*_error` fields instead of collapsing into the same
-/// absent values a fresh library shows.
+/// reason, flattened to its full cause chain, in the `*_error` fields
+/// instead of collapsing into the same absent values a fresh library
+/// shows.
 // Parallel implementation: store-health.
 pub async fn show_library_info<E: Embedder>(
     ops: &Ops<E>,
@@ -59,7 +60,10 @@ pub async fn show_library_info<E: Embedder>(
     record_call_with_caller_async!(ops, caller, "library.info", serde_json::Value::Null, {
         let (corpus_stamps, corpus_error) = match read_corpus_stamps(ops.corpus_db()) {
             Ok(stamps) => (stamps, None),
-            Err(e) => (CorpusStamps::default(), Some(e.to_string())),
+            Err(e) => (
+                CorpusStamps::default(),
+                Some(bookrack_core::error_chain(&e)),
+            ),
         };
         // `MetaIo` / `MetaParse` are wrapper variants whose Display
         // names the sidecar alone; the IO or serde reason is the source.
@@ -75,7 +79,7 @@ pub async fn show_library_info<E: Embedder>(
         let (catalog, mut catalog_error) = if ops.catalog_db().exists() {
             match Catalog::open_read_only(ops.catalog_db()) {
                 Ok(c) => (Some(c), None),
-                Err(e) => (None, Some(e.to_string())),
+                Err(e) => (None, Some(bookrack_core::error_chain(&e))),
             }
         } else {
             (None, None)
@@ -90,7 +94,7 @@ pub async fn show_library_info<E: Embedder>(
             match catalog.as_ref().map(|c| c.schema_version_on_disk()) {
                 Some(Ok(version)) => version,
                 Some(Err(e)) => {
-                    catalog_error.get_or_insert_with(|| e.to_string());
+                    catalog_error.get_or_insert_with(|| bookrack_core::error_chain(&e));
                     None
                 }
                 None => None,
@@ -129,7 +133,10 @@ async fn read_papers_info<E: Embedder>(ops: &Ops<E>) -> Option<PapersInfo> {
     let lancedb_dir = ops.papers_lancedb_dir()?;
     let (corpus_stamps, corpus_error) = match read_corpus_stamps(corpus_db) {
         Ok(stamps) => (stamps, None),
-        Err(e) => (CorpusStamps::default(), Some(e.to_string())),
+        Err(e) => (
+            CorpusStamps::default(),
+            Some(bookrack_core::error_chain(&e)),
+        ),
     };
     let (vectors_meta, meta_error) = match bookrack_vectors::meta::load(lancedb_dir) {
         Ok(meta) => (meta, None),
@@ -140,7 +147,7 @@ async fn read_papers_info<E: Embedder>(ops: &Ops<E>) -> Option<PapersInfo> {
     let (catalog, catalog_error) = if catalog_db.exists() {
         match Catalog::open_read_only(catalog_db) {
             Ok(c) => (Some(c), None),
-            Err(e) => (None, Some(e.to_string())),
+            Err(e) => (None, Some(bookrack_core::error_chain(&e))),
         }
     } else {
         (None, None)
@@ -232,7 +239,7 @@ async fn read_store_facts(corpus_db: &Path, lancedb_dir: &Path) -> Result<StoreF
     })
 }
 
-fn read_corpus_stamps(corpus_db: &Path) -> Result<CorpusStamps> {
+fn read_corpus_stamps(corpus_db: &Path) -> std::result::Result<CorpusStamps, CorpusError> {
     if !corpus_db.exists() {
         return Ok(CorpusStamps::default());
     }
