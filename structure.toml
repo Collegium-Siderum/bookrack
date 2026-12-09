@@ -201,7 +201,7 @@ site = "crates/cli/src/distill_cmd.rs::write_distill_audit"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/paper/reset.rs::reset_and_rechunk"
+site = "crates/ops/src/pipeline/paper/reset.rs::clear"
 access = "write"
 
 [[write_door]]
@@ -209,7 +209,7 @@ site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/book/reset.rs::reset_and_rechunk"
+site = "crates/ops/src/pipeline/book/reset.rs::clear"
 access = "write"
 
 [[write_door]]

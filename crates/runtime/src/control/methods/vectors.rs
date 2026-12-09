@@ -242,19 +242,31 @@ fn parse<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
-/// The step a reset that stopped partway leaves the operator.
+/// The step a reset that stopped while re-embedding leaves the operator.
 const RESUME_STEP: &str =
     "Once the cause is addressed, rerun the reset with `--resume` to continue where it stopped.";
 
-/// Map a reset failure like any other handler error, then, when the
-/// reset pass itself failed, add the resumed rerun to the hint. A
-/// failure while setting the reset up changed nothing, so a resume
-/// would skip a reset that never ran; those keep the hint they had.
+/// The step a reset that stopped while clearing the library leaves the
+/// operator: no item waits at `Extracted` for a resume to pick up.
+const RESTART_STEP: &str = "Once the cause is addressed, run the whole reset again: it stopped \
+                            before re-embedding began, so a resumed reset would find nothing to \
+                            continue.";
+
+/// Map a reset failure like any other handler error, then add the rerun
+/// the stage it stopped in calls for: a resumed reset after a stop while
+/// re-embedding, the whole reset again after a stop while clearing. A
+/// failure while setting the reset up changed nothing, so it keeps the
+/// hint it had.
 pub(super) fn reset_err(method: &str, e: eyre::Report) -> RpcError {
-    let resumable = e.downcast_ref::<ResetInterrupted>().is_some();
+    let step = e
+        .downcast_ref::<ResetInterrupted>()
+        .map(|stopped| match stopped {
+            ResetInterrupted::WhileClearing => RESTART_STEP,
+            ResetInterrupted::WhileRebuilding => RESUME_STEP,
+        });
     let mut err = handler_err(method, e);
-    if resumable {
-        err.append_hint(RESUME_STEP);
+    if let Some(step) = step {
+        err.append_hint(step);
     }
     err
 }
@@ -287,7 +299,7 @@ mod tests {
     fn a_failure_of_the_reset_pass_keeps_its_classification_and_gains_the_resume_step() {
         let bare = handler_err("vectors.reset", eyre::Report::new(overloaded()));
         let marked = Err::<(), _>(overloaded())
-            .wrap_err(ResetInterrupted)
+            .wrap_err(ResetInterrupted::WhileRebuilding)
             .unwrap_err();
         assert!(
             marked.downcast_ref::<ResetInterrupted>().is_some(),
@@ -309,6 +321,30 @@ mod tests {
             data["hint"].as_str(),
             Some(format!("{leaf_hint} {RESUME_STEP}").as_str())
         );
+    }
+
+    /// A stop while clearing the library left no item for a resume to
+    /// pick up: the envelope keeps the leaf's classification and gains
+    /// the whole reset again, not the resume.
+    #[test]
+    fn a_failure_while_clearing_gains_the_whole_reset_not_the_resume() {
+        let bare = handler_err("vectors.reset", eyre::Report::new(overloaded()));
+        let marked = Err::<(), _>(overloaded())
+            .wrap_err(ResetInterrupted::WhileClearing)
+            .unwrap_err();
+
+        let err = reset_err("vectors.reset", marked);
+
+        assert_eq!(err.code, bare.code);
+        assert_eq!(err.message, bare.message);
+        let data = err.data.expect("data");
+        let bare_data = bare.data.expect("the leaf maps to a data object");
+        let leaf_hint = bare_data["hint"].as_str().expect("the leaf writes a hint");
+        assert_eq!(
+            data["hint"].as_str(),
+            Some(format!("{leaf_hint} {RESTART_STEP}").as_str())
+        );
+        assert!(!RESTART_STEP.contains("--resume"), "{RESTART_STEP}");
     }
 
     /// A failure before the reset pass began changed nothing, so its

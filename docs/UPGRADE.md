@@ -327,7 +327,8 @@ the env points at. **The old vectors are unrecoverable** — there
 is no rollback. Use this when switching the embedding model in
 place; use `libraries fork` first if you would rather trial the
 new model on a clone. Resumable with `--resume` after an
-interruption.
+interruption while it re-embeds; one that stopped while clearing the
+library is run again whole.
 
 `bookrack vectors rebuild` — rebuild the ANN index on top of the
 existing chunks table. Run this after the indexing parameters
@@ -930,7 +931,11 @@ undo.
 If `reset` is interrupted mid-run (a kill or an embed-backend
 outage), rerun with `bookrack vectors reset --resume` to pick up
 whatever intakes are still in `Extracted` without redoing the
-destructive A-D steps.
+destructive A-D steps. A reset that stopped while it was still clearing
+the library — clearing the stamps, dropping the table, putting the
+intakes back to `Extracted` — leaves no intake waiting, so `--resume`
+finds nothing to do; run `bookrack vectors reset` again, whole. The
+error's hint names whichever of the two applies.
 
 ### What bookrack does not do
 

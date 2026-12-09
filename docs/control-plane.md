@@ -991,15 +991,19 @@ entry.
     chunks_written, skipped_empty }`, the counts of this pass alone:
     a resume reports what it picked up, not the library's totals, and
     a resume with nothing waiting at `Extracted` reports zeros. A
-    failure inside the reset pass appends to the error's hint the
-    step to rerun with `resume = true`; a failure while the reset is
-    being set up — before anything changed — does not. When the
+    failure while the reset re-embeds appends to the error's hint the
+    step to rerun with `resume = true`. A failure while it clears the
+    library — the stamps, the vector table and its sidecar, the items
+    it puts back to `Extracted` — leaves no item for a resume to pick
+    up, and appends the step to run the whole reset again instead. A
+    failure while the reset is being set up — before anything changed
+    — appends neither. When the
     library's index profile declares `embed.dim`, the reset checks it
     against the backend's output dimension before it changes anything,
     confirming a mismatch with a request the dimension cache cannot
     answer, and refuses a mismatch with `-32602` and no resume step.
     The code alone does not say whether a reset changed anything — a
-    model that goes missing mid-pass is `-32602` too — only the resume
+    model that goes missing mid-pass is `-32602` too — only the rerun
     step in the hint does.
 - `corpus.rebuild` — `{ include_vectors?, book?, stale_only?, dry_run?,
   yes?, library }`.

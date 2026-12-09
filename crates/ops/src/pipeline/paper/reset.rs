@@ -22,6 +22,7 @@ use bookrack_vectors::ChunkStore;
 use bookrack_text::{ChunkLeaf, plan_chunks};
 
 use crate::pipeline::common::embed::{EmbedSource, embed_chunks};
+use crate::pipeline::common::reset::{ResetFailed, ResetStage};
 use crate::pipeline::paper::{
     ChunkParams, GleanError, Result, abstract_anchor, audit_as, new_run_id,
 };
@@ -59,6 +60,11 @@ pub struct ResetReport {
 /// On `resume = true` the destructive steps 1-3 are skipped. The build
 /// phase picks whatever `Extracted` intakes remain, meant for the case
 /// where an earlier reset was interrupted mid-build.
+///
+/// A failure names the stage it stopped in. One while clearing (steps
+/// 1-3) can leave the side cleared in part with no intake at
+/// `Extracted`, so only a call with `resume = false` finishes it; one
+/// while rebuilding is finished by a call with `resume = true`.
 pub async fn reset_and_rechunk<E: Embedder>(
     catalog: &Catalog,
     corpus: &mut Corpus,
@@ -66,20 +72,42 @@ pub async fn reset_and_rechunk<E: Embedder>(
     embedder: &E,
     cfg: &EmbedConfig,
     resume: bool,
-) -> Result<ResetReport> {
+) -> std::result::Result<ResetReport, ResetFailed<GleanError>> {
     if !resume {
-        corpus.clear_index_stamps()?;
-        ChunkStore::drop_chunks_table(lancedb_dir).await?;
-        let embedded: Vec<i64> = catalog
-            .intakes_with_status(bookrack_core::ItemKind::Paper, IntakeStatus::Embedded)?
-            .into_iter()
-            .map(|i| i.intake_id)
-            .collect();
-        for id in embedded {
-            catalog.set_intake_status(ItemKind::Paper, id, IntakeStatus::Extracted)?;
-        }
+        clear(catalog, corpus, lancedb_dir)
+            .await
+            .map_err(|e| ResetStage::Clearing.failed(e))?;
     }
+    rebuild(catalog, corpus, lancedb_dir, embedder, cfg)
+        .await
+        .map_err(|e| ResetStage::Rebuilding.failed(e))
+}
 
+/// Steps 1-3 of [`reset_and_rechunk`]: clear the stamps, drop the
+/// chunks table and its sidecar, and demote every `Embedded` intake.
+async fn clear(catalog: &Catalog, corpus: &Corpus, lancedb_dir: &Path) -> Result<()> {
+    corpus.clear_index_stamps()?;
+    ChunkStore::drop_chunks_table(lancedb_dir).await?;
+    let embedded: Vec<i64> = catalog
+        .intakes_with_status(bookrack_core::ItemKind::Paper, IntakeStatus::Embedded)?
+        .into_iter()
+        .map(|i| i.intake_id)
+        .collect();
+    for id in embedded {
+        catalog.set_intake_status(ItemKind::Paper, id, IntakeStatus::Extracted)?;
+    }
+    Ok(())
+}
+
+/// Step 4 of [`reset_and_rechunk`]: re-chunk and re-embed every intake
+/// at `Extracted`.
+async fn rebuild<E: Embedder>(
+    catalog: &Catalog,
+    corpus: &Corpus,
+    lancedb_dir: &Path,
+    embedder: &E,
+    cfg: &EmbedConfig,
+) -> Result<ResetReport> {
     let mut report = ResetReport::default();
     let targets =
         catalog.intakes_with_status(bookrack_core::ItemKind::Paper, IntakeStatus::Extracted)?;
@@ -400,7 +428,8 @@ mod tests {
         )
         .await
         .expect_err("offline embedder must abort the build phase");
-        assert!(matches!(err, GleanError::Embed(_)), "got {err:?}");
+        assert!(matches!(err.error, GleanError::Embed(_)), "got {err:?}");
+        assert_eq!(err.stage, ResetStage::Rebuilding, "{err:?}");
         // The destructive legs ran before the abort: both intakes sit
         // demoted at Extracted.
         assert_eq!(status_of(&catalog, a), IntakeStatus::Extracted);

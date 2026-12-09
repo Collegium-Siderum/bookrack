@@ -829,6 +829,17 @@ release workflow extracts the matching section verbatim from this file.
   dimension, a sidecar naming an unknown ANN kind, a corpus at another
   schema or without stamps, and a store too small for its index name the
   paper commands too, and the ANN one now passes `--library`.
+- **A vector reset that stopped while clearing the library asks for
+  the whole reset again.** Any failure of `vectors reset` or `papers
+  vectors reset` after it began told the operator to rerun it with
+  `--resume`. A reset that stopped while it was still clearing the
+  library — clearing the stamps, dropping the vector table, putting the
+  items back to `Extracted` — leaves no item waiting, so the resume did
+  nothing and reported success while the library stayed without stamps.
+  Such a failure's hint now asks for the whole reset again; one that
+  stopped while re-embedding still offers `--resume`. An interrupted
+  `index-profile apply` whose reset stopped names that pipeline's reset
+  command, with `--resume` only when the error offers it.
 - **`library.info`, `index-profile current`, and `doctor` say why a
   catalog or corpus could not be opened.** The `catalog_error` and
   `corpus_error` fields in the book and paper sections of

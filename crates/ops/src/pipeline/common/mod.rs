@@ -4,4 +4,5 @@
 
 pub mod embed;
 pub(crate) mod on_file;
+pub mod reset;
 pub mod stamps;

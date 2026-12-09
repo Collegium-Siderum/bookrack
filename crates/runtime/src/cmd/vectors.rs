@@ -313,8 +313,8 @@ pub async fn drop(cfg: &Config) -> Result<AnnDropReport> {
 /// are re-embedded. A resume with none at `Extracted` does nothing,
 /// registers no run, and reports zero.
 ///
-/// A failure of the reset pass itself carries [`ResetInterrupted`]; a
-/// failure while setting it up does not.
+/// A failure of the reset itself carries [`ResetInterrupted`], naming
+/// the stage it stopped in; a failure while setting it up does not.
 pub async fn reset(
     cfg: &Config,
     daemon: &bookrack_config::DaemonConfig,
@@ -351,9 +351,12 @@ pub async fn reset(
     )
     .await;
     close_run(&catalog, run, outcome.is_ok());
-    // A failure here leaves finished intakes at Embedded and the
-    // failing one at Extracted, so a resume continues where it stopped.
-    let report = outcome.wrap_err(ResetInterrupted)?;
+    // A stop while rebuilding leaves finished intakes at Embedded and the
+    // failing one at Extracted, so a resume continues where it stopped; a
+    // stop while clearing leaves none waiting, so only a whole reset does.
+    let report = outcome.map_err(|failed| {
+        eyre::Report::new(failed.error).wrap_err(ResetInterrupted::from(failed.stage))
+    })?;
     Ok(VectorsResetReport {
         resumed: resume,
         intakes_reembedded: report.intakes_reembedded,

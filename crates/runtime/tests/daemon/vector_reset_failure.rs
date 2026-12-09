@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A vector reset that fails tells the caller whether resuming is the
-//! next step.
+//! A vector reset that fails tells the caller which rerun is the next
+//! step.
 //!
-//! A failure inside the reset pass leaves finished items at `Embedded`
-//! and the rest at `Extracted`, so the error's hint gains the resumed
-//! rerun after whatever step the cause itself calls for. A failure
-//! while the reset is being set up changed nothing — a resume there
-//! would skip a reset that never ran — so its hint is left alone and
-//! no run is registered.
+//! A failure while the reset re-embeds leaves finished items at
+//! `Embedded` and the rest at `Extracted`, so the error's hint gains the
+//! resumed rerun after whatever step the cause itself calls for. A
+//! failure while the reset clears the side leaves no item waiting at
+//! `Extracted`, so the hint gains the whole reset again instead. A
+//! failure while the reset is being set up changed nothing — a resume
+//! there would skip a reset that never ran — so its hint is left alone
+//! and no run is registered.
 //!
 //! A library whose index profile declares a dimension the backend does
 //! not produce is refused before the reset touches anything: the store,
@@ -409,6 +411,118 @@ async fn a_reset_that_never_started_offers_no_resume(
     );
     assert_eq!(reset_runs(&root, side)?, 0, "{}", side.reset);
     Ok(())
+}
+
+/// Takes write permission off a directory, so nothing in it can be
+/// removed, and gives it back when dropped.
+struct ReadOnlyDir(PathBuf);
+
+impl ReadOnlyDir {
+    fn new(dir: &Path) -> Result<ReadOnlyDir> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))?;
+        let guard = ReadOnlyDir(dir.to_path_buf());
+        let probe = dir.join(".write-probe");
+        if std::fs::File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return Err(eyre!(
+                "{} stayed writable: the fixture needs a user that directory permissions bind",
+                dir.display()
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for ReadOnlyDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn intakes_at(root: &Path, side: Side, status: IntakeStatus) -> Result<usize> {
+    Ok(Catalog::open_read_only(&root.join(side.catalog))?
+        .intakes_with_status(side.kind, status)?
+        .len())
+}
+
+/// The vector table cannot be removed, so the reset stops while it
+/// clears the side, before any item is put back to `Extracted`: a
+/// resume would find nothing to continue. The hint asks for the whole
+/// reset again instead, and the whole reset then restores the side.
+async fn a_reset_stopped_while_clearing_asks_for_the_whole_reset_again(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
+    let table = root.join(side.lancedb).join("chunks.lance");
+    let locked = ReadOnlyDir::new(&table)?;
+    let err = error_of(
+        &mut r,
+        &mut w,
+        3,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await;
+    drop(locked);
+    let err = err?;
+
+    assert_eq!(
+        intakes_at(&root, side, IntakeStatus::Extracted)?,
+        0,
+        "{}: the reset stopped before it put an item back: {err}",
+        side.reset
+    );
+    let hint = err["data"]["hint"].as_str().unwrap_or_default();
+    assert!(
+        !hint.contains("--resume"),
+        "{}: the hint offers a resume that would find nothing to continue: {err}",
+        side.reset
+    );
+    assert!(
+        hint.contains("run the whole reset again"),
+        "{}: {err}",
+        side.reset
+    );
+
+    let resp = call(
+        &mut r,
+        &mut w,
+        4,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
+    assert!(resp["error"].is_null(), "{}: {resp}", side.reset);
+    let after = side_state(&root, side).await?;
+    assert!(
+        after.stamps.iter().all(Option::is_some) && after.chunks > 0 && after.embedded == 1,
+        "{}: the whole reset restores the side: {after:?}",
+        side.reset
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vectors_reset_stopped_while_clearing_asks_for_the_whole_reset_again() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_reset_stopped_while_clearing_asks_for_the_whole_reset_again(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn papers_vectors_reset_stopped_while_clearing_asks_for_the_whole_reset_again() -> Result<()>
+{
+    with_daemon(|sock, root| {
+        a_reset_stopped_while_clearing_asks_for_the_whole_reset_again(PAPERS, sock, root)
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
