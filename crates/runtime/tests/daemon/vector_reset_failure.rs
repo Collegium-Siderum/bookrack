@@ -17,6 +17,9 @@
 //! the stamps, and the catalog are left exactly as they were, and the
 //! refusal is caller input with no resume step.
 //!
+//! A job that meets a corpus chunked under another version is repaired
+//! by its own pipeline's reset, and its failure's hint names that one.
+//!
 //! The daemon reads its embedder URL from the process environment, so
 //! the switch this file flips is the shared stub's and it relies on the
 //! per-test process `cargo nextest` runs it in; under a plain
@@ -411,6 +414,97 @@ async fn a_reset_that_never_started_offers_no_resume(
     );
     assert_eq!(reset_runs(&root, side)?, 0, "{}", side.reset);
     Ok(())
+}
+
+/// Submit `path` through `side` and wait for its job to end; the row.
+async fn submit_and_wait(
+    reader: &mut Reader,
+    w: &mut Writer,
+    side: Side,
+    path: &Path,
+) -> Result<Value> {
+    let resp = call(
+        reader,
+        w,
+        5,
+        side.submit,
+        json!({ "library": LIBRARY, "paths": [path] }),
+    )
+    .await?;
+    let job = resp["result"]["job_ids"][0]
+        .as_str()
+        .with_context(|| format!("no job id: {resp}"))?
+        .to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let listed = call(reader, w, 6, "queue.list", Value::Null).await?;
+        let row = listed["result"]["jobs"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(&job)))
+            .cloned()
+            .with_context(|| format!("job {job} is not listed: {listed}"))?;
+        match row["state"].as_str() {
+            Some("done" | "failed" | "cancelled" | "skipped_duplicate") => return Ok(row),
+            _ if std::time::Instant::now() > deadline => {
+                return Err(eyre!("job {job} has not ended: {row}"));
+            }
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// The side's corpus is stamped under another chunk version than this
+/// build's, so the resubmitted source fails at the embed stage. Its
+/// failure's hint names the reset of the pipeline the job ran in, the
+/// one that re-chunks that corpus, and not the other pipeline's.
+async fn a_job_meeting_another_chunk_stamp_names_its_pipelines_reset(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    let source = write_source(sources.path())?;
+    fill_one(&mut r, &mut w, side, &source).await?;
+    Corpus::open_for_write(&root.join(side.corpus))?.meta_set(CHUNK_VERSION_KEY, "9999")?;
+
+    let row = submit_and_wait(&mut r, &mut w, side, &source).await?;
+
+    assert_eq!(row["state"], "failed", "{}: {row}", side.submit);
+    let hint = row["problem"]["hint"].as_str().unwrap_or_default();
+    let (own, other) = match side.kind {
+        bookrack_core::ItemKind::Paper => (
+            "`bookrack papers vectors reset --library <name>`",
+            "`bookrack vectors reset",
+        ),
+        _ => (
+            "`bookrack vectors reset --library <name>`",
+            "`bookrack papers vectors reset",
+        ),
+    };
+    assert!(
+        hint.contains(own) && !hint.contains(other),
+        "{}: the hint names another pipeline's repair: {row}",
+        side.submit
+    );
+    assert!(!hint.contains("stamps reconcile"), "{}: {row}", side.submit);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ingest_meeting_another_chunk_stamp_names_the_book_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_job_meeting_another_chunk_stamp_names_its_pipelines_reset(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_glean_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_job_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
+    })
+    .await
 }
 
 /// Takes write permission off a directory, so nothing in it can be
