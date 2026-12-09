@@ -12,9 +12,7 @@ use std::path::Path;
 
 use bookrack_catalog::Catalog;
 use bookrack_config::Config;
-use bookrack_corpus::{
-    CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
-};
+use bookrack_corpus::Corpus;
 use bookrack_embed::Embedder;
 use bookrack_vectors::{AnnConfig, ChunkReader};
 
@@ -234,18 +232,17 @@ async fn read_store_facts(corpus_db: &Path, lancedb_dir: &Path) -> Result<StoreF
     })
 }
 
-// Parallel implementation: corpus-stamp-read.
 fn read_corpus_stamps(corpus_db: &Path) -> Result<CorpusStamps> {
     if !corpus_db.exists() {
         return Ok(CorpusStamps::default());
     }
-    let corpus = Corpus::open_read_only(corpus_db)?;
+    let stamps = Corpus::open_read_only(corpus_db)?.read_raw_stamps();
     Ok(CorpusStamps {
-        embed_model: corpus.meta_get(EMBED_MODEL_KEY).ok().flatten(),
-        vector_dim: corpus.meta_get(VECTOR_DIM_KEY).ok().flatten(),
-        chunk_version: corpus.meta_get(CHUNK_VERSION_KEY).ok().flatten(),
-        normalize_version: corpus.meta_get(NORMALIZE_VERSION_KEY).ok().flatten(),
-        schema_version_on_disk: corpus.meta_get("schema_version").ok().flatten(),
+        embed_model: stamps.embed_model,
+        vector_dim: stamps.vector_dim,
+        chunk_version: stamps.chunk_version,
+        normalize_version: stamps.normalize_version,
+        schema_version_on_disk: stamps.schema_version,
     })
 }
 

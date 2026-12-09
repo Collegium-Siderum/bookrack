@@ -7,9 +7,7 @@
 use std::path::Path;
 
 use bookrack_config::Config;
-use bookrack_corpus::{
-    CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
-};
+use bookrack_corpus::Corpus;
 
 use crate::Result;
 
@@ -27,7 +25,6 @@ pub fn collect(cfg: &Config, bundle_dir: &Path) -> Result<()> {
 /// writes `open-error.json` in place of the payload, keeping the two
 /// states distinguishable in the bundle. The book and paper corpora
 /// share one schema, so both sides route through here.
-// Parallel implementation: corpus-stamp-read.
 pub(crate) fn collect_into(corpus_db: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
 
@@ -41,12 +38,13 @@ pub(crate) fn collect_into(corpus_db: &Path, dst: &Path) -> Result<()> {
             return super::write_open_error(dst, corpus_db, Some(&e.to_string()));
         }
     };
+    let stamps = corpus.read_raw_stamps();
     let payload = serde_json::json!({
-        "embed_model": corpus.meta_get(EMBED_MODEL_KEY).ok().flatten(),
-        "vector_dim": corpus.meta_get(VECTOR_DIM_KEY).ok().flatten(),
-        "chunk_version": corpus.meta_get(CHUNK_VERSION_KEY).ok().flatten(),
-        "normalize_version": corpus.meta_get(NORMALIZE_VERSION_KEY).ok().flatten(),
-        "schema_version_on_disk": corpus.meta_get("schema_version").ok().flatten(),
+        "embed_model": stamps.embed_model,
+        "vector_dim": stamps.vector_dim,
+        "chunk_version": stamps.chunk_version,
+        "normalize_version": stamps.normalize_version,
+        "schema_version_on_disk": stamps.schema_version,
     });
     let mut text = serde_json::to_string_pretty(&payload)?;
     text.push('\n');

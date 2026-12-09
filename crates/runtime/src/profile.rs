@@ -28,9 +28,7 @@ use bookrack_config::{
 // keeps naming them for this crate's callers.
 pub use bookrack_config::{ProfileRefDrift, ProfileRefOrigin};
 use bookrack_core::ItemKind;
-use bookrack_corpus::{
-    CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, IndexStamps, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
-};
+use bookrack_corpus::{Corpus, IndexStamps};
 use bookrack_index_profile::{
     Advice, AnnKind, AnnSpec, IndexProfile, ProfileOrigin, USER_PROFILE_DIR_NAME, advise,
     has_errors, list_profiles, resolve, validate,
@@ -566,18 +564,18 @@ impl BuiltStamps {
 /// lock — so callers can tell "unbuilt" from "unreadable" instead of
 /// collapsing both into a skipped check. A database that opens but
 /// carries no stamps returns an unstamped record, not `Ok(None)`.
-// Parallel implementation: corpus-stamp-read.
 pub fn built_stamps(corpus_db: &Path) -> Result<Option<BuiltStamps>, String> {
     if !corpus_db.exists() {
         return Ok(None);
     }
-    let corpus = Corpus::open_read_only(corpus_db).map_err(|e| e.to_string())?;
-    let get = |key: &str| corpus.meta_get(key).ok().flatten();
+    let stamps = Corpus::open_read_only(corpus_db)
+        .map_err(|e| e.to_string())?
+        .read_raw_stamps();
     Ok(Some(BuiltStamps {
-        embed_model: get(EMBED_MODEL_KEY),
-        vector_dim: get(VECTOR_DIM_KEY).and_then(|v| v.parse().ok()),
-        chunk_version: get(CHUNK_VERSION_KEY).and_then(|v| v.parse().ok()),
-        normalize_version: get(NORMALIZE_VERSION_KEY).and_then(|v| v.parse().ok()),
+        embed_model: stamps.embed_model,
+        vector_dim: stamps.vector_dim.and_then(|v| v.parse().ok()),
+        chunk_version: stamps.chunk_version.and_then(|v| v.parse().ok()),
+        normalize_version: stamps.normalize_version.and_then(|v| v.parse().ok()),
     }))
 }
 

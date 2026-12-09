@@ -808,18 +808,6 @@ agreement = "unverified"
 exit = "one context builder takes the kind"
 
 [[parallel]]
-id = "corpus-stamp-read"
-summary = "reading the stamps a corpus was built with"
-sites = [
-  "crates/ops/src/reads/info.rs::read_corpus_stamps",
-  "crates/diagnose/src/collectors/corpus.rs::collect_into",
-  "crates/runtime/src/profile.rs::built_stamps",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "store facts are read through one function in ops"
-
-[[parallel]]
 id = "store-health"
 summary = "judging whether a store opens and what its absence means"
 sites = [
