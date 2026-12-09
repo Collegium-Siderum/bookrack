@@ -808,17 +808,6 @@ agreement = "unverified"
 exit = "one context builder takes the kind"
 
 [[parallel]]
-id = "metadata-report-origin"
-summary = "the origin label of a reported metadata field"
-sites = [
-  "crates/ops/src/dto/metadata_report.rs::MetadataAuditReport",
-  "crates/ops/src/dto/metadata_report.rs::PaperMetadataAuditReport",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one report builder takes the kind"
-
-[[parallel]]
 id = "corpus-stamp-read"
 summary = "reading the stamps a corpus was built with"
 sites = [
