@@ -49,6 +49,8 @@ use bookrack_query::{Library, QueryError};
 use bookrack_rerank::RerankClient;
 
 pub use crate::pipeline::book::{AuditData, AuditProfile};
+/// The build stamps an index records, as a host compares them.
+pub use bookrack_corpus::IndexStamps;
 pub use bookrack_extract::pdfium_pin::PDFIUM_RELEASE_TAG;
 /// The extractor's surface a host reaches through ops: the formats an
 /// intake accepts, the envelope file naming, and the PDFium build this
@@ -60,6 +62,9 @@ pub use bookrack_metadata::paper::{
     PaperAuditData, PaperAuditProfile,
 };
 pub use bookrack_query::{Citation, SearchOptions};
+/// The ANN configuration a vector store's sidecar persists, as a host
+/// plans an index change against it.
+pub use bookrack_vectors::AnnConfig;
 pub use dto::audit::Caller;
 pub use reads::view::KindStores;
 

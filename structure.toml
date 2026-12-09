@@ -129,7 +129,6 @@ paths = [
   "crates/runtime/src/cmd/remove_paper.rs",
   "crates/runtime/src/cmd/stamps.rs",
   "crates/runtime/src/cmd/vectors.rs",
-  "crates/runtime/src/cmd/verify.rs",
   "crates/runtime/src/pipeline_run_helpers.rs",
 ]
 reason = "transitional"
@@ -148,10 +147,14 @@ exit = "handlers call ops methods and map ops errors only"
 [[file]]
 paths = [
   "crates/runtime/src/daemon.rs",
-  "crates/runtime/src/doctor.rs",
-  "crates/runtime/src/open_runs.rs",
-  "crates/runtime/src/profile.rs",
   "crates/runtime/src/wizard/runner.rs",
+]
+reason = "transitional"
+exit = "library handle construction and smoke ingest live in ops"
+
+[[file]]
+paths = [
+  "crates/runtime/src/open_runs.rs",
 ]
 reason = "transitional"
 exit = "store facts are read through ops"
@@ -806,20 +809,6 @@ sites = [
 reason = "transitional"
 agreement = "unverified"
 exit = "one context builder takes the kind"
-
-[[parallel]]
-id = "store-health"
-summary = "judging whether a store opens and what its absence means"
-sites = [
-  "crates/runtime/src/doctor.rs::store_row",
-  "crates/runtime/src/cmd/verify.rs::verify_pipeline",
-  "crates/ops/src/reads/info.rs::show_library_info",
-  "crates/diagnose/src/collectors/mod.rs::write_open_error",
-]
-reason = "transitional"
-detail = "each gives a store that does not exist a different meaning"
-agreement = "divergent"
-exit = "store facts are read through one function in ops"
 
 [[parallel]]
 id = "recursive-walk"

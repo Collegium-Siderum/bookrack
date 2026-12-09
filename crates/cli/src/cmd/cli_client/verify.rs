@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use bookrack_cli::error::BookrackCliError;
 use bookrack_cli::library_param::{self, prepare};
 use bookrack_cli::render::ctx;
-use bookrack_runtime::cmd::verify::{PipelineFindings, VerifyReport};
+use bookrack_ops::reads::verify::{PipelineFindings, VerifyReport};
 use eyre::{Context, Result};
 use serde_json::Value;
 

@@ -802,6 +802,7 @@ dependencies = [
  "bookrack-config",
  "bookrack-core",
  "bookrack-corpus",
+ "bookrack-dbkit",
  "bookrack-refs",
  "bookrack-test-support",
  "bookrack-text",

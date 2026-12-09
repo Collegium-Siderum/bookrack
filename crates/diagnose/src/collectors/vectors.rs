@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use bookrack_config::Config;
+use bookrack_dbkit::StoreHealth;
 
 use crate::Result;
 
@@ -25,14 +26,14 @@ pub fn collect(cfg: &Config, bundle_dir: &Path) -> Result<()> {
 /// paper stores share one sidecar format, so both route through here.
 pub(crate) fn collect_into(lancedb_dir: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
-    match bookrack_vectors::meta::load(lancedb_dir) {
-        Ok(Some(m)) => {
+    match StoreHealth::probe(lancedb_dir, bookrack_vectors::meta::load) {
+        StoreHealth::Healthy(Some(m)) => {
             let mut text = serde_json::to_string_pretty(&m)?;
             text.push('\n');
             std::fs::write(dst.join("vectors_meta.json"), text)?;
         }
-        Ok(None) => {}
-        Err(e) => {
+        StoreHealth::Absent | StoreHealth::Healthy(None) => {}
+        StoreHealth::Unreadable(e) => {
             tracing::warn!(error = %e, "diagnose: could not load vectors_meta.json");
             super::write_open_error(
                 dst,

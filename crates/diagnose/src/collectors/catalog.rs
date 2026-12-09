@@ -7,6 +7,7 @@ use std::path::Path;
 
 use bookrack_catalog::Catalog;
 use bookrack_config::Config;
+use bookrack_dbkit::StoreHealth;
 use serde::Serialize;
 
 use crate::Result;
@@ -46,12 +47,10 @@ pub(crate) fn collect_into(
 ) -> Result<()> {
     std::fs::create_dir_all(dst)?;
 
-    if !catalog_db.exists() {
-        return super::write_open_error(dst, catalog_db, None);
-    }
-    let catalog = match Catalog::open_read_only(catalog_db) {
-        Ok(c) => c,
-        Err(e) => {
+    let catalog = match StoreHealth::probe(catalog_db, Catalog::open_read_only) {
+        StoreHealth::Absent => return super::write_open_error(dst, catalog_db, None),
+        StoreHealth::Healthy(catalog) => catalog,
+        StoreHealth::Unreadable(e) => {
             tracing::warn!(error = %e, "diagnose: could not open catalog read-only");
             return super::write_open_error(dst, catalog_db, Some(&e.to_string()));
         }

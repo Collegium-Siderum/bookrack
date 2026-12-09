@@ -23,7 +23,6 @@ pub mod stamps;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 pub mod vectors;
-pub mod verify;
 
 /// Context a vector reset attaches to a failure of the reset pass
 /// itself, as opposed to the setup ahead of it — opening the stores,

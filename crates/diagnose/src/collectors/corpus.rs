@@ -8,6 +8,7 @@ use std::path::Path;
 
 use bookrack_config::Config;
 use bookrack_corpus::Corpus;
+use bookrack_dbkit::StoreHealth;
 
 use crate::Result;
 
@@ -28,17 +29,14 @@ pub fn collect(cfg: &Config, bundle_dir: &Path) -> Result<()> {
 pub(crate) fn collect_into(corpus_db: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
 
-    if !corpus_db.exists() {
-        return super::write_open_error(dst, corpus_db, None);
-    }
-    let corpus = match Corpus::open_read_only(corpus_db) {
-        Ok(c) => c,
-        Err(e) => {
+    let stamps = match StoreHealth::probe(corpus_db, Corpus::open_read_only) {
+        StoreHealth::Absent => return super::write_open_error(dst, corpus_db, None),
+        StoreHealth::Healthy(corpus) => corpus.read_raw_stamps(),
+        StoreHealth::Unreadable(e) => {
             tracing::warn!(error = %e, "diagnose: could not open corpus read-only");
             return super::write_open_error(dst, corpus_db, Some(&e.to_string()));
         }
     };
-    let stamps = corpus.read_raw_stamps();
     let payload = serde_json::json!({
         "embed_model": stamps.embed_model,
         "vector_dim": stamps.vector_dim,

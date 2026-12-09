@@ -2433,7 +2433,7 @@ mod tests {
         // verify is supposed to only read).
         let tmp = tempfile::tempdir().expect("tempdir");
         let cfg = Config::new(tmp.path().to_path_buf());
-        let report = bookrack_runtime::cmd::verify::build_verify_report(&cfg);
+        let report = bookrack_ops::reads::verify::build_verify_report(&cfg);
         assert!(report.not_initialised);
         assert!(!report.books.catalog_schema_ok);
         assert!(report.books.catalog_schema_error.is_none());

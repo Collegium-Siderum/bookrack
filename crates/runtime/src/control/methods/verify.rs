@@ -19,14 +19,15 @@ use super::MethodContext;
 pub async fn run(library: &str, ctx: &MethodContext) -> Result<Value, RpcError> {
     let handle = super::select_library(ctx, library)?;
     let cfg = handle.cfg_arc();
-    let report = tokio::task::spawn_blocking(move || crate::cmd::verify::build_verify_report(&cfg))
-        .await
-        .map_err(|e| {
-            RpcError::new(
-                crate::control::jsonrpc::INTERNAL_ERROR,
-                format!("verify report join failed: {e}"),
-            )
-        })?;
+    let report =
+        tokio::task::spawn_blocking(move || bookrack_ops::reads::verify::build_verify_report(&cfg))
+            .await
+            .map_err(|e| {
+                RpcError::new(
+                    crate::control::jsonrpc::INTERNAL_ERROR,
+                    format!("verify report join failed: {e}"),
+                )
+            })?;
     serde_json::to_value(report).map_err(|e| {
         RpcError::new(
             crate::control::jsonrpc::INTERNAL_ERROR,

@@ -17,4 +17,5 @@ pub mod pipeline;
 pub mod reference;
 pub mod search;
 pub mod vectors;
+pub mod verify;
 pub mod view;

@@ -28,14 +28,12 @@ use bookrack_config::{
 // keeps naming them for this crate's callers.
 pub use bookrack_config::{ProfileRefDrift, ProfileRefOrigin};
 use bookrack_core::ItemKind;
-use bookrack_corpus::{Corpus, IndexStamps};
 use bookrack_index_profile::{
     Advice, AnnKind, AnnSpec, IndexProfile, ProfileOrigin, USER_PROFILE_DIR_NAME, advise,
     has_errors, list_profiles, resolve, validate,
 };
-use bookrack_ops::KindStores;
-use bookrack_ops::reads::info::RootFacts;
-use bookrack_vectors::AnnConfig;
+use bookrack_ops::reads::info::{RootFacts, StoreHealth, probe_corpus_stamps, probe_vectors_meta};
+use bookrack_ops::{AnnConfig, IndexStamps, KindStores};
 use eyre::{Result, eyre};
 
 use bookrack_ops::input_error::CmdInputError;
@@ -566,18 +564,16 @@ impl BuiltStamps {
 /// database that opens but carries no stamps returns an unstamped
 /// record, not `Ok(None)`.
 pub fn built_stamps(corpus_db: &Path) -> Result<Option<BuiltStamps>, String> {
-    if !corpus_db.exists() {
-        return Ok(None);
+    match probe_corpus_stamps(corpus_db) {
+        StoreHealth::Absent => Ok(None),
+        StoreHealth::Healthy(stamps) => Ok(Some(BuiltStamps {
+            embed_model: stamps.embed_model,
+            vector_dim: stamps.vector_dim.and_then(|v| v.parse().ok()),
+            chunk_version: stamps.chunk_version.and_then(|v| v.parse().ok()),
+            normalize_version: stamps.normalize_version.and_then(|v| v.parse().ok()),
+        })),
+        StoreHealth::Unreadable(e) => Err(bookrack_core::error_chain(&e)),
     }
-    let stamps = Corpus::open_read_only(corpus_db)
-        .map_err(|e| bookrack_core::error_chain(&e))?
-        .read_raw_stamps();
-    Ok(Some(BuiltStamps {
-        embed_model: stamps.embed_model,
-        vector_dim: stamps.vector_dim.and_then(|v| v.parse().ok()),
-        chunk_version: stamps.chunk_version.and_then(|v| v.parse().ok()),
-        normalize_version: stamps.normalize_version.and_then(|v| v.parse().ok()),
-    }))
 }
 
 /// Field-level differences between the stamps a clean build would
@@ -649,15 +645,15 @@ pub struct PipelineState {
 /// reason, rather than a silent "unbuilt".
 pub fn read_pipeline_state(data_dir: &Path, pipeline: Pipeline) -> Result<PipelineState> {
     let lancedb_dir = pipeline.lancedb_dir(data_dir);
-    let ann = match bookrack_vectors::meta::load(&lancedb_dir) {
-        Ok(None) => None,
-        Ok(Some(meta)) => Some(AnnConfig::from_meta(&meta).map_err(|e| {
+    let ann = match probe_vectors_meta(&lancedb_dir) {
+        StoreHealth::Absent | StoreHealth::Healthy(None) => None,
+        StoreHealth::Healthy(Some(meta)) => Some(AnnConfig::from_meta(&meta).map_err(|e| {
             eyre!(
                 "{} vectors_meta.json is not readable by this binary: {e}",
                 pipeline.as_str()
             )
         })?),
-        Err(e) => {
+        StoreHealth::Unreadable(e) => {
             return Err(eyre!(
                 "{} vectors_meta.json failed to load: {e}",
                 pipeline.as_str()
@@ -989,7 +985,7 @@ mod tests {
 
         // Freshly created corpus: opens, carries an unstamped record.
         let real = dir.path().join("real.db");
-        drop(Corpus::open_for_write(&real).expect("create corpus"));
+        drop(bookrack_corpus::Corpus::open_for_write(&real).expect("create corpus"));
         let stamps = built_stamps(&real)
             .expect("readable corpus")
             .expect("stamp record");
