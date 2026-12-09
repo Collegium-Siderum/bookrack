@@ -31,6 +31,7 @@ pub mod error_class;
 pub mod input_error;
 pub mod methods;
 pub mod pipeline;
+pub mod pipeline_runs;
 pub mod reads;
 pub(crate) mod recorder;
 pub mod registry;

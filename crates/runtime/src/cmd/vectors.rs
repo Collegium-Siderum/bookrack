@@ -15,8 +15,8 @@ use serde::Serialize;
 
 use crate::cmd::ResetInterrupted;
 use crate::embed_helpers::{embedder, refuse_dimension_mismatch};
-use crate::pipeline_run_helpers::{close_run, open_run};
 use bookrack_ops::input_error::CmdInputError;
+use bookrack_ops::pipeline_runs::{close_run, open_run};
 use bookrack_ops::state_error::CmdStateError;
 
 /// The ANN configuration a rebuild built the index with.

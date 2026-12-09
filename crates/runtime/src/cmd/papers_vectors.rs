@@ -17,8 +17,8 @@ use eyre::{Context, Result};
 use crate::cmd::ResetInterrupted;
 use crate::cmd::vectors::{AnnDropReport, AnnRebuildReport, VectorsResetReport, parse_ann_kind};
 use crate::embed_helpers::{embedder, refuse_dimension_mismatch};
-use crate::pipeline_run_helpers::{close_run, open_run};
 use bookrack_ops::input_error::CmdInputError;
+use bookrack_ops::pipeline_runs::{close_run, open_run};
 use bookrack_ops::state_error::CmdStateError;
 
 /// Open the chunks table an ANN command works on. The vector dimension

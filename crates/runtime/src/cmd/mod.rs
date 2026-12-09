@@ -11,7 +11,6 @@ pub mod corpus;
 pub mod diagnose;
 pub mod dryrun;
 pub mod index_profile;
-pub mod ingest;
 pub mod libraries;
 pub mod papers_corpus;
 pub mod papers_dryrun;

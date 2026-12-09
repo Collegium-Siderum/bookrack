@@ -119,7 +119,6 @@ paths = [
   "crates/runtime/src/cmd/diagnose.rs",
   "crates/runtime/src/cmd/dryrun.rs",
   "crates/runtime/src/cmd/index_profile.rs",
-  "crates/runtime/src/cmd/ingest.rs",
   "crates/runtime/src/cmd/libraries.rs",
   "crates/runtime/src/cmd/papers_corpus.rs",
   "crates/runtime/src/cmd/papers_dryrun.rs",
@@ -129,7 +128,6 @@ paths = [
   "crates/runtime/src/cmd/remove_paper.rs",
   "crates/runtime/src/cmd/stamps.rs",
   "crates/runtime/src/cmd/vectors.rs",
-  "crates/runtime/src/pipeline_run_helpers.rs",
 ]
 reason = "transitional"
 exit = "command bodies live in ops"
@@ -323,10 +321,6 @@ access = "bookkeeping"
 [[write_door]]
 site = "crates/runtime/src/cmd/dryrun.rs::open_dryrun_pipeline_run"
 access = "bookkeeping"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/ingest.rs::run"
-access = "write"
 
 [[write_door]]
 site = "crates/runtime/src/cmd/papers_corpus.rs::execute_rebuild_from_plan"

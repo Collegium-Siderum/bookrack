@@ -46,9 +46,9 @@ use bookrack_cli_grammar::{
 };
 use bookrack_config::Config;
 use bookrack_distill::{BookToml, Coverage, EntryDraft, StageReport, load_pipeline};
+use bookrack_ops::pipeline_runs::{RunHandle, close_run_with_summary, open_run};
 use bookrack_refs::{IndexKind, IndexSpec, NewBook, NewEntry, Refs};
 use bookrack_runtime::identity_check::refuse_offline_write;
-use bookrack_runtime::pipeline_run_helpers::{RunHandle, close_run, open_run};
 use eyre::{Context as _, Result, bail, eyre};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -373,7 +373,8 @@ fn open_distill_pipeline_run(
 /// open leg succeeded. It abandons the run when it does, leaving the
 /// `running` row together with the liveness record that lets a repair
 /// close it. A catalog that stopped being one this call may write
-/// between the two opens takes the same branch.
+/// between the two opens takes the same branch, and so does a row that
+/// does not take its terminal status: none of them gets a rollup.
 fn finalize_pipeline_run(paths: &DistillPaths, run: RunHandle, ok: bool, dry_run: bool) {
     let catalog = match open_distill_catalog_for_write(paths, dry_run) {
         Ok(Some(c)) => c,
@@ -391,11 +392,7 @@ fn finalize_pipeline_run(paths: &DistillPaths, run: RunHandle, ok: bool, dry_run
             return;
         }
     };
-    let pipeline_run_id = run.id().to_string();
-    close_run(&catalog, Some(run), ok);
-    if let Err(err) = catalog.compute_run_summary(&pipeline_run_id) {
-        tracing::warn!(error = %err, pipeline_run_id, "distill: compute_run_summary failed");
-    }
+    close_run_with_summary(&catalog, Some(run), ok);
 }
 
 /// Stage progress for one book's pipeline run, drawn on a [`Surface`]
