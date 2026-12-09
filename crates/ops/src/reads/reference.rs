@@ -10,7 +10,6 @@
 //! cannot drift apart in what they accept or return.
 
 use std::collections::BTreeSet;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -52,22 +51,14 @@ pub enum ReferenceError {
     #[error("refs error: {0}")]
     Store(#[from] RefsError),
 
-    /// The reference store at `path` exists but could not be opened:
-    /// a schema this build does not read, or a damaged file.
+    /// The reference store at `path` could not be opened: a schema
+    /// this build does not read, a damaged file, or a path that cannot
+    /// be read.
     #[error("cannot open the reference store at {path}")]
     Open {
         path: PathBuf,
         #[source]
         source: RefsError,
-    },
-
-    /// Looking for the store at `path` failed for a reason other than
-    /// its absence.
-    #[error("cannot inspect the reference store at {path}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
     },
 
     /// The controlled-vocabulary catalogs embedded in the build did not
@@ -160,37 +151,27 @@ pub fn lookup(
 /// The request is validated as a whole before the store is looked for,
 /// so a bad argument is reported as such whatever the store's state.
 /// A path that does not exist answers no hits: a library without
-/// reference books has no entries to find. Any other failure to
-/// inspect the path, and a store that exists but cannot be opened, are
-/// errors.
+/// reference books has no entries to find. A store that cannot be
+/// opened for any other reason is an error.
 pub fn lookup_at(
     path: &Path,
     catalogs: &Catalogs,
     req: &ReferenceLookup,
 ) -> Result<LookupResult, ReferenceError> {
     validate(req)?;
-    match std::fs::metadata(path) {
-        Ok(_) => {}
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(LookupResult {
-                entry_key: req.entry_key.clone(),
-                hits: Vec::new(),
-                primary_by_authority: None,
-                redirect_followed: None,
-            });
-        }
-        Err(source) => {
-            return Err(ReferenceError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    }
-    let refs = Refs::open_read_only(path).map_err(|source| ReferenceError::Open {
+    let opened = Refs::open(path).map_err(|source| ReferenceError::Open {
         path: path.to_path_buf(),
         source,
     })?;
-    lookup(&refs, catalogs, req)
+    match opened {
+        Some(refs) => lookup(&refs, catalogs, req),
+        None => Ok(LookupResult {
+            entry_key: req.entry_key.clone(),
+            hits: Vec::new(),
+            primary_by_authority: None,
+            redirect_followed: None,
+        }),
+    }
 }
 
 fn scope(req: &ReferenceLookup) -> Result<Option<&str>, ReferenceError> {

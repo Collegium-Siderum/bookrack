@@ -248,10 +248,10 @@ mod tests {
             },
         });
         assert_eq!(newer.code, ErrorCode(STATE_UNUSABLE), "{}", newer.message);
-        let fault = reference_error_to_mcp(ReferenceError::Io {
-            path: "/data/reference.db".into(),
-            source: std::io::Error::other("permission denied"),
-        });
+        let damaged = serde_json::from_str::<serde_json::Value>("{").expect_err("truncated JSON");
+        let fault = reference_error_to_mcp(ReferenceError::Store(bookrack_refs::RefsError::Json(
+            damaged,
+        )));
         assert_eq!(fault.code, ErrorCode::INTERNAL_ERROR, "{}", fault.message);
     }
 

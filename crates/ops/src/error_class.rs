@@ -318,10 +318,7 @@ pub fn from_reference(e: &ReferenceError) -> ClassifiedError {
                     "Run a bookrack build at reader version v{required} or newer."
                 )),
         ),
-        ReferenceError::Open { .. }
-        | ReferenceError::Store(_)
-        | ReferenceError::Io { .. }
-        | ReferenceError::Catalog(_) => {
+        ReferenceError::Open { .. } | ReferenceError::Store(_) | ReferenceError::Catalog(_) => {
             ClassifiedError::new(ErrorKind::Internal, Problem::from_error_chain(e))
         }
     }
