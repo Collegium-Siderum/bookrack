@@ -31,7 +31,7 @@ use bookrack_vectors::{ChunkReader, ChunkStore};
 use eyre::{Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::cmd::input_error::CmdInputError;
+use bookrack_ops::input_error::CmdInputError;
 
 /// What produces the layer `remove` needs before it can resolve
 /// anything. Shared by the plan leg's guard and its wording.

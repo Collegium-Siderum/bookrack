@@ -14,7 +14,8 @@
 //! [`classify_report`] walks an `eyre` cause chain and stops at the
 //! first cause of a type this module reads. The types come in two
 //! tiers. The pipeline wrappers — [`OpsError`], [`IngestError`],
-//! [`GleanError`], [`RegistryError`] — are read by
+//! [`GleanError`], [`RegistryError`] — and a write command's own
+//! refusals — [`CmdInputError`], [`CmdStateError`] — are read by
 //! [`classify_ops_cause`]; the store and backend leaves they fold in —
 //! [`EmbedError`], [`QueryError`], [`VectorsError`], [`CatalogError`],
 //! [`CorpusError`], [`RefsError`] — by [`classify_leaf_cause`]. A host
@@ -68,11 +69,13 @@ use eyre::Report;
 
 use crate::OpsError;
 use crate::dto::UnknownFilterValue;
+use crate::input_error::CmdInputError;
 use crate::methods::params::ParamsError;
 use crate::pipeline::book::IngestError;
 use crate::pipeline::paper::GleanError;
 use crate::reads::reference::ReferenceError;
 use crate::registry::RegistryError;
+use crate::state_error::CmdStateError;
 
 /// What a failure means for the caller, whichever transport carries it.
 ///
@@ -83,6 +86,10 @@ pub enum ErrorKind {
     /// The caller's input is refused; the same call resent unchanged
     /// fails the same way.
     InvalidParams,
+    /// The plan a two-step command's execute leg carries no longer
+    /// describes its target. The same call fails the same way; a fresh
+    /// dry run mints a plan that may not.
+    PlanTargetDrifted,
     /// A fault on the serving side, or a failure nothing has judged.
     Internal,
     /// Another write holds the library; the same call may succeed once
@@ -140,9 +147,10 @@ pub fn classify_report(err: &Report) -> Option<ClassifiedError> {
     None
 }
 
-/// The judgement of one cause when it is a pipeline wrapper or a
-/// registry refusal, and `None` for every other type. Every variant of
-/// these types is judged, so a match always classifies.
+/// The judgement of one cause when it is a pipeline wrapper, a
+/// registry refusal, or a write command's own refusal, and `None` for
+/// every other type. Every variant of these types is judged, so a match
+/// always classifies.
 pub fn classify_ops_cause(cause: &(dyn Error + 'static)) -> Option<ClassifiedError> {
     if let Some(e) = cause.downcast_ref::<OpsError>() {
         return Some(from_ops(e));
@@ -155,6 +163,12 @@ pub fn classify_ops_cause(cause: &(dyn Error + 'static)) -> Option<ClassifiedErr
     }
     if let Some(e) = cause.downcast_ref::<RegistryError>() {
         return Some(from_registry(e));
+    }
+    if let Some(e) = cause.downcast_ref::<CmdInputError>() {
+        return Some(from_cmd_input(e));
+    }
+    if let Some(e) = cause.downcast_ref::<CmdStateError>() {
+        return Some(from_cmd_state(e));
     }
     None
 }
@@ -763,6 +777,35 @@ pub fn from_registry(e: &RegistryError) -> ClassifiedError {
     ClassifiedError::new(kind, e.explain())
 }
 
+/// Judge a refusal a write command made on its own input. The `match`
+/// is exhaustive rather than defaulted: every variant is caller input,
+/// so the only decision a new one carries is which kind it takes, and
+/// that decision has no silent default.
+fn from_cmd_input(e: &CmdInputError) -> ClassifiedError {
+    let kind = match e {
+        CmdInputError::UnknownIntake { .. }
+        | CmdInputError::UnknownSha { .. }
+        | CmdInputError::NotIngested { .. }
+        | CmdInputError::BadArgument { .. }
+        | CmdInputError::NothingToDo { .. }
+        | CmdInputError::Refused { .. } => ErrorKind::InvalidParams,
+        CmdInputError::TargetDrifted { .. } => ErrorKind::PlanTargetDrifted,
+    };
+    ClassifiedError::new(kind, e.explain())
+}
+
+/// Judge a library state a write command refused to act on. Every
+/// variant is the operator's to resolve; the `match` is exhaustive so
+/// a new variant is read against that claim before it ships.
+fn from_cmd_state(e: &CmdStateError) -> ClassifiedError {
+    let kind = match e {
+        CmdStateError::VectorTableMissing { .. } | CmdStateError::ProfileReferenceLost { .. } => {
+            ErrorKind::StateUnusable
+        }
+    };
+    ClassifiedError::new(kind, e.explain())
+}
+
 /// Judge a refusal the method dispatcher made on a call's params as
 /// caller input. The wording is the refusal's own.
 pub fn from_params(e: &ParamsError) -> ClassifiedError {
@@ -793,6 +836,36 @@ mod tests {
 
     fn data(c: &ClassifiedError) -> &ProblemData {
         &c.problem.data
+    }
+
+    /// A write command's own refusals take the kind their contract
+    /// names, and reach the caller in their own words: the problem the
+    /// classifier hands on is the one the error explains, field for
+    /// field.
+    #[test]
+    fn cmd_input_and_state_refusals_classify_with_verbatim_three_part_wording() {
+        let inputs = crate::input_error::one_of_each();
+        assert_eq!(inputs.len(), 7, "every input variant is walked");
+        for e in inputs {
+            let expected = match e {
+                CmdInputError::TargetDrifted { .. } => ErrorKind::PlanTargetDrifted,
+                _ => ErrorKind::InvalidParams,
+            };
+            let label = format!("{e:?}");
+            let problem = e.explain();
+            let c = classified(e);
+            assert_eq!(c.kind, expected, "{label}");
+            assert_eq!(c.problem, problem, "{label}");
+        }
+        let states = crate::state_error::one_of_each();
+        assert_eq!(states.len(), 2, "every state variant is walked");
+        for e in states {
+            let label = format!("{e:?}");
+            let problem = e.explain();
+            let c = classified(e);
+            assert_eq!(c.kind, ErrorKind::StateUnusable, "{label}");
+            assert_eq!(c.problem, problem, "{label}");
+        }
     }
 
     #[test]

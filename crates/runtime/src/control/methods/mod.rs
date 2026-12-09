@@ -45,7 +45,7 @@ use super::error_map::rpc_from_problem;
 use super::events::EventStreamHandle;
 use super::jsonrpc::{CONFIRMATION_REQUIRED, INVALID_PARAMS, METHOD_NOT_FOUND, Request, RpcError};
 use super::plan_registry::PlanRegistry;
-use crate::cmd::input_error::CmdInputError;
+use bookrack_ops::input_error::CmdInputError;
 
 /// A params type that carries a library selection: the trait the ops
 /// method table checks its rows against, implemented here for the

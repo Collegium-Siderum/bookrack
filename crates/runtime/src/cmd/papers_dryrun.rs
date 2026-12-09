@@ -20,8 +20,8 @@ use eyre::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::cmd::input_error::CmdInputError;
 use crate::pipeline_run_helpers::{RunHandle, close_run, open_run};
+use bookrack_ops::input_error::CmdInputError;
 
 /// How many paper dryrun JSONL artifacts to keep under
 /// `<data_root>/dryruns/` before pruning the oldest. Independent of

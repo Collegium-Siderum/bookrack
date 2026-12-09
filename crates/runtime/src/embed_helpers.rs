@@ -13,8 +13,8 @@ use bookrack_embed::{DIMENSION_PROBE_TEXT, Embedder, OllamaEmbedClient};
 use bookrack_index_profile::{Severity, embed_model, validate};
 use eyre::{Context, Result, eyre};
 
-use crate::cmd::input_error::CmdInputError;
 use crate::profile::EmbedDeclaration;
+use bookrack_ops::input_error::CmdInputError;
 
 /// The text the confirming request embeds when the probe disagrees with
 /// a declaration. Only [`DIMENSION_PROBE_TEXT`] is answered from the

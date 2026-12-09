@@ -59,7 +59,6 @@ use eyre::{Context, Result};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::cmd::state_error::CmdStateError;
 use crate::control::events::{
     DEFAULT_EVENT_CHANNEL_CAPACITY, DaemonState, DaemonStateFlag, DegradedCause, Event,
     EventStreamHandle, Stage,
@@ -74,6 +73,7 @@ use crate::control::socket::{
 };
 use crate::queue;
 use crate::unmounted::{self, Repair, Skips, StartRefusal};
+use bookrack_ops::state_error::CmdStateError;
 
 /// Caller-facing bring-up options. Public fields keep construction
 /// declarative; helper constructors capture the two stable entry-point

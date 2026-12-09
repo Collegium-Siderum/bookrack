@@ -15,11 +15,11 @@ use bookrack_vectors::{ChunkReader, ChunkStore};
 use eyre::{Context, Result};
 
 use crate::cmd::ResetInterrupted;
-use crate::cmd::input_error::CmdInputError;
-use crate::cmd::state_error::CmdStateError;
 use crate::cmd::vectors::{AnnDropReport, AnnRebuildReport, VectorsResetReport, parse_ann_kind};
 use crate::embed_helpers::{embedder, refuse_dimension_mismatch};
 use crate::pipeline_run_helpers::{close_run, open_run};
+use bookrack_ops::input_error::CmdInputError;
+use bookrack_ops::state_error::CmdStateError;
 
 /// Open the chunks table an ANN command works on. The vector dimension
 /// is read from the corpus stamp through a read-only door and the table

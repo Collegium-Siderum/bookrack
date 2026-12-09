@@ -2,12 +2,11 @@
 
 //! Operator input a write command refused.
 //!
-//! The `cmd::*` layer returns [`eyre::Report`], so a refusal written as
-//! `bail!` or `with_context` reaches the control plane as an untyped
-//! error and is classified as a handler-side fault. [`CmdInputError`]
-//! is the type a write command raises instead: the control plane's
-//! `handler_err` recognises it in the cause chain and maps it onto the
-//! caller-input codes.
+//! Write commands return [`eyre::Report`], so a refusal written as
+//! `bail!` or `with_context` reaches a transport as an untyped error
+//! and is judged a serving-side fault. [`CmdInputError`] is the type a
+//! write command raises instead: [`crate::error_class`] reads it in the
+//! cause chain and judges it caller input.
 //!
 //! Every variant has a next step the caller can take — that is the
 //! test for whether a refusal belongs here at all. A failure with no
@@ -24,10 +23,14 @@ use bookrack_core::{Explain, Problem};
 /// Operator input a write command refused. Distinct from a fault:
 /// every variant has a next step the caller can take.
 ///
-/// All variants map onto `-32602 invalid params` except
-/// [`CmdInputError::TargetDrifted`], which has its own code because a
-/// client recovers from it differently — by minting a fresh plan
-/// rather than by correcting a parameter.
+/// Every variant is judged [`ErrorKind::InvalidParams`] except
+/// [`CmdInputError::TargetDrifted`], which takes
+/// [`ErrorKind::PlanTargetDrifted`] because a client recovers from it
+/// differently — by minting a fresh plan rather than by correcting a
+/// parameter.
+///
+/// [`ErrorKind::InvalidParams`]: crate::error_class::ErrorKind::InvalidParams
+/// [`ErrorKind::PlanTargetDrifted`]: crate::error_class::ErrorKind::PlanTargetDrifted
 #[derive(Debug, thiserror::Error)]
 pub enum CmdInputError {
     /// The catalog holds no intake under the id the caller named.
@@ -156,55 +159,55 @@ impl Explain for CmdInputError {
     }
 }
 
+/// One of each variant, so a test that walks the set cannot go
+/// stale by omission: adding a variant without extending this
+/// makes the `match` below fail to compile.
+#[cfg(test)]
+pub(crate) fn one_of_each() -> Vec<CmdInputError> {
+    let sample = CmdInputError::UnknownIntake { intake_id: 1 };
+    // Exhaustive on purpose: a new variant must be added to the
+    // list that follows, not merely acknowledged here.
+    match sample {
+        CmdInputError::UnknownIntake { .. }
+        | CmdInputError::UnknownSha { .. }
+        | CmdInputError::NotIngested { .. }
+        | CmdInputError::BadArgument { .. }
+        | CmdInputError::NothingToDo { .. }
+        | CmdInputError::Refused { .. }
+        | CmdInputError::TargetDrifted { .. } => {}
+    }
+    vec![
+        CmdInputError::UnknownIntake { intake_id: 999_999 },
+        CmdInputError::UnknownSha {
+            sha: "deadbeef".into(),
+        },
+        CmdInputError::NotIngested {
+            what: "catalog",
+            hint: "Ingest a book into this library first.",
+        },
+        CmdInputError::BadArgument {
+            arg: "kind",
+            value: "nosuch".into(),
+            expected: "ivf-flat, hnsw".into(),
+        },
+        CmdInputError::NothingToDo {
+            summary: "no supported files found under \"/x\"".into(),
+            hint: "Point the command at a directory holding one of the supported formats.".into(),
+        },
+        CmdInputError::Refused {
+            summary: "library name is empty".into(),
+            hint: None,
+        },
+        CmdInputError::TargetDrifted {
+            intake_id: 7,
+            detail: "The intake was removed after the plan was minted.".into(),
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// One of each variant, so a test that walks the set cannot go
-    /// stale by omission: adding a variant without extending this
-    /// makes the `match` below fail to compile.
-    fn one_of_each() -> Vec<CmdInputError> {
-        let sample = CmdInputError::UnknownIntake { intake_id: 1 };
-        // Exhaustive on purpose: a new variant must be added to the
-        // list that follows, not merely acknowledged here.
-        match sample {
-            CmdInputError::UnknownIntake { .. }
-            | CmdInputError::UnknownSha { .. }
-            | CmdInputError::NotIngested { .. }
-            | CmdInputError::BadArgument { .. }
-            | CmdInputError::NothingToDo { .. }
-            | CmdInputError::Refused { .. }
-            | CmdInputError::TargetDrifted { .. } => {}
-        }
-        vec![
-            CmdInputError::UnknownIntake { intake_id: 999_999 },
-            CmdInputError::UnknownSha {
-                sha: "deadbeef".into(),
-            },
-            CmdInputError::NotIngested {
-                what: "catalog",
-                hint: "Ingest a book into this library first.",
-            },
-            CmdInputError::BadArgument {
-                arg: "kind",
-                value: "nosuch".into(),
-                expected: "ivf-flat, hnsw".into(),
-            },
-            CmdInputError::NothingToDo {
-                summary: "no supported files found under \"/x\"".into(),
-                hint: "Point the command at a directory holding one of the supported formats."
-                    .into(),
-            },
-            CmdInputError::Refused {
-                summary: "library name is empty".into(),
-                hint: None,
-            },
-            CmdInputError::TargetDrifted {
-                intake_id: 7,
-                detail: "The intake was removed after the plan was minted.".into(),
-            },
-        ]
-    }
 
     /// The type's stated contract: resending an identical request
     /// cannot clear any of these. A wrong `true` here sends an agent

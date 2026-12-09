@@ -28,6 +28,7 @@
 pub mod audit_overlay;
 pub mod dto;
 pub mod error_class;
+pub mod input_error;
 pub mod methods;
 pub mod pipeline;
 pub mod reads;
@@ -35,6 +36,7 @@ pub(crate) mod recorder;
 pub mod registry;
 pub mod rule;
 pub mod settings;
+pub mod state_error;
 pub mod write_session;
 pub mod writes;
 

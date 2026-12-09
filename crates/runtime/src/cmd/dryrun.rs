@@ -22,8 +22,8 @@ use bookrack_ops::pipeline::book::{
 use eyre::{Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::cmd::input_error::CmdInputError;
 use crate::pipeline_run_helpers::{RunHandle, close_run, open_run};
+use bookrack_ops::input_error::CmdInputError;
 
 /// How many dryrun JSONL artifacts to keep under `<data_root>/dryruns/`
 /// before pruning the oldest. Matches the catalog backup retention so

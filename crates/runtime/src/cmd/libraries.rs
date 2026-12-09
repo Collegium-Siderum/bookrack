@@ -18,8 +18,8 @@ use eyre::{Context, ContextCompat, Result, bail};
 
 use bookrack_core::Problem;
 
-use crate::cmd::input_error::CmdInputError;
 use crate::render;
+use bookrack_ops::input_error::CmdInputError;
 
 /// What a running daemon says about the registered libraries: the ones
 /// it serves, and the ones it does not with the reason it recorded for

@@ -38,7 +38,7 @@ use bookrack_ops::reads::info::RootFacts;
 use bookrack_vectors::AnnConfig;
 use eyre::{Result, eyre};
 
-use crate::cmd::input_error::CmdInputError;
+use bookrack_ops::input_error::CmdInputError;
 
 /// The profile a library effectively runs under, with the reference that
 /// selected it.
