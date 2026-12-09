@@ -35,7 +35,7 @@ use bookrack_ops::methods::{
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSink, Region, WriteIntent};
-use bookrack_ops::{Caller, Ops, PapersPaths};
+use bookrack_ops::{Caller, KindStores, Ops};
 use bookrack_refs::{NewBook, NewEntry, Refs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -172,11 +172,11 @@ impl Fixture {
         )
         .with_papers(
             papers_library,
-            PapersPaths {
+            KindStores {
                 corpus_db: root.join("papers_corpus.db"),
                 catalog_db: root.join("papers_catalog.db"),
                 lancedb_dir: root.join("lancedb_papers"),
-                papers_dir: root.join("papers"),
+                intake_dir: root.join("papers"),
             },
         );
         let handle = LibraryHandle::new("alpha", Arc::new(Config::new(root.clone())), ops);

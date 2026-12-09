@@ -27,7 +27,7 @@ use bookrack_ops::pipeline::book::{StructureParams, ingest_structure};
 use bookrack_ops::reads::search::{
     search, search_in_book, search_in_paper, search_paper, search_unified,
 };
-use bookrack_ops::{Caller, Ops, OpsError, PapersPaths, RerankStage};
+use bookrack_ops::{Caller, KindStores, Ops, OpsError, RerankStage};
 use bookrack_query::{Library, QueryError, SearchOptions};
 use bookrack_rerank::RerankClient;
 use bookrack_search::SearchError;
@@ -355,11 +355,11 @@ fn attach_papers<E: Embedder>(
 ) -> Ops<E> {
     ops.with_papers(
         library,
-        PapersPaths {
+        KindStores {
             corpus_db: paths.corpus_db.clone(),
             catalog_db: paths.catalog_db.clone(),
             lancedb_dir: paths.lancedb_dir.clone(),
-            papers_dir: tmp.path().join("papers"),
+            intake_dir: tmp.path().join("papers"),
         },
     )
 }

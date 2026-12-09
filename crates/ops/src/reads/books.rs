@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 
 use bookrack_catalog::{Catalog, IntakeFilter, IntakeStatus, MatchLayer};
 use bookrack_core::{ItemKind, PartitionIdx};
-use bookrack_corpus::Corpus;
 use bookrack_embed::Embedder;
 
 use crate::Caller;
@@ -26,7 +25,6 @@ use crate::dto::{
     AwaitingText, BookDetail, BookFilter, BookSummary, LibraryStats, ListBooksResult, ShowTocArgs,
     Toc, TocNodes, TocStats, clamp_limit,
 };
-use crate::reads::open_book_catalog;
 use crate::recorder::record_call_with_caller_sync;
 
 /// The audit-row args JSON of one TOC read: the intake id plus every
@@ -101,7 +99,7 @@ pub fn find_books<E: Embedder>(
         "offset": offset,
     });
     record_call_with_caller_sync!(ops, caller, "library.find_books", args, {
-        let Some(catalog) = open_book_catalog(ops)? else {
+        let Some(catalog) = ops.read_view(ItemKind::Book)?.open_catalog()? else {
             return Ok(ListBooksResult {
                 books: Vec::new(),
                 total: 0,
@@ -176,7 +174,7 @@ pub fn category_counts<E: Embedder>(ops: &Ops<E>, caller: &Caller) -> Result<Cat
         "library.categories",
         serde_json::Value::Null,
         {
-            let Some(catalog) = open_book_catalog(ops)? else {
+            let Some(catalog) = ops.read_view(ItemKind::Book)?.open_catalog()? else {
                 return Ok(CategoryCounts {
                     categories: Vec::new(),
                     uncategorised: 0,
@@ -214,7 +212,8 @@ pub fn show_book<E: Embedder>(ops: &Ops<E>, caller: &Caller, intake_id: i64) -> 
         "library.show_book",
         serde_json::json!({ "intake_id": intake_id }),
         {
-            let Some(catalog) = open_book_catalog(ops)? else {
+            let view = ops.read_view(ItemKind::Book)?;
+            let Some(catalog) = view.open_catalog()? else {
                 return Err(OpsError::IntakeNotFound { intake_id });
             };
             let Some(intake) = catalog.intake_by_id(intake_id)? else {
@@ -225,7 +224,7 @@ pub fn show_book<E: Embedder>(ops: &Ops<E>, caller: &Caller, intake_id: i64) -> 
             let overrides = catalog.overrides_for_address(intake.intake_id, ItemKind::Book)?;
             let contributors =
                 catalog.contributors_for_address(intake.intake_id, ItemKind::Book)?;
-            let corpus = Corpus::open_read_only(ops.corpus_db())?;
+            let corpus = view.open_corpus()?;
             let toc_stats = corpus
                 .toc_stats_for_book(PartitionIdx::new(intake_id).root())?
                 .map(TocStats::from);
@@ -266,13 +265,14 @@ pub fn show_toc<E: Embedder>(
         "library.show_toc",
         toc_call_args(intake_id, args),
         {
-            let Some(catalog) = open_book_catalog(ops)? else {
+            let view = ops.read_view(ItemKind::Book)?;
+            let Some(catalog) = view.open_catalog()? else {
                 return Err(OpsError::IntakeNotFound { intake_id });
             };
             if catalog.intake_by_id(intake_id)?.is_none() {
                 return Err(OpsError::IntakeNotFound { intake_id });
             }
-            let corpus = Corpus::open_read_only(ops.corpus_db())?;
+            let corpus = view.open_corpus()?;
             let book_root_id = PartitionIdx::new(intake_id).root();
             let q = args.to_query();
             let total = corpus.count_toc_nodes(book_root_id, &q)?;
@@ -298,7 +298,7 @@ pub fn show_toc<E: Embedder>(
 /// Aggregate counts across the catalog.
 pub fn show_stats<E: Embedder>(ops: &Ops<E>, caller: &Caller) -> Result<LibraryStats> {
     record_call_with_caller_sync!(ops, caller, "library.stats", serde_json::Value::Null, {
-        let Some(catalog) = open_book_catalog(ops)? else {
+        let Some(catalog) = ops.read_view(ItemKind::Book)?.open_catalog()? else {
             // A catalog not yet created counts zero in every status, so
             // the section keeps its shape on a root nothing has
             // written to.

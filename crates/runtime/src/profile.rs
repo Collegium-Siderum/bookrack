@@ -27,6 +27,7 @@ use bookrack_config::{
 // resolution chain; re-exported so `crate::profile::ProfileRefOrigin`
 // keeps naming them for this crate's callers.
 pub use bookrack_config::{ProfileRefDrift, ProfileRefOrigin};
+use bookrack_core::ItemKind;
 use bookrack_corpus::{
     CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, IndexStamps, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
 };
@@ -34,6 +35,7 @@ use bookrack_index_profile::{
     Advice, AnnKind, AnnSpec, IndexProfile, ProfileOrigin, USER_PROFILE_DIR_NAME, advise,
     has_errors, list_profiles, resolve, validate,
 };
+use bookrack_ops::KindStores;
 use bookrack_ops::reads::info::RootFacts;
 use bookrack_vectors::AnnConfig;
 use eyre::{Result, eyre};
@@ -465,7 +467,6 @@ pub fn refuse_bad_profile_reference(name: &str) -> Option<String> {
 /// One of the two indexed pipelines a library can carry. The same
 /// profile governs both; each pipeline keeps its own corpus database,
 /// LanceDB directory, and stamp record, so plans derive per pipeline.
-// Parallel implementation: kind-to-paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pipeline {
     /// The book pipeline: `corpus.db` and `lancedb/`.
@@ -486,25 +487,28 @@ impl Pipeline {
         }
     }
 
-    /// The pipeline's corpus database under `data_dir`. Mirrors
-    /// [`bookrack_config::Config::corpus_db`] and
-    /// [`bookrack_config::Config::papers_corpus_db`], which take a full
-    /// resolved `Config` this registry-driven path does not have.
-    pub fn corpus_db(self, data_dir: &Path) -> PathBuf {
+    /// The item kind the pipeline indexes.
+    pub fn kind(self) -> ItemKind {
         match self {
-            Pipeline::Books => data_dir.join("corpus.db"),
-            Pipeline::Papers => data_dir.join("papers_corpus.db"),
+            Pipeline::Books => ItemKind::Book,
+            Pipeline::Papers => ItemKind::Paper,
         }
     }
 
-    /// The pipeline's LanceDB directory under `data_dir`. Mirrors
-    /// [`bookrack_config::Config::lancedb_dir`] and
-    /// [`bookrack_config::Config::papers_lancedb_dir`].
+    /// The pipeline's stores under the data root `data_dir`.
+    pub fn stores(self, data_dir: &Path) -> KindStores {
+        KindStores::from_config(&Config::new(data_dir.to_path_buf()), self.kind())
+            .expect("an indexed pipeline's kind has stores of its own")
+    }
+
+    /// The pipeline's corpus database under `data_dir`.
+    pub fn corpus_db(self, data_dir: &Path) -> PathBuf {
+        self.stores(data_dir).corpus_db
+    }
+
+    /// The pipeline's LanceDB directory under `data_dir`.
     pub fn lancedb_dir(self, data_dir: &Path) -> PathBuf {
-        match self {
-            Pipeline::Books => data_dir.join("lancedb"),
-            Pipeline::Papers => data_dir.join("lancedb_papers"),
-        }
+        self.stores(data_dir).lancedb_dir
     }
 
     /// The stamps this binary would record for the pipeline after a

@@ -4,12 +4,13 @@
 //! report is built here and serialised by the `verify.run` control-plane
 //! method; nothing in this module prints.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bookrack_catalog::{Catalog, IntakeFilter};
 use bookrack_config::Config;
 use bookrack_core::ItemKind;
 use bookrack_corpus::Corpus;
+use bookrack_ops::KindStores;
 use bookrack_refs::Refs;
 use eyre::{Context, Result};
 
@@ -76,7 +77,7 @@ pub struct PipelineFindings {
 
 impl PipelineFindings {
     /// Presence of the two stores, before either is opened.
-    fn probe(paths: &PipelinePaths) -> Self {
+    fn probe(paths: &KindStores) -> Self {
         Self {
             catalog_missing: !paths.catalog_db.exists(),
             corpus_missing: !paths.corpus_db.exists(),
@@ -91,16 +92,6 @@ impl PipelineFindings {
     }
 }
 
-/// Where one pipeline keeps its stores and intake files.
-// Parallel implementation: kind-to-paths.
-struct PipelinePaths {
-    kind: ItemKind,
-    catalog_db: PathBuf,
-    corpus_db: PathBuf,
-    lancedb_dir: PathBuf,
-    intake_root: PathBuf,
-}
-
 /// Collect verifiable findings for every store under `cfg`. Each
 /// database is probed by file presence first and opened through its
 /// read-only door only when present, so verify neither materialises a
@@ -109,20 +100,9 @@ struct PipelinePaths {
 /// `not_initialised`; one store of a pipeline present without the
 /// other reports the absent one as missing instead of inventing it.
 pub fn build_verify_report(cfg: &Config) -> VerifyReport {
-    let books = PipelinePaths {
-        kind: ItemKind::Book,
-        catalog_db: cfg.catalog_db(),
-        corpus_db: cfg.corpus_db(),
-        lancedb_dir: cfg.lancedb_dir(),
-        intake_root: cfg.books_dir(),
-    };
-    let papers = PipelinePaths {
-        kind: ItemKind::Paper,
-        catalog_db: cfg.papers_catalog_db(),
-        corpus_db: cfg.papers_corpus_db(),
-        lancedb_dir: cfg.papers_lancedb_dir(),
-        intake_root: cfg.papers_dir(),
-    };
+    let [books, papers] = [ItemKind::Book, ItemKind::Paper].map(|kind| {
+        KindStores::from_config(cfg, kind).expect("books and papers have stores of their own")
+    });
     let mut report = VerifyReport {
         books: PipelineFindings::probe(&books),
         papers: PipelineFindings::probe(&papers),
@@ -134,8 +114,8 @@ pub fn build_verify_report(cfg: &Config) -> VerifyReport {
         return report;
     }
 
-    verify_pipeline(&mut report.books, &books);
-    verify_pipeline(&mut report.papers, &papers);
+    verify_pipeline(&mut report.books, ItemKind::Book, &books);
+    verify_pipeline(&mut report.papers, ItemKind::Paper, &papers);
     if !report.reference_missing {
         // The door checks the version stamp in both directions; the
         // error variants carry the found and supported versions.
@@ -151,7 +131,7 @@ pub fn build_verify_report(cfg: &Config) -> VerifyReport {
 /// probed: open each present store through its read-only door, scan
 /// the intake files its catalog names, and read its vector sidecar.
 // Parallel implementation: store-health.
-fn verify_pipeline(findings: &mut PipelineFindings, paths: &PipelinePaths) {
+fn verify_pipeline(findings: &mut PipelineFindings, kind: ItemKind, paths: &KindStores) {
     // Schema verification happens inside the open paths; surface success
     // as a one-liner per database, and any failure as a multi-line block.
     if !findings.catalog_missing {
@@ -162,13 +142,13 @@ fn verify_pipeline(findings: &mut PipelineFindings, paths: &PipelinePaths) {
                 // read. Both probes go through the same connection, so
                 // the first reason is kept and the second is dropped
                 // rather than overwriting it.
-                match catalog.count_intakes(paths.kind) {
+                match catalog.count_intakes(kind) {
                     Ok(count) => findings.intake_count = Some(count),
                     // The variants are wrappers, so the chain is
                     // flattened before it crosses the RPC boundary.
                     Err(e) => findings.intake_scan_error = Some(bookrack_core::error_chain(&e)),
                 }
-                match scan_intake_files(&catalog, paths.kind, &paths.intake_root) {
+                match scan_intake_files(&catalog, kind, &paths.intake_dir) {
                     Ok(missing) => findings.missing_intake_files = Some(missing),
                     Err(e) => {
                         findings.intake_scan_error.get_or_insert(format!("{e:#}"));

@@ -621,18 +621,6 @@ agreement = "divergent"
 exit = "search reads take the kind as a parameter"
 
 [[parallel]]
-id = "ops-open-catalog"
-summary = "read-only probes for one kind's catalog"
-sites = [
-  "crates/ops/src/reads/mod.rs::open_book_catalog",
-  "crates/ops/src/reads/mod.rs::open_papers_catalog",
-]
-reason = "transitional"
-detail = "the paper side also reports a missing papers backend"
-agreement = "divergent"
-exit = "one read view opens either catalog"
-
-[[parallel]]
 id = "ops-handle-pipeline"
 summary = "library-handle entry into each pipeline"
 sites = [
@@ -855,21 +843,6 @@ reason = "transitional"
 detail = "each gives a store that does not exist a different meaning"
 agreement = "divergent"
 exit = "store facts are read through one function in ops"
-
-[[parallel]]
-id = "kind-to-paths"
-summary = "the map from a kind to its stores' paths"
-sites = [
-  "crates/ops/src/lib.rs::PapersPaths",
-  "crates/runtime/src/profile.rs::Pipeline",
-  "crates/runtime/src/cmd/verify.rs::PipelinePaths",
-  "crates/ops/src/reads/passages.rs::read_context",
-  "crates/ops/src/reads/passages.rs::read_span",
-  "crates/cli/src/cmd/cli_client/listing.rs::Side",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one map keyed by kind lives in ops"
 
 [[parallel]]
 id = "recursive-walk"

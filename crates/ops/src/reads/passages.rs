@@ -8,8 +8,8 @@
 //! partition, so neither read takes an intake id: the book is implied
 //! and a forged pairing of book and node cannot be expressed.
 
-use bookrack_core::{ItemKind, KindedNodeId, NodeId};
-use bookrack_corpus::{Corpus, Node};
+use bookrack_core::{KindedNodeId, NodeId};
+use bookrack_corpus::Node;
 use bookrack_embed::Embedder;
 
 use crate::dto::{
@@ -33,7 +33,6 @@ use crate::{Caller, Ops, OpsError, Result};
 /// paper-kind node and this `Ops` was built without a papers backend.
 /// Returns [`OpsError::NoPassagesForKind`] for the reference kind,
 /// whose items have no corpus nodes.
-// Parallel implementation: kind-to-paths.
 pub fn read_context<E: Embedder>(
     ops: &Ops<E>,
     caller: &Caller,
@@ -57,16 +56,7 @@ pub fn read_context<E: Embedder>(
             let before = i64::from(before.min(MAX_CONTEXT_RADIUS));
             let after = i64::from(after.min(MAX_CONTEXT_RADIUS));
 
-            let corpus_path = match target.kind {
-                ItemKind::Book => ops.corpus_db(),
-                ItemKind::Paper => ops
-                    .papers_corpus_db()
-                    .ok_or(OpsError::PapersBackendNotConfigured)?,
-                ItemKind::Reference => {
-                    return Err(OpsError::NoPassagesForKind { kind: target.kind });
-                }
-            };
-            let corpus = Corpus::open_read_only(corpus_path)?;
+            let corpus = ops.read_view(target.kind)?.open_corpus()?;
             let id = target.node_id;
             let Some(anchor) = corpus.get_node(id)? else {
                 return Err(OpsError::NodeNotFound { node_id });
@@ -107,7 +97,6 @@ pub fn read_context<E: Embedder>(
 /// paper-kind node and this `Ops` was built without a papers backend.
 /// Returns [`OpsError::NoPassagesForKind`] for the reference kind,
 /// whose items have no corpus nodes.
-// Parallel implementation: kind-to-paths.
 pub fn read_span<E: Embedder>(
     ops: &Ops<E>,
     caller: &Caller,
@@ -125,16 +114,7 @@ pub fn read_span<E: Embedder>(
             "start_after": start_after,
         }),
         {
-            let corpus_path = match target.kind {
-                ItemKind::Book => ops.corpus_db(),
-                ItemKind::Paper => ops
-                    .papers_corpus_db()
-                    .ok_or(OpsError::PapersBackendNotConfigured)?,
-                ItemKind::Reference => {
-                    return Err(OpsError::NoPassagesForKind { kind: target.kind });
-                }
-            };
-            let corpus = Corpus::open_read_only(corpus_path)?;
+            let corpus = ops.read_view(target.kind)?.open_corpus()?;
             let id = target.node_id;
             let Some(node) = corpus.get_node(id)? else {
                 return Err(OpsError::NodeNotFound { node_id });

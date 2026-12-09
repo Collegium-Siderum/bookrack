@@ -23,7 +23,7 @@ use bookrack_ops::reads::papers::{
 use bookrack_ops::reads::papers_metadata::{
     list_paper_metadata, list_paper_pending_reviews, show_paper_audit_trail,
 };
-use bookrack_ops::{Caller, Ops, OpsError, PapersPaths};
+use bookrack_ops::{Caller, KindStores, Ops, OpsError};
 use tempfile::TempDir;
 
 /// A constant-vector embedder, so the fixture opens a warm `Library`
@@ -79,11 +79,11 @@ impl Fixture {
         )
         .with_papers(
             papers_library,
-            PapersPaths {
+            KindStores {
                 corpus_db: papers_corpus_db,
                 catalog_db: papers_catalog_db.clone(),
                 lancedb_dir: papers_lancedb,
-                papers_dir: tmp.path().join("papers"),
+                intake_dir: tmp.path().join("papers"),
             },
         );
         assert!(

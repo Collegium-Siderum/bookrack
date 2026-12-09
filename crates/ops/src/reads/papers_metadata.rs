@@ -29,7 +29,6 @@ use crate::dto::metadata_report::{MetadataListPage, PaperMetadataAuditReport};
 use crate::reads::metadata::{
     empty_page, list_metadata_inner, needs_review_filter, show_audit_trail_inner,
 };
-use crate::reads::open_papers_catalog;
 use crate::recorder::record_call_with_caller_sync;
 
 /// Recompute the metadata plausibility audit for one paper from its
@@ -54,7 +53,7 @@ pub fn show_paper_metadata_report<E: Embedder>(
         "library.show_paper_metadata_report",
         serde_json::json!({ "intake_id": intake_id }),
         {
-            let Some(catalog) = open_papers_catalog(ops)? else {
+            let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
                 return Err(OpsError::IntakeNotFound { intake_id });
             };
             let report = crate::pipeline::paper::reaudit::build_report(
@@ -104,7 +103,7 @@ pub fn show_paper_audit_trail<E: Embedder>(
         "library.show_paper_audit_trail",
         serde_json::json!({ "intake_id": intake_id }),
         {
-            let Some(catalog) = open_papers_catalog(ops)? else {
+            let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
                 return Err(OpsError::IntakeNotFound { intake_id });
             };
             show_audit_trail_inner(&catalog, intake_id)
@@ -139,7 +138,7 @@ pub fn list_paper_metadata<E: Embedder>(
             "offset": offset,
         }),
         {
-            let Some(catalog) = open_papers_catalog(ops)? else {
+            let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
                 return Ok(empty_page());
             };
             let confidence_in: Vec<&str> =
@@ -176,7 +175,7 @@ pub fn list_paper_pending_reviews<E: Embedder>(
         "library.list_paper_pending_reviews",
         serde_json::json!({ "limit": limit, "offset": offset }),
         {
-            let Some(catalog) = open_papers_catalog(ops)? else {
+            let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
                 return Ok(empty_page());
             };
             list_metadata_inner(

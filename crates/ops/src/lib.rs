@@ -61,6 +61,7 @@ pub use bookrack_metadata::paper::{
 };
 pub use bookrack_query::{Citation, SearchOptions};
 pub use dto::audit::Caller;
+pub use reads::view::KindStores;
 
 /// Why an op failed.
 #[derive(Debug, thiserror::Error)]
@@ -234,22 +235,6 @@ impl bookrack_core::Explain for OpsError {
 /// A fallible op.
 pub type Result<T> = std::result::Result<T, OpsError>;
 
-/// Paths the paper-side stack of an [`Ops`] is configured against.
-/// Mirrors the book-side path bundle (`corpus_db`, `catalog_db`,
-/// `lancedb_dir`, `books_dir`) but for the paper pipeline.
-// Parallel implementation: kind-to-paths.
-#[derive(Debug, Clone)]
-pub struct PapersPaths {
-    /// Path to `papers_corpus.db`.
-    pub corpus_db: PathBuf,
-    /// Path to `papers_catalog.db`.
-    pub catalog_db: PathBuf,
-    /// Directory hosting `lancedb_papers`.
-    pub lancedb_dir: PathBuf,
-    /// Opaque intake store under `<data>/papers/`.
-    pub papers_dir: PathBuf,
-}
-
 /// The reranker stage the search ops apply when the effective profile
 /// enables one: the client for the serving backend and the profile's
 /// candidate window. One stage serves both the book and paper sides —
@@ -276,13 +261,10 @@ pub struct RerankStage {
 /// pipeline does not pick up a paper handle by accident.
 pub struct Ops<E: Embedder> {
     library: Option<Library<E>>,
-    corpus_db: PathBuf,
-    catalog_db: PathBuf,
-    lancedb_dir: PathBuf,
-    books_dir: PathBuf,
+    books: KindStores,
     backup_dir: PathBuf,
     papers_library: Option<Library<E>>,
-    papers_paths: Option<PapersPaths>,
+    papers: Option<KindStores>,
     rerank: Option<RerankStage>,
 }
 
@@ -299,24 +281,26 @@ impl<E: Embedder> Ops<E> {
     ) -> Ops<E> {
         Ops {
             library: Some(library),
-            corpus_db,
-            catalog_db,
-            lancedb_dir: lancedb_dir.to_path_buf(),
-            books_dir,
+            books: KindStores {
+                catalog_db,
+                corpus_db,
+                lancedb_dir: lancedb_dir.to_path_buf(),
+                intake_dir: books_dir,
+            },
             backup_dir,
             papers_library: None,
-            papers_paths: None,
+            papers: None,
             rerank: None,
         }
     }
 
-    /// Attach a warm paper-side library and its paths to this `Ops`.
-    /// The book-side fields are unchanged; callers that should not
-    /// know about papers continue to see `papers_library() == None`
+    /// Attach a warm paper-side library and the paper stores to this
+    /// `Ops`. The book-side fields are unchanged; callers that should
+    /// not know about papers continue to see `papers_library() == None`
     /// and the paper-side path getters return `None`.
-    pub fn with_papers(mut self, library: Library<E>, paths: PapersPaths) -> Self {
+    pub fn with_papers(mut self, library: Library<E>, stores: KindStores) -> Self {
         self.papers_library = Some(library);
-        self.papers_paths = Some(paths);
+        self.papers = Some(stores);
         self
     }
 
@@ -348,13 +332,15 @@ impl<E: Embedder> Ops<E> {
     ) -> Ops<E> {
         Ops {
             library: None,
-            corpus_db,
-            catalog_db,
-            lancedb_dir: lancedb_dir.to_path_buf(),
-            books_dir,
+            books: KindStores {
+                catalog_db,
+                corpus_db,
+                lancedb_dir: lancedb_dir.to_path_buf(),
+                intake_dir: books_dir,
+            },
             backup_dir,
             papers_library: None,
-            papers_paths: None,
+            papers: None,
             rerank: None,
         }
     }
@@ -387,28 +373,28 @@ impl<E: Embedder> Ops<E> {
 
     /// Path to `papers_corpus.db`, when a papers backend is attached.
     pub(crate) fn papers_corpus_db(&self) -> Option<&Path> {
-        self.papers_paths.as_ref().map(|p| p.corpus_db.as_path())
+        self.papers.as_ref().map(|p| p.corpus_db.as_path())
     }
 
     /// Path to `papers_catalog.db`, when a papers backend is attached.
     pub(crate) fn papers_catalog_db(&self) -> Option<&Path> {
-        self.papers_paths.as_ref().map(|p| p.catalog_db.as_path())
+        self.papers.as_ref().map(|p| p.catalog_db.as_path())
     }
 
     /// Path to the `lancedb_papers` directory, when a papers backend
     /// is attached.
     pub(crate) fn papers_lancedb_dir(&self) -> Option<&Path> {
-        self.papers_paths.as_ref().map(|p| p.lancedb_dir.as_path())
+        self.papers.as_ref().map(|p| p.lancedb_dir.as_path())
     }
 
     /// Path to the opaque intake store at `<data>/papers/`, when a
     /// papers backend is attached.
     pub(crate) fn papers_dir(&self) -> Option<&Path> {
-        self.papers_paths.as_ref().map(|p| p.papers_dir.as_path())
+        self.papers.as_ref().map(|p| p.intake_dir.as_path())
     }
 
     pub(crate) fn corpus_db(&self) -> &Path {
-        &self.corpus_db
+        &self.books.corpus_db
     }
 
     /// The catalog database this `Ops` opens. Identifies which library
@@ -416,15 +402,15 @@ impl<E: Embedder> Ops<E> {
     /// [`bookrack_config::Config`] can check the two are the same
     /// library's.
     pub fn catalog_db(&self) -> &Path {
-        &self.catalog_db
+        &self.books.catalog_db
     }
 
     pub(crate) fn lancedb_dir(&self) -> &Path {
-        &self.lancedb_dir
+        &self.books.lancedb_dir
     }
 
     pub(crate) fn books_dir(&self) -> &Path {
-        &self.books_dir
+        &self.books.intake_dir
     }
 
     /// The directory a store of this library is snapshotted into
@@ -439,7 +425,11 @@ impl<E: Embedder> Ops<E> {
     /// `distill build / verify` invocation; no warm handle is held
     /// here because both call paths are stateless across requests.
     pub fn reference_db_path(&self) -> PathBuf {
-        let data_root = self.catalog_db.parent().unwrap_or_else(|| Path::new(""));
+        let data_root = self
+            .books
+            .catalog_db
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
         bookrack_config::reference_db_in(data_root)
     }
 

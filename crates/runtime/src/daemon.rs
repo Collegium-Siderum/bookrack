@@ -50,7 +50,7 @@ use bookrack_ops::pipeline::book::IngestParams;
 use bookrack_ops::pipeline::paper::GleanParams;
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{JobTemplates, LibraryHandle, LibraryRegistry, MountGuard, Mounted};
-use bookrack_ops::{Ops, PapersPaths};
+use bookrack_ops::{KindStores, Ops};
 use bookrack_query::Library;
 use bookrack_session::{
     RootLock, TtyLock, is_root_lock_conflict, resolve_runtime_dir, root_lock_path, tty_lock_name,
@@ -1378,12 +1378,8 @@ pub(crate) async fn build_library_handle(
                 .wrap_err("open papers query library"));
         }
     };
-    let papers_paths = PapersPaths {
-        corpus_db: cfg.papers_corpus_db(),
-        catalog_db: cfg.papers_catalog_db(),
-        lancedb_dir: cfg.papers_lancedb_dir(),
-        papers_dir: cfg.papers_dir(),
-    };
+    let papers_stores = KindStores::from_config(cfg, bookrack_core::ItemKind::Paper)
+        .expect("the paper kind has stores of its own");
 
     let ops = Ops::with_library(
         library,
@@ -1393,7 +1389,7 @@ pub(crate) async fn build_library_handle(
         cfg.books_dir(),
         cfg.backup_dir(),
     )
-    .with_papers(papers_library, papers_paths);
+    .with_papers(papers_library, papers_stores);
     let ops = match reranker_stage {
         Some(stage) => ops.with_reranker(stage.clone()),
         None => ops,
