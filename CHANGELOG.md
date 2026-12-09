@@ -799,12 +799,12 @@ release workflow extracts the matching section verbatim from this file.
 
 - **`library.info`, `index-profile current`, and `doctor` say why a
   catalog or corpus could not be opened.** The `catalog_error` and
-  `corpus_error` fields of `library.info`'s book and paper sections,
-  the `built_stamps_error` of `bookrack index-profile current`, and the
-  `doctor` row for a corpus it cannot open carried only the outer
-  message — `catalog database error`, `corpus error`, `corpus database
-  error` — while SQLite's own reason was the error's source and was
-  dropped. They now carry the flattened chain, the way `vectors_error`
+  `corpus_error` fields in the book and paper sections of
+  `library.info`, the `built_stamps_error` of `bookrack index-profile
+  current`, and the `doctor` row for a corpus it cannot open carried
+  only the outer message — `catalog database error`, `corpus error`,
+  `corpus database error` — while SQLite's own reason was the error's
+  source and was dropped. They now carry the flattened chain, the way `vectors_error`
   and `bookrack verify` already did.
 - **Reading a vector directory that holds nothing leaves it empty.** A
   read-only look at a `lancedb/` or `lancedb_papers/` directory that
