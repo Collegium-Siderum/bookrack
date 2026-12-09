@@ -815,6 +815,20 @@ release workflow extracts the matching section verbatim from this file.
   `--force`, ran the whole pipeline again instead of reporting
   `skipped_duplicate`. The reset now records the model on each item it
   brings back.
+- **A stamp mismatch names a step that repairs it.** The `-32018` a
+  library answers when its index stamps differ from this build's told
+  the operator to run `bookrack stamps reconcile`, which checks a
+  stamped corpus first and answers the same mismatch. The hint now
+  names the refresh: for `embed_model` or `vector_dim`, `bookrack
+  index-profile apply <profile>` with the profile the library is to
+  use; for `chunk_version` or `normalize_version`, `bookrack vectors
+  reset` or `bookrack papers vectors reset`. A failure met in an
+  `ingest` or `glean` job names that pipeline's command; elsewhere the
+  hint names both and points at `bookrack index-profile current` to
+  tell them apart. The hints for a vector store built at another
+  dimension, a sidecar naming an unknown ANN kind, a corpus at another
+  schema or without stamps, and a store too small for its index name the
+  paper commands too, and the ANN one now passes `--library`.
 - **`library.info`, `index-profile current`, and `doctor` say why a
   catalog or corpus could not be opened.** The `catalog_error` and
   `corpus_error` fields in the book and paper sections of

@@ -102,4 +102,37 @@ mod tests {
             Some(report.normalize_version.to_string())
         );
     }
+
+    /// A book corpus stamped under another chunk version is checked
+    /// before anything is written: the reconcile answers with the stamp
+    /// mismatch and leaves the stamp as it was.
+    #[tokio::test]
+    async fn reconcile_refuses_a_corpus_stamped_under_another_chunk_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::new(dir.path().to_path_buf());
+        let daemon = crate::cmd::test_fixtures::daemon_at(EmbedStub::shared().url());
+        reconcile(&cfg, &daemon).await.expect("stamp the corpus");
+        Corpus::open_for_write(&cfg.corpus_db())
+            .expect("open the corpus")
+            .meta_set(CHUNK_VERSION_KEY, "0")
+            .expect("move the chunk stamp");
+
+        let err = reconcile(&cfg, &daemon)
+            .await
+            .expect_err("a stamped corpus is checked before it is written");
+
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<bookrack_corpus::CorpusError>(),
+                Some(bookrack_corpus::CorpusError::IndexStampMismatch { key, .. })
+                    if *key == CHUNK_VERSION_KEY
+            )),
+            "{err:#}"
+        );
+        let corpus = Corpus::open_for_write(&cfg.corpus_db()).expect("reopen the corpus");
+        assert_eq!(
+            corpus.meta_get(CHUNK_VERSION_KEY).expect("read the stamp"),
+            Some("0".to_string())
+        );
+    }
 }

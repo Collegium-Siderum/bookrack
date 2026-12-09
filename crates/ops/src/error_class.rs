@@ -188,13 +188,13 @@ pub fn classify_leaf_cause(cause: &(dyn Error + 'static)) -> ControlFlow<Option<
         return ControlFlow::Break(Some(from_query(e)));
     }
     if let Some(e) = cause.downcast_ref::<VectorsError>() {
-        return ControlFlow::Break(Some(from_vectors(e)));
+        return ControlFlow::Break(Some(from_vectors(e, Side::Either)));
     }
     if let Some(e) = cause.downcast_ref::<CatalogError>() {
         return ControlFlow::Break(Some(from_catalog(e)));
     }
     if let Some(e) = cause.downcast_ref::<CorpusError>() {
-        return ControlFlow::Break(Some(from_corpus(e)));
+        return ControlFlow::Break(Some(from_corpus(e, Side::Either)));
     }
     if let Some(e) = cause.downcast_ref::<RefsError>() {
         return ControlFlow::Break(from_refs(e));
@@ -392,8 +392,8 @@ pub fn from_ops(e: &OpsError) -> ClassifiedError {
     match e {
         Query(e) => return from_query(e),
         Catalog(e) => return from_catalog(e),
-        Corpus(e) => return from_corpus(e),
-        Vectors(e) => return from_vectors(e),
+        Corpus(e) => return from_corpus(e, Side::Either),
+        Vectors(e) => return from_vectors(e, Side::Either),
         Rerank(e) => return from_rerank(e),
         // The report inside is opaque to this `match`, so nothing has
         // judged what it holds: the fault kind is a fallback, not a
@@ -454,8 +454,8 @@ fn from_ingest(e: &IngestError) -> ClassifiedError {
     match e {
         Embed(e) => return from_embed(e),
         Catalog(e) => return from_catalog(e),
-        Corpus(e) => return from_corpus(e),
-        Vectors(e) => return from_vectors(e),
+        Corpus(e) => return from_corpus(e, Side::Books),
+        Vectors(e) => return from_vectors(e, Side::Books),
         _ => {}
     }
     let kind = match e {
@@ -482,8 +482,8 @@ fn from_glean(e: &GleanError) -> ClassifiedError {
     match e {
         Embed(e) => return from_embed(e),
         Catalog(e) => return from_catalog(e),
-        Corpus(e) => return from_corpus(e),
-        Vectors(e) => return from_vectors(e),
+        Corpus(e) => return from_corpus(e, Side::Papers),
+        Vectors(e) => return from_vectors(e, Side::Papers),
         _ => {}
     }
     let kind = match e {
@@ -508,8 +508,8 @@ fn from_glean(e: &GleanError) -> ClassifiedError {
 fn from_query(e: &QueryError) -> ClassifiedError {
     match e {
         QueryError::Embed(e) => from_embed(e),
-        QueryError::Vectors(e) => from_vectors(e),
-        QueryError::Corpus(e) => from_corpus(e),
+        QueryError::Vectors(e) => from_vectors(e, Side::Either),
+        QueryError::Corpus(e) => from_corpus(e, Side::Either),
         QueryError::Catalog(e) => from_catalog(e),
         QueryError::Search(e) => from_search(e),
         QueryError::EmptyProbe => ClassifiedError::new(ErrorKind::Internal, e.explain()),
@@ -531,8 +531,8 @@ fn from_query(e: &QueryError) -> ClassifiedError {
 fn from_search(e: &SearchError) -> ClassifiedError {
     match e {
         SearchError::Embed(e) => from_embed(e),
-        SearchError::Vectors(e) => from_vectors(e),
-        SearchError::Corpus(e) => from_corpus(e),
+        SearchError::Vectors(e) => from_vectors(e, Side::Either),
+        SearchError::Corpus(e) => from_corpus(e, Side::Either),
         SearchError::Catalog(e) => from_catalog(e),
         SearchError::EmptyQuery => ClassifiedError::new(ErrorKind::InvalidParams, e.explain()),
         SearchError::EmptyEmbedding => ClassifiedError::new(ErrorKind::Internal, e.explain()),
@@ -540,7 +540,63 @@ fn from_search(e: &SearchError) -> ClassifiedError {
     }
 }
 
-/// Judge a leaf `VectorsError`.
+/// The pipeline whose store a leaf failure was met in, as far as the
+/// cause chain shows it: a pipeline wrapper names one, and a bare leaf,
+/// or one under a wrapper both pipelines share, names neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Books,
+    Papers,
+    Either,
+}
+
+impl Side {
+    /// The command `bookrack <verb> --library <name>` for this side's
+    /// store, quoted. With no side shown, the book command, with its
+    /// paper peer beside it.
+    fn command(self, verb: &str) -> String {
+        match self {
+            Side::Books => format!("`bookrack {verb} --library <name>`"),
+            Side::Papers => format!("`bookrack papers {verb} --library <name>`"),
+            Side::Either => format!(
+                "`bookrack {verb} --library <name>` (`bookrack papers {verb} --library <name>` \
+                 for papers)"
+            ),
+        }
+    }
+}
+
+/// The step for a corpus whose `key` stamp differs from this build's.
+///
+/// `stamps reconcile` checks a stamped corpus before it writes and
+/// refuses this same mismatch, so the step is the refresh itself. A
+/// moved model or width is the library's index profile against its
+/// store, and applying the profile the library is to use re-embeds
+/// both pipelines. A moved chunk or normalize version is re-chunked by
+/// the pipeline's reset; a re-embed keeps the stored chunks and meets
+/// the same stamp. With no side shown, the step names both resets and
+/// where the differing stamp is reported.
+fn stamp_mismatch_hint(key: &str, side: Side) -> String {
+    if key == bookrack_corpus::EMBED_MODEL_KEY || key == bookrack_corpus::VECTOR_DIM_KEY {
+        return String::from(
+            "Run `bookrack index-profile apply <profile> --library <name>` with the profile \
+             the library is to use; it re-embeds what was built under another model or width.",
+        );
+    }
+    let reset = format!(
+        "Run {} to re-chunk and re-embed under this build's `{key}`.",
+        side.command("vectors reset")
+    );
+    match side {
+        Side::Books | Side::Papers => reset,
+        Side::Either => format!(
+            "{reset} `bookrack index-profile current --library <name>` shows which store \
+             carries the other stamp."
+        ),
+    }
+}
+
+/// Judge a leaf `VectorsError` met through `side`'s pipeline.
 ///
 /// The type has no `Explain` impl, so the summary is the flattened
 /// chain. The variants whose next step is "change what you passed"
@@ -548,23 +604,25 @@ fn from_search(e: &SearchError) -> ClassifiedError {
 /// build, a rebuild, a reset — are an unusable state, since calling
 /// them caller input would misdirect the caller, and calling them a
 /// fault would hide a step that exists. Both kinds carry that step as
-/// the hint. Everything else is a fault.
-fn from_vectors(e: &VectorsError) -> ClassifiedError {
+/// the hint, naming `side`'s command. Everything else is a fault.
+fn from_vectors(e: &VectorsError, side: Side) -> ClassifiedError {
     use VectorsError::*;
     let problem = Problem::from_error_chain(e);
     match e {
         UnknownAnnKind(_) => ClassifiedError::new(
             ErrorKind::StateUnusable,
-            problem.hint(
-                "Run a bookrack build that knows this ANN kind, or run `bookrack vectors \
-                 rebuild` to rewrite the index and its `vectors_meta.json` sidecar.",
-            ),
+            problem.hint(format!(
+                "Run a bookrack build that knows this ANN kind, or run {} to rewrite the \
+                 index and its `vectors_meta.json` sidecar.",
+                side.command("vectors rebuild")
+            )),
         ),
         DimensionMismatch { expected, .. } => ClassifiedError::new(
             ErrorKind::StateUnusable,
             problem.hint(format!(
-                "Run `bookrack vectors reset --library <name>` to re-embed every chunk at the configured \
-                 model's dimension; the store was built at {expected}."
+                "Run {} to re-embed every chunk at the configured model's dimension; the \
+                 store was built at {expected}.",
+                side.command("vectors reset")
             )),
         ),
         ReaderTooOld { required, .. } => ClassifiedError::new(
@@ -612,7 +670,7 @@ fn from_vectors(e: &VectorsError) -> ClassifiedError {
             ..
         } => ClassifiedError::new(
             ErrorKind::InvalidParams,
-            problem.hint(too_few_vectors_hint(*rows, *required, limit)),
+            problem.hint(too_few_vectors_hint(*rows, *required, limit, side)),
         ),
         _ => ClassifiedError::new(ErrorKind::Internal, problem),
     }
@@ -620,19 +678,20 @@ fn from_vectors(e: &VectorsError) -> ClassifiedError {
 
 /// The way forward from a store too small for the requested index:
 /// only the routes that can succeed on `rows` vectors.
-fn too_few_vectors_hint(rows: u64, required: u64, limit: &TrainingLimit) -> String {
-    const KEEP_SCAN: &str = "To keep searching by exhaustive scan instead, run `bookrack vectors \
-                             drop --library <name>` (`bookrack papers vectors drop --library \
-                             <name>` for papers).";
+fn too_few_vectors_hint(rows: u64, required: u64, limit: &TrainingLimit, side: Side) -> String {
+    let keep_scan = format!(
+        "To keep searching by exhaustive scan instead, run {}.",
+        side.command("vectors drop")
+    );
     if rows == 0 {
         return format!(
-            "The store holds no vectors yet; ingest before building an index. {KEEP_SCAN}"
+            "The store holds no vectors yet; ingest before building an index. {keep_scan}"
         );
     }
     match limit {
         TrainingLimit::Partitions { .. } => format!(
             "Lower `num_partitions` to at most {rows}, or ingest more before rebuilding. \
-             {KEEP_SCAN}"
+             {keep_scan}"
         ),
         TrainingLimit::PqCodebook {
             num_bits,
@@ -648,7 +707,7 @@ fn too_few_vectors_hint(rows: u64, required: u64, limit: &TrainingLimit) -> Stri
             };
             format!(
                 "A {num_bits}-bit PQ codebook needs at least {required} vectors. Choose a kind \
-                 without PQ, or ingest more before rebuilding.{narrower} {KEEP_SCAN}"
+                 without PQ, or ingest more before rebuilding.{narrower} {keep_scan}"
             )
         }
     }
@@ -727,23 +786,21 @@ fn from_refs(e: &RefsError) -> Option<ClassifiedError> {
     ))
 }
 
-/// Judge a leaf `CorpusError`. Same contract as [`from_vectors`].
-fn from_corpus(e: &CorpusError) -> ClassifiedError {
+/// Judge a leaf `CorpusError` met through `side`'s pipeline. Same
+/// contract as [`from_vectors`].
+fn from_corpus(e: &CorpusError, side: Side) -> ClassifiedError {
     let problem = Problem::from_error_chain(e);
     match e {
         CorpusError::SchemaMismatch { .. } | CorpusError::IndexNotStamped => ClassifiedError::new(
             ErrorKind::StateUnusable,
-            problem.hint(
-                "Run `bookrack corpus rebuild --library <name>` to rewrite the corpus at this build's \
-                     schema and stamps.",
-            ),
+            problem.hint(format!(
+                "Run {} to rewrite the corpus at this build's schema and stamps.",
+                side.command("corpus rebuild")
+            )),
         ),
         CorpusError::IndexStampMismatch { key, .. } => ClassifiedError::new(
             ErrorKind::StateUnusable,
-            problem.hint(format!(
-                "Run `bookrack stamps reconcile --library <name>` to see what the `{key}` stamp invalidates, \
-                 then the refresh command it names."
-            )),
+            problem.hint(stamp_mismatch_hint(key, side)),
         ),
         CorpusError::ReaderTooOld { required, .. } => ClassifiedError::new(
             ErrorKind::StateUnusable,
@@ -753,7 +810,8 @@ fn from_corpus(e: &CorpusError) -> ClassifiedError {
         ),
         CorpusError::InvalidIntakeId(_) => ClassifiedError::new(
             ErrorKind::InvalidParams,
-            problem.hint("Pass a positive intake id; `bookrack list --library <name>` prints them."),
+            problem
+                .hint("Pass a positive intake id; `bookrack list --library <name>` prints them."),
         ),
         _ => ClassifiedError::new(ErrorKind::Internal, problem),
     }
@@ -1488,6 +1546,156 @@ mod tests {
                 "{label}: a state kind without the operator's next step"
             );
             assert!(!data(&c).retryable, "{label}");
+        }
+    }
+
+    fn hint_of(err: impl Into<Report>) -> String {
+        let c = classified(err);
+        assert_eq!(c.kind, ErrorKind::StateUnusable, "{}", c.problem.summary);
+        c.problem.data.hint.expect("a state kind carries a hint")
+    }
+
+    fn mismatch(key: &'static str) -> CorpusError {
+        CorpusError::IndexStampMismatch {
+            key,
+            found: "found".into(),
+            expected: "expected".into(),
+        }
+    }
+
+    const STAMP_KEYS: [&str; 4] = [
+        "embed_model",
+        "vector_dim",
+        "chunk_version",
+        "normalize_version",
+    ];
+
+    /// `stamps reconcile` checks a stamped corpus against this build
+    /// before it writes, so it answers a stamp mismatch with that same
+    /// mismatch: no hint for one points at it, whichever pipeline the
+    /// failure came through.
+    #[test]
+    fn a_stamp_mismatch_hint_names_no_step_that_refuses_the_same_mismatch() {
+        for key in STAMP_KEYS {
+            for (label, err) in [
+                ("bare", Report::from(mismatch(key))),
+                ("ingest", IngestError::Corpus(mismatch(key)).into()),
+                ("glean", GleanError::Corpus(mismatch(key)).into()),
+                (
+                    "ops > query",
+                    OpsError::Query(QueryError::Corpus(mismatch(key))).into(),
+                ),
+            ] {
+                let hint = hint_of(err);
+                assert!(
+                    !hint.contains("stamps reconcile"),
+                    "{key} ({label}): the hint names a command that refuses the same mismatch: \
+                     {hint}"
+                );
+            }
+        }
+    }
+
+    /// A library embedded under another model or width than its profile
+    /// declares is brought in line by applying the profile it is to
+    /// use, which covers both pipelines.
+    #[test]
+    fn a_moved_model_or_width_points_at_the_index_profile() {
+        for key in ["embed_model", "vector_dim"] {
+            for (label, err) in [
+                ("bare", Report::from(mismatch(key))),
+                ("glean", GleanError::Corpus(mismatch(key)).into()),
+            ] {
+                let hint = hint_of(err);
+                assert!(
+                    hint.contains("`bookrack index-profile apply <profile> --library <name>`"),
+                    "{key} ({label}): {hint}"
+                );
+            }
+        }
+    }
+
+    /// A chunk or normalize version this build does not write is
+    /// repaired by re-chunking, which only the reset of the pipeline the
+    /// failure came through does. With no pipeline on the chain, both
+    /// resets are named.
+    #[test]
+    fn a_moved_chunk_or_normalize_version_names_the_reset_of_its_pipeline() {
+        const BOOKS: &str = "`bookrack vectors reset --library <name>`";
+        const PAPERS: &str = "`bookrack papers vectors reset --library <name>`";
+        for key in ["chunk_version", "normalize_version"] {
+            let books = hint_of(IngestError::Corpus(mismatch(key)));
+            assert!(
+                books.contains(BOOKS) && !books.contains(PAPERS),
+                "{key}: {books}"
+            );
+            let papers = hint_of(GleanError::Corpus(mismatch(key)));
+            assert!(
+                papers.contains(PAPERS) && !papers.contains(BOOKS),
+                "{key}: {papers}"
+            );
+            let either = hint_of(mismatch(key));
+            assert!(
+                either.contains(BOOKS) && either.contains(PAPERS),
+                "{key}: {either}"
+            );
+        }
+    }
+
+    /// A vector store or corpus state met through one pipeline's
+    /// wrapper names that pipeline's command.
+    #[test]
+    fn a_store_state_names_the_command_of_the_pipeline_it_came_through() {
+        let dimension = || VectorsError::DimensionMismatch {
+            got: 768,
+            expected: 1024,
+        };
+        let ann = || VectorsError::UnknownAnnKind("hyperspace".into());
+        let schema = || CorpusError::SchemaMismatch {
+            found: "v0".into(),
+            expected: 4,
+        };
+        let cases: Vec<(&str, Report, &str)> = vec![
+            (
+                "dimension (ingest)",
+                IngestError::Vectors(dimension()).into(),
+                "`bookrack vectors reset --library <name>`",
+            ),
+            (
+                "dimension (glean)",
+                GleanError::Vectors(dimension()).into(),
+                "`bookrack papers vectors reset --library <name>`",
+            ),
+            (
+                "ann kind (ingest)",
+                IngestError::Vectors(ann()).into(),
+                "`bookrack vectors rebuild --library <name>`",
+            ),
+            (
+                "ann kind (glean)",
+                GleanError::Vectors(ann()).into(),
+                "`bookrack papers vectors rebuild --library <name>`",
+            ),
+            (
+                "schema (ingest)",
+                IngestError::Corpus(schema()).into(),
+                "`bookrack corpus rebuild --library <name>`",
+            ),
+            (
+                "schema (glean)",
+                GleanError::Corpus(schema()).into(),
+                "`bookrack papers corpus rebuild --library <name>`",
+            ),
+        ];
+        for (label, err, command) in cases {
+            let hint = hint_of(err);
+            assert!(hint.contains(command), "{label}: {hint}");
+            let other = if command.contains("papers") {
+                command.replace("bookrack papers ", "bookrack ")
+            } else {
+                command.replace("bookrack ", "bookrack papers ")
+            };
+            assert!(!hint.contains(&other), "{label}: names {other}: {hint}");
         }
     }
 

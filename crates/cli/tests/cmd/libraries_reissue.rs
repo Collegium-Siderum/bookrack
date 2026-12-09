@@ -556,7 +556,8 @@ async fn a_reference_the_registry_still_caches_mounts_as_before() {
 }
 
 /// A default library whose chunk stamp is behind this build is a stamp
-/// mismatch, as before: its vectors were built under the default model.
+/// mismatch, as before: its vectors were built under the default model,
+/// and the repair re-chunks them.
 #[tokio::test]
 async fn a_default_library_behind_on_a_chunk_stamp_is_still_a_stamp_mismatch() {
     let world = World::new();
@@ -579,8 +580,12 @@ async fn a_default_library_behind_on_a_chunk_stamp_is_still_a_stamp_mismatch() {
         .expect("daemon stops on SIGTERM");
 
     assert!(
-        refused.contains("stamps reconcile"),
+        refused.contains("vectors reset"),
         "a stale chunk stamp keeps the stamp repair: {refused}"
+    );
+    assert!(
+        !refused.contains("stamps reconcile"),
+        "the repair is not a command that refuses the same stamp: {refused}"
     );
     assert!(
         !refused.contains("libraries reissue"),
