@@ -731,7 +731,7 @@ sites = [
   "crates/ops/src/pipeline/paper/reset.rs",
 ]
 reason = "transitional"
-detail = "the destructive part differs only in the kind; each side derives the chunks to re-embed from its own kind's tree"
+detail = "the destructive part differs only in the kind; each side derives the chunks to re-embed from its own kind's tree. With nothing to chunk the two part on purpose: a paper without an abstract ends Embedded with no rows, as its glean leaves it, while a book stays Extracted, since its ingest refuses a tree without prose"
 agreement = "divergent"
 exit = "the pipeline takes the kind as a parameter"
 

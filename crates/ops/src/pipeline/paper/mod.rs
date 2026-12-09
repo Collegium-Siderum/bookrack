@@ -894,6 +894,14 @@ fn current_parent(subsection: Option<usize>, section: Option<usize>) -> (Option<
     }
 }
 
+/// The content namespace, and so the `stable_anchor`, of a paper's
+/// abstract leaf. [`build_structure`] writes it only on the abstract
+/// leaf, so a leaf carrying it is the abstract and a tree with no leaf
+/// carrying it has none.
+pub(crate) fn abstract_anchor(intake_id: i64) -> String {
+    format!("intake:{intake_id}:abstract")
+}
+
 /// Build the paper's tree. Walks the heading-colored block stream with
 /// a small state machine: a `Heading{1}` block opens a Section under
 /// the Work root, a `Heading{2}` block opens a Subsection under the
@@ -935,10 +943,7 @@ pub(crate) fn build_structure(
 
     if let Some(text) = abstract_trimmed {
         let plan_idx = plans.len();
-        plans.push(PendingNode::abstract_leaf(
-            text,
-            format!("intake:{intake_id}:abstract"),
-        ));
+        plans.push(PendingNode::abstract_leaf(text, abstract_anchor(intake_id)));
         abstract_plan_idx = Some(plan_idx);
     }
 

@@ -797,6 +797,16 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **`papers vectors reset` no longer embeds body text as the abstract
+  of a paper that has none.** The reset took the first leaf of each
+  paper's tree for its abstract. In a paper with no abstract that leaf
+  is body text: when it was a paragraph, the reset embedded it and a
+  search cited it as the paper's abstract; when it was a heading or a
+  caption, the paper was left at `Extracted`, and `--resume` never
+  brought it back. Such a paper now ends the reset as `glean` left it,
+  `Embedded` with no vector rows, and the reply's `skipped_empty` lists
+  only papers with no corpus tree at all. Rows already written this way
+  are removed by running `bookrack papers vectors reset` again.
 - **`library.info`, `index-profile current`, and `doctor` say why a
   catalog or corpus could not be opened.** The `catalog_error` and
   `corpus_error` fields in the book and paper sections of

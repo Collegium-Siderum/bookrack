@@ -2,18 +2,20 @@
 
 //! The two stages the paper pipeline shares with the book pipeline,
 //! seen through the paper entry point: the decision that a resubmitted
-//! source needs no rerun, and the embed stage.
+//! source needs no rerun, and the embed stage; and a vector reset of
+//! what the pipeline wrote.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bookrack_catalog::Catalog;
+use bookrack_catalog::{Catalog, IntakeStatus};
 use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_corpus::{CHUNK_VERSION_KEY, Corpus, NORMALIZE_VERSION_KEY};
 use bookrack_embed::{Embedder, Result as EmbedResult};
 use bookrack_ops::pipeline::paper::reembed::reembed_paper;
+use bookrack_ops::pipeline::paper::reset::reset_and_rechunk;
 use bookrack_ops::pipeline::paper::{
     GleanError, GleanParams, GleanReport, glean_paper, glean_paper_with_progress,
 };
@@ -298,6 +300,70 @@ async fn a_paper_without_an_abstract_is_a_noop_once_its_library_is_stamped() {
     let second = fx.glean().await.expect("resubmit");
     assert!(second.no_op, "{second:?}");
     assert_eq!(second.intake_id, first.intake_id);
+}
+
+/// A reset brings a paper with no abstract back to where its glean
+/// left it: `Embedded`, with no rows. The body text its tree opens
+/// with is not taken for an abstract.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_leaves_a_paper_without_an_abstract_as_its_glean_did() {
+    if !bookrack_extract::pdfium_gate::available() {
+        eprintln!("pdfium binary not available; skipping");
+        return;
+    }
+    let mut fx = Fixture::at(without_abstract());
+    let bare = fx
+        .glean()
+        .await
+        .expect("glean the paper without an abstract");
+    assert_eq!(bare.chunks_written, 0);
+    fx.file = fx.papers_dir.with_file_name("with_abstract.txt");
+    std::fs::write(&fx.file, WITH_ABSTRACT).expect("write paper");
+    let stamping = fx.glean().await.expect("glean a paper with an abstract");
+    assert_eq!(stamping.chunks_written, 1);
+    let sent_by_glean = fx.embedder.sent();
+
+    let report = reset_and_rechunk(
+        &fx.catalog,
+        &mut fx.corpus,
+        &fx.lancedb_dir,
+        &fx.embedder,
+        &GleanParams::default().embed,
+        false,
+    )
+    .await
+    .expect("reset");
+
+    let status = fx
+        .catalog
+        .intake_by_id(bare.intake_id)
+        .expect("read intake")
+        .expect("intake row")
+        .status;
+    assert_eq!(status, IntakeStatus::Embedded, "{report:?}");
+    let rows = ChunkReader::open(&fx.lancedb_dir)
+        .await
+        .expect("open store")
+        .expect("chunks table")
+        .scan_partition(PartitionIdx::new(bare.intake_id))
+        .await
+        .expect("scan");
+    assert!(
+        rows.is_empty(),
+        "the reset embedded {} row(s) for a paper its glean gave none: {:?}",
+        rows.len(),
+        rows.iter().map(|row| &row.text).collect::<Vec<_>>()
+    );
+    assert!(report.skipped_empty.is_empty(), "{report:?}");
+    assert_eq!(report.chunks_written, 1, "{report:?}");
+    let mut sent_by_both = sent_by_glean.clone();
+    sent_by_both.extend(sent_by_glean);
+    sent_by_both.sort();
+    assert_eq!(
+        fx.embedder.sent(),
+        sent_by_both,
+        "the reset sends what the glean sent, and nothing else"
+    );
 }
 
 const SECOND_PAPER: &str = "Another Synthetic Paper\n\n\

@@ -4,7 +4,8 @@
 //! paper pipeline: drops the chunks table, demotes every `Embedded`
 //! paper intake to `Extracted`, then re-chunks the abstract leaf of
 //! each one under the current [`bookrack_text::CHUNK_VERSION`] and re-embeds it under
-//! the active embedder.
+//! the active embedder. A paper with no abstract leaf is brought back to
+//! `Embedded` with no rows, as its glean left it.
 
 // Parallel implementation: pipeline-reset.
 
@@ -13,7 +14,7 @@ use std::time::Instant;
 
 use bookrack_catalog::{Catalog, IntakeStatus};
 use bookrack_config::EmbedConfig;
-use bookrack_core::{ItemKind, NodeType, PartitionIdx};
+use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_corpus::Corpus;
 use bookrack_embed::Embedder;
 use bookrack_vectors::ChunkStore;
@@ -21,24 +22,32 @@ use bookrack_vectors::ChunkStore;
 use bookrack_text::{ChunkLeaf, plan_chunks};
 
 use crate::pipeline::common::embed::{EmbedSource, embed_chunks};
-use crate::pipeline::paper::{ChunkParams, GleanError, Result, audit_as, new_run_id};
+use crate::pipeline::paper::{
+    ChunkParams, GleanError, Result, abstract_anchor, audit_as, new_run_id,
+};
 
 /// What one [`reset_and_rechunk`] call produced.
 #[derive(Debug, Clone, Default)]
 pub struct ResetReport {
-    /// Intakes that were re-embedded under the new model.
+    /// Intakes brought back to `Embedded` under the new model. A paper
+    /// with no abstract leaf counts here with no rows written.
     pub intakes_reembedded: usize,
     /// Total chunk rows written across all re-embedded intakes.
     pub chunks_written: usize,
-    /// Intakes whose corpus tree carried no abstract leaf, so
-    /// chunking produced no plans. Their catalog status is left at
-    /// `Extracted` so a follow-up can pick them up.
+    /// Intakes with no corpus tree to re-chunk from. Their catalog
+    /// status is left at `Extracted` so a follow-up can pick them up.
     pub skipped_empty: Vec<i64>,
 }
 
 /// Drop `lancedb_papers`'s chunks table, demote every `Embedded`
 /// paper intake to `Extracted`, then re-chunk and re-embed each from
 /// its abstract leaf in `papers_corpus`.
+///
+/// The abstract leaf is recognised by its anchor, not by its position:
+/// a paper with no abstract starts its tree with body text at the same
+/// position. Such a paper plans no chunks and ends at `Embedded` with
+/// no rows, the state `glean_paper` leaves it in. Only an intake with
+/// no tree at all is left at `Extracted`.
 ///
 /// On `resume = false`:
 ///   1. clears the corpus `index_meta` stamps,
@@ -83,30 +92,32 @@ pub async fn reset_and_rechunk<E: Embedder>(
         let work_root = PartitionIdx::new(intake_id).root();
         let work_root_raw = work_root.get();
 
+        // With no tree there is nothing to re-chunk from: the intake
+        // stays at `Extracted` for a follow-up once the tree is rebuilt.
+        if corpus.get_node(work_root)?.is_none() {
+            report.skipped_empty.push(intake_id);
+            continue;
+        }
+
         let started = Instant::now();
-        // The abstract leaf is the leaf at toc position 0. Other leaf
-        // kinds (heading, caption) are not chunked, so an empty result
-        // or a non-Paragraph hit means there was no abstract on the
-        // original glean run either; matches `glean_paper`'s
-        // chunks_written = 0 branch.
+        // The abstract leaf, when the paper has one, is the leaf at toc
+        // position 0 and carries the abstract anchor. A first leaf
+        // without that anchor is body text, a heading, or a caption of
+        // a paper with no abstract: it plans no chunks, and the paper
+        // ends at `Embedded` with no rows, as `glean_paper` leaves it.
+        let anchor = abstract_anchor(intake_id);
         let leaves = corpus.leaves_in_doc_span(work_root, 0, 0, 1)?;
-        let leaf = match leaves.first() {
-            Some(leaf) if matches!(leaf.node_type, NodeType::Paragraph) => leaf,
-            _ => {
-                report.skipped_empty.push(intake_id);
-                continue;
-            }
+        let plans = match leaves.first() {
+            Some(leaf) if leaf.stable_anchor.as_deref() == Some(anchor.as_str()) => plan_chunks(
+                &[ChunkLeaf {
+                    node_id: leaf.node_id,
+                    parent_id: None,
+                    text: leaf.text_content.as_deref().unwrap_or_default(),
+                }],
+                &chunk_params,
+            ),
+            _ => Vec::new(),
         };
-        let leaf_id = leaf.node_id;
-        let abstract_text = leaf.text_content.clone().unwrap_or_default();
-        let plans = plan_chunks(
-            &[ChunkLeaf {
-                node_id: leaf_id,
-                parent_id: None,
-                text: &abstract_text,
-            }],
-            &chunk_params,
-        );
         audit_as(
             catalog,
             "glean-reset",
@@ -120,11 +131,9 @@ pub async fn reset_and_rechunk<E: Embedder>(
             Some(format!(r#"{{"chunks":{}}}"#, plans.len())),
             None,
         );
-        if plans.is_empty() {
-            report.skipped_empty.push(intake_id);
-            continue;
-        }
 
+        // An empty plan list returns an empty run without touching a
+        // store, so a paper with no abstract is audited as its glean was.
         let started = Instant::now();
         let embed_run = match embed_chunks(
             &plans,
@@ -187,6 +196,7 @@ mod tests {
     use bookrack_catalog::NewIntake;
     use bookrack_corpus::{EMBED_MODEL_KEY, VECTOR_DIM_KEY};
     use bookrack_embed::{EmbedError, Result as EmbedResult};
+    use bookrack_extract::{Block, BlockKind};
     use bookrack_vectors::ChunkReader;
 
     use crate::pipeline::paper::{GleanError, build_structure};
@@ -242,6 +252,9 @@ mod tests {
 
     const ABSTRACT: &str = "Synthetic abstract prose, long enough for the \
          chunk planner to emit at least one span for the embed step.";
+
+    const BODY: &str = "Synthetic body prose opening a paper that carries no \
+         abstract, long enough for the chunk planner to emit a span.";
 
     /// Seed one paper intake to `Embedded` through the production write
     /// path: real structure build, real chunk plan, real embed+write.
@@ -457,8 +470,108 @@ mod tests {
         assert_eq!(status_of(&catalog, a), IntakeStatus::Embedded);
     }
 
+    /// Seed one paper intake whose glean found no abstract, through the
+    /// production tree builder, and leave it where `glean_paper` leaves
+    /// such a paper: `Embedded`, with no chunk rows.
+    fn seed_without_abstract(
+        catalog: &mut Catalog,
+        corpus: &mut Corpus,
+        sha: &str,
+        blocks: &[Block],
+    ) -> i64 {
+        let intake_id = catalog
+            .register_intake(
+                ItemKind::Paper,
+                &NewIntake::new(sha.to_string()).format("pdf".to_string()),
+            )
+            .expect("register")
+            .intake()
+            .intake_id;
+        let result = build_structure(corpus, intake_id, None, blocks).expect("structure");
+        assert!(result.leaf_node_id.is_none(), "the seed has no abstract");
+        catalog
+            .set_intake_status(ItemKind::Paper, intake_id, IntakeStatus::Embedded)
+            .expect("status");
+        intake_id
+    }
+
+    fn block(kind: BlockKind, text: &str) -> Block {
+        Block {
+            kind,
+            text: text.to_string(),
+            source_unit: 0,
+            style: None,
+        }
+    }
+
+    /// Reset a library holding one paper with an abstract and one
+    /// without, and return the second one's id with the report.
+    async fn reset_beside_a_paper_without_an_abstract(
+        blocks: &[Block],
+    ) -> (tempfile::TempDir, Catalog, i64, ResetReport) {
+        const DIM: usize = 4;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut corpus = Corpus::open_in_memory().expect("corpus");
+        let mut catalog = Catalog::open_in_memory().expect("catalog");
+        seed_embedded(&mut catalog, &mut corpus, dir.path(), "sha-a", DIM).await;
+        let bare = seed_without_abstract(&mut catalog, &mut corpus, "sha-bare", blocks);
+
+        let report = reset_and_rechunk(
+            &catalog,
+            &mut corpus,
+            dir.path(),
+            &Fake {
+                dim: DIM,
+                generation: 9,
+            },
+            &embed_cfg("new-model"),
+            false,
+        )
+        .await
+        .expect("reset");
+        (dir, catalog, bare, report)
+    }
+
+    /// Without an abstract, the body's first paragraph sits at toc
+    /// position 0. The reset leaves it unembedded, as the glean did.
     #[tokio::test]
-    async fn an_intake_without_an_abstract_leaf_is_skipped_and_left_extracted() {
+    async fn a_paper_without_an_abstract_whose_first_leaf_is_a_paragraph_gets_no_rows() {
+        let blocks = [
+            block(BlockKind::Body, BODY),
+            block(BlockKind::Body, "A second body paragraph."),
+        ];
+        let (dir, catalog, bare, report) = reset_beside_a_paper_without_an_abstract(&blocks).await;
+
+        assert!(
+            partition_tags(dir.path(), bare).await.is_empty(),
+            "a paper without an abstract had its first body paragraph embedded as one"
+        );
+        assert_eq!(status_of(&catalog, bare), IntakeStatus::Embedded);
+        assert!(report.skipped_empty.is_empty(), "{report:?}");
+        assert_eq!(report.intakes_reembedded, 2, "{report:?}");
+    }
+
+    /// Without an abstract, a paper whose first leaf is a heading ends
+    /// the reset at `Embedded` with no rows, as the glean left it.
+    #[tokio::test]
+    async fn a_paper_without_an_abstract_whose_first_leaf_is_a_heading_ends_embedded() {
+        let blocks = [
+            block(BlockKind::Heading { level: 1 }, "1. Introduction"),
+            block(BlockKind::Body, BODY),
+        ];
+        let (dir, catalog, bare, report) = reset_beside_a_paper_without_an_abstract(&blocks).await;
+
+        assert_eq!(
+            status_of(&catalog, bare),
+            IntakeStatus::Embedded,
+            "a paper without an abstract was left behind by the reset: {report:?}"
+        );
+        assert!(partition_tags(dir.path(), bare).await.is_empty());
+        assert!(report.skipped_empty.is_empty(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn an_intake_without_a_corpus_tree_is_skipped_and_left_extracted() {
         const DIM: usize = 4;
         let dir = tempfile::tempdir().expect("tempdir");
         let mut corpus = Corpus::open_in_memory().expect("corpus");
