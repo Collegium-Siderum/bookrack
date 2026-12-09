@@ -1008,8 +1008,11 @@ entry.
 - `corpus.rebuild` — `{ include_vectors?, book?, stale_only?, dry_run?,
   yes?, library }`.
 - `stamps.reconcile` — `{ library }` → `{ ok: true, embed_model,
-  vector_dim, chunk_version, normalize_version, library }`; rewrites
-  the corpus index stamps and reports the values written.
+  vector_dim, chunk_version, normalize_version, library }`; stamps a
+  corpus that carries no index stamps with this build's values, or
+  confirms the ones it carries, and reports them. A corpus stamped
+  with other values is refused with the `-32018` of the mismatch and
+  left as it was: the stamps are not rewritten.
 - `papers.corpus_rebuild` —
   `{ include_vectors?, paper?, stale_only?, dry_run?, yes? }`. Peer of
   `corpus.rebuild` for the paper pipeline; reconstructs
@@ -1022,9 +1025,10 @@ entry.
   `papers.vectors_drop` takes `{ yes? }` with the same
   `-32012` gate as `vectors.drop`. Each replies in the shape of its
   book-side peer.
-- `papers.stamps_reconcile` — `{ library }`; rewrites the
-  `papers_corpus.db` index stamps from the active embedder and replies
-  in the shape of `stamps.reconcile`.
+- `papers.stamps_reconcile` — `{ library }`; peer of
+  `stamps.reconcile` against `papers_corpus.db`, with the same
+  refusal of a corpus stamped with other values, replying in the
+  shape of `stamps.reconcile`.
 - `papers.dryrun` — `{ path, out?, no_chunk?, library }`. Peer of `dryrun` for
   the paper pipeline; writes a paper-shaped JSONL plus a summary
   sidecar under `<data_root>/dryruns/dryrun-paper-...`. Reports

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `bookrack stamps reconcile` — write the binary's current index
-//! stamps onto the corpus, useful after a model swap.
+//! `bookrack stamps reconcile` — write this build's index stamps onto
+//! a corpus that carries none, or confirm the ones it carries. A corpus
+//! stamped with other values is refused and left as it was.
 
 // Parallel implementation: runtime-cmd-stamps.
 
@@ -36,8 +37,10 @@ impl From<IndexStamps> for StampsReconcileReport {
     }
 }
 
-/// Probe the live embedder for its vector width and write this build's
-/// index stamps onto the book corpus. Returns the stamps written.
+/// Probe the live embedder for its vector width, then write this
+/// build's index stamps onto a book corpus that carries none, or check
+/// the ones it carries. Returns the stamps the corpus now carries; a
+/// corpus stamped with other values fails with the stamp mismatch.
 pub async fn reconcile(
     cfg: &Config,
     daemon: &bookrack_config::DaemonConfig,

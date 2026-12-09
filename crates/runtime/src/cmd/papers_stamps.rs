@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `bookrack papers stamps reconcile` — write the live embedder's model
-//! name and vector dimension into `papers_corpus.db`'s `index_meta`
-//! table. Peer of [`crate::cmd::stamps`] for the paper pipeline.
+//! `bookrack papers stamps reconcile` — write this build's index stamps
+//! onto a `papers_corpus.db` that carries none, or confirm the ones it
+//! carries. Peer of [`crate::cmd::stamps`] for the paper pipeline.
 
 // Parallel implementation: runtime-cmd-stamps.
 
@@ -13,9 +13,11 @@ use eyre::{Context, ContextCompat, Result};
 use crate::cmd::stamps::StampsReconcileReport;
 use crate::embed_helpers::embedder;
 
-/// Probe the live embedder for its vector width and write the paper
-/// pipeline's index stamps onto `papers_corpus.db`. Returns the stamps
-/// written.
+/// Probe the live embedder for its vector width, then write the paper
+/// pipeline's index stamps onto a `papers_corpus.db` that carries none,
+/// or check the ones it carries. Returns the stamps the corpus now
+/// carries; a corpus stamped with other values fails with the stamp
+/// mismatch.
 pub async fn reconcile(
     cfg: &Config,
     daemon: &bookrack_config::DaemonConfig,
