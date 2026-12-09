@@ -2907,6 +2907,57 @@ pub(crate) mod book_pipeline_tests {
         assert_eq!(attrs.audit_verdict.as_deref(), Some("needs_work"));
     }
 
+    /// A reset re-embeds every book under the model it is given, so a
+    /// re-ingest under that model finds the book up to date.
+    #[tokio::test]
+    async fn a_re_ingest_under_the_model_a_reset_used_is_a_noop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = write_sample(dir.path());
+        let mut corpus = Corpus::open_in_memory().expect("corpus");
+        let mut catalog = Catalog::open_in_memory().expect("catalog");
+        let first = ingest_book(
+            &file,
+            &mut corpus,
+            &mut catalog,
+            dir.path(),
+            dir.path(),
+            &Fake { dim: 8 },
+            &IngestParams::default(),
+        )
+        .await
+        .expect("first ingest");
+        let mut params = IngestParams::default();
+        params.embed.model = "another-model".to_string();
+
+        crate::pipeline::book::reset::reset_and_rechunk(
+            &catalog,
+            &corpus,
+            dir.path(),
+            &Fake { dim: 8 },
+            &params.embed,
+            false,
+        )
+        .await
+        .expect("reset");
+        let second = ingest_book(
+            &file,
+            &mut corpus,
+            &mut catalog,
+            dir.path(),
+            dir.path(),
+            &Fake { dim: 8 },
+            &params,
+        )
+        .await
+        .expect("re-ingest");
+
+        assert!(
+            second.no_op,
+            "a book the reset re-embedded under another-model ran again under it: {second:?}"
+        );
+        assert_eq!(second.intake_id, first.intake_id);
+    }
+
     #[tokio::test]
     async fn re_ingest_of_an_up_to_date_source_is_a_noop() {
         let dir = tempfile::tempdir().expect("tempdir");

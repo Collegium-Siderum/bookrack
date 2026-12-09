@@ -180,6 +180,9 @@ pub async fn reset_and_rechunk<E: Embedder>(
             )),
             None,
         );
+        // The item's state names the model its rows are now under, so a
+        // resubmit under that model is judged up to date.
+        catalog.record_reembedded(work_root_raw, &cfg.model, &catalog.now_iso()?)?;
         catalog.set_intake_status(ItemKind::Paper, intake_id, IntakeStatus::Embedded)?;
         report.intakes_reembedded += 1;
         report.chunks_written += embed_run.chunks_written;

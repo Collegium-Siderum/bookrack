@@ -807,6 +807,14 @@ release workflow extracts the matching section verbatim from this file.
   `Embedded` with no vector rows, and the reply's `skipped_empty` lists
   only papers with no corpus tree at all. Rows already written this way
   are removed by running `bookrack papers vectors reset` again.
+- **A source submitted again after a vector reset is recognised as up
+  to date.** `vectors reset` and `papers vectors reset` re-embedded every
+  item under the library's model but left each item recording the model
+  it was first embedded with. After a reset that changed the model, an
+  `ingest` or `glean` of a file already in the library, without
+  `--force`, ran the whole pipeline again instead of reporting
+  `skipped_duplicate`. The reset now records the model on each item it
+  brings back.
 - **`library.info`, `index-profile current`, and `doctor` say why a
   catalog or corpus could not be opened.** The `catalog_error` and
   `corpus_error` fields in the book and paper sections of
