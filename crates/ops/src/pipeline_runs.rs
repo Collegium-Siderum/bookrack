@@ -5,7 +5,7 @@
 //! a run whose work writes audit rows, materialise its rollup.
 //!
 //! The registry covers commands that drive a pipeline over a set of
-//! items — `dryrun`, `distill_build`, `distill_dryrun`, `glean`, and the
+//! items — `distill_build`, `distill_dryrun`, `glean`, and the
 //! `reembed` / `reset` passes on either side. Per-item maintenance
 //! verbs stay out of it: `metadata reaudit` recomputes one rollup for
 //! one intake and would turn `bookrack runs list` into a log of
@@ -267,7 +267,7 @@ mod tests {
         let catalog_db = dir.path().join("catalog.db");
         let catalog = Catalog::open_for_write_unbacked(&catalog_db).expect("open catalog");
 
-        let handle = open_run(&catalog, &catalog_db, "dryrun", None).expect("run id");
+        let handle = open_run(&catalog, &catalog_db, "papers_reset", None).expect("run id");
         let id = handle.id().to_string();
         drop(handle);
 

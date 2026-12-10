@@ -205,14 +205,6 @@ site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/dryrun.rs::close_dryrun_run"
-access = "bookkeeping"
-
-[[write_door]]
-site = "crates/ops/src/pipeline/dryrun.rs::open_dryrun_run"
-access = "bookkeeping"
-
-[[write_door]]
 site = "crates/ops/src/pipeline/book/reset.rs::clear"
 access = "write"
 

@@ -124,6 +124,9 @@ struct Targets {
     paragraph: NodeId,
     /// A paper with a cached extraction and an archived source PDF.
     paper: i64,
+    /// A directory outside the library holding one text source, for
+    /// the dry runs to walk.
+    sources: PathBuf,
 }
 
 /// `params` with the fixture's library under the key `name` reads it
@@ -244,11 +247,16 @@ impl Fixture {
         })
         .expect("reference entry");
 
+        let sources = self.root.join("sources");
+        std::fs::create_dir_all(&sources).expect("sources dir");
+        std::fs::write(sources.join("a.txt"), "A title\n\nA paragraph.\n").expect("source");
+
         Targets {
             book,
             chapter,
             paragraph,
             paper,
+            sources,
         }
     }
 
@@ -1036,10 +1044,59 @@ async fn a_metadata_listing_refuses_a_filter_value_outside_the_vocabulary() {
     }
 }
 
+/// A dry run that fails for a reason no error type explains — here, a
+/// report directory whose path runs through a regular file — is a fault
+/// whose summary is the failure's cause chain, opening with the step
+/// that failed; a refusal a type explains keeps its own kind.
+#[tokio::test]
+async fn a_dry_run_failure_no_type_explains_is_a_fault_carrying_its_chain() {
+    let fx = Fixture::build().await;
+    let targets = fx.seed_targets();
+    let blocker = fx.root.join("blocker");
+    std::fs::write(&blocker, b"").expect("blocker file");
+    for method in ["dryrun", "papers.dryrun"] {
+        let fault = judged(
+            fx.call(
+                method,
+                Surface::ControlPlane,
+                &Caller::control_plane(),
+                json!({
+                    "path": targets.sources,
+                    "out": blocker.join(format!("{method}.jsonl")),
+                }),
+            )
+            .await,
+        );
+        assert_eq!(fault.kind, ErrorKind::Internal, "{method}");
+        assert!(
+            fault.problem.summary.starts_with("create ")
+                && fault
+                    .problem
+                    .summary
+                    .contains(&format!("{}: ", blocker.display())),
+            "{method}: {}",
+            fault.problem.summary
+        );
+
+        let empty = fx.root.join("empty");
+        std::fs::create_dir_all(&empty).expect("empty dir");
+        let refused = judged(
+            fx.call(
+                method,
+                Surface::ControlPlane,
+                &Caller::control_plane(),
+                json!({ "path": empty }),
+            )
+            .await,
+        );
+        assert_eq!(refused.kind, ErrorKind::InvalidParams, "{method}");
+    }
+}
+
 /// Every method of the table, in the order
 /// [`every_library_method_honours_its_declared_access_and_region`] calls
 /// them: a write that needs an earlier one's row runs after it.
-const EVERY_METHOD: [&str; 40] = [
+const EVERY_METHOD: [&str; 42] = [
     "library.info",
     "library.stats",
     "library.categories",
@@ -1069,6 +1126,8 @@ const EVERY_METHOD: [&str; 40] = [
     "library.search_in_book",
     "library.search_in_paper",
     "library.vectors_status",
+    "dryrun",
+    "papers.dryrun",
     "reference.lookup",
     "reference.overlay_set",
     "metadata.set",
@@ -1108,6 +1167,10 @@ fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Valu
         "library.search" => json!({ "query": "sample" }),
         "library.search_in_book" => json!({ "intake_id": book, "query": "sample" }),
         "library.search_in_paper" => json!({ "intake_id": paper, "query": "sample" }),
+        "dryrun" | "papers.dryrun" => json!({
+            "path": targets.sources,
+            "out": targets.sources.with_file_name("reports").join(format!("{name}.jsonl")),
+        }),
         "reference.lookup" => json!({ "book": "book_a", "entry_key": "smith" }),
         "reference.overlay_set" => json!({
             "book_slug": "book_a",

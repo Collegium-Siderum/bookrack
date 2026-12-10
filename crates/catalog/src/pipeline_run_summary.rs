@@ -736,7 +736,7 @@ mod tests {
     fn compute_run_summary_returns_zeros_for_a_run_with_no_audits() {
         let catalog = Catalog::open_in_memory().expect("open");
         let run_id = catalog
-            .open_pipeline_run("dryrun", None, None)
+            .open_pipeline_run("reembed", None, None)
             .expect("open run");
         let summary = catalog.compute_run_summary(&run_id).expect("compute");
         assert_eq!(summary.n_books, 0);

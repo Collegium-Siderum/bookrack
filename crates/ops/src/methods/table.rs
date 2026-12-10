@@ -68,9 +68,9 @@ const CURATION: Access = Access::Write {
     region: RegionKind::Curation,
 };
 
-/// Every method that acts on one library: the library reads, the
-/// reference book's lookup and overlay edit, and the book-side
-/// metadata writes.
+/// Every method that acts on one library: the library reads, the two
+/// dry runs, the reference book's lookup and overlay edit, and the
+/// book-side metadata writes.
 pub const LIBRARY_METHODS: &[MethodSpec] = &[
     method!(
         "library.info" => Some("library.info"),
@@ -413,6 +413,26 @@ pub const LIBRARY_METHODS: &[MethodSpec] = &[
          and the indices LanceDB actually carries.",
     ),
     method!(
+        "dryrun" => None,
+        READ,
+        located DryrunMethodParams => DryrunMethodParams,
+        Output::TextOnly,
+        "Simulate a book ingest of the sources at `path` up to but not \
+         including embedding, and write a JSONL report of one record \
+         per file plus a summary beside it. Nothing is written to the \
+         library's stores.",
+    ),
+    method!(
+        "papers.dryrun" => None,
+        READ,
+        located PapersDryrunMethodParams => PapersDryrunMethodParams,
+        Output::TextOnly,
+        "Simulate a paper glean of the sources at `path` up to but not \
+         including embedding, and write a JSONL report of one record \
+         per file plus a summary beside it. Nothing is written to the \
+         library's stores.",
+    ),
+    method!(
         "reference.lookup",
         READ,
         ReferenceLookupParams,
@@ -647,18 +667,21 @@ mod tests {
             .unwrap_or_else(|| panic!("an object schema with properties: {schema:?}"))
     }
 
-    /// The table holds the 29 library reads, the reference lookup and
-    /// overlay edit, and the nine book-side metadata writes; every name
-    /// is unique on its surface, and only `papers.export_csl` is left
-    /// off MCP.
+    /// The table holds the 29 library reads, the two dry runs, the
+    /// reference lookup and overlay edit, and the nine book-side
+    /// metadata writes; every name is unique on its surface, and only
+    /// `papers.export_csl` and the dry runs are left off MCP.
     #[test]
-    fn the_table_holds_forty_methods_with_unique_names() {
-        assert_eq!(LIBRARY_METHODS.len(), 40);
+    fn the_table_holds_forty_two_methods_with_unique_names() {
+        assert_eq!(LIBRARY_METHODS.len(), 42);
         let reads = LIBRARY_METHODS
             .iter()
             .filter(|spec| spec.access == Access::Read)
             .count();
-        assert_eq!(reads, 30, "29 library reads and the reference lookup");
+        assert_eq!(
+            reads, 32,
+            "29 library reads, the two dry runs, and the reference lookup"
+        );
 
         let names: HashSet<_> = LIBRARY_METHODS.iter().map(|spec| spec.name).collect();
         assert_eq!(names.len(), LIBRARY_METHODS.len(), "a control name repeats");
@@ -669,7 +692,7 @@ mod tests {
             .filter(|spec| spec.mcp_name.is_none())
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(off_mcp, ["papers.export_csl"]);
+        assert_eq!(off_mcp, ["papers.export_csl", "dryrun", "papers.dryrun"]);
         for spec in LIBRARY_METHODS {
             assert!(
                 !spec.summary.trim().is_empty(),

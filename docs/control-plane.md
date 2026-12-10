@@ -220,9 +220,9 @@ ignores it sees exactly what it saw before the slot was filled.
 #### Error mapping
 
 Write-class RPCs — `metadata.*`, `corpus.rebuild`, `vectors.*`,
-`remove`, `dryrun`, `stamps.reconcile`, `library.fork`, and their
-`papers.*` counterparts — and the `library.*` read proxies route their
-failure through one mapping layer, which walks the error's cause chain
+`remove`, `stamps.reconcile`, `library.fork`, and their `papers.*`
+counterparts — the `library.*` read proxies, and the dry runs `dryrun`
+and `papers.dryrun` route their failure through one mapping layer, which walks the error's cause chain
 looking for a **typed** error it recognises. That is where the split is
 drawn, and it is drawn by the type the failing layer raised, not by the
 method that was called or the class it belongs to: a step that folds
@@ -1033,7 +1033,8 @@ entry.
   the paper pipeline; writes a paper-shaped JSONL plus a summary
   sidecar under `<data_root>/dryruns/dryrun-paper-...`. Reports
   IDENTIFY hit rates (DOI / arXiv / ISSN / venue / title / year /
-  abstract) and the predicted STRUCTURE node shape per file.
+  abstract) and the predicted STRUCTURE node shape per file. A read,
+  as `dryrun` is.
 - `papers.metadata.reaudit` — `{ intake_id, audit_profile?,
   library }`. Re-runs the paper-side metadata audit against the
   intake's cached extraction envelope and writes back everything the
@@ -1128,8 +1129,16 @@ entry.
   Writes the JSONL plus a summary sidecar under `<data_root>/dryruns/`.
   `audit_profile`, when set to a built-in, resolves through the shared
   set for this dryrun only; absent means the daemon's overlay-resolved
-  default profile; any other name is refused with `-32602` before the
-  write session is taken.
+  default profile; any other name is refused with `-32602` before any
+  source is read.
+  `dryrun` and `papers.dryrun` are reads (`kind` `read`, not
+  queue-bound): they take no write session, so they answer while a
+  write is in flight, pause no MCP write tool, and are served on a host
+  without a queue worker. They write their report and nothing to the
+  library's stores, and register no `pipeline_runs` row, so `bookrack
+  runs list` does not list them. The reply is the outcome alone, with
+  no `library` key: `jsonl_path`, `summary_path`, `summary`, and
+  `file_count`.
 
 Every write method requires `library`: the registry name of the
 library it acts on (*Library-level calls name their library*). The
@@ -1178,13 +1187,14 @@ the library; `doctor.gather` reports the process alone without one.
 Every write command takes the runtime-wide write mutex on entry; a
 second concurrent write returns `-32001 busy`. The queue worker does
 not take the mutex: a write command runs alongside a queue job (see
-`working` under the `daemon.state` event). The dry-run legs —
-`dryrun`, `papers.dryrun`, and the `dry_run` legs of `remove`,
-`papers.remove`, `corpus.rebuild`, `papers.corpus_rebuild`,
-`vectors.reembed` and `papers.vectors_reembed` — take the mutex too,
-so the plan they register is a snapshot nothing moves under, and a
-concurrent write sees `-32001 busy` for their duration. They change
-no library and publish no `library.changed`.
+`working` under the `daemon.state` event). The dry-run legs — the
+`dry_run` legs of `remove`, `papers.remove`, `corpus.rebuild`,
+`papers.corpus_rebuild`, `vectors.reembed` and
+`papers.vectors_reembed` — take the mutex too, so the plan they
+register is a snapshot nothing moves under, and a concurrent write sees
+`-32001 busy` for their duration. They change no library and publish
+no `library.changed`. The dry runs `dryrun` and `papers.dryrun` are
+reads and take no mutex.
 
 Destructive methods that take a `yes` parameter — `corpus.rebuild`,
 `papers.corpus_rebuild`, `vectors.reembed`, `vectors.reset`,
@@ -1204,7 +1214,9 @@ must carry `yes = true`.
 Operator-facing read pathway: each method below is a row of the one
 method table in `bookrack-ops` that the MCP tools are served from too —
 the `library.*` reads, `reference.lookup` and `reference.overlay_set`,
-and the book-side `metadata.*` writes. A row declares its params once
+and the book-side `metadata.*` writes. The dry runs `dryrun` and
+`papers.dryrun` are rows of the same table, described under *Methods
+(Phase 2)*; MCP does not carry them. A row declares its params once
 and runs one body whichever transport the call arrived on, so `bookrack
 rpc call <method> '<json>'` over the control socket reaches the same
 code path agents exercise over MCP HTTP, and a read returns the body

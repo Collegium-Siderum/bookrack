@@ -652,11 +652,22 @@ release workflow extracts the matching section verbatim from this file.
   owner.** The book and paper dry runs share one command body in the
   `bookrack-ops` crate: `bookrack config fixed` reports `ops` as the
   owner of both keys, where it reported `runtime`; the keys and their
-  values are unchanged. The warnings a dry run logs when it cannot open
-  its catalog to record the run are logged under
-  `bookrack_ops::pipeline::dryrun`, where they were under
-  `bookrack_runtime::cmd::dryrun` and
-  `bookrack_runtime::cmd::papers_dryrun`.
+  values are unchanged.
+- **`dryrun` and `papers.dryrun` are reads, and register no pipeline
+  run.** Neither takes the daemon's write mutex any more: a dry run
+  answers while another write is in flight, where it was refused with
+  `-32001 busy`, pauses no MCP write tool, and is served on a host
+  without a queue worker, where it was refused with `-32002`.
+  `daemon.methods` reports both as `read` and not queue-bound. A dry
+  run no longer registers a `pipeline_runs` row, so `bookrack runs
+  list` lists only runs that wrote; the rows an older build registered
+  under `dryrun` and `papers_dryrun` remain, and `--command` still
+  selects them. The reply no longer carries `library`, which only the
+  methods that take the write mutex add, and a failure no error type
+  explains, such as a report directory that cannot be created, reads
+  as its cause chain, without the `dryrun failed:` or `papers.dryrun
+  failed:` prefix. See
+  [control-plane.md](docs/control-plane.md).
 - **Papers go through the embedding stage books use.** After a paper
   is embedded its vector table is compacted, and the papers store gets
   an ANN index declared in its own `vectors_meta.json`, built under the

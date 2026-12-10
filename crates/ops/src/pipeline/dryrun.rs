@@ -22,9 +22,12 @@
 //! run that writes there, that kind's own artifacts are pruned to the
 //! newest [`DRYRUN_KEEP`] (books) or [`PAPERS_DRYRUN_KEEP`] (papers).
 //!
-//! The walk, the simulate-write-prune sequence, and the `pipeline_runs`
-//! row around it are shared. What each kind does its own way — the
-//! catalog that row goes to, the artifact names its sweep matches, the
+//! A dry run opens none of the library's stores, so it runs beside a
+//! write in flight, and it registers no `pipeline_runs` row: the
+//! registry lists the runs that wrote.
+//!
+//! The walk and the simulate-write-prune sequence are shared. What each
+//! kind does its own way — the artifact names its sweep matches, the
 //! wording of its progress and errors — is held in [`Side`]; what it
 //! simulates per file, in its report type's [`Simulated`] impl.
 
@@ -55,7 +58,6 @@ use crate::pipeline::book::{
     ingest_structure, plan_book_chunks,
 };
 use crate::pipeline::paper::{self, AbstractStrategy, build_structure, identify};
-use crate::pipeline_runs::{RunHandle, close_run, open_run};
 
 /// How many book dryrun JSONL artifacts to keep under
 /// `<data_root>/dryruns/` before pruning the oldest. Matches the
@@ -109,10 +111,8 @@ pub enum KindDryrunOutcome {
 /// skips the chunking step. `profile_name` selects the book side's
 /// audit profile and is not read by a paper run.
 ///
-/// The run is recorded as a `pipeline_runs` row on the kind's own
-/// catalog when that catalog can take one without being created or
-/// migrated ([`open_dryrun_run`]). The reference kind has no dry run:
-/// asking for one fails before anything is opened.
+/// The reference kind has no dry run: asking for one fails before
+/// anything is read or written.
 pub fn run(
     cfg: &Config,
     kind: ItemKind,
@@ -122,20 +122,6 @@ pub fn run(
     profile_name: Option<&str>,
 ) -> Result<KindDryrunOutcome> {
     let side = Side::of(kind)?;
-    let run = open_dryrun_run(cfg, side);
-    let result = run_inner(cfg, side, path, out, no_chunk, profile_name);
-    close_dryrun_run(cfg, side, run, result.is_ok());
-    result
-}
-
-fn run_inner(
-    cfg: &Config,
-    side: Side,
-    path: &Path,
-    out: Option<&Path>,
-    no_chunk: bool,
-    profile_name: Option<&str>,
-) -> Result<KindDryrunOutcome> {
     match side {
         Side::Book => {
             let audit_data = audit_overlay::load_audit_data(cfg);
@@ -275,32 +261,6 @@ impl Side {
         }
     }
 
-    /// The `pipeline_runs` command the run is recorded under.
-    fn command(self) -> &'static str {
-        match self {
-            Self::Book => "dryrun",
-            Self::Paper => "papers_dryrun",
-        }
-    }
-
-    /// The catalog the run's row goes to: the one holding the kind's
-    /// audit rows, which a rollup would aggregate. The
-    /// `pipeline_run_summary` foreign key does not cross databases.
-    fn catalog_db(self, cfg: &Config) -> PathBuf {
-        match self {
-            Self::Book => cfg.catalog_db(),
-            Self::Paper => cfg.papers_catalog_db(),
-        }
-    }
-
-    /// The file name [`Self::catalog_db`] is logged under.
-    fn catalog_name(self) -> &'static str {
-        match self {
-            Self::Book => "catalog.db",
-            Self::Paper => "papers_catalog.db",
-        }
-    }
-
     /// The command as an operator types it, leading the walk's line.
     fn command_line(self) -> &'static str {
         match self {
@@ -417,70 +377,6 @@ impl Side {
             Self::Paper => jsonl.with_extension("summary.json"),
         }
     }
-}
-
-/// Open the run's `pipeline_runs` row on the kind's own catalog
-/// ([`Side::catalog_db`]). A catalog this preview may not write — one
-/// that is missing, or one behind a revision an open would migrate —
-/// skips tracking entirely: a preview must not materialise a database,
-/// nor advance one through a forward-only migration, for a single
-/// lifecycle row. An open failure logs and demotes to a NULL run id;
-/// the dry run itself proceeds unchanged either way.
-fn open_dryrun_run(cfg: &Config, side: Side) -> Option<RunHandle> {
-    let catalog_db = side.catalog_db(cfg);
-    let catalog = match Catalog::open_for_bookkeeping(&catalog_db) {
-        Ok(Some(c)) => c,
-        Ok(None) => return None,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                path = %catalog_db.display(),
-                "{}: failed to open {} for pipeline_run lifecycle",
-                side.command(),
-                side.catalog_name(),
-            );
-            return None;
-        }
-    };
-    open_run(
-        &catalog,
-        &catalog_db,
-        side.command(),
-        cfg.data_dir().to_str(),
-    )
-}
-
-/// Close the run's row. No summary is computed: a dry run writes no
-/// audit rows, so the rollup would be empty.
-///
-/// The close opens the catalog a second time, which is a failure point
-/// the open already survived. When it fails the run is abandoned rather
-/// than silently forgotten, so the row it leaves at `running` is one a
-/// repair can still find. The same holds for a catalog that stopped
-/// being writable between the two opens: the close does not migrate
-/// its way back in.
-fn close_dryrun_run(cfg: &Config, side: Side, run: Option<RunHandle>, ok: bool) {
-    let Some(run) = run else {
-        return;
-    };
-    let catalog = match Catalog::open_for_bookkeeping(&side.catalog_db(cfg)) {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            run.abandon();
-            return;
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                pipeline_run_id = run.id(),
-                "{}: close path catalog open failed",
-                side.command(),
-            );
-            run.abandon();
-            return;
-        }
-    };
-    close_run(&catalog, Some(run), ok);
 }
 
 fn resolve_output_paths(
@@ -1797,8 +1693,7 @@ mod tests {
         }
     }
 
-    /// The catalog a kind's run row belongs on, written out rather than
-    /// taken from [`Side::catalog_db`].
+    /// The catalog that holds a kind's items.
     fn own_catalog(cfg: &Config, kind: ItemKind) -> PathBuf {
         match kind {
             ItemKind::Book => cfg.catalog_db(),
@@ -1852,12 +1747,12 @@ mod tests {
             .collect()
     }
 
-    /// A kind's catalog that would need migrating before the preview
-    /// could record anything is left without a schema. The fixture is
-    /// an empty file, which reads as schema revision 0 and so takes the
-    /// same verdict an outdated database takes — without pinning a
-    /// historical schema into the test. The witness is that a read-only
-    /// open still finds no tables: a migrated file opens cleanly here.
+    /// A kind's catalog that an open for writing would migrate is left
+    /// without a schema. The fixture is an empty file, which reads as
+    /// schema revision 0 and so takes the same verdict an outdated
+    /// database takes — without pinning a historical schema into the
+    /// test. The witness is that a read-only open still finds no
+    /// tables: a migrated file opens cleanly here.
     #[test]
     fn a_catalog_that_would_need_migrating_is_left_untouched() {
         for kind in KINDS {
@@ -1869,7 +1764,7 @@ mod tests {
             fs::create_dir_all(&input).expect("create input dir");
 
             // No supported files under the input path, so the run
-            // fails — but the lifecycle legs around it have already run.
+            // fails once its walk is done.
             let _ = run(&cfg, kind, &input, None, false, None);
 
             let err = Catalog::open_read_only(&catalog_db)
@@ -1882,48 +1777,52 @@ mod tests {
         }
     }
 
-    /// The run row belongs to the catalog that holds the kind's audit
-    /// rows: registering it on the other catalog would leave a future
-    /// rollup on the far side of the cross-database foreign key. Both
-    /// catalogs exist here, so the assertion discriminates between the
-    /// two rather than between "registered" and "not".
+    /// Neither kind registers a run, on a data root where both catalogs
+    /// could take the row: not for a run that simulated a file, nor for
+    /// one that found nothing to simulate.
     #[test]
-    fn run_registers_its_pipeline_run_on_its_kinds_catalog() {
-        for (kind, command) in [
-            (ItemKind::Book, "dryrun"),
-            (ItemKind::Paper, "papers_dryrun"),
-        ] {
+    fn dryrun_writes_no_pipeline_run_row_to_existing_catalogs_for_either_kind() {
+        for kind in KINDS {
             let tmp = tempdir().expect("tempdir");
             let cfg = Config::new(tmp.path().to_path_buf());
-            drop(Catalog::open_for_write_unbacked(&cfg.catalog_db()).expect("seed book catalog"));
-            drop(
-                Catalog::open_for_write_unbacked(&cfg.papers_catalog_db())
-                    .expect("seed paper catalog"),
-            );
-
+            for db in [cfg.catalog_db(), cfg.papers_catalog_db()] {
+                drop(Catalog::open_for_write_unbacked(&db).expect("seed catalog"));
+            }
+            let items = tmp.path().join("items");
+            fs::create_dir_all(&items).expect("create input dir");
+            fs::write(items.join("a.txt"), b"A title\n\nA paragraph.\n").expect("write input");
             let empty = tmp.path().join("no-items");
-            fs::create_dir_all(&empty).expect("create input dir");
-            // No supported files under the input path: the run fails,
-            // and the run row still closes with a terminal status.
-            let _ = run(&cfg, kind, &empty, None, false, None);
+            fs::create_dir_all(&empty).expect("create empty dir");
 
-            assert_eq!(
-                run_commands(&own_catalog(&cfg, kind)),
-                vec![command.to_string()],
-                "{kind:?}: its own catalog carries the run row",
-            );
+            let simulated = run(&cfg, kind, &items, None, false, None)
+                .unwrap_or_else(|e| panic!("{kind:?}: {e:#}"));
+            let file_count = match simulated {
+                KindDryrunOutcome::Book(outcome) => outcome.file_count,
+                KindDryrunOutcome::Paper(outcome) => outcome.file_count,
+            };
+            assert_eq!(file_count, 1, "{kind:?}");
+            let refused = run(&cfg, kind, &empty, None, false, None)
+                .expect_err("an empty directory is nothing to simulate");
             assert!(
-                run_commands(&own_catalog(&cfg, other(kind))).is_empty(),
-                "{kind:?}: the other kind's catalog carries no run row",
+                refused.downcast_ref::<CmdInputError>().is_some(),
+                "{kind:?}: {refused:#}"
             );
+
+            for db in [cfg.catalog_db(), cfg.papers_catalog_db()] {
+                assert!(
+                    run_commands(&db).is_empty(),
+                    "{kind:?}: {} carries {:?}",
+                    db.display(),
+                    run_commands(&db)
+                );
+            }
         }
     }
 
     /// A data root whose catalog does not exist yet keeps the preview
-    /// side-effect-free: no database is materialised for one lifecycle
-    /// row.
+    /// side-effect-free: no database is materialised.
     #[test]
-    fn a_missing_catalog_skips_tracking_without_creating_one() {
+    fn a_missing_catalog_is_not_created() {
         for kind in KINDS {
             let tmp = tempdir().expect("tempdir");
             let cfg = Config::new(tmp.path().to_path_buf());
@@ -1940,7 +1839,7 @@ mod tests {
     }
 
     /// The reference kind has no pipeline a dry run could simulate; the
-    /// call fails before it opens a catalog or creates the artifact
+    /// call fails before it touches a catalog or creates the artifact
     /// directory.
     #[test]
     fn a_reference_dry_run_is_refused_before_anything_is_opened() {

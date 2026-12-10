@@ -26,7 +26,7 @@
 use bookrack_core::{ItemKind, Problem};
 use serde::Deserialize;
 
-use super::RoutedParams;
+use super::{HostPath, RoutedParams};
 use crate::SearchOptions;
 use crate::dto::ShowTocArgs;
 use crate::reads::reference::ReferenceLookup;
@@ -962,6 +962,58 @@ pub struct LibraryMetadataRejectParams {
     pub library: String,
 }
 
+/// Arguments for `dryrun`. Requires `library`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DryrunMethodParams {
+    /// A source file, or a directory walked for the formats a book
+    /// ingest accepts.
+    pub path: HostPath,
+    /// Where to write the JSONL report, its summary beside it. Absent
+    /// writes a new report under `<data_root>/dryruns/` and prunes the
+    /// oldest there.
+    #[serde(default)]
+    pub out: Option<HostPath>,
+    /// Skip chunk planning.
+    #[serde(default)]
+    pub no_chunk: bool,
+    /// Optional book-side audit profile name. Absent means the
+    /// daemon's overlay-resolved default profile; a name in the shared
+    /// built-in set (`default` / `trust-source` / `strict`) selects
+    /// that built-in; any other name is refused as invalid params.
+    #[serde(default)]
+    pub audit_profile: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+crate::located_params!(DryrunMethodParams {
+    path: read,
+    out: write,
+});
+
+/// Arguments for `papers.dryrun`. Requires `library`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PapersDryrunMethodParams {
+    /// A source file, or a directory walked for the formats a paper
+    /// glean accepts.
+    pub path: HostPath,
+    /// Where to write the JSONL report, its summary beside it. Absent
+    /// writes a new report under `<data_root>/dryruns/` and prunes the
+    /// oldest paper report there.
+    #[serde(default)]
+    pub out: Option<HostPath>,
+    /// Skip chunk planning of the abstract.
+    #[serde(default)]
+    pub no_chunk: bool,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+crate::located_params!(PapersDryrunMethodParams {
+    path: read,
+    out: write,
+});
+
 routed_by_library!(
     LibraryOnlyParams,
     SearchParams,
@@ -989,6 +1041,8 @@ routed_by_library!(
     MetadataAckParams,
     MetadataApproveParams,
     MetadataRejectParams,
+    DryrunMethodParams,
+    PapersDryrunMethodParams,
 );
 
 routed_by_library!(

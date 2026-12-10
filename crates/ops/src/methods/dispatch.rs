@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::params::*;
-use super::{Access, MethodSpec, RoutedParams, Selection, Surface};
+use super::{Access, HostPath, MethodSpec, RoutedParams, Selection, Surface};
 use crate::dto::writes::{
     AcknowledgeMetadataGapRequest, AddContributorOutcome, AddContributorRequest,
     ApproveMetadataRequest, ClearMetadataFieldRequest, ReauditMetadataRequest, ReauditOutcome,
@@ -505,6 +505,29 @@ where
                     .map_err(ops)?,
             )
         }
+        "dryrun" => {
+            let p: DryrunMethodParams = parse(method, params)?;
+            audit_overlay::require_known_profile(
+                p.audit_profile.as_deref(),
+                bookrack_audit_profile::ALL_BUILT_IN_NAMES,
+            )
+            .map_err(ops)?;
+            let handle = resolve(ctx, &p)?;
+            dry_run(
+                &handle,
+                ItemKind::Book,
+                p.path,
+                p.out,
+                p.no_chunk,
+                p.audit_profile,
+            )
+            .await
+        }
+        "papers.dryrun" => {
+            let p: PapersDryrunMethodParams = parse(method, params)?;
+            let handle = resolve(ctx, &p)?;
+            dry_run(&handle, ItemKind::Paper, p.path, p.out, p.no_chunk, None).await
+        }
         "reference.lookup" => {
             let p: ReferenceLookupParams = parse(method, params)?;
             let handle = resolve(ctx, &p)?;
@@ -970,6 +993,35 @@ fn control_write_reply(
     }
 }
 
+/// Run `kind`'s dry run over `path` on a blocking task. The run reads
+/// the library's configuration and overlays and writes its report
+/// outside the gated stores, so it opens no write session and takes
+/// nothing a write in flight holds.
+async fn dry_run<E: Embedder>(
+    handle: &LibraryHandle<E>,
+    kind: ItemKind,
+    path: HostPath,
+    out: Option<HostPath>,
+    no_chunk: bool,
+    audit_profile: Option<String>,
+) -> Result<Reply, DispatchError> {
+    let cfg = handle.cfg_arc();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::pipeline::dryrun::run(
+            &cfg,
+            kind,
+            path.as_path(),
+            out.as_deref(),
+            no_chunk,
+            audit_profile.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| fault(&e))?
+    .map_err(|e| unjudged(&e))?;
+    reply(&outcome)
+}
+
 /// Deserialize a call's params into `T`, refusing them as the method
 /// `method` names when they do not fit.
 fn parse<T: DeserializeOwned>(method: &'static str, params: Value) -> Result<T, DispatchError> {
@@ -1101,6 +1153,16 @@ fn reference(e: crate::reads::reference::ReferenceError) -> DispatchError {
 
 fn filter(unknown: &UnknownFilterValue) -> DispatchError {
     DispatchError::Judged(error_class::from_unknown_filter(unknown))
+}
+
+/// A failure the body reports through its cause chain: judged by the
+/// first type on the chain [`error_class`] reads, and a fault carrying
+/// the whole chain when there is none.
+fn unjudged(e: &eyre::Report) -> DispatchError {
+    match error_class::classify_report(e) {
+        Some(classified) => DispatchError::Judged(classified),
+        None => fault(e.as_ref()),
+    }
 }
 
 fn refused(e: ParamsError) -> DispatchError {

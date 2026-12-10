@@ -2,8 +2,9 @@
 
 //! The library methods the control plane serves from the ops method
 //! table, driven over the socket: the reference book's overlay edit,
-//! which the table brings to this surface, and the book report, which
-//! grades under the library's own audit overlays as a re-audit does.
+//! which the table brings to this surface, the book report, which
+//! grades under the library's own audit overlays as a re-audit does,
+//! and the two dry runs, which are reads.
 //!
 //! The embedder probe bring-up performs is answered by
 //! `bookrack_test_support::EmbedStub`, so no Ollama daemon is required.
@@ -19,6 +20,7 @@ use bookrack_extract::{
     Biblio, Block, BlockKind, Extraction, Provenance, TextLayerQuality, Toc, envelope_filename,
     write_envelope,
 };
+use bookrack_ops::Caller;
 use bookrack_refs::{NewBook, NewEntry, Refs};
 use bookrack_test_support::{ProcessEnv, process_env};
 use eyre::{Result, eyre};
@@ -319,4 +321,164 @@ async fn the_book_report_grades_under_the_librarys_profile_overlay() -> Result<(
         Ok(())
     })
     .await
+}
+
+/// Both catalogs at the current schema, so a dry run that registered
+/// its run would find a catalog to put the row in, and a directory
+/// holding one source each dry run accepts.
+fn seed_dry_run_inputs(root: &Path) -> Result<PathBuf> {
+    drop(Catalog::open_for_write_unbacked(&root.join("catalog.db"))?);
+    drop(Catalog::open_for_write_unbacked(
+        &root.join("papers_catalog.db"),
+    )?);
+    let inputs = root.join("inputs");
+    std::fs::create_dir_all(&inputs)?;
+    std::fs::write(
+        inputs.join("sample.txt"),
+        "A Sample Title\n\nOne paragraph of body text.\n",
+    )?;
+    Ok(inputs)
+}
+
+/// Subscribe on a fresh connection and drain the snapshot bundle, whose
+/// last channel is `daemon.version`, so only live broadcasts follow.
+async fn subscribe_live(sock: &Path) -> Result<Reader> {
+    let (mut reader, mut w) = connect(sock).await?;
+    send(
+        &mut w,
+        r#"{"jsonrpc":"2.0","id":1,"method":"events.subscribe"}"#,
+    )
+    .await?;
+    let _ = recv(&mut reader).await?;
+    loop {
+        let frame = recv(&mut reader).await?;
+        if frame["params"]["channel"].as_str() == Some("daemon.version") {
+            break;
+        }
+    }
+    Ok(reader)
+}
+
+/// The commands of every `pipeline_runs` row in the catalog at `db`.
+fn pipeline_run_commands(db: &Path) -> Result<Vec<String>> {
+    Ok(Catalog::open_read_only(db)?
+        .list_pipeline_runs(None, None)?
+        .into_iter()
+        .map(|run| run.command)
+        .collect())
+}
+
+/// Bring a daemon up on a root seeded by [`seed_dry_run_inputs`], with
+/// or without a queue worker, and run `dryrun` and `papers.dryrun` over
+/// the input directory; each must answer for the one file there.
+///
+/// With `hold_write`, a write session is held over the library from
+/// before the first call until both have answered, and a subscriber
+/// watches the event stream across them: the session's release is then
+/// the first `mcp.availability` it sees, because neither dry run
+/// pauses MCP.
+///
+/// Returns the data root once the daemon is down, so a caller can read
+/// what the runs left in its stores.
+async fn run_both_dry_runs(queue_worker: bool, hold_write: bool) -> Result<tempfile::TempDir> {
+    process_env(ProcessEnv::daemon());
+    let data_root = tempfile::tempdir()?;
+    let runtime_root = tempfile::tempdir()?;
+    let inputs = seed_dry_run_inputs(data_root.path())?;
+    let runtime = bookrack_runtime::DaemonRuntime::start(build_opts(
+        data_root.path().into(),
+        runtime_root.path().into(),
+        queue_worker,
+    ))
+    .await?;
+    let sock = runtime.control_sock.path.clone();
+    let held = if hold_write {
+        Some(
+            runtime
+                .registry
+                .begin_host_write(Caller::control_plane(), LIBRARY, None)
+                .map_err(|_| eyre!("the write mutex is taken at bring-up"))?,
+        )
+    } else {
+        None
+    };
+    let repl_handle = tokio::task::spawn_blocking(|| -> Result<()> { Ok(()) });
+    let driver = tokio::spawn(async move {
+        let mut observer = match held {
+            Some(_) => Some(subscribe_live(&sock).await?),
+            None => None,
+        };
+        let (mut r, mut w) = connect(&sock).await?;
+        for (id, method) in [(2, "dryrun"), (3, "papers.dryrun")] {
+            let result = ok_result(
+                &mut r,
+                &mut w,
+                id,
+                method,
+                json!({ "library": LIBRARY, "path": inputs }),
+            )
+            .await?;
+            assert_eq!(result["file_count"], json!(1), "{method}: {result}");
+            let keys: Vec<&str> = result
+                .as_object()
+                .map(|reply| reply.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(
+                keys,
+                ["file_count", "jsonl_path", "summary", "summary_path"],
+                "{method}: the reply is the outcome alone, with no library key"
+            );
+        }
+        drop(held);
+        if let Some(observer) = observer.as_mut() {
+            let first = crate::common::await_channel(
+                observer,
+                "mcp.availability",
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+            assert_eq!(
+                first["params"]["value"],
+                json!({ "paused": false }),
+                "the first mcp.availability after the dry runs must be the held \
+                 session's release, not a pause of their own: {first}"
+            );
+        }
+        send(
+            &mut w,
+            r#"{"jsonrpc":"2.0","id":99,"method":"daemon.shutdown"}"#,
+        )
+        .await?;
+        let _ = recv(&mut r).await?;
+        Ok::<(), eyre::Report>(())
+    });
+    join_with_deadline(runtime, repl_handle, driver).await?;
+    Ok(data_root)
+}
+
+/// Both dry runs answer on a host that spawned no queue worker: they
+/// enqueue nothing, so there is nothing for the missing worker to run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dry_runs_answer_on_a_host_without_a_queue_worker() -> Result<()> {
+    run_both_dry_runs(false, false).await.map(drop)
+}
+
+/// Both dry runs answer while a write session is open on their
+/// library, and neither pauses MCP: they read the library and take no
+/// session of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dry_runs_answer_beside_a_write_in_flight_and_pause_nothing() -> Result<()> {
+    run_both_dry_runs(true, true).await.map(drop)
+}
+
+/// Neither dry run registers a pipeline run, though both catalogs could
+/// take the row: `bookrack runs list` lists the runs that wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dry_runs_register_no_pipeline_run() -> Result<()> {
+    let root = run_both_dry_runs(true, false).await?;
+    for catalog in ["catalog.db", "papers_catalog.db"] {
+        let commands = pipeline_run_commands(&root.path().join(catalog))?;
+        assert!(commands.is_empty(), "{catalog} registered {commands:?}");
+    }
+    Ok(())
 }

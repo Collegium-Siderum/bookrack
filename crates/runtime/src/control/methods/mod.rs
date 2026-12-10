@@ -7,8 +7,8 @@
 //! payload that becomes the response's `result` or an [`RpcError`].
 //!
 //! Two tables declare what the control plane serves. The methods that
-//! act on one library — the library reads, the reference book's lookup
-//! and overlay edit, the book-side metadata writes — are
+//! act on one library — the library reads, the dry runs, the reference
+//! book's lookup and overlay edit, the book-side metadata writes — are
 //! [`bookrack_ops::methods::LIBRARY_METHODS`], whose bodies both
 //! transports reach through the ops dispatcher. The host's own methods
 //! are [`HOST_METHODS`], declared below. Reflection
@@ -18,7 +18,7 @@
 //! Phase 1 carries `daemon.*`, `status`, `doctor.gather`,
 //! `queue.list`, `library.*`, and `events.snapshot`; Phase 2 layers
 //! `ingest.*`, `metadata.*`, `vectors.*`, `corpus.rebuild`,
-//! `stamps.reconcile`, `remove`, and `dryrun` on top, each wrapped
+//! `stamps.reconcile`, and `remove` on top, each wrapped
 //! through [`run_write`] so the write mutex, daemon-state transitions,
 //! and broadcast notifications fire in the same order for every
 //! handler.
@@ -72,7 +72,6 @@ macro_rules! routed_params {
 
 pub mod corpus;
 pub mod diagnose;
-pub mod dryrun;
 pub mod glean;
 pub mod host_session;
 pub mod ingest;
@@ -190,7 +189,6 @@ pub enum DispatchOutcome {
 // on one line; the module each belongs to is the module that owns the
 // handler beside it.
 use corpus::CorpusRebuildParams;
-use dryrun::{DryrunParams, PapersDryrunParams};
 use glean::GleanSubmitParams;
 use ingest::IngestSubmitParams;
 use libraries::LibraryForkParams;
@@ -408,10 +406,8 @@ methods! {
     write queue    async   routed(BookStampsReconcileParams)
         "stamps.reconcile" => stamps::reconcile,
 
-    // remove / dryrun (books)
+    // remove (books)
     write queue    async   routed(RemoveParams)       "remove" => remove::run,
-    write queue    async   routed(DryrunParams) locations(DryrunParams)
-        "dryrun" => dryrun::run,
 
     // paper maintenance triplet
     write queue    async   routed(PapersRemoveParams) "papers.remove" => papers_remove::run,
@@ -427,8 +423,6 @@ methods! {
         "papers.vectors_drop" => papers_vectors::drop_index,
     write queue    async   routed(PaperStampsReconcileParams)
         "papers.stamps_reconcile" => papers_stamps::reconcile,
-    write queue    async   routed(PapersDryrunParams) locations(PapersDryrunParams)
-        "papers.dryrun" => dryrun::run_papers,
 
     // paper metadata curation
     write no_queue async   routed(PapersMetadataReauditParams)
@@ -1200,9 +1194,24 @@ mod tests {
             "stamps.reconcile",
             "remove",
             "papers.remove",
-            "dryrun",
         ] {
             assert!(is_queue_bound_method(name), "{name} should be queue-bound");
+        }
+    }
+
+    /// The dry runs read the library and enqueue nothing: a host
+    /// without a queue worker serves them, and they take no write
+    /// session.
+    #[test]
+    fn the_dry_runs_are_reads_a_workerless_host_serves() {
+        for name in ["dryrun", "papers.dryrun"] {
+            let sig = method_signatures()
+                .iter()
+                .find(|sig| sig.name == name)
+                .unwrap_or_else(|| panic!("{name} is not a method"));
+            assert_eq!(sig.kind, "read", "{name}");
+            assert!(!sig.queue_bound, "{name}");
+            assert!(!is_queue_bound_method(name), "{name}");
         }
     }
 
