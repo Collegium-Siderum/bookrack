@@ -1123,6 +1123,21 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Security
 
+- **The MCP listener serves only requests addressed to this machine.**
+  Every route it mounts, `/mcp` and the `/session/logs` log stream,
+  checks two headers first. `Host` must be `localhost` or a loopback
+  address literal at the port the listener holds; any other `Host` is
+  answered `403`, and a missing one `400`. An `Origin`, which only a
+  browser sends, must be the listener itself (`http://127.0.0.1:<port>`,
+  `http://localhost:<port>`, or `http://[::1]:<port>`), or the request
+  is answered `403`. Before, `/session/logs` checked neither header: a
+  web page whose host name was re-pointed at `127.0.0.1` (DNS
+  rebinding) could read the log stream and the titles and paths it
+  carries, and `/mcp` accepted any browser origin. MCP clients send no
+  `Origin` and connect at `http://127.0.0.1:<port>/mcp` or
+  `http://localhost:<port>/mcp` as before; a client that reaches the
+  listener under another host name, or through a forwarded port, is
+  refused.
 - **deps: `zstd` moves from 0.13.3 to 0.13.5 and `zstd-safe` from 7.2.4
   to 7.4.1, clearing RUSTSEC-2026-0391, -0398, and -0403.** The two
   releases carry the fixes back to the 0.13 and 7 series that LanceDB's

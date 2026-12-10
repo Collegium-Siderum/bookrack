@@ -45,6 +45,7 @@ use tokio_stream::{Stream, StreamExt};
 
 mod error_map;
 use error_map::{dispatch_error_to_mcp, session_error_to_mcp};
+mod loopback_guard;
 
 /// The two endpoints of the daemon process the tools report: where
 /// this listener answers and where the embedder is reached. Neither
@@ -288,6 +289,12 @@ impl ServerHandler for BookrackServer {
 ///   the stream stays open until the client disconnects or the
 ///   daemon shuts down.
 ///
+/// Both routes sit behind one admission check: a request is served
+/// only when its `Host` is `localhost` or a loopback address literal
+/// at the port `listener` holds, and its `Origin`, if any, is
+/// `http://` with such an authority. A request with no `Host` is
+/// answered `400`, one that fails either check `403`.
+///
 /// `endpoints` are the listener address and Ollama endpoint the
 /// `session.info` and `library.info` tools report.
 ///
@@ -330,6 +337,9 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> eyre::Result<()> {
+    let bound = listener
+        .local_addr()
+        .context("read the address the MCP listener holds")?;
     let log_stream_for_sse = log_stream.clone();
     let service = StreamableHttpService::new(
         move || {
@@ -345,20 +355,25 @@ pub async fn serve(
             ))
         },
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        // `Host` and `Origin` are judged once, for every route, by the
+        // router-wide guard below; the service's own allowlist is
+        // cleared so the two cannot disagree about a request.
+        StreamableHttpServerConfig::default().disable_allowed_hosts(),
     );
-    let app = axum::Router::new().nest_service("/mcp", service).route(
-        "/session/logs",
-        axum::routing::get(move || {
-            let handle = log_stream_for_sse.clone();
-            sse_logs_handler(handle)
-        }),
-    );
-    let addr = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-    tracing::info!(%addr, "bookrack MCP server listening on /mcp");
+    let app = axum::Router::new()
+        .nest_service("/mcp", service)
+        .route(
+            "/session/logs",
+            axum::routing::get(move || {
+                let handle = log_stream_for_sse.clone();
+                sse_logs_handler(handle)
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            bound.port(),
+            loopback_guard::guard,
+        ));
+    tracing::info!(addr = %bound, "bookrack MCP server listening on /mcp");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.recv().await;
