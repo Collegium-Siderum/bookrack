@@ -1138,6 +1138,15 @@ release workflow extracts the matching section verbatim from this file.
   `http://localhost:<port>/mcp` as before; a client that reaches the
   listener under another host name, or through a forwarded port, is
   refused.
+- **A non-loopback MCP address refuses the start.** `BOOKRACK_MCP_ADDR`
+  and `bookrack run --mcp-addr` are resolved before anything is bound,
+  and unless every address they resolve to is in `127.0.0.0/8` or is
+  `::1`, `bookrack run` exits `2` with `cannot serve MCP on "<addr>":
+  the address is not a loopback address`, the addresses it resolved to,
+  and a loopback address to use instead. Before, `0.0.0.0:8765` or a
+  LAN address was bound as given, and `/session/logs` answered every
+  machine that could reach it, although `.env.example` already said
+  "Loopback only". A name such as `localhost:8765` is accepted.
 - **deps: `zstd` moves from 0.13.3 to 0.13.5 and `zstd-safe` from 7.2.4
   to 7.4.1, clearing RUSTSEC-2026-0391, -0398, and -0403.** The two
   releases carry the fixes back to the 0.13 and 7 series that LanceDB's

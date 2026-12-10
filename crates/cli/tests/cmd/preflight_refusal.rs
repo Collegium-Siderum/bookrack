@@ -59,23 +59,32 @@ fn spawn_empty_ollama() -> String {
 /// stand-in is the empty one, so a refusal that quoted a pull command
 /// would mean the endpoint was not checked first.
 async fn run_against_a_held_mcp_address(extra: &[&str]) -> (Option<i32>, String, String) {
-    let sandbox = Sandbox::new();
-    sandbox.name_data_dir("main");
     let occupant = TcpListener::bind("127.0.0.1:0").expect("hold an address");
     let addr = occupant.local_addr().expect("addr").to_string();
+    run_with_mcp_address(&addr, extra).await
+}
+
+/// `bookrack run --mcp-addr <addr>` against the empty Ollama stand-in,
+/// expected to refuse. A start that comes up instead is killed after
+/// 30 seconds and fails the test, rather than leaving it waiting on a
+/// daemon that never exits.
+async fn run_with_mcp_address(addr: &str, extra: &[&str]) -> (Option<i32>, String, String) {
+    let sandbox = Sandbox::new();
+    sandbox.name_data_dir("main");
 
     let mut args: Vec<&str> = extra.to_vec();
-    args.extend_from_slice(&["run", "--mcp-addr", &addr]);
-    let output = Command::from(
+    args.extend_from_slice(&["run", "--mcp-addr", addr]);
+    let mut cmd = Command::from(
         bookrack_cmd!(&sandbox)
             .library("main")
             .ollama_url(spawn_empty_ollama())
             .build(),
-    )
-    .args(&args)
-    .output()
-    .await
-    .expect("run bookrack run");
+    );
+    cmd.args(&args).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .unwrap_or_else(|_| panic!("`bookrack run --mcp-addr {addr}` was still running after 30s"))
+        .expect("run bookrack run");
 
     (
         output.status.code(),
@@ -218,6 +227,31 @@ async fn an_occupied_mcp_address_exits_two_and_prints_no_success_line() {
     assert!(
         !stderr.contains("ollama pull"),
         "the endpoint must be checked before the embed backend: {stderr}"
+    );
+}
+
+/// Only loopback is served. An address other machines could reach is
+/// refused like an occupied one: exit 2, three parts, no success line.
+#[tokio::test]
+async fn a_non_loopback_mcp_address_exits_two_and_prints_no_success_line() {
+    let (code, stdout, stderr) = run_with_mcp_address("0.0.0.0:0", &[]).await;
+
+    assert_eq!(
+        code,
+        Some(2),
+        "a non-loopback address is operator input: {stderr}"
+    );
+    assert!(
+        stderr.contains("cannot serve MCP on \"0.0.0.0:0\": the address is not a loopback address"),
+        "the summary must say what failed, in words: {stderr}"
+    );
+    assert!(
+        stderr.contains("BOOKRACK_MCP_ADDR") && stderr.contains("127.0.0.1"),
+        "the hint must name a loopback way out: {stderr}"
+    );
+    assert!(
+        !stdout.contains("bookrack daemon running"),
+        "a refused bring-up must announce nothing: {stdout}"
     );
 }
 

@@ -222,7 +222,8 @@ enum Command {
     Run {
         /// Override the MCP listener address. Defaults to the value
         /// from `BOOKRACK_MCP_ADDR` (and falls back to the built-in
-        /// loopback address from there).
+        /// loopback address from there). Must be a loopback address;
+        /// any other refuses the start.
         #[arg(long, value_name = "ADDR")]
         mcp_addr: Option<std::net::SocketAddr>,
         /// Skip binding the MCP listener. The session lock is still

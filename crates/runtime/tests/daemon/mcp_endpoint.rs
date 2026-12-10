@@ -80,6 +80,45 @@ async fn an_occupied_address_refuses_bring_up() -> Result<()> {
     Ok(())
 }
 
+/// Only loopback is served: an address other machines could reach
+/// refuses bring-up the way an occupied one does, and releases what it
+/// took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_loopback_address_refuses_bring_up() -> Result<()> {
+    process_env(ProcessEnv::daemon());
+    let data_root = tempfile::tempdir()?;
+    let runtime_root = tempfile::tempdir()?;
+
+    let started = DaemonRuntime::start(opts_serving_mcp(
+        data_root.path().into(),
+        runtime_root.path().into(),
+        "0.0.0.0:0",
+    ))
+    .await;
+    let err = match started {
+        Ok(runtime) => panic!(
+            "bring-up served MCP on {}; only a loopback address may be served",
+            runtime.mcp_label
+        ),
+        Err(err) => err,
+    };
+
+    let refusal = err
+        .downcast_ref::<McpBindRefusal>()
+        .unwrap_or_else(|| panic!("expected a typed refusal, got: {err:#}"));
+    assert_eq!(
+        refusal.problem.summary,
+        "cannot serve MCP on \"0.0.0.0:0\": the address is not a loopback address"
+    );
+
+    let lock_path = runtime_root.path().join(bookrack_session::tty_lock_name());
+    assert!(
+        !bookrack_session::lock_is_held(&lock_path)?,
+        "a refused bring-up must not leave the session lock held"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn port_zero_reports_the_address_the_socket_holds() -> Result<()> {
     process_env(ProcessEnv::daemon());
