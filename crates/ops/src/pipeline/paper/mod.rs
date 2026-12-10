@@ -37,7 +37,6 @@ use crate::pipeline::common::embed::{
 use crate::pipeline::common::on_file::{OnFile, OnFileError, on_file};
 
 pub mod audit;
-pub mod dryrun;
 pub mod identify;
 pub mod reaudit;
 pub mod rebuild;
@@ -813,6 +812,8 @@ pub(crate) struct StructureResult {
     /// Subsection plus any depth-3+ heading still folded in as a
     /// leaf). Independent of the organizer counts above.
     pub(crate) heading_leaves: usize,
+    /// FigureCaption leaves, one per non-empty Caption block.
+    pub(crate) caption_leaves: usize,
 }
 
 /// One planned node in the paper STRUCTURE pass. The flat plan vector
@@ -958,6 +959,7 @@ pub(crate) fn build_structure(
     let mut subsection_count = 0usize;
     let mut heading_leaves = 0usize;
     let mut body_leaves = 0usize;
+    let mut caption_leaves = 0usize;
 
     for block in body_blocks {
         let trimmed = block.text.trim();
@@ -1063,6 +1065,7 @@ pub(crate) fn build_structure(
                     block.source_unit,
                     format!("intake:{intake_id}:caption:{caption_seq}"),
                 ));
+                caption_leaves += 1;
             }
             BlockKind::Abstract => unreachable!("filtered above"),
         }
@@ -1218,6 +1221,7 @@ pub(crate) fn build_structure(
         section_count,
         subsection_count,
         heading_leaves,
+        caption_leaves,
     })
 }
 

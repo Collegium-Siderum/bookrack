@@ -8,8 +8,7 @@ use serde_json::json;
 
 use bookrack_cli::library_param::prepare;
 use bookrack_cli::render::dryrun::RenderDryrun;
-use bookrack_ops::pipeline::book::DryrunSummary;
-use bookrack_ops::pipeline::dryrun_run::DryrunOutcome;
+use bookrack_ops::pipeline::dryrun::{DryrunOutcome, DryrunSummary};
 
 use super::helpers;
 

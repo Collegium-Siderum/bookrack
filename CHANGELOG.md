@@ -654,7 +654,7 @@ release workflow extracts the matching section verbatim from this file.
   owner of both keys, where it reported `runtime`; the keys and their
   values are unchanged. The warnings a dry run logs when it cannot open
   its catalog to record the run are logged under
-  `bookrack_ops::pipeline::dryrun_run`, where they were under
+  `bookrack_ops::pipeline::dryrun`, where they were under
   `bookrack_runtime::cmd::dryrun` and
   `bookrack_runtime::cmd::papers_dryrun`.
 - **Papers go through the embedding stage books use.** After a paper

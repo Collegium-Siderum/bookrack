@@ -14,7 +14,6 @@
 //! re-ingest of the same file reproduces identical ids; STRUCTURE first
 //! drops any prior tree for the intake, making the operation idempotent.
 
-mod dryrun;
 pub mod reaudit;
 pub mod rebuild;
 pub mod reembed;
@@ -25,11 +24,6 @@ mod structure;
 pub use crate::pipeline::common::embed::{EmbedRunReport, OnEmbedBatch, now_rfc3339};
 pub use bookrack_corpus::IndexStamps;
 pub use bookrack_text::{ChunkParams, ChunkPlan};
-pub use dryrun::{
-    BiblioOut, ChunkStatsOut, DryrunBookReport, DryrunParams, DryrunSummary, FieldOut,
-    RuleCompletenessOut, RuleDryrunReport, RuleFallbackOut, StructureOut, TocStatsOut,
-    collect_files, dryrun_book, dryrun_extraction, dryrun_path, dryrun_rule, summarize,
-};
 pub use rule::{
     RuleIngestParams, RuleSourceAnchor, check_rule_source, check_rule_submission, ingest_rule,
     ingest_rule_with_progress,
@@ -1785,7 +1779,7 @@ fn write_contributors(
 /// re-upsert it after the audit, this time carrying the confidence
 /// rollup — `upsert_publication_attrs` overwrites every column, so
 /// the biblio fields must be re-stated to be preserved.
-fn build_base_attrs(
+pub(crate) fn build_base_attrs(
     intake_id: i64,
     extraction: &Extraction,
     filename_biblio: Option<&bookrack_metadata::FilenameBiblio>,
@@ -2106,7 +2100,7 @@ fn merge_from_filename(
 /// Concatenate text from the first few blocks of the extraction,
 /// bounded by a character cap, for the audit's language signal.
 // Parallel implementation: pipeline-body-sample.
-fn body_sample(extraction: &Extraction) -> String {
+pub(crate) fn body_sample(extraction: &Extraction) -> String {
     let mut out = String::new();
     for block in extraction.blocks.iter().take(METADATA_BODY_SAMPLE_BLOCKS) {
         for ch in block.text.chars() {

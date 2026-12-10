@@ -23,8 +23,7 @@ use bookrack_cli_grammar::{
     PapersListArgs, PapersRemoveArgs, PapersStampsAction, PapersVectorsAction,
 };
 use bookrack_core::{ItemKind, TypedItemId};
-use bookrack_ops::pipeline::dryrun_run::DryrunOutcome;
-use bookrack_ops::pipeline::paper::dryrun::DryrunPaperSummary;
+use bookrack_ops::pipeline::dryrun::{DryrunOutcome, DryrunPaperSummary};
 use eyre::Result;
 use serde_json::{Value, json};
 

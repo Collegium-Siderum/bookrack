@@ -4,5 +4,5 @@
 
 pub mod book;
 pub mod common;
-pub mod dryrun_run;
+pub mod dryrun;
 pub mod paper;

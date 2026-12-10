@@ -13,9 +13,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 
-use bookrack_ops::pipeline::book::DryrunSummary;
-use bookrack_ops::pipeline::dryrun_run::DryrunOutcome;
-use bookrack_ops::pipeline::paper::dryrun::DryrunPaperSummary;
+use bookrack_ops::pipeline::dryrun::{DryrunOutcome, DryrunPaperSummary, DryrunSummary};
 use eyre::{Context, Result};
 
 /// A dry run's outcome, as the terminal shows it.

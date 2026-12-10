@@ -7,7 +7,7 @@
 use bookrack_core::ItemKind;
 use bookrack_ops::audit_overlay::require_known_profile;
 use bookrack_ops::methods::HostPath;
-use bookrack_ops::pipeline::dryrun_run;
+use bookrack_ops::pipeline::dryrun;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -122,7 +122,7 @@ async fn run_kind(
     let cfg = handle.cfg_arc();
     run_dry_run(ctx, &handle, async move |_session| {
         let outcome = tokio::task::spawn_blocking(move || {
-            dryrun_run::run(
+            dryrun::run(
                 &cfg,
                 kind,
                 &call.path,

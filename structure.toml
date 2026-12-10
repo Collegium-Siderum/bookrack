@@ -205,11 +205,11 @@ site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/dryrun_run.rs::close_dryrun_run"
+site = "crates/ops/src/pipeline/dryrun.rs::close_dryrun_run"
 access = "bookkeeping"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/dryrun_run.rs::open_dryrun_run"
+site = "crates/ops/src/pipeline/dryrun.rs::open_dryrun_run"
 access = "bookkeeping"
 
 [[write_door]]
@@ -648,18 +648,6 @@ agreement = "divergent"
 exit = "the pipeline takes the kind as a parameter"
 
 [[parallel]]
-id = "pipeline-dryrun"
-summary = "dry run, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/dryrun.rs",
-  "crates/ops/src/pipeline/paper/dryrun.rs",
-]
-reason = "transitional"
-detail = "the book side runs the real path on in-memory stores; the paper side predicts the structure statically and runs no audit"
-agreement = "divergent"
-exit = "the paper dry run takes the book side's approach"
-
-[[parallel]]
 id = "pipeline-body-sample"
 summary = "body sample handed to the metadata audit"
 sites = [
@@ -777,8 +765,7 @@ summary = "collecting the files under a directory"
 sites = [
   "crates/cli/src/util.rs::collect_pdf_files",
   "crates/runtime/src/queue.rs::collect_supported_files",
-  "crates/ops/src/pipeline/book/dryrun.rs::collect_files",
-  "crates/ops/src/pipeline/paper/dryrun.rs::collect_files",
+  "crates/ops/src/pipeline/dryrun.rs::collect_files",
 ]
 reason = "transitional"
 detail = "the accepted extensions differ: .pdf only on the client, every supported type in the daemon, and a list of its own in each dry run"
