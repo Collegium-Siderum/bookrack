@@ -81,7 +81,6 @@ mod library;
 pub mod logs;
 pub mod meta;
 pub mod papers_corpus;
-pub mod papers_dryrun;
 pub mod papers_metadata;
 pub mod papers_remove;
 pub mod papers_stamps;
@@ -191,12 +190,11 @@ pub enum DispatchOutcome {
 // on one line; the module each belongs to is the module that owns the
 // handler beside it.
 use corpus::CorpusRebuildParams;
-use dryrun::DryrunParams;
+use dryrun::{DryrunParams, PapersDryrunParams};
 use glean::GleanSubmitParams;
 use ingest::IngestSubmitParams;
 use libraries::LibraryForkParams;
 use papers_corpus::PapersCorpusRebuildParams;
-use papers_dryrun::PapersDryrunParams;
 use papers_metadata::{
     PapersContributorAddParams, PapersContributorRemoveParams, PapersJustifiedReviewParams,
     PapersMetadataClearParams, PapersMetadataReauditParams, PapersMetadataSetParams,
@@ -430,7 +428,7 @@ methods! {
     write queue    async   routed(PaperStampsReconcileParams)
         "papers.stamps_reconcile" => papers_stamps::reconcile,
     write queue    async   routed(PapersDryrunParams) locations(PapersDryrunParams)
-        "papers.dryrun" => papers_dryrun::run,
+        "papers.dryrun" => dryrun::run_papers,
 
     // paper metadata curation
     write no_queue async   routed(PapersMetadataReauditParams)

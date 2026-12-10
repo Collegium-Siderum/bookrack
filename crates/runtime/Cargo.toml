@@ -47,8 +47,8 @@ reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# `cmd::dryrun` hashes file contents to name per-book JSONL outputs;
-# `pdfium_install` verifies the downloaded archive against its pin.
+# `cmd::remove` fingerprints a removal plan; `pdfium_install` and
+# `reranker_install` verify a download against its pin.
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true

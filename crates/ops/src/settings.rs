@@ -20,6 +20,7 @@ pub const FIXED_REGISTRIES: &[&[FixedSetting]] = &[
     bookrack_extract::FIXED_SETTINGS,
     bookrack_dbkit::FIXED_SETTINGS,
     crate::pipeline::common::embed::FIXED_SETTINGS,
+    crate::pipeline::dryrun_run::FIXED_SETTINGS,
     bookrack_embed::FIXED_SETTINGS,
     bookrack_obs::stream::FIXED_SETTINGS,
     bookrack_query::dto::FIXED_SETTINGS,

@@ -648,6 +648,15 @@ release workflow extracts the matching section verbatim from this file.
   pipeline alone.
   `bookrack config fixed` reports `ops` as the owner of
   `ingest.ann_rebuild_floor`; the key and its value are unchanged.
+- **`dryrun.reports_kept` and `dryrun.paper_reports_kept` have a new
+  owner.** The book and paper dry runs share one command body in the
+  `bookrack-ops` crate: `bookrack config fixed` reports `ops` as the
+  owner of both keys, where it reported `runtime`; the keys and their
+  values are unchanged. The warnings a dry run logs when it cannot open
+  its catalog to record the run are logged under
+  `bookrack_ops::pipeline::dryrun_run`, where they were under
+  `bookrack_runtime::cmd::dryrun` and
+  `bookrack_runtime::cmd::papers_dryrun`.
 - **Papers go through the embedding stage books use.** After a paper
   is embedded its vector table is compacted, and the papers store gets
   an ANN index declared in its own `vectors_meta.json`, built under the

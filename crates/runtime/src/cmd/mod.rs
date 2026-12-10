@@ -9,11 +9,9 @@
 pub mod audit_profile;
 pub mod corpus;
 pub mod diagnose;
-pub mod dryrun;
 pub mod index_profile;
 pub mod libraries;
 pub mod papers_corpus;
-pub mod papers_dryrun;
 pub mod papers_stamps;
 pub mod papers_vectors;
 pub mod remove;

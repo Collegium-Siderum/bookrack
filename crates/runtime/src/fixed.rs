@@ -27,12 +27,6 @@ bookrack_core::fixed_settings! {
     "doctor.disk_free_floor" = crate::doctor::DISK_FREE_FLOOR,
         "free space on the data root's volume below which the health check warns",
         acts on "doctor, whose disk row turns WARN under it";
-    "dryrun.paper_reports_kept" = crate::cmd::papers_dryrun::PAPERS_DRYRUN_KEEP,
-        "paper dry-run reports kept under the data root before the oldest is pruned",
-        acts on "papers dryrun";
-    "dryrun.reports_kept" = crate::cmd::dryrun::DRYRUN_KEEP,
-        "book dry-run reports kept under the data root before the oldest is pruned",
-        acts on "dryrun";
     "mcp.probe_timeout" = crate::mcp_endpoint::PROBE_TIMEOUT,
         "how long the health probe waits for the MCP endpoint to answer",
         acts on "doctor and bring-up, which report the endpoint unreachable past it";

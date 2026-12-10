@@ -117,11 +117,9 @@ exit = "diagnose is called through ops"
 paths = [
   "crates/runtime/src/cmd/corpus.rs",
   "crates/runtime/src/cmd/diagnose.rs",
-  "crates/runtime/src/cmd/dryrun.rs",
   "crates/runtime/src/cmd/index_profile.rs",
   "crates/runtime/src/cmd/libraries.rs",
   "crates/runtime/src/cmd/papers_corpus.rs",
-  "crates/runtime/src/cmd/papers_dryrun.rs",
   "crates/runtime/src/cmd/papers_stamps.rs",
   "crates/runtime/src/cmd/papers_vectors.rs",
   "crates/runtime/src/cmd/remove.rs",
@@ -205,6 +203,14 @@ access = "write"
 [[write_door]]
 site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
 access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/dryrun_run.rs::close_dryrun_run"
+access = "bookkeeping"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/dryrun_run.rs::open_dryrun_run"
+access = "bookkeeping"
 
 [[write_door]]
 site = "crates/ops/src/pipeline/book/reset.rs::clear"
@@ -315,24 +321,8 @@ site = "crates/runtime/src/cmd/corpus.rs::execute_rebuild_from_plan"
 access = "write"
 
 [[write_door]]
-site = "crates/runtime/src/cmd/dryrun.rs::close_dryrun_pipeline_run"
-access = "bookkeeping"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/dryrun.rs::open_dryrun_pipeline_run"
-access = "bookkeeping"
-
-[[write_door]]
 site = "crates/runtime/src/cmd/papers_corpus.rs::execute_rebuild_from_plan"
 access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_dryrun.rs::close_papers_dryrun_pipeline_run"
-access = "bookkeeping"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_dryrun.rs::open_papers_dryrun_pipeline_run"
-access = "bookkeeping"
 
 [[write_door]]
 site = "crates/runtime/src/cmd/papers_stamps.rs::reconcile"
@@ -439,18 +429,6 @@ agreement = "unverified"
 exit = "one command body takes the kind as a parameter"
 
 [[parallel]]
-id = "runtime-cmd-dryrun"
-summary = "dry-run command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/dryrun.rs",
-  "crates/runtime/src/cmd/papers_dryrun.rs",
-]
-reason = "transitional"
-detail = "artifact names differ: dryrun-<stamp>-<sha> for a book, dryrun-paper-<stamp>-<sha> for a paper"
-agreement = "divergent"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
 id = "runtime-cmd-remove"
 summary = "remove command bodies, one per kind"
 sites = [
@@ -467,17 +445,6 @@ summary = "corpus control-plane handlers, one file per kind"
 sites = [
   "crates/runtime/src/control/methods/corpus.rs",
   "crates/runtime/src/control/methods/papers_corpus.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
-id = "control-dryrun"
-summary = "dry-run control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/dryrun.rs",
-  "crates/runtime/src/control/methods/papers_dryrun.rs",
 ]
 reason = "transitional"
 agreement = "unverified"
