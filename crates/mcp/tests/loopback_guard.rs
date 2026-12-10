@@ -13,6 +13,7 @@
 //! `bookrack_mcp::serve` over a raw socket, where the headers are
 //! whatever the test writes.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -349,6 +350,104 @@ async fn a_loopback_client_still_initializes() {
     .await;
 
     listener.stop().await;
+}
+
+/// A refusal is logged once, with the header that was refused as the
+/// text the client sent. A header the request did not carry is left
+/// out rather than written as a placeholder.
+#[tokio::test]
+async fn a_refusal_is_logged_with_its_headers_as_text() {
+    let recorder = Recorder::default();
+    let _guard = tracing::subscriber::set_default(recorder.clone());
+    let listener = Listener::start().await;
+    let port = listener.port();
+
+    let rebound = format!("evil.example:{port}");
+    let loopback = format!("127.0.0.1:{port}");
+    assert_statuses(
+        &listener,
+        &[
+            (Request::new(Route::Logs, &rebound), 403),
+            (
+                Request::new(Route::Logs, &loopback).origin("http://evil.example"),
+                403,
+            ),
+        ],
+    )
+    .await;
+    listener.stop().await;
+
+    let refusals = recorder.refusals();
+    let expected = vec![
+        BTreeMap::from([("host".to_string(), rebound)]),
+        BTreeMap::from([
+            ("host".to_string(), loopback),
+            ("origin".to_string(), "http://evil.example".to_string()),
+        ]),
+    ];
+    let headers: Vec<BTreeMap<String, String>> = refusals
+        .iter()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter(|(name, _)| *name != "message")
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        })
+        .collect();
+    assert_eq!(headers, expected, "refusals as logged: {refusals:?}");
+}
+
+/// A subscriber that keeps the fields of every event the admission
+/// check emits, each rendered the way a text or JSON log writes it.
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+impl Recorder {
+    fn refusals(&self) -> Vec<BTreeMap<String, String>> {
+        self.0.lock().expect("recorder lock").clone()
+    }
+}
+
+impl tracing::Subscriber for Recorder {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "bookrack_mcp::loopback_guard" {
+            return;
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0.lock().expect("recorder lock").push(fields.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[derive(Default)]
+struct Fields(BTreeMap<String, String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_string(), format!("{value:?}"));
+    }
 }
 
 /// A registry over one catalog-only handle whose store paths point

@@ -26,9 +26,11 @@ pub(crate) async fn guard(State(port): State<u16>, request: Request, next: Next)
     match admit(request.headers(), port) {
         Ok(()) => next.run(request).await,
         Err(refusal) => {
+            // A header that is absent, or not text, records no field.
+            let text = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
             tracing::warn!(
-                host = ?request.headers().get(header::HOST),
-                origin = ?request.headers().get(header::ORIGIN),
+                host = text(header::HOST),
+                origin = text(header::ORIGIN),
                 "refused a request not addressed to this listener: {}",
                 refusal.body(),
             );
