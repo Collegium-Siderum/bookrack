@@ -1146,7 +1146,8 @@ release workflow extracts the matching section verbatim from this file.
   and a loopback address to use instead. Before, `0.0.0.0:8765` or a
   LAN address was bound as given, and `/session/logs` answered every
   machine that could reach it, although `.env.example` already said
-  "Loopback only". A name such as `localhost:8765` is accepted.
+  "Loopback only". `BOOKRACK_MCP_ADDR` may still name a host that
+  resolves to loopback, such as `localhost:8765`.
 - **deps: `zstd` moves from 0.13.3 to 0.13.5 and `zstd-safe` from 7.2.4
   to 7.4.1, clearing RUSTSEC-2026-0391, -0398, and -0403.** The two
   releases carry the fixes back to the 0.13 and 7 series that LanceDB's

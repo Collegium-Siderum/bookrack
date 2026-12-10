@@ -358,11 +358,12 @@ nothing, and no health surface reports an address it does not own.
 `--no-mcp` starts a session with no MCP surface at all; the control
 plane still works.
 
-The address must be loopback. It may be a socket address or a
-`host:port` name, and it is resolved first: unless every address it
-resolves to is in `127.0.0.0/8` or is `::1`, the start is refused the
-same way, at exit 2, before anything is bound. `0.0.0.0`, `[::]`, and a
-LAN or public address are all refused; `localhost:8765` is accepted.
+The address must be loopback. `--mcp-addr` takes a socket address;
+`BOOKRACK_MCP_ADDR` may also be a `host:port` name. Either is resolved
+first: unless every address it resolves to is in `127.0.0.0/8` or is
+`::1`, the start is refused the same way, at exit 2, before anything is
+bound. `0.0.0.0`, `[::]`, and a LAN or public address are all refused;
+`BOOKRACK_MCP_ADDR=localhost:8765` is accepted.
 Once bound, the listener also answers only requests addressed to
 loopback: a `Host` header other than `localhost` or a loopback address
 literal at the bound port is answered `403`, as is an `Origin` header
