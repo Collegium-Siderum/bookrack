@@ -10,10 +10,8 @@ pub mod audit_profile;
 pub mod diagnose;
 pub mod index_profile;
 pub mod libraries;
-pub mod papers_stamps;
 pub mod remove;
 pub mod remove_paper;
-pub mod stamps;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 

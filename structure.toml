@@ -118,10 +118,8 @@ paths = [
   "crates/runtime/src/cmd/diagnose.rs",
   "crates/runtime/src/cmd/index_profile.rs",
   "crates/runtime/src/cmd/libraries.rs",
-  "crates/runtime/src/cmd/papers_stamps.rs",
   "crates/runtime/src/cmd/remove.rs",
   "crates/runtime/src/cmd/remove_paper.rs",
-  "crates/runtime/src/cmd/stamps.rs",
 ]
 reason = "transitional"
 exit = "command bodies live in ops"
@@ -193,6 +191,10 @@ access = "write"
 
 [[write_door]]
 site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/common/stamps.rs::reconcile_stamps"
 access = "write"
 
 [[write_door]]
@@ -276,19 +278,11 @@ site = "crates/ops/src/writes/metadata.rs::void_metadata_field"
 access = "write"
 
 [[write_door]]
-site = "crates/runtime/src/cmd/papers_stamps.rs::reconcile"
-access = "write"
-
-[[write_door]]
 site = "crates/runtime/src/cmd/remove.rs::execute_remove_from_plan"
 access = "write"
 
 [[write_door]]
 site = "crates/runtime/src/cmd/remove_paper.rs::execute_remove_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/stamps.rs::reconcile"
 access = "write"
 
 [[write_door]]
@@ -307,17 +301,6 @@ access = "write"
 # line `// Parallel implementation: <id>.`
 
 [[parallel]]
-id = "runtime-cmd-stamps"
-summary = "index stamp command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/stamps.rs",
-  "crates/runtime/src/cmd/papers_stamps.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
 id = "runtime-cmd-remove"
 summary = "remove command bodies, one per kind"
 sites = [
@@ -334,17 +317,6 @@ summary = "remove control-plane handlers, one file per kind"
 sites = [
   "crates/runtime/src/control/methods/remove.rs",
   "crates/runtime/src/control/methods/papers_remove.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
-id = "control-stamps"
-summary = "stamp control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/stamps.rs",
-  "crates/runtime/src/control/methods/papers_stamps.rs",
 ]
 reason = "transitional"
 agreement = "unverified"

@@ -19,7 +19,8 @@
 //!
 //! A job, a re-embed, a corpus rebuild, or a resumed reset that meets a
 //! corpus chunked under another version is repaired by its own
-//! pipeline's reset, and its failure's hint names that one.
+//! pipeline's reset, and its failure's hint names that one. A stamps
+//! reconcile refused on the same corpus names that reset too.
 //!
 //! The daemon reads its embedder URL from the process environment, so
 //! the switch this file flips is the shared stub's and it relies on the
@@ -54,6 +55,7 @@ struct Side {
     reset: &'static str,
     reembed: &'static str,
     rebuild: &'static str,
+    reconcile: &'static str,
     catalog: &'static str,
     /// The corpus database the side's stamps live in.
     corpus: &'static str,
@@ -69,6 +71,7 @@ const BOOKS: Side = Side {
     reset: "vectors.reset",
     reembed: "vectors.reembed",
     rebuild: "corpus.rebuild",
+    reconcile: "stamps.reconcile",
     catalog: "catalog.db",
     kind: bookrack_core::ItemKind::Book,
     corpus: "corpus.db",
@@ -81,6 +84,7 @@ const PAPERS: Side = Side {
     reset: "papers.vectors_reset",
     reembed: "papers.vectors_reembed",
     rebuild: "papers.corpus_rebuild",
+    reconcile: "papers.stamps_reconcile",
     catalog: "papers_catalog.db",
     kind: bookrack_core::ItemKind::Paper,
     corpus: "papers_corpus.db",
@@ -607,6 +611,55 @@ async fn a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(
     Ok(())
 }
 
+/// A stamps reconcile finds the side's corpus stamped under another
+/// chunk version and refuses before it writes. The refusal reaches the
+/// classifier without a pipeline's wrapper, so its hint names the book
+/// reset with the paper one beside it; the reset of the corpus the call
+/// wrote to is among them, and the hint does not send the caller back
+/// to the reconcile that refused.
+async fn a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
+    Corpus::open_for_write(&root.join(side.corpus))?.meta_set(CHUNK_VERSION_KEY, "9999")?;
+
+    let err = error_of(
+        &mut r,
+        &mut w,
+        3,
+        side.reconcile,
+        json!({ "library": LIBRARY }),
+    )
+    .await?;
+
+    let hint = err["data"]["hint"].as_str().unwrap_or_default();
+    let own = match side.kind {
+        bookrack_core::ItemKind::Paper => "`bookrack papers vectors reset --library <name>`",
+        _ => "`bookrack vectors reset --library <name>`",
+    };
+    assert!(
+        hint.contains(own),
+        "{}: the hint does not name this pipeline's reset: {err}",
+        side.reconcile
+    );
+    assert!(
+        !hint.contains("stamps reconcile"),
+        "{}: {err}",
+        side.reconcile
+    );
+    assert_eq!(
+        Corpus::open_read_only(&root.join(side.corpus))?.meta_get(CHUNK_VERSION_KEY)?,
+        Some("9999".to_string()),
+        "{}: the refused reconcile moved the stamp",
+        side.reconcile
+    );
+    Ok(())
+}
+
 /// A resumed reset finds an item waiting at `Extracted` in a corpus
 /// stamped under another chunk version, and stops before it embeds
 /// anything. The failure's hint names the reset of the pipeline the
@@ -704,6 +757,22 @@ async fn a_book_rebuild_meeting_another_chunk_stamp_names_the_book_reset() -> Re
 async fn a_paper_rebuild_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
     with_daemon(|sock, root| {
         a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_reconcile_meeting_another_chunk_stamp_names_the_book_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paper_reconcile_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
     })
     .await
 }

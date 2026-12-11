@@ -80,7 +80,6 @@ mod library;
 pub mod logs;
 pub mod meta;
 pub mod papers_remove;
-pub mod papers_stamps;
 pub mod queue_writes;
 pub mod reads;
 pub mod remove;
@@ -190,9 +189,8 @@ use glean::GleanSubmitParams;
 use ingest::IngestSubmitParams;
 use libraries::LibraryForkParams;
 use papers_remove::PapersRemoveParams;
-use papers_stamps::ReconcileParams as PaperStampsReconcileParams;
 use remove::RemoveParams;
-use stamps::ReconcileParams as BookStampsReconcileParams;
+use stamps::ReconcileParams;
 use vectors::{
     PapersVectorsDropParams, PapersVectorsRebuildParams, PapersVectorsReembedParams,
     PapersVectorsResetParams, VectorsDropParams, VectorsRebuildParams, VectorsReembedParams,
@@ -394,8 +392,7 @@ methods! {
     write queue    async   routed(VectorsResetParams) "vectors.reset" => vectors::reset,
     write queue    async   routed(VectorsDropParams)  "vectors.drop" => vectors::drop_index,
     write queue    async   routed(CorpusRebuildParams) "corpus.rebuild" => corpus::rebuild,
-    write queue    async   routed(BookStampsReconcileParams)
-        "stamps.reconcile" => stamps::reconcile,
+    write queue    async   routed(ReconcileParams) "stamps.reconcile" => stamps::reconcile,
 
     // remove (books)
     write queue    async   routed(RemoveParams)       "remove" => remove::run,
@@ -412,8 +409,8 @@ methods! {
         "papers.vectors_reset" => vectors::papers_reset,
     write queue    async   routed(PapersVectorsDropParams)
         "papers.vectors_drop" => vectors::papers_drop,
-    write queue    async   routed(PaperStampsReconcileParams)
-        "papers.stamps_reconcile" => papers_stamps::reconcile,
+    write queue    async   routed(ReconcileParams)
+        "papers.stamps_reconcile" => stamps::papers_reconcile,
 
     // verify / diagnose / logs
     read  no_queue async   routed(VerifyParams)       "verify.run" => verify::run_rpc,
