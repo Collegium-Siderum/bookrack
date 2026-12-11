@@ -849,6 +849,15 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **A re-embed is recorded on each item it rewrites.** `vectors
+  reembed` and `papers vectors reembed`, and `corpus rebuild
+  --include-vectors` and `papers corpus rebuild --include-vectors` after
+  their rebuild, rewrote an item's vectors but left the item recording
+  the model and time of its last ingest or reset. They now record the
+  model and the time of the re-embed, as `vectors reset` does. An item
+  that a `vectors reset` in 0.14.0 or earlier left recording the model
+  it was first embedded with records the library's model once
+  re-embedded.
 - **The hint for a missing vector table names the library.** On a
   library whose corpus records a vector width but whose vector table is
   gone, `vectors rebuild` and `vectors drop`, and their `papers vectors`

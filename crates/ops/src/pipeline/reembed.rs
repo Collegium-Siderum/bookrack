@@ -142,8 +142,11 @@ where
 /// execute leg to the dry-run leg's confirmed set.
 ///
 /// Every re-embedded intake gets an `embed` trail row, and one pass
-/// writes them all under one run id. An intake whose partition held no
-/// chunks gets none and is listed in [`ReembedReport::skipped_empty`].
+/// writes them all under one run id. Its `item_state` row then records
+/// `cfg`'s model and the time of the re-embed, through
+/// [`Catalog::record_reembedded`], which leaves the rest of the row as
+/// it was. An intake whose partition held no chunks gets neither and is
+/// listed in [`ReembedReport::skipped_empty`].
 // The target selectors are three independent arguments; a struct would
 // carry the same three fields into every call.
 #[allow(clippy::too_many_arguments)]
@@ -479,6 +482,7 @@ async fn pass<K: KindReembed, E: Embedder>(
             Some(K::trail_metrics(&embed_run)),
             None,
         );
+        catalog.record_reembedded(root_raw, &cfg.model, &catalog.now_iso()?)?;
         report.intakes.push(ReembedOutcome {
             intake_id,
             embed_run,
@@ -597,7 +601,7 @@ mod tests {
     use super::*;
     use std::future::Future;
 
-    use bookrack_catalog::NewIntake;
+    use bookrack_catalog::{ItemState, NewIntake, NewItemState};
     use bookrack_embed::{EmbedError, Result as EmbedResult};
     use bookrack_vectors::ChunkStore;
 
@@ -1223,6 +1227,78 @@ mod tests {
         assert_eq!(
             runs(&cfg, K::KIND),
             vec![(K::run_command().to_string(), Some("ok".to_string()))]
+        );
+    }
+
+    /// The execute leg records the model and time of the re-embed in the
+    /// state of each item it rewrites, and keeps the rest of the row. An
+    /// item it skips for an empty partition keeps its whole row.
+    #[tokio::test]
+    async fn reembed_records_the_model_and_time_on_each_item_it_rewrites() {
+        records_the_model_and_time::<IngestError>().await;
+        records_the_model_and_time::<GleanError>().await;
+    }
+
+    async fn records_the_model_and_time<K: Fixture>() {
+        let (_tmp, cfg) = empty_root();
+        seed_library::<K>(&cfg).await;
+        let stores = KindStores::from_config(&cfg, K::KIND).expect("a kind with stores");
+        let earlier = "2020-01-01T00:00:00Z";
+        let root = |id: i64| PartitionIdx::new(id).root().get();
+        {
+            let mut catalog =
+                Catalog::open_for_write_unbacked(&stores.catalog_db).expect("seed catalog");
+            // Intake 2 is at `Embedded` with no chunks in its partition.
+            seed_catalog_embedded::<K>(&mut catalog, &[2]);
+            for id in [1, 2] {
+                catalog
+                    .upsert_book_state(
+                        &NewItemState::new(root(id), id, "embed")
+                            .embed_model("old-model")
+                            .parsed_at(earlier)
+                            .embedded_at(earlier),
+                    )
+                    .expect("seed item state");
+            }
+        }
+        let state = |id: i64| {
+            Catalog::open_read_only(&stores.catalog_db)
+                .expect("open read-only")
+                .book_state(root(id))
+                .expect("read item state")
+                .expect("item state present")
+        };
+        let (before_1, before_2) = (state(1), state(2));
+
+        let report = execute_reembed_from_plan(&cfg, K::KIND, &[1, 2], || {
+            Ok((embed_cfg("fake-1"), Fake { generation: 1 }))
+        })
+        .await
+        .expect("execute");
+        assert_eq!(report.skipped_empty, vec![2], "{:?}: {report:?}", K::KIND);
+
+        let after_1 = state(1);
+        assert_ne!(
+            after_1.embedded_at.as_deref(),
+            Some(earlier),
+            "{:?}: the re-embed left the item's embed time where its last embed put it",
+            K::KIND,
+        );
+        assert_eq!(
+            after_1,
+            ItemState {
+                embed_model: Some("fake-1".to_string()),
+                embedded_at: after_1.embedded_at.clone(),
+                ..before_1
+            },
+            "{:?}: the re-embed changed more of the item's state than the model and time",
+            K::KIND,
+        );
+        assert_eq!(
+            state(2),
+            before_2,
+            "{:?}: the re-embed wrote the state of an item it skipped",
+            K::KIND,
         );
     }
 
