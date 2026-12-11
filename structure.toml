@@ -512,19 +512,6 @@ agreement = "divergent"
 exit = "the merged pipeline has one error type"
 
 [[parallel]]
-id = "runtime-audit-helpers"
-summary = "audit profile and audit data loaders, one per kind"
-sites = [
-  "crates/ops/src/audit_overlay.rs::load_audit_data",
-  "crates/ops/src/audit_overlay.rs::load_paper_audit_data",
-  "crates/ops/src/audit_overlay.rs::load_audit_profile",
-  "crates/ops/src/audit_overlay.rs::load_paper_audit_profile",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one audit loader serves both kinds"
-
-[[parallel]]
 id = "ops-reads-items"
 summary = "item list, find, show, and table-of-contents reads, one file per kind"
 sites = [
@@ -628,18 +615,6 @@ agreement = "unverified"
 exit = "the pipeline takes the kind as a parameter"
 
 [[parallel]]
-id = "pipeline-reaudit"
-summary = "metadata re-audit, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/reaudit.rs",
-  "crates/ops/src/pipeline/paper/reaudit.rs",
-]
-reason = "transitional"
-detail = "the book side writes the rollup only; the paper side also writes the node_paper_audit projection; the profile and data arguments come in opposite order"
-agreement = "divergent"
-exit = "the pipeline takes the kind as a parameter"
-
-[[parallel]]
 id = "pipeline-body-sample"
 summary = "body sample handed to the metadata audit"
 sites = [
@@ -694,7 +669,6 @@ sites = [
   "crates/ops/src/pipeline/book/mod.rs::new_run_id",
   "crates/ops/src/pipeline/book/mod.rs::maintenance_run_id",
   "crates/ops/src/pipeline/paper/mod.rs::new_run_id",
-  "crates/ops/src/pipeline/paper/reaudit.rs::maintenance_run_id",
 ]
 reason = "transitional"
 agreement = "unverified"

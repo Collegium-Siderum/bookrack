@@ -14,12 +14,13 @@
 //! re-ingest of the same file reproduces identical ids; STRUCTURE first
 //! drops any prior tree for the intake, making the operation idempotent.
 
-pub mod reaudit;
 pub mod rebuild;
 pub mod reembed;
 pub mod reset;
 mod rule;
 mod structure;
+
+pub(crate) use structure::toc_stats;
 
 pub use crate::pipeline::common::embed::{EmbedRunReport, OnEmbedBatch, now_rfc3339};
 pub use bookrack_corpus::IndexStamps;
@@ -2134,7 +2135,7 @@ pub(crate) fn field_origins(
 
 /// A short, structured summary of the audit, written into
 /// `book_pipeline_audit.metric_summary` for diagnostics.
-fn audit_metric_summary(report: &bookrack_metadata::MetadataReport) -> String {
+pub(crate) fn audit_metric_summary(report: &bookrack_metadata::MetadataReport) -> String {
     let flagged = report.fields.iter().filter(|f| !f.flags.is_empty()).count();
     format!(
         r#"{{"verdict":"{}","confidence":"{}","fields":{},"flagged":{}}}"#,

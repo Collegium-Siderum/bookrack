@@ -6,3 +6,4 @@ pub mod book;
 pub mod common;
 pub mod dryrun;
 pub mod paper;
+pub mod reaudit;

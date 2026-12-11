@@ -42,10 +42,7 @@ use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::WorkerGuard;
 use bookrack_obs::stream::LogStreamHandle;
-use bookrack_ops::audit_overlay::{
-    load_audit_data, load_audit_profile, load_heading_patterns, load_paper_audit_data,
-    load_paper_audit_profile,
-};
+use bookrack_ops::audit_overlay::{load_audit_profile, load_table};
 use bookrack_ops::pipeline::book::IngestParams;
 use bookrack_ops::pipeline::paper::GleanParams;
 use bookrack_ops::reads::info::LibraryInfoContext;
@@ -1421,9 +1418,9 @@ fn build_queue_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> IngestP
     IngestParams {
         embed: embed_cfg.clone(),
         force: false,
-        audit_data: load_audit_data(cfg),
+        audit_data: load_table(cfg),
         audit_profile: load_audit_profile(cfg, None),
-        heading_patterns: load_heading_patterns(cfg),
+        heading_patterns: load_table(cfg),
         ..Default::default()
     }
 }
@@ -1457,9 +1454,9 @@ fn build_glean_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> GleanPa
     GleanParams {
         embed: embed_cfg.clone(),
         extract_profile: load_audit_profile(cfg, None),
-        heading_patterns: load_heading_patterns(cfg),
-        paper_audit_profile: load_paper_audit_profile(cfg, None),
-        paper_audit_data: load_paper_audit_data(cfg),
+        heading_patterns: load_table(cfg),
+        paper_audit_profile: load_audit_profile(cfg, None),
+        paper_audit_data: load_table(cfg),
         ..Default::default()
     }
 }
@@ -1593,7 +1590,7 @@ mod tests {
         // The override resolves through `load_audit_profile`, so the
         // result must be the named built-in -- not the template's
         // baseline profile.
-        let expected = load_audit_profile(&cfg, Some("strict"));
+        let expected: bookrack_ops::AuditProfile = load_audit_profile(&cfg, Some("strict"));
         assert_eq!(params.audit_profile.name, expected.name);
         assert_ne!(params.audit_profile.name, template.audit_profile.name);
     }

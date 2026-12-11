@@ -38,7 +38,6 @@ use crate::pipeline::common::on_file::{OnFile, OnFileError, on_file};
 
 pub mod audit;
 pub mod identify;
-pub mod reaudit;
 pub mod rebuild;
 pub mod reembed;
 pub mod reset;
@@ -1439,7 +1438,7 @@ fn run_paper_audit_substep(
 /// Concatenate text from the first few body blocks, bounded by a
 /// character cap, for the audit's language signal.
 // Parallel implementation: pipeline-body-sample.
-fn paper_body_sample(blocks: &[Block]) -> String {
+pub(crate) fn paper_body_sample(blocks: &[Block]) -> String {
     // setting: internal -- how much of a paper the metadata sample reads, alongside SAMPLE_CHARS
     const SAMPLE_BLOCKS: usize = 10;
     // setting: internal -- how much of a paper the metadata sample reads, alongside SAMPLE_BLOCKS

@@ -87,11 +87,11 @@ pub fn show_metadata_report<E: Embedder>(
             let Some(catalog) = ops.read_view(ItemKind::Book)?.open_catalog()? else {
                 return Err(OpsError::IntakeNotFound { intake_id });
             };
-            let report = crate::pipeline::book::reaudit::build_report(
+            let report = crate::pipeline::reaudit::build_audit_report(
                 &catalog,
                 intake_id,
-                audit_data,
                 audit_profile,
+                audit_data,
             )
             .map_err(|e| match e {
                 crate::pipeline::book::IngestError::UnknownIntake(intake_id) => {

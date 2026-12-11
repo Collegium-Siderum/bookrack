@@ -124,14 +124,14 @@ pub fn run(
     let side = Side::of(kind)?;
     match side {
         Side::Book => {
-            let audit_data = audit_overlay::load_audit_data(cfg);
+            let audit_data: bookrack_metadata::AuditData = audit_overlay::load_table(cfg);
             let files = collect_files(path, &audit_data.book_extensions);
             announce(side, path, &files, &audit_data.book_extensions)?;
             let params = DryrunParams {
                 skip_chunks: no_chunk,
                 audit_data,
                 audit_profile: audit_overlay::load_audit_profile(cfg, profile_name),
-                heading_patterns: audit_overlay::load_heading_patterns(cfg),
+                heading_patterns: audit_overlay::load_table(cfg),
                 ..Default::default()
             };
             simulate_files::<DryrunBookReport>(cfg, path, out, &files, &params)

@@ -16,9 +16,7 @@
 
 // Parallel implementation: control-metadata.
 
-use bookrack_ops::audit_overlay::{
-    load_paper_audit_data, load_paper_audit_profile, require_known_profile,
-};
+use bookrack_ops::audit_overlay::{load_audit_profile, load_table, require_known_profile};
 use bookrack_ops::dto::writes::{
     PaperClearMetadataFieldRequest, PaperContributorAddRequest, PaperContributorRemoveRequest,
     PaperReviewRequest, PaperSetMetadataFieldRequest, PaperVoidMetadataFieldRequest,
@@ -128,8 +126,8 @@ pub async fn reaudit(params: &Option<Value>, ctx: &MethodContext) -> Result<Valu
         // is that library's, and auditing it under another library's
         // rules is the asymmetry this pairing removes.
         let cfg = session.handle().cfg_arc();
-        let profile = load_paper_audit_profile(&cfg, audit_profile.as_deref());
-        let data = load_paper_audit_data(&cfg);
+        let profile = load_audit_profile(&cfg, audit_profile.as_deref());
+        let data = load_table(&cfg);
         let outcome = LibraryHandle::reaudit_paper(session, intake_id, &profile, &data)
             .await
             .map_err(|e| handler_err("papers.metadata.reaudit", e.into()))?;

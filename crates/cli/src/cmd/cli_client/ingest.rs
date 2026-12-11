@@ -145,9 +145,9 @@ pub fn dry_run(
     let (rules, data, profile, headings) = match overlay {
         Some(cfg) => (
             AuditRules::Library(cfg.audit_rules_dir()),
-            audit_overlay::load_audit_data(cfg),
+            audit_overlay::load_table(cfg),
             audit_overlay::load_audit_profile(cfg, audit_profile.as_deref()),
-            audit_overlay::load_heading_patterns(cfg),
+            audit_overlay::load_table(cfg),
         ),
         None => (
             AuditRules::Shipped,

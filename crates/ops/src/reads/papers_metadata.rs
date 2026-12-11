@@ -56,7 +56,7 @@ pub fn show_paper_metadata_report<E: Embedder>(
             let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
                 return Err(OpsError::IntakeNotFound { intake_id });
             };
-            let report = crate::pipeline::paper::reaudit::build_report(
+            let report = crate::pipeline::reaudit::build_audit_report(
                 &catalog,
                 intake_id,
                 audit_profile,

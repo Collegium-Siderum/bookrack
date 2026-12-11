@@ -392,7 +392,7 @@ pub fn reaudit_paper_metadata<E: Embedder>(
     let args = serde_json::json!({ "intake_id": req.intake_id });
     record_call_with_caller_sync!(ops, caller, "papers.metadata.reaudit", args, {
         let catalog = open_paper_catalog_for_write(ops)?;
-        let outcome = crate::pipeline::paper::reaudit::reaudit_paper(
+        let outcome = crate::pipeline::reaudit::reaudit_item(
             &catalog,
             req.intake_id,
             audit_profile,

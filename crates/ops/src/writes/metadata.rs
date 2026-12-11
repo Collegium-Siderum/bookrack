@@ -321,11 +321,11 @@ pub fn reaudit_metadata<E: Embedder>(
     let args = serde_json::json!({ "intake_id": req.intake_id });
     record_call_with_caller_sync!(ops, caller, "library.metadata.reaudit", args, {
         let catalog = Catalog::open_for_write(ops.catalog_db(), ops.backup_dir())?;
-        let outcome = crate::pipeline::book::reaudit::reaudit_book(
+        let outcome = crate::pipeline::reaudit::reaudit_item(
             &catalog,
             req.intake_id,
-            audit_data,
             audit_profile,
+            audit_data,
         )
         .map_err(|e| match e {
             crate::pipeline::book::IngestError::UnknownIntake(intake_id) => {

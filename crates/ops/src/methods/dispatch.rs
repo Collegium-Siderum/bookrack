@@ -248,7 +248,7 @@ where
             // The overlays live under the target library's data root, so
             // the report grades under the same rules a re-audit of the
             // book would store.
-            let audit_data = audit_overlay::load_audit_data(handle.cfg());
+            let audit_data = audit_overlay::load_table(handle.cfg());
             let audit_profile = audit_overlay::load_audit_profile(handle.cfg(), None);
             or_null(reads::metadata::show_metadata_report(
                 handle.ops(),
@@ -369,8 +369,8 @@ where
             // The same rules `papers.metadata.reaudit` writes with, read
             // from the target library's own data root.
             let audit_profile =
-                audit_overlay::load_paper_audit_profile(handle.cfg(), p.audit_profile.as_deref());
-            let audit_data = audit_overlay::load_paper_audit_data(handle.cfg());
+                audit_overlay::load_audit_profile(handle.cfg(), p.audit_profile.as_deref());
+            let audit_data = audit_overlay::load_table(handle.cfg());
             or_null(reads::papers_metadata::show_paper_metadata_report(
                 handle.ops(),
                 ctx.caller,
@@ -904,7 +904,7 @@ fn run_book_write<E: Embedder>(
         }
         BookWrite::Reaudit(request, profile) => {
             let cfg = session.handle().cfg();
-            let audit_data = audit_overlay::load_audit_data(cfg);
+            let audit_data = audit_overlay::load_table(cfg);
             let audit_profile = audit_overlay::load_audit_profile(cfg, profile.as_deref());
             BookWriteOutcome::Reaudited(w::reaudit_metadata(
                 session,

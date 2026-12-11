@@ -478,8 +478,9 @@ fn check_coverage(
 mod tests {
     use super::*;
     use crate::pipeline::book::book_pipeline_tests::{Fake, Offline, rewrite_envelope};
+    use crate::pipeline::book::plan_book_chunks;
     use crate::pipeline::book::rebuild::{RebuildParams, rebuild_from_intakes};
-    use crate::pipeline::book::{plan_book_chunks, reaudit};
+    use crate::pipeline::reaudit;
     use bookrack_catalog::{IntakeFilter, NewIntake};
     use bookrack_core::Explain;
     use bookrack_extract::rule::RULE_ENGINE_VERSION;
@@ -933,11 +934,11 @@ language = \"en\"
         let mut bench = bench;
         let report = bench.plain(&rule).await;
 
-        let fresh = reaudit::build_report(
+        let fresh = reaudit::build_audit_report(
             &bench.catalog,
             report.intake_id,
-            &bench.params.audit_data,
             &bench.params.audit_profile,
+            &bench.params.audit_data,
         )
         .expect("reaudit report");
         let title = fresh
