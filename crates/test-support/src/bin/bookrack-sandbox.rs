@@ -13,7 +13,6 @@ mod unix {
     use std::time::Duration;
 
     use bookrack_core::Problem;
-    use bookrack_test_support::Vectors;
     use bookrack_test_support::tool::exec::{
         Capture, DEFAULT_DAEMON_TIMEOUT, DaemonStart, ExecOpts, QUIT_DEADLINE, StopVia,
     };
@@ -23,6 +22,7 @@ mod unix {
         CreateOpts, DEFAULT_IDLE, Outcome, Preset, Session, SessionOpts, Source, sig, stub,
         supervise,
     };
+    use bookrack_test_support::{HoldScope, Vectors};
     use clap::{Parser, Subcommand, ValueEnum};
 
     #[derive(Parser)]
@@ -107,6 +107,27 @@ mod unix {
         },
         /// Switch the running stub's embed answers to a failure mode.
         Fail { dir: PathBuf, mode: String },
+        /// Hold the running stub's embed requests unanswered until `stub
+        /// release`.
+        ///
+        /// Without `--marked`, every embed request waits, a daemon's query
+        /// embeddings included; the model list and the stub's own control
+        /// paths still answer, so cells keep running. Allowed while a daemon
+        /// runs. The daemon's embed client gives up on a request after
+        /// its request timeout, 120 seconds by default, and sends it
+        /// again. A write sent through `exec` keeps the session lock
+        /// while it waits, so every later command waits for the lock:
+        /// send the write to be held over the control socket instead.
+        Hold {
+            dir: PathBuf,
+            /// Hold only requests with the hold marker in an input.
+            #[arg(long)]
+            marked: bool,
+        },
+        /// Close the stub's hold, answering every request it parked, and
+        /// print its scope and parked count as JSON, or null when no hold
+        /// was open.
+        Release { dir: PathBuf },
         /// Print what every unfinished stub instance is, as JSON.
         Status { dir: PathBuf },
         /// The stub's background process.
@@ -477,6 +498,8 @@ mod unix {
             StubCommand::Start { dir, .. }
             | StubCommand::Stop { dir, .. }
             | StubCommand::Fail { dir, .. }
+            | StubCommand::Hold { dir, .. }
+            | StubCommand::Release { dir }
             | StubCommand::Status { dir } => dir.clone(),
             StubCommand::Serve { .. } => unreachable!("handled above"),
         };
@@ -494,6 +517,17 @@ mod unix {
             ),
             StubCommand::Stop { forget, .. } => finish_report(session.stub_stop(forget).await),
             StubCommand::Fail { mode, .. } => finish(session.stub_fail(&mode).await),
+            StubCommand::Hold { marked, .. } => {
+                let scope = if marked {
+                    HoldScope::Marked
+                } else {
+                    HoldScope::All
+                };
+                finish(session.stub_hold(scope).await)
+            }
+            StubCommand::Release { .. } => {
+                finish_line(session.stub_release().await.map(|v| v.to_string()))
+            }
             StubCommand::Status { .. } => {
                 finish_line(session.stub_status().await.map(|v| v.to_string()))
             }
