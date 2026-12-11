@@ -1033,8 +1033,9 @@ entry.
   the paper pipeline; writes a paper-shaped JSONL plus a summary
   sidecar under `<data_root>/dryruns/dryrun-paper-...`. Reports
   IDENTIFY hit rates (DOI / arXiv / ISSN / venue / title / year /
-  abstract) and the predicted STRUCTURE node shape per file. A read,
-  as `dryrun` is.
+  abstract) and the predicted STRUCTURE node shape per file. Extracts
+  with the library's audit profile and heading patterns, overlays
+  included, as a glean does. A read, as `dryrun` is.
 - `papers.metadata.reaudit` — `{ intake_id, audit_profile?,
   library }`. Re-runs the paper-side metadata audit against the
   intake's cached extraction envelope and writes back everything the

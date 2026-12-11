@@ -111,6 +111,13 @@ pub enum KindDryrunOutcome {
 /// skips the chunking step. `profile_name` selects the book side's
 /// audit profile and is not read by a paper run.
 ///
+/// Either kind reads the library's overlays under
+/// `<data_root>/audit-rules/` the way its real run does: a book run
+/// the audit data, the audit profile (`profile_name`, or the overlaid
+/// default), and the heading patterns; a paper run, as a glean does,
+/// the overlaid default audit profile and the heading patterns for its
+/// extraction.
+///
 /// The reference kind has no dry run: asking for one fails before
 /// anything is read or written.
 pub fn run(
@@ -140,8 +147,11 @@ pub fn run(
         Side::Paper => {
             let files = collect_files(path, PAPER_EXTENSIONS);
             announce(side, path, &files, PAPER_EXTENSIONS)?;
+            // The extraction tables a glean on this library reads.
             let params = DryrunPaperParams {
                 skip_chunks: no_chunk,
+                extract_profile: audit_overlay::load_audit_profile(cfg, None),
+                heading_patterns: audit_overlay::load_table(cfg),
                 ..Default::default()
             };
             simulate_files::<DryrunPaperReport>(cfg, path, out, &files, &params)
@@ -1329,6 +1339,15 @@ pub struct DryrunPaperParams {
     /// When true, the CHUNK preview is skipped and
     /// [`DryrunPaperReport::predicted_chunks`] stays `None`.
     pub skip_chunks: bool,
+    /// Extraction-side audit profile. Mirrors the matching field on
+    /// [`crate::pipeline::paper::GleanParams`]; defaults to the shipped
+    /// profile.
+    pub extract_profile: AuditProfile,
+    /// Chapter / volume marker patterns the TXT adapter consults.
+    /// Mirrors the matching field on
+    /// [`crate::pipeline::paper::GleanParams`]; defaults to the shipped
+    /// `headings.toml`.
+    pub heading_patterns: HeadingPatterns,
 }
 
 /// One paper's dryrun outcome.
@@ -1450,11 +1469,7 @@ impl Simulated for DryrunPaperReport {
             extract_outcome: "error".to_string(),
             ..Default::default()
         };
-        let extracted = extract_source(
-            file,
-            &AuditProfile::default_profile(),
-            &HeadingPatterns::default(),
-        );
+        let extracted = extract_source(file, &params.extract_profile, &params.heading_patterns);
         let mut extraction = match extracted {
             Ok(extraction) => extraction,
             Err((outcome, message)) => {
@@ -1565,41 +1580,11 @@ fn identify_and_structure(
         matches!(k, BlockKind::Body)
     }));
 
-    // IDENTIFY pass — same shape `glean_paper` runs.
-    let metadata_text = if extraction.provenance.adapter == "pdf" {
-        bookrack_extract::extract_paper_metadata_text(file)
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-    let filename_stem = file.file_stem().map(|s| s.to_string_lossy().into_owned());
-    let mut biblio = extraction.biblio.clone();
-    biblio.title = identify::sniff_title(biblio.title.as_deref());
-    if biblio.doi.is_none() {
-        biblio.doi = identify::detect_doi(metadata_text.as_deref(), filename_stem.as_deref());
-    }
-    if biblio.arxiv_id.is_none() {
-        biblio.arxiv_id = identify::detect_arxiv_id(
-            extraction.biblio.title.as_deref(),
-            metadata_text.as_deref(),
-            filename_stem.as_deref(),
-        );
-    }
-    if biblio.container_title.is_none() {
-        biblio.container_title = identify::detect_venue(metadata_text.as_deref());
-    }
-    if biblio.issn.is_none() {
-        biblio.issn = identify::detect_issn(metadata_text.as_deref());
-    }
-    biblio.year = identify::detect_year_from_biblio(
-        biblio.arxiv_id.as_deref(),
-        biblio.doi.as_deref(),
-        &biblio,
-        metadata_text.as_deref(),
-    );
-
-    let abstract_pick = identify::extract_abstract(file, extraction, params.abstract_strategy);
+    // The IDENTIFY pass `glean_paper` runs.
+    let identify::Identification {
+        biblio,
+        abstract_pick,
+    } = identify::identify(file, extraction, params.abstract_strategy);
     let abstract_text = abstract_pick.as_ref().map(|(text, _)| text.clone());
     record.abstract_source = abstract_pick.as_ref().map(|(_, src)| (*src).to_string());
     record.abstract_chars = abstract_text
@@ -2592,5 +2577,158 @@ mod tests {
         assert_eq!(s.abstract_sources.get("first_page_long_para"), Some(&1));
         assert_eq!(s.title_hits, 2);
         assert_eq!(s.year_hits, 1);
+    }
+
+    // -----------------------------------------------------------------
+    // A paper dry run extracts with the library's overlays.
+    // -----------------------------------------------------------------
+
+    /// A data root whose `audit-rules/` holds `files`.
+    fn library_with_rules(files: &[(&str, &str)]) -> (tempfile::TempDir, Config) {
+        let tmp = tempdir().expect("tempdir");
+        let cfg = Config::new(tmp.path().to_path_buf());
+        fs::create_dir_all(cfg.audit_rules_dir()).expect("audit-rules dir");
+        for (name, body) in files {
+            fs::write(cfg.audit_rules_dir().join(name), body).expect("write overlay");
+        }
+        (tmp, cfg)
+    }
+
+    /// The one report a paper dry run of `body`, laid down as
+    /// `paper.txt` under `cfg`'s data root, writes.
+    fn paper_report_of(cfg: &Config, body: &str) -> DryrunPaperReport {
+        let input = cfg.data_dir().join("items");
+        fs::create_dir_all(&input).expect("create input dir");
+        fs::write(input.join("paper.txt"), body).expect("write paper");
+        paper_report_under(cfg, &input)
+    }
+
+    /// The one report a paper dry run of `input`, a directory holding
+    /// one paper, writes.
+    fn paper_report_under(cfg: &Config, input: &Path) -> DryrunPaperReport {
+        let outcome = run(cfg, ItemKind::Paper, input, None, false, None).expect("paper dry run");
+        let KindDryrunOutcome::Paper(outcome) = outcome else {
+            panic!("a paper dry run answers with a paper outcome");
+        };
+        let jsonl = fs::read_to_string(&outcome.jsonl_path).expect("read report");
+        let mut reports: Vec<DryrunPaperReport> = jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a report line"))
+            .collect();
+        assert_eq!(reports.len(), 1, "{jsonl}");
+        reports.remove(0)
+    }
+
+    /// A paper whose two `Section N` lines are chapter markers only to
+    /// a heading overlay that adds `section` as a chapter unit.
+    const SECTION_MARKED: &str = "A Synthetic Paper\n\n\
+        Section 1\n\nThe first section describes the method in plain terms.\n\n\
+        Section 2\n\nThe second section reports what the method found.\n";
+
+    /// A paper whose two `Chapter N` lines the shipped heading patterns
+    /// mark.
+    const CHAPTER_MARKED: &str = "A Synthetic Paper\n\n\
+        Chapter 1\n\nThe first chapter describes the method in plain terms.\n\n\
+        Chapter 2\n\nThe second chapter reports what the method found.\n";
+
+    #[test]
+    fn a_paper_dry_run_marks_headings_by_the_library_heading_overlay() {
+        let (_plain, shipped) = library_with_rules(&[]);
+        let (_ruled, overlaid) = library_with_rules(&[(
+            "headings.toml",
+            "schema_version = 1\n\n[latin]\nchapter_units = [\"section\"]\n",
+        )]);
+
+        let without = paper_report_of(&shipped, SECTION_MARKED);
+        let with = paper_report_of(&overlaid, SECTION_MARKED);
+
+        assert_eq!(without.heading_blocks, Some(0), "{without:?}");
+        assert_eq!(with.heading_blocks, Some(2), "{with:?}");
+        assert_eq!(with.predicted_heading_leaves, Some(2), "{with:?}");
+    }
+
+    #[test]
+    fn a_paper_dry_run_extracts_with_the_library_profile_overlay() {
+        let (_plain, shipped) = library_with_rules(&[]);
+        let (_ruled, overlaid) = library_with_rules(&[(
+            "audit_profile.local.toml",
+            "schema_version = 1\n\n[extract]\ntxt_toc_enabled = false\n",
+        )]);
+
+        let without = paper_report_of(&shipped, CHAPTER_MARKED);
+        let with = paper_report_of(&overlaid, CHAPTER_MARKED);
+
+        assert_eq!(without.heading_blocks, Some(2), "{without:?}");
+        assert_eq!(with.heading_blocks, Some(0), "{with:?}");
+        assert_eq!(with.predicted_heading_leaves, Some(0), "{with:?}");
+    }
+
+    /// A constant-vector embedder for the glean the dry run is held to.
+    struct Constant;
+
+    impl bookrack_embed::Embedder for Constant {
+        fn embed_batch(
+            &self,
+            texts: &[String],
+        ) -> impl std::future::Future<Output = bookrack_embed::Result<Vec<Vec<f32>>>> + Send
+        {
+            let n = texts.len();
+            async move { Ok(vec![vec![0.25f32; 8]; n]) }
+        }
+    }
+
+    /// What a paper dry run reports a file to be is what a glean of
+    /// that file writes: the identifiers, title, year, and abstract
+    /// IDENTIFY recovers, and the number of nodes STRUCTURE builds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paper_dry_run_reports_the_identity_and_tree_a_glean_writes() {
+        let (tmp, cfg) = library_with_rules(&[]);
+        let input = tmp.path().join("items");
+        fs::create_dir_all(&input).expect("create input dir");
+        let file = input.join("arxiv-2304.00001.html");
+        fs::write(
+            &file,
+            "<!doctype html><html><head><title>Synthetic Findings in Test Spaces</title>\
+             <meta name=\"author\" content=\"An Author\"></head><body>\
+             <h1>Synthetic Findings in Test Spaces</h1>\
+             <p>Abstract. This synthetic paper reports what a dry run and a glean \
+             recover from one source, in enough words to be an abstract.</p>\
+             <h2>Method</h2><p>The method is described in plain terms.</p>\
+             <h2>Results</h2><p>The results are reported in plain terms.</p>\
+             </body></html>",
+        )
+        .expect("write paper");
+        let report = paper_report_under(&cfg, &input);
+
+        let mut corpus = Corpus::open_in_memory().expect("corpus");
+        let mut catalog = Catalog::open_in_memory().expect("catalog");
+        let glean = paper::glean_paper(
+            &file,
+            &mut corpus,
+            &mut catalog,
+            &tmp.path().join("lancedb_papers"),
+            &tmp.path().join("papers"),
+            &Constant,
+            &paper::GleanParams::default(),
+        )
+        .await
+        .expect("glean");
+        let attrs = catalog
+            .publication_attrs(glean.intake_id, ItemKind::Paper)
+            .expect("read attrs")
+            .expect("a glean writes the paper's attrs");
+
+        assert_eq!(report.arxiv_id.as_deref(), Some("2304.00001"), "{report:?}");
+        assert_eq!(report.year, Some(2023), "{report:?}");
+        assert!(report.title.is_some(), "{report:?}");
+        assert!(report.abstract_source.is_some(), "{report:?}");
+        assert_eq!(report.doi, glean.doi);
+        assert_eq!(report.arxiv_id, glean.arxiv_id);
+        assert_eq!(report.venue, glean.venue);
+        assert_eq!(report.abstract_source, glean.abstract_source);
+        assert_eq!(report.title, attrs.title);
+        assert_eq!(report.year.map(|y| y.to_string()), attrs.year);
+        assert_eq!(report.issn, attrs.issn);
+        assert_eq!(report.predicted_nodes, Some(glean.nodes_written));
     }
 }

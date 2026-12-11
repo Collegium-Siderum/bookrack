@@ -1044,6 +1044,60 @@ async fn a_metadata_listing_refuses_a_filter_value_outside_the_vocabulary() {
     }
 }
 
+/// Both dry runs extract under the library's own heading overlay: two
+/// `Section N` lines are chapter markers only once the overlay adds
+/// `section` as a chapter unit. The book report counts them as TOC
+/// entries, the paper report as heading blocks.
+#[tokio::test]
+async fn both_dry_runs_extract_under_the_librarys_heading_overlay() {
+    let fx = Fixture::build().await;
+    let sources = fx.root.join("sectioned");
+    std::fs::create_dir_all(&sources).expect("sources dir");
+    std::fs::write(
+        sources.join("sectioned.txt"),
+        "A Synthetic Item\n\n\
+         Section 1\n\nThe first section describes the method in plain terms.\n\n\
+         Section 2\n\nThe second section reports what the method found.\n",
+    )
+    .expect("write source");
+    /// The heading count `method`'s one report over `sources` gives.
+    async fn headings(fx: &Fixture, method: &str, sources: &Path, round: &str) -> Value {
+        let out = fx
+            .root
+            .join("reports")
+            .join(format!("{method}-{round}.jsonl"));
+        let params = json!({ "path": sources, "out": out });
+        fx.call(
+            method,
+            Surface::ControlPlane,
+            &Caller::control_plane(),
+            params,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{method}: {e:?}"));
+        let jsonl = std::fs::read_to_string(&out).expect("read report");
+        let report: Value =
+            serde_json::from_str(jsonl.lines().next().expect("one report")).expect("a report line");
+        match method {
+            "dryrun" => report["toc_stats"]["total_toc_entries"].clone(),
+            _ => report["heading_blocks"].clone(),
+        }
+    }
+
+    for method in ["dryrun", "papers.dryrun"] {
+        let count = headings(&fx, method, &sources, "shipped").await;
+        assert_eq!(count, json!(0), "{method} under the shipped patterns");
+    }
+    fx.write_audit_rule(
+        "headings.toml",
+        "schema_version = 1\n\n[latin]\nchapter_units = [\"section\"]\n",
+    );
+    for method in ["dryrun", "papers.dryrun"] {
+        let count = headings(&fx, method, &sources, "overlaid").await;
+        assert_eq!(count, json!(2), "{method} under the library's overlay");
+    }
+}
+
 /// A dry run that fails for a reason no error type explains — here, a
 /// report directory whose path runs through a regular file — is a fault
 /// whose summary is the failure's cause chain, opening with the step

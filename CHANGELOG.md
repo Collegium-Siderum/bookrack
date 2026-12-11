@@ -817,6 +817,14 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **`papers dryrun` extracts with the library's overlays, as `glean`
+  does.** A paper dry run extracted every file with the shipped audit
+  profile and heading patterns, while a glean of the same file reads
+  the library's `audit_profile.local.toml` and `headings.toml` under
+  `<data_root>/audit-rules/`. On a library carrying either overlay the
+  report's block, heading, and node counts could differ from what the
+  glean then wrote. A paper dry run now reads both overlays; the book
+  dry run already did.
 - **`papers vectors reset` no longer embeds body text as the abstract
   of a paper that has none.** The reset took the first leaf of each
   paper's tree for its abstract. In a paper with no abstract that leaf
