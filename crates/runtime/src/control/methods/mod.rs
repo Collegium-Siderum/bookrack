@@ -80,7 +80,6 @@ mod library;
 pub mod logs;
 pub mod meta;
 pub mod papers_corpus;
-pub mod papers_metadata;
 pub mod papers_remove;
 pub mod papers_stamps;
 pub mod papers_vectors;
@@ -193,11 +192,6 @@ use glean::GleanSubmitParams;
 use ingest::IngestSubmitParams;
 use libraries::LibraryForkParams;
 use papers_corpus::PapersCorpusRebuildParams;
-use papers_metadata::{
-    PapersContributorAddParams, PapersContributorRemoveParams, PapersJustifiedReviewParams,
-    PapersMetadataClearParams, PapersMetadataReauditParams, PapersMetadataSetParams,
-    PapersMetadataVoidParams, PapersReviewParams,
-};
 use papers_remove::PapersRemoveParams;
 use papers_stamps::ReconcileParams as PaperStampsReconcileParams;
 use papers_vectors::{
@@ -423,28 +417,6 @@ methods! {
         "papers.vectors_drop" => papers_vectors::drop_index,
     write queue    async   routed(PaperStampsReconcileParams)
         "papers.stamps_reconcile" => papers_stamps::reconcile,
-
-    // paper metadata curation
-    write no_queue async   routed(PapersMetadataReauditParams)
-        "papers.metadata.reaudit" => papers_metadata::reaudit,
-    write no_queue async   routed(PapersMetadataSetParams)
-        "papers.metadata.set" => papers_metadata::set,
-    write no_queue async   routed(PapersMetadataClearParams)
-        "papers.metadata.clear" => papers_metadata::clear,
-    write no_queue async   routed(PapersMetadataVoidParams)
-        "papers.metadata.void" => papers_metadata::void,
-    write no_queue async   routed(PapersJustifiedReviewParams)
-        "papers.metadata.ack" => papers_metadata::ack,
-    write no_queue async   routed(PapersReviewParams)
-        "papers.metadata.approve" => papers_metadata::approve,
-    write no_queue async   routed(PapersJustifiedReviewParams)
-        "papers.metadata.reject" => papers_metadata::reject,
-    write no_queue async   routed(PapersReviewParams)
-        "papers.metadata.reopen" => papers_metadata::reopen,
-    write no_queue async   routed(PapersContributorAddParams)
-        "papers.metadata.contributor_add" => papers_metadata::contributor_add,
-    write no_queue async   routed(PapersContributorRemoveParams)
-        "papers.metadata.contributor_remove" => papers_metadata::contributor_remove,
 
     // verify / diagnose / logs
     read  no_queue async   routed(VerifyParams)       "verify.run" => verify::run_rpc,

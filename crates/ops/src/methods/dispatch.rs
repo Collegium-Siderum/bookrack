@@ -13,8 +13,6 @@
 //! happens and carries its own three-part problem.
 //! `scripts/error-boundary-check.sh` holds this file to that rule.
 
-// Parallel implementation: control-metadata.
-
 use std::sync::Arc;
 
 use bookrack_config::Config;
@@ -29,7 +27,7 @@ use super::{Access, HostPath, MethodSpec, RoutedParams, Selection, Surface};
 use crate::dto::writes::{
     AcknowledgeMetadataGapRequest, AddContributorOutcome, AddContributorRequest,
     ApproveMetadataRequest, ClearMetadataFieldRequest, ReauditMetadataRequest, ReauditOutcome,
-    RejectMetadataRequest, RemoveContributorRequest, SetMetadataFieldRequest,
+    RejectMetadataRequest, RemoveContributorRequest, ReopenReviewRequest, SetMetadataFieldRequest,
     VoidMetadataFieldRequest, WriteOutcome,
 };
 use crate::dto::{BookFilter, MetadataFilter, PaperFilter, UnknownFilterValue, parse_statuses};
@@ -567,8 +565,21 @@ where
         | "metadata.ack"
         | "metadata.approve"
         | "metadata.reject" => {
-            let call = book_write(spec.name, method, surface, params)?;
-            book_metadata_write(ctx, spec, surface, call).await
+            let call = curation_call(spec.name, method, surface, params)?;
+            curation_write(ctx, spec, surface, ItemKind::Book, call).await
+        }
+        "papers.metadata.reaudit"
+        | "papers.metadata.set"
+        | "papers.metadata.clear"
+        | "papers.metadata.void"
+        | "papers.metadata.ack"
+        | "papers.metadata.approve"
+        | "papers.metadata.reject"
+        | "papers.metadata.reopen"
+        | "papers.metadata.contributor_add"
+        | "papers.metadata.contributor_remove" => {
+            let call = curation_call(spec.name, method, surface, params)?;
+            curation_write(ctx, spec, surface, ItemKind::Paper, call).await
         }
         // Every row of the table has an arm above; the table's own test
         // drives each row through here.
@@ -618,29 +629,31 @@ fn begin_declared_write<E: Embedder>(
         .map_err(|busy| ops(OpsError::WriteBusy(busy)))
 }
 
-/// A book-side metadata write as both surfaces ask for it: the library
-/// selector, the book, and what to do.
-struct BookWriteCall {
+/// A curation write as a surface asks for it: the library selector,
+/// the item, and what to do.
+struct CurationCall {
     library: String,
-    book: i64,
-    action: BookWrite,
+    intake_id: i64,
+    action: CurationWrite,
 }
 
-/// The nine book-side metadata writes.
-enum BookWrite {
+/// The curation writes. `Reopen` is served on the paper side only.
+enum CurationWrite {
     Set(SetMetadataFieldRequest),
     Clear(ClearMetadataFieldRequest),
     Void(VoidMetadataFieldRequest),
+    /// A re-audit, under the named built-in profile when one is given.
     Reaudit(ReauditMetadataRequest, Option<String>),
     ContributorAdd(AddContributorRequest),
     ContributorRemove(RemoveContributorRequest),
     Ack(AcknowledgeMetadataGapRequest),
     Approve(ApproveMetadataRequest),
     Reject(RejectMetadataRequest),
+    Reopen(ReopenReviewRequest),
 }
 
-/// What a book-side metadata write did.
-enum BookWriteOutcome {
+/// What a curation write did.
+enum CurationOutcome {
     /// An edit, and the field it touched when the action names one.
     Edit(Option<String>, WriteOutcome),
     /// A contributor attribution and the row it created.
@@ -649,17 +662,19 @@ enum BookWriteOutcome {
     Reaudited(ReauditOutcome),
 }
 
-/// Read a book-side metadata write's params in the shape `surface`
-/// takes for the method the control plane calls `name`.
-fn book_write(
+/// Read a curation write's params in the shape `surface` takes for the
+/// method the control plane calls `name`. The book-side writes take one
+/// shape per surface; the paper-side ones, served on the control plane
+/// alone, take one.
+fn curation_call(
     name: &str,
     method: &'static str,
     surface: Surface,
     params: Value,
-) -> Result<BookWriteCall, DispatchError> {
-    let call = |library, book, action| BookWriteCall {
+) -> Result<CurationCall, DispatchError> {
+    let call = |library, intake_id, action| CurationCall {
         library,
-        book,
+        intake_id,
         action,
     };
     Ok(match (surface, name) {
@@ -672,7 +687,7 @@ fn book_write(
                 reason: p.reason,
                 confirmed: p.confirmed,
             };
-            call(p.library, p.book, BookWrite::Set(request))
+            call(p.library, p.book, CurationWrite::Set(request))
         }
         (Surface::Mcp, "metadata.set") => {
             let p: LibraryMetadataSetParams = parse(method, params)?;
@@ -683,7 +698,7 @@ fn book_write(
                 reason: Some(p.reason),
                 confirmed: p.confirmed.unwrap_or(false),
             };
-            call(p.library, p.intake_id, BookWrite::Set(request))
+            call(p.library, p.intake_id, CurationWrite::Set(request))
         }
         (Surface::ControlPlane, "metadata.clear") => {
             let p: MetadataClearParams = parse(method, params)?;
@@ -692,7 +707,7 @@ fn book_write(
                 field: p.field,
                 reason: p.reason,
             };
-            call(p.library, p.book, BookWrite::Clear(request))
+            call(p.library, p.book, CurationWrite::Clear(request))
         }
         (Surface::Mcp, "metadata.clear") => {
             let p: LibraryMetadataClearParams = parse(method, params)?;
@@ -701,7 +716,7 @@ fn book_write(
                 field: p.field,
                 reason: Some(p.reason),
             };
-            call(p.library, p.intake_id, BookWrite::Clear(request))
+            call(p.library, p.intake_id, CurationWrite::Clear(request))
         }
         (Surface::ControlPlane, "metadata.void") => {
             let p: MetadataVoidParams = parse(method, params)?;
@@ -710,7 +725,7 @@ fn book_write(
                 field: p.field,
                 reason: p.reason,
             };
-            call(p.library, p.book, BookWrite::Void(request))
+            call(p.library, p.book, CurationWrite::Void(request))
         }
         (Surface::Mcp, "metadata.void") => {
             let p: LibraryMetadataVoidParams = parse(method, params)?;
@@ -719,7 +734,7 @@ fn book_write(
                 field: p.field,
                 reason: Some(p.reason),
             };
-            call(p.library, p.intake_id, BookWrite::Void(request))
+            call(p.library, p.intake_id, CurationWrite::Void(request))
         }
         (Surface::ControlPlane, "metadata.reaudit") => {
             let p: MetadataReauditParams = parse(method, params)?;
@@ -727,7 +742,7 @@ fn book_write(
             call(
                 p.library,
                 p.book,
-                BookWrite::Reaudit(request, p.audit_profile),
+                CurationWrite::Reaudit(request, p.audit_profile),
             )
         }
         (Surface::Mcp, "metadata.reaudit") => {
@@ -735,7 +750,11 @@ fn book_write(
             let request = ReauditMetadataRequest {
                 intake_id: p.intake_id,
             };
-            call(p.library, p.intake_id, BookWrite::Reaudit(request, None))
+            call(
+                p.library,
+                p.intake_id,
+                CurationWrite::Reaudit(request, None),
+            )
         }
         (Surface::ControlPlane, "metadata.contributor_add") => {
             let p: MetadataContributorAddParams = parse(method, params)?;
@@ -744,9 +763,12 @@ fn book_write(
                 role: p.role,
                 name: p.name,
                 nationality: p.nationality,
+                family: None,
+                given: None,
+                orcid: None,
                 reason: p.reason,
             };
-            call(p.library, p.book, BookWrite::ContributorAdd(request))
+            call(p.library, p.book, CurationWrite::ContributorAdd(request))
         }
         (Surface::Mcp, "metadata.contributor_add") => {
             let p: LibraryMetadataContributorAddParams = parse(method, params)?;
@@ -755,9 +777,16 @@ fn book_write(
                 role: p.role,
                 name: p.name,
                 nationality: p.nationality,
+                family: None,
+                given: None,
+                orcid: None,
                 reason: Some(p.reason),
             };
-            call(p.library, p.intake_id, BookWrite::ContributorAdd(request))
+            call(
+                p.library,
+                p.intake_id,
+                CurationWrite::ContributorAdd(request),
+            )
         }
         (Surface::ControlPlane, "metadata.contributor_remove") => {
             let p: MetadataContributorRemoveParams = parse(method, params)?;
@@ -766,7 +795,7 @@ fn book_write(
                 contributor_id: p.contributor_id,
                 reason: p.reason,
             };
-            call(p.library, p.book, BookWrite::ContributorRemove(request))
+            call(p.library, p.book, CurationWrite::ContributorRemove(request))
         }
         (Surface::Mcp, "metadata.contributor_remove") => {
             let p: LibraryMetadataContributorRemoveParams = parse(method, params)?;
@@ -778,7 +807,7 @@ fn book_write(
             call(
                 p.library,
                 p.intake_id,
-                BookWrite::ContributorRemove(request),
+                CurationWrite::ContributorRemove(request),
             )
         }
         (Surface::ControlPlane, "metadata.ack") => {
@@ -787,7 +816,7 @@ fn book_write(
                 intake_id: p.book,
                 reason: p.reason,
             };
-            call(p.library, p.book, BookWrite::Ack(request))
+            call(p.library, p.book, CurationWrite::Ack(request))
         }
         (Surface::Mcp, "metadata.ack") => {
             let p: LibraryMetadataAckParams = parse(method, params)?;
@@ -795,7 +824,7 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(p.library, p.intake_id, BookWrite::Ack(request))
+            call(p.library, p.intake_id, CurationWrite::Ack(request))
         }
         (Surface::ControlPlane, "metadata.approve") => {
             let p: MetadataApproveParams = parse(method, params)?;
@@ -803,7 +832,7 @@ fn book_write(
                 intake_id: p.book,
                 reason: p.reason,
             };
-            call(p.library, p.book, BookWrite::Approve(request))
+            call(p.library, p.book, CurationWrite::Approve(request))
         }
         (Surface::Mcp, "metadata.approve") => {
             let p: LibraryMetadataApproveParams = parse(method, params)?;
@@ -811,7 +840,7 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(p.library, p.intake_id, BookWrite::Approve(request))
+            call(p.library, p.intake_id, CurationWrite::Approve(request))
         }
         (Surface::ControlPlane, "metadata.reject") => {
             let p: MetadataRejectParams = parse(method, params)?;
@@ -819,7 +848,7 @@ fn book_write(
                 intake_id: p.book,
                 reason: p.reason,
             };
-            call(p.library, p.book, BookWrite::Reject(request))
+            call(p.library, p.book, CurationWrite::Reject(request))
         }
         (Surface::Mcp, "metadata.reject") => {
             let p: LibraryMetadataRejectParams = parse(method, params)?;
@@ -827,108 +856,241 @@ fn book_write(
                 intake_id: p.intake_id,
                 reason: p.reason,
             };
-            call(p.library, p.intake_id, BookWrite::Reject(request))
+            call(p.library, p.intake_id, CurationWrite::Reject(request))
+        }
+        (_, "papers.metadata.reaudit") => {
+            let p: PapersMetadataReauditParams = parse(method, params)?;
+            let request = ReauditMetadataRequest {
+                intake_id: p.intake_id,
+            };
+            call(
+                p.library,
+                p.intake_id,
+                CurationWrite::Reaudit(request, p.audit_profile),
+            )
+        }
+        (_, "papers.metadata.set") => {
+            let p: PapersMetadataSetParams = parse(method, params)?;
+            let request = SetMetadataFieldRequest {
+                intake_id: p.intake_id,
+                field: p.field,
+                value: p.value,
+                reason: p.reason,
+                confirmed: p.confirmed,
+            };
+            call(p.library, p.intake_id, CurationWrite::Set(request))
+        }
+        (_, "papers.metadata.clear") => {
+            let p: PapersMetadataClearParams = parse(method, params)?;
+            let request = ClearMetadataFieldRequest {
+                intake_id: p.intake_id,
+                field: p.field,
+                reason: p.reason,
+            };
+            call(p.library, p.intake_id, CurationWrite::Clear(request))
+        }
+        (_, "papers.metadata.void") => {
+            let p: PapersMetadataVoidParams = parse(method, params)?;
+            let request = VoidMetadataFieldRequest {
+                intake_id: p.intake_id,
+                field: p.field,
+                reason: p.reason,
+            };
+            call(p.library, p.intake_id, CurationWrite::Void(request))
+        }
+        (_, "papers.metadata.ack") => {
+            let p: PapersMetadataJustifiedReviewParams = parse(method, params)?;
+            let request = AcknowledgeMetadataGapRequest {
+                intake_id: p.intake_id,
+                reason: p.reason,
+            };
+            call(p.library, p.intake_id, CurationWrite::Ack(request))
+        }
+        (_, "papers.metadata.approve") => {
+            let p: PapersMetadataReviewParams = parse(method, params)?;
+            let request = ApproveMetadataRequest {
+                intake_id: p.intake_id,
+                reason: p.reason,
+            };
+            call(p.library, p.intake_id, CurationWrite::Approve(request))
+        }
+        (_, "papers.metadata.reject") => {
+            let p: PapersMetadataJustifiedReviewParams = parse(method, params)?;
+            let request = RejectMetadataRequest {
+                intake_id: p.intake_id,
+                reason: p.reason,
+            };
+            call(p.library, p.intake_id, CurationWrite::Reject(request))
+        }
+        (_, "papers.metadata.reopen") => {
+            let p: PapersMetadataReviewParams = parse(method, params)?;
+            let request = ReopenReviewRequest {
+                intake_id: p.intake_id,
+                reason: p.reason,
+            };
+            call(p.library, p.intake_id, CurationWrite::Reopen(request))
+        }
+        (_, "papers.metadata.contributor_add") => {
+            let p: PapersMetadataContributorAddParams = parse(method, params)?;
+            let request = AddContributorRequest {
+                intake_id: p.intake_id,
+                role: p.role,
+                name: p.name,
+                nationality: None,
+                family: p.family,
+                given: p.given,
+                orcid: p.orcid,
+                reason: p.reason,
+            };
+            call(
+                p.library,
+                p.intake_id,
+                CurationWrite::ContributorAdd(request),
+            )
+        }
+        (_, "papers.metadata.contributor_remove") => {
+            let p: PapersMetadataContributorRemoveParams = parse(method, params)?;
+            let request = RemoveContributorRequest {
+                intake_id: p.intake_id,
+                contributor_id: p.contributor_id,
+                reason: p.reason,
+            };
+            call(
+                p.library,
+                p.intake_id,
+                CurationWrite::ContributorRemove(request),
+            )
         }
         _ => return Err(fault(&NoBody { method })),
     })
 }
 
-/// Run a book-side metadata write in the curation session `spec`
-/// declares over the book, attributed to the context's caller, and
-/// answer in `surface`'s shape.
+/// Run a curation write on an item of `kind` in the curation session
+/// `spec` declares over it, attributed to the context's caller, and
+/// answer in the shape the surface takes for the kind.
 ///
 /// The write runs on a blocking task, and the library is announced once
 /// it returns. A re-audit reads the overlays inside the session, from
 /// the library it writes, so an edited overlay applies to the next call
-/// without a remount.
-async fn book_metadata_write<E>(
+/// without a remount; a named profile is checked against the kind's own
+/// built-in set before the session opens.
+async fn curation_write<E>(
     ctx: &DispatchContext<'_, E>,
     spec: &MethodSpec,
     surface: Surface,
-    call: BookWriteCall,
+    kind: ItemKind,
+    call: CurationCall,
 ) -> Result<Reply, DispatchError>
 where
     E: Embedder + Send + Sync + 'static,
 {
     let handle = ctx.registry.get(&call.library).map_err(|e| registry(&e))?;
-    if let BookWrite::Reaudit(_, Some(profile)) = &call.action {
-        audit_overlay::require_known_profile(
-            Some(profile.as_str()),
-            bookrack_audit_profile::ALL_BUILT_IN_NAMES,
-        )
-        .map_err(ops)?;
+    if let CurationWrite::Reaudit(_, Some(profile)) = &call.action {
+        let built_in = match kind {
+            ItemKind::Paper => crate::PAPER_AUDIT_BUILT_IN_NAMES,
+            _ => bookrack_audit_profile::ALL_BUILT_IN_NAMES,
+        };
+        audit_overlay::require_known_profile(Some(profile.as_str()), built_in).map_err(ops)?;
     }
     let region = Region::Curation {
-        kind: ItemKind::Book,
-        intake_id: call.book,
+        kind,
+        intake_id: call.intake_id,
     };
     let session = begin_declared_write(ctx, spec, &handle, region)?;
     let library = String::from(handle.name());
     let announced = library.clone();
+    let echo = match kind {
+        ItemKind::Paper => Some(PaperEcho::of(&call.action)),
+        _ => None,
+    };
     let action = call.action;
     let outcome = session
         .run_blocking(async move |s| {
-            let outcome = run_book_write(s, action)?;
+            let outcome = run_curation_write(s, kind, action).await?;
             Ok::<_, OpsError>((outcome, ChangeSet::announced(announced)))
         })
         .await
         .map_err(|e| session_failure(e, error_class::from_ops))?;
-    match surface {
-        Surface::Mcp => match &outcome {
-            BookWriteOutcome::Edit(_, outcome) => reply(outcome),
-            BookWriteOutcome::ContributorAdded(outcome) => reply(outcome),
-            BookWriteOutcome::Reaudited(outcome) => reply(outcome),
+    match (echo, surface) {
+        (Some(echo), _) => paper_control_reply(&library, call.intake_id, echo, outcome),
+        (None, Surface::Mcp) => match &outcome {
+            CurationOutcome::Edit(_, outcome) => reply(outcome),
+            CurationOutcome::ContributorAdded(outcome) => reply(outcome),
+            CurationOutcome::Reaudited(outcome) => reply(outcome),
         },
-        Surface::ControlPlane => control_write_reply(&library, call.book, outcome),
+        (None, Surface::ControlPlane) => control_write_reply(&library, call.intake_id, outcome),
     }
 }
 
-/// Run one book-side metadata write in `session`.
-fn run_book_write<E: Embedder>(
+/// Run one curation write on an item of `kind` in `session`.
+async fn run_curation_write<E: Embedder + Send + Sync + 'static>(
     session: &mut WriteSession<E>,
-    action: BookWrite,
-) -> crate::Result<BookWriteOutcome> {
+    kind: ItemKind,
+    action: CurationWrite,
+) -> crate::Result<CurationOutcome> {
     use crate::writes::metadata as w;
     Ok(match action {
-        BookWrite::Set(request) => {
+        CurationWrite::Set(request) => {
             let field = Some(request.field.clone());
-            BookWriteOutcome::Edit(field, w::set_metadata_field(session, request)?)
+            CurationOutcome::Edit(field, w::set_metadata_field(session, kind, request)?)
         }
-        BookWrite::Clear(request) => {
+        CurationWrite::Clear(request) => {
             let field = Some(request.field.clone());
-            BookWriteOutcome::Edit(field, w::clear_metadata_field(session, request)?)
+            CurationOutcome::Edit(field, w::clear_metadata_field(session, kind, request)?)
         }
-        BookWrite::Void(request) => {
+        CurationWrite::Void(request) => {
             let field = Some(request.field.clone());
-            BookWriteOutcome::Edit(field, w::void_metadata_field(session, request)?)
+            CurationOutcome::Edit(field, w::void_metadata_field(session, kind, request)?)
         }
-        BookWrite::Reaudit(request, profile) => {
-            let cfg = session.handle().cfg();
-            let audit_data = audit_overlay::load_table(cfg);
-            let audit_profile = audit_overlay::load_audit_profile(cfg, profile.as_deref());
-            BookWriteOutcome::Reaudited(w::reaudit_metadata(
-                session,
-                request,
-                &audit_data,
-                &audit_profile,
-            )?)
+        CurationWrite::Reaudit(request, profile) => {
+            CurationOutcome::Reaudited(reaudit(session, kind, request, profile).await?)
         }
-        BookWrite::ContributorAdd(request) => {
-            BookWriteOutcome::ContributorAdded(w::add_contributor(session, request)?)
+        CurationWrite::ContributorAdd(request) => {
+            CurationOutcome::ContributorAdded(w::add_contributor(session, kind, request)?)
         }
-        BookWrite::ContributorRemove(request) => {
-            BookWriteOutcome::Edit(None, w::remove_contributor(session, request)?)
+        CurationWrite::ContributorRemove(request) => {
+            CurationOutcome::Edit(None, w::remove_contributor(session, kind, request)?)
         }
-        BookWrite::Ack(request) => {
-            BookWriteOutcome::Edit(None, w::acknowledge_metadata_gap(session, request)?)
+        CurationWrite::Ack(request) => {
+            CurationOutcome::Edit(None, w::acknowledge_metadata_gap(session, kind, request)?)
         }
-        BookWrite::Approve(request) => {
-            BookWriteOutcome::Edit(None, w::approve_metadata(session, request)?)
+        CurationWrite::Approve(request) => {
+            CurationOutcome::Edit(None, w::approve_metadata(session, kind, request)?)
         }
-        BookWrite::Reject(request) => {
-            BookWriteOutcome::Edit(None, w::reject_metadata(session, request)?)
+        CurationWrite::Reject(request) => {
+            CurationOutcome::Edit(None, w::reject_metadata(session, kind, request)?)
+        }
+        CurationWrite::Reopen(request) => {
+            CurationOutcome::Edit(None, w::reopen_paper_review(session, request)?)
         }
     })
+}
+
+/// Re-audit one item of `kind` under the audit profile and audit data
+/// of the library `session` writes, overlays included. A paper's
+/// re-audit first waits for the library's glean lock.
+async fn reaudit<E: Embedder + Send + Sync + 'static>(
+    session: &mut WriteSession<E>,
+    kind: ItemKind,
+    request: ReauditMetadataRequest,
+    profile: Option<String>,
+) -> crate::Result<ReauditOutcome> {
+    let cfg = session.handle().cfg_arc();
+    match kind {
+        ItemKind::Paper => {
+            let audit_profile: bookrack_metadata::paper::PaperAuditProfile =
+                audit_overlay::load_audit_profile(&cfg, profile.as_deref());
+            let audit_data = audit_overlay::load_table(&cfg);
+            LibraryHandle::reaudit_paper(session, request.intake_id, &audit_profile, &audit_data)
+                .await
+        }
+        _ => {
+            let audit_data: bookrack_metadata::AuditData = audit_overlay::load_table(&cfg);
+            let audit_profile: bookrack_metadata::AuditProfile =
+                audit_overlay::load_audit_profile(&cfg, profile.as_deref());
+            crate::writes::metadata::reaudit_metadata(session, request, &audit_data, &audit_profile)
+        }
+    }
 }
 
 /// The control plane's reply to a book-side metadata write: what the
@@ -937,7 +1099,7 @@ fn run_book_write<E: Embedder>(
 fn control_write_reply(
     library: &str,
     book: i64,
-    outcome: BookWriteOutcome,
+    outcome: CurationOutcome,
 ) -> Result<Reply, DispatchError> {
     #[derive(Serialize)]
     struct Edit<'a> {
@@ -968,20 +1130,20 @@ fn control_write_reply(
         previous_confidence: Option<String>,
     }
     match outcome {
-        BookWriteOutcome::Edit(field, outcome) => reply(&Edit {
+        CurationOutcome::Edit(field, outcome) => reply(&Edit {
             ok: true,
             library,
             book,
             field,
             outcome,
         }),
-        BookWriteOutcome::ContributorAdded(outcome) => reply(&ContributorAdded {
+        CurationOutcome::ContributorAdded(outcome) => reply(&ContributorAdded {
             ok: true,
             library,
             book,
             outcome,
         }),
-        BookWriteOutcome::Reaudited(outcome) => reply(&Reaudited {
+        CurationOutcome::Reaudited(outcome) => reply(&Reaudited {
             ok: true,
             library,
             book,
@@ -992,6 +1154,194 @@ fn control_write_reply(
         }),
     }
 }
+
+/// What the control plane's reply to a paper curation write repeats of
+/// the request, beside the write's outcome.
+enum PaperEcho {
+    Set {
+        field: String,
+        value: String,
+        confirmed: bool,
+    },
+    Clear {
+        field: String,
+    },
+    Void {
+        field: String,
+    },
+    Status(&'static str),
+    ContributorAdd {
+        role: String,
+        name: String,
+    },
+    ContributorRemove {
+        contributor_id: i64,
+    },
+    Reaudit,
+}
+
+impl PaperEcho {
+    fn of(action: &CurationWrite) -> PaperEcho {
+        match action {
+            CurationWrite::Set(r) => PaperEcho::Set {
+                field: r.field.clone(),
+                value: r.value.clone(),
+                confirmed: r.confirmed,
+            },
+            CurationWrite::Clear(r) => PaperEcho::Clear {
+                field: r.field.clone(),
+            },
+            CurationWrite::Void(r) => PaperEcho::Void {
+                field: r.field.clone(),
+            },
+            CurationWrite::Reaudit(..) => PaperEcho::Reaudit,
+            CurationWrite::ContributorAdd(r) => PaperEcho::ContributorAdd {
+                role: r.role.clone(),
+                name: r.name.clone(),
+            },
+            CurationWrite::ContributorRemove(r) => PaperEcho::ContributorRemove {
+                contributor_id: r.contributor_id,
+            },
+            CurationWrite::Ack(_) => PaperEcho::Status(bookrack_catalog::STATUS_ACKNOWLEDGED),
+            CurationWrite::Approve(_) => PaperEcho::Status(bookrack_catalog::STATUS_APPROVED),
+            CurationWrite::Reject(_) => PaperEcho::Status(bookrack_catalog::STATUS_REJECTED),
+            CurationWrite::Reopen(_) => PaperEcho::Status(bookrack_catalog::STATUS_PENDING),
+        }
+    }
+}
+
+/// The control plane's reply to a paper curation write: the write's
+/// audit identity, the paper it addressed, what the request asked for,
+/// and the library beside it. A re-audit answers with the judgement it
+/// stored instead of an audit identity.
+fn paper_control_reply(
+    library: &str,
+    intake_id: i64,
+    echo: PaperEcho,
+    outcome: CurationOutcome,
+) -> Result<Reply, DispatchError> {
+    #[derive(Serialize)]
+    struct Edit<'a> {
+        library: &'a str,
+        intake_id: i64,
+        #[serde(flatten)]
+        outcome: WriteOutcome,
+        #[serde(flatten)]
+        echo: EditEcho,
+    }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum EditEcho {
+        Set {
+            field: String,
+            value: String,
+            confirmed: bool,
+        },
+        Clear {
+            field: String,
+            removed: bool,
+        },
+        Void {
+            field: String,
+            voided: bool,
+        },
+        Review {
+            status: &'static str,
+        },
+        ContributorAdded {
+            contributor_id: i64,
+            role: String,
+            name: String,
+        },
+        ContributorRemoved {
+            contributor_id: i64,
+            removed: bool,
+        },
+    }
+    #[derive(Serialize)]
+    struct Reaudited<'a> {
+        library: &'a str,
+        intake_id: i64,
+        verdict: String,
+        previous_verdict: Option<String>,
+        confidence: String,
+        previous_confidence: Option<String>,
+    }
+    let edit = |outcome: WriteOutcome, echo| {
+        reply(&Edit {
+            library,
+            intake_id,
+            outcome,
+            echo,
+        })
+    };
+    match (echo, outcome) {
+        (PaperEcho::Reaudit, CurationOutcome::Reaudited(outcome)) => reply(&Reaudited {
+            library,
+            intake_id: outcome.intake_id,
+            verdict: outcome.verdict,
+            previous_verdict: outcome.previous_verdict,
+            confidence: outcome.confidence,
+            previous_confidence: outcome.previous_confidence,
+        }),
+        (PaperEcho::ContributorAdd { role, name }, CurationOutcome::ContributorAdded(outcome)) => {
+            edit(
+                outcome.write,
+                EditEcho::ContributorAdded {
+                    contributor_id: outcome.contributor_id,
+                    role,
+                    name,
+                },
+            )
+        }
+        (
+            PaperEcho::Set {
+                field,
+                value,
+                confirmed,
+            },
+            CurationOutcome::Edit(_, outcome),
+        ) => edit(
+            outcome,
+            EditEcho::Set {
+                field,
+                value,
+                confirmed,
+            },
+        ),
+        (PaperEcho::Clear { field }, CurationOutcome::Edit(_, outcome)) => {
+            let removed = outcome.changed;
+            edit(outcome, EditEcho::Clear { field, removed })
+        }
+        (PaperEcho::Void { field }, CurationOutcome::Edit(_, outcome)) => edit(
+            outcome,
+            EditEcho::Void {
+                field,
+                voided: true,
+            },
+        ),
+        (PaperEcho::Status(status), CurationOutcome::Edit(_, outcome)) => {
+            edit(outcome, EditEcho::Review { status })
+        }
+        (PaperEcho::ContributorRemove { contributor_id }, CurationOutcome::Edit(_, outcome)) => {
+            let removed = outcome.changed;
+            edit(
+                outcome,
+                EditEcho::ContributorRemoved {
+                    contributor_id,
+                    removed,
+                },
+            )
+        }
+        _ => Err(fault(&MismatchedOutcome)),
+    }
+}
+
+/// A curation write answered with an outcome of another kind of write
+/// than the one it was asked for.
+#[derive(Debug, thiserror::Error)]
+#[error("a curation write answered with the outcome of another write")]
+struct MismatchedOutcome;
 
 /// Run `kind`'s dry run over `path` on a blocking task. The run reads
 /// the library's configuration and overlays and writes its report

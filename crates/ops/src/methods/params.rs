@@ -19,7 +19,9 @@
 //! `book` and leaves `reason` optional, MCP addresses it as `intake_id`
 //! and requires it. Each write therefore has two types
 //! here, the control plane's named after `metadata.*` and MCP's after
-//! `library.metadata.*`.
+//! `library.metadata.*`. The paper-side metadata writes are served on
+//! the control plane alone, address the paper as `intake_id`, and refuse
+//! a parameter they do not know.
 
 // Parallel implementation: metadata-write-param-mirror.
 
@@ -962,6 +964,150 @@ pub struct LibraryMetadataRejectParams {
     pub library: String,
 }
 
+/// Arguments for `papers.metadata.reaudit`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PapersMetadataReauditParams {
+    /// Catalog intake id of the paper.
+    pub intake_id: i64,
+    /// Paper-side audit profile to grade under: `default`,
+    /// `trust-source`, or `strict`. Omit to grade under the library's
+    /// own paper profile overlay. Another name is refused; the paper
+    /// set is checked apart from the book one.
+    #[serde(default)]
+    pub audit_profile: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+/// Arguments for `papers.metadata.set`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PapersMetadataSetParams {
+    /// Catalog intake id of the paper.
+    pub intake_id: i64,
+    /// The field to set. Must be one of the paper's editable fields; an
+    /// unknown name is rejected and the error carries the full list.
+    pub field: String,
+    /// The new value.
+    pub value: String,
+    /// Why this value is correct, recorded on the audit row.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Whether the value was checked against the source itself. The
+    /// audit grades a confirmed override strong unless a validation
+    /// check fails.
+    #[serde(default)]
+    pub confirmed: bool,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+/// Arguments for `papers.metadata.clear`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PapersMetadataClearParams {
+    /// Catalog intake id of the paper.
+    pub intake_id: i64,
+    /// The field whose override should be removed. A name outside the
+    /// editable set is accepted only when an override row with that key
+    /// exists (cleanup of stale rows); otherwise it is rejected.
+    pub field: String,
+    /// Why the override is being removed, recorded on the audit row.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+/// Arguments for `papers.metadata.void`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PapersMetadataVoidParams {
+    /// Catalog intake id of the paper.
+    pub intake_id: i64,
+    /// The field whose extracted value should be suppressed. Must be one
+    /// of the paper's editable fields.
+    pub field: String,
+    /// Why the extracted value is wrong, recorded on the audit row.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+/// Arguments for `papers.metadata.approve` and `papers.metadata.reopen`:
+/// review verbs that may be left unexplained, since `approve` agrees
+/// with what the pipeline judged and `reopen` undoes an earlier call.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PapersMetadataReviewParams {
+    /// Catalog intake id of the paper.
+    pub intake_id: i64,
+    /// Why the transition was made, recorded on the audit row.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+/// Arguments for `papers.metadata.ack` and `papers.metadata.reject`:
+/// review verbs that overrule a judgement, so a call without a reason
+/// is refused with the other malformed params, before a write session
+/// opens.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PapersMetadataJustifiedReviewParams {
+    /// Catalog intake id of the paper.
+    pub intake_id: i64,
+    /// Why the transition was made, recorded on the audit row.
+    pub reason: String,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+/// Arguments for `papers.metadata.contributor_add`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PapersMetadataContributorAddParams {
+    /// Catalog intake id of the paper.
+    pub intake_id: i64,
+    /// Contribution role: `author`, `translator`, `editor`, or `other`.
+    pub role: String,
+    /// The contributor's name as it should be displayed.
+    pub name: String,
+    /// Family name, when the parts are known separately.
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Given name, when the parts are known separately.
+    #[serde(default)]
+    pub given: Option<String>,
+    /// The contributor's ORCID, when known.
+    #[serde(default)]
+    pub orcid: Option<String>,
+    /// Why this attribution is correct, recorded on the audit row.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
+/// Arguments for `papers.metadata.contributor_remove`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PapersMetadataContributorRemoveParams {
+    /// Catalog intake id of the paper the row belongs to.
+    pub intake_id: i64,
+    /// Surrogate id of the contributor row, as listed by
+    /// `library.show_paper`.
+    pub contributor_id: i64,
+    /// Why the attribution is wrong, recorded on the audit row.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Library short name from the registry: the library this call acts on.
+    pub library: String,
+}
+
 /// Arguments for `dryrun`. Requires `library`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DryrunMethodParams {
@@ -1041,6 +1187,14 @@ routed_by_library!(
     MetadataAckParams,
     MetadataApproveParams,
     MetadataRejectParams,
+    PapersMetadataReauditParams,
+    PapersMetadataSetParams,
+    PapersMetadataClearParams,
+    PapersMetadataVoidParams,
+    PapersMetadataReviewParams,
+    PapersMetadataJustifiedReviewParams,
+    PapersMetadataContributorAddParams,
+    PapersMetadataContributorRemoveParams,
     DryrunMethodParams,
     PapersDryrunMethodParams,
 );

@@ -133,7 +133,6 @@ exit = "command bodies live in ops"
 [[file]]
 paths = [
   "crates/runtime/src/control/methods/diagnose.rs",
-  "crates/runtime/src/control/methods/papers_metadata.rs",
   "crates/runtime/src/control/methods/papers_remove.rs",
   "crates/runtime/src/control/methods/remove.rs",
 ]
@@ -229,15 +228,7 @@ site = "crates/ops/src/registry.rs::ingest_rule"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/writes/metadata.rs::acknowledge_metadata_gap"
-access = "write"
-
-[[write_door]]
 site = "crates/ops/src/writes/metadata.rs::add_contributor"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/metadata.rs::approve_metadata"
 access = "write"
 
 [[write_door]]
@@ -245,15 +236,19 @@ site = "crates/ops/src/writes/metadata.rs::clear_metadata_field"
 access = "write"
 
 [[write_door]]
+site = "crates/ops/src/writes/metadata.rs::open_catalog_for_write"
+access = "write"
+
+[[write_door]]
 site = "crates/ops/src/writes/metadata.rs::reaudit_metadata"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/writes/metadata.rs::reject_metadata"
+site = "crates/ops/src/writes/metadata.rs::remove_contributor"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/writes/metadata.rs::remove_contributor"
+site = "crates/ops/src/writes/metadata.rs::review"
 access = "write"
 
 [[write_door]]
@@ -262,50 +257,6 @@ access = "write"
 
 [[write_door]]
 site = "crates/ops/src/writes/metadata.rs::void_metadata_field"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::acknowledge_paper_metadata_gap"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::add_paper_contributor"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::approve_paper_metadata"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::clear_paper_metadata_field"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::open_paper_catalog_for_write"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::reaudit_paper_metadata"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::reject_paper_metadata"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::remove_paper_contributor"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::reopen_paper_review"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::set_paper_metadata_field"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::void_paper_metadata_field"
 access = "write"
 
 [[write_door]]
@@ -476,18 +427,6 @@ agreement = "unverified"
 exit = "one handler takes the kind as a parameter"
 
 [[parallel]]
-id = "control-metadata"
-summary = "metadata control-plane handlers, one file per kind"
-sites = [
-  "crates/ops/src/methods/dispatch.rs",
-  "crates/runtime/src/control/methods/papers_metadata.rs",
-]
-reason = "transitional"
-detail = "book writes run in the method table's dispatcher, one body for both transports; paper handlers call the handle's ops directly; reopen exists only for papers"
-agreement = "divergent"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
 id = "control-intake"
 summary = "intake submission handlers, one file per pipeline"
 sites = [
@@ -535,18 +474,6 @@ agreement = "divergent"
 exit = "reads go through one view keyed by kind"
 
 [[parallel]]
-id = "ops-writes-metadata"
-summary = "metadata curation writes, one file per kind"
-sites = [
-  "crates/ops/src/writes/metadata.rs",
-  "crates/ops/src/writes/papers_metadata.rs",
-]
-reason = "transitional"
-detail = "the paper side opens its catalog through a helper that reports a missing papers backend, and has reopen_paper_review, which the book side lacks"
-agreement = "divergent"
-exit = "curation writes take the kind as a parameter"
-
-[[parallel]]
 id = "ops-reads-search"
 summary = "search reads and their retrieval-record payloads, one per kind"
 sites = [
@@ -559,7 +486,7 @@ sites = [
   "crates/ops/src/reads/search.rs::paper_retrieval_payload",
 ]
 reason = "transitional"
-detail = "search_in_book opens the catalog with open_read_only and fails on a missing file; search_in_paper probes for it and answers IntakeNotFound"
+detail = "both sides answer an unknown intake alike; they differ in the store they search and how they report it absent (a catalog-only book side is SearchUnavailable, a missing papers backend PapersBackendNotConfigured), in the Library method a one-item search calls, and in the tool name each call records"
 agreement = "divergent"
 exit = "search reads take the kind as a parameter"
 

@@ -1150,7 +1150,7 @@ async fn a_dry_run_failure_no_type_explains_is_a_fault_carrying_its_chain() {
 /// Every method of the table, in the order
 /// [`every_library_method_honours_its_declared_access_and_region`] calls
 /// them: a write that needs an earlier one's row runs after it.
-const EVERY_METHOD: [&str; 42] = [
+const EVERY_METHOD: [&str; 52] = [
     "library.info",
     "library.stats",
     "library.categories",
@@ -1193,11 +1193,21 @@ const EVERY_METHOD: [&str; 42] = [
     "metadata.ack",
     "metadata.approve",
     "metadata.reject",
+    "papers.metadata.reaudit",
+    "papers.metadata.set",
+    "papers.metadata.clear",
+    "papers.metadata.void",
+    "papers.metadata.ack",
+    "papers.metadata.approve",
+    "papers.metadata.reject",
+    "papers.metadata.reopen",
+    "papers.metadata.contributor_add",
+    "papers.metadata.contributor_remove",
 ];
 
 /// Control-plane params that make the method `name` succeed against
-/// `targets`. `contributor` is the row `metadata.contributor_add`
-/// created, once it has run.
+/// `targets`. `contributor` is the row the last `contributor_add` of
+/// either kind created, once one has run.
 fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Value {
     let book = targets.book;
     let paper = targets.paper;
@@ -1243,6 +1253,23 @@ fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Valu
         }),
         "metadata.ack" => json!({ "book": book, "reason": "checked" }),
         "metadata.reject" => json!({ "book": book, "reason": "rejected" }),
+        "papers.metadata.reaudit" | "papers.metadata.approve" | "papers.metadata.reopen" => {
+            json!({ "intake_id": paper })
+        }
+        "papers.metadata.set" => {
+            json!({ "intake_id": paper, "field": "publisher", "value": "Press" })
+        }
+        "papers.metadata.clear" => json!({ "intake_id": paper, "field": "publisher" }),
+        "papers.metadata.void" => json!({ "intake_id": paper, "field": "subtitle" }),
+        "papers.metadata.ack" => json!({ "intake_id": paper, "reason": "checked" }),
+        "papers.metadata.reject" => json!({ "intake_id": paper, "reason": "rejected" }),
+        "papers.metadata.contributor_add" => {
+            json!({ "intake_id": paper, "role": "author", "name": "Ada" })
+        }
+        "papers.metadata.contributor_remove" => json!({
+            "intake_id": paper,
+            "contributor_id": contributor.expect("papers.metadata.contributor_add ran first"),
+        }),
         _ => json!({}),
     }
 }
@@ -1292,7 +1319,7 @@ async fn every_library_method_honours_its_declared_access_and_region() {
                 );
             }
         }
-        if name == "metadata.contributor_add" {
+        if name.ends_with("contributor_add") {
             contributor = reply.value["contributor_id"].as_i64();
         }
     }
@@ -1306,7 +1333,11 @@ async fn every_library_method_honours_its_declared_access_and_region() {
 async fn a_write_branch_refuses_a_mismatched_declared_access() {
     let fx = Fixture::build().await;
     let targets = fx.seed_targets();
-    for name in ["reference.overlay_set", "metadata.set"] {
+    for name in [
+        "reference.overlay_set",
+        "metadata.set",
+        "papers.metadata.set",
+    ] {
         let row = library_method(name).expect("a table row");
         let Access::Write { region } = row.access else {
             panic!("{name} is declared a write");

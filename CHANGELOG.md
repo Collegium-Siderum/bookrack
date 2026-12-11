@@ -668,6 +668,16 @@ release workflow extracts the matching section verbatim from this file.
   as its cause chain, without the `dryrun failed:` or `papers.dryrun
   failed:` prefix. See
   [control-plane.md](docs/control-plane.md).
+- **The paper-side curation writes are served from the method table.**
+  The ten `papers.metadata.*` methods run through the same body as the
+  book-side `metadata.*` writes. A call whose params do not parse — a
+  missing `reason` on `ack` or `reject`, an unknown parameter, a value
+  of the wrong type — is still refused with `-32602` and the same
+  message, and now carries `data` with `retryable: false`, as every
+  other refusal does. `daemon.methods` and `bookrack rpc list` list the
+  ten methods after the host's own rows, following `metadata.reject`;
+  each row reads as before. See
+  [control-plane.md](docs/control-plane.md).
 - **A dry-run report's `error` carries its cause.** For a file that
   could not be extracted, the `error` of a `dryrun` or `papers dryrun`
   report held only the top-level message, such as `I/O error` for a

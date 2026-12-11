@@ -134,6 +134,10 @@ pub trait KindAudit {
     /// The kind's pipeline error, which callers classify by its type.
     type Error: From<CatalogError> + From<EnvelopeError> + From<Unauditable>;
 
+    /// The intake id `error` reports as unknown, when it is the error
+    /// [`Unauditable::UnknownIntake`] converts into.
+    fn unknown_intake(error: &Self::Error) -> Option<i64>;
+
     /// Grade the subject's effective metadata against its extraction.
     fn grade(
         &self,
@@ -167,6 +171,13 @@ impl KindAudit for AuditProfile {
     type Data = AuditData;
     type Report = MetadataReport;
     type Error = IngestError;
+
+    fn unknown_intake(error: &IngestError) -> Option<i64> {
+        match error {
+            IngestError::UnknownIntake(id) => Some(*id),
+            _ => None,
+        }
+    }
 
     fn grade(&self, data: &AuditData, subject: &AuditSubject<'_>) -> book::Result<MetadataReport> {
         let extraction = subject.extraction;
@@ -212,6 +223,13 @@ impl KindAudit for PaperAuditProfile {
     type Data = PaperAuditData;
     type Report = PaperReport;
     type Error = GleanError;
+
+    fn unknown_intake(error: &GleanError) -> Option<i64> {
+        match error {
+            GleanError::UnknownIntake(id) => Some(*id),
+            _ => None,
+        }
+    }
 
     fn grade(
         &self,

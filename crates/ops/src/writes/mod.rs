@@ -7,13 +7,11 @@
 //! [`bookrack_catalog::MetadataAudit`] row tagged with the session's
 //! [`crate::Caller`].
 //!
-//! The pieces every curation write shares — the intake guard, the audit
-//! row builder, the outcome builder, and the review-status body — live
-//! here at crate scope so the per-pipeline modules hold only what
-//! differs between them.
+//! The pieces the curation writes of [`metadata`] are built from — the
+//! intake guard, the audit row builder, the outcome builder, and the
+//! review-status body — live here at crate scope.
 
 pub mod metadata;
-pub mod papers_metadata;
 pub mod reference;
 
 use bookrack_catalog::{Catalog, NewMetadataAudit, NewReview};

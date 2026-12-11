@@ -1216,8 +1216,9 @@ Operator-facing read pathway: each method below is a row of the one
 method table in `bookrack-ops` that the MCP tools are served from too —
 the `library.*` reads, `reference.lookup` and `reference.overlay_set`,
 and the book-side `metadata.*` writes. The dry runs `dryrun` and
-`papers.dryrun` are rows of the same table, described under *Methods
-(Phase 2)*; MCP does not carry them. A row declares its params once
+`papers.dryrun` and the paper-side `papers.metadata.*` writes are rows
+of the same table, described under *Methods (Phase 2)*; MCP does not
+carry them. A row declares its params once
 and runs one body whichever transport the call arrived on, so `bookrack
 rpc call <method> '<json>'` over the control socket reaches the same
 code path agents exercise over MCP HTTP, and a read returns the body

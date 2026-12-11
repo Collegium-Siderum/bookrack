@@ -574,9 +574,8 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
     /// `audit_verdict` rollup. Returns the new and previous verdict /
     /// confidence pair.
     ///
-    /// The audit itself is
-    /// [`crate::writes::papers_metadata::reaudit_paper_metadata`], run in
-    /// `session`; what this wrapper adds is the glean lock of the
+    /// The audit itself is [`crate::writes::metadata::reaudit_metadata`],
+    /// run in `session`; what this wrapper adds is the glean lock of the
     /// session's library, which serializes the re-audit against an
     /// ingest writing the same catalog.
     pub async fn reaudit_paper(
@@ -587,9 +586,9 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
     ) -> std::result::Result<crate::dto::writes::ReauditOutcome, OpsError> {
         let glean_lock = Arc::clone(&session.handle().glean_lock);
         let _guard = glean_lock.lock().await;
-        crate::writes::papers_metadata::reaudit_paper_metadata(
+        crate::writes::metadata::reaudit_metadata(
             session,
-            crate::dto::writes::PaperReauditRequest { intake_id },
+            crate::dto::writes::ReauditMetadataRequest { intake_id },
             data,
             profile,
         )

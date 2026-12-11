@@ -149,6 +149,7 @@ fn record_call_sync_records_a_successful_write_op() {
     let id = fx.seed_intake("sha-recorder");
     set_metadata_field(
         &mut fx.session(),
+        bookrack_core::ItemKind::Book,
         SetMetadataFieldRequest {
             intake_id: id,
             field: "title".to_string(),
