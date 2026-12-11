@@ -303,7 +303,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (path, catalog) = open_catalog(&tmp);
         let recorder = Recorder::for_test(&path, DEFAULT_SOURCE, "library.test");
-        let result: crate::Result<()> = Err(OpsError::IntakeNotFound { intake_id: 42 });
+        let result: crate::Result<()> = Err(OpsError::IntakeNotFound {
+            intake_id: 42,
+            kind: bookrack_core::ItemKind::Book,
+        });
         recorder.finish(&result);
         let rows = catalog.tool_calls_for_tool("library.test").expect("read");
         assert_eq!(rows.len(), 1);

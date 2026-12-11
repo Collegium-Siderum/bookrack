@@ -18,7 +18,7 @@
 //! the [`Explain`] impl, which is the single place the three-part
 //! discipline is applied.
 
-use bookrack_core::{Explain, Problem};
+use bookrack_core::{Explain, ItemKind, Problem};
 
 /// Operator input a write command refused. Distinct from a fault:
 /// every variant has a next step the caller can take.
@@ -34,10 +34,12 @@ use bookrack_core::{Explain, Problem};
 #[derive(Debug, thiserror::Error)]
 pub enum CmdInputError {
     /// The catalog holds no intake under the id the caller named.
-    #[error("no intake registered for book {intake_id}")]
+    #[error("{}", unknown_intake_summary(.intake_id))]
     UnknownIntake {
         /// The intake id the caller asked for.
         intake_id: i64,
+        /// The kind of item the caller addressed.
+        kind: ItemKind,
     },
 
     /// The catalog holds no intake under the source hash the caller
@@ -46,6 +48,8 @@ pub enum CmdInputError {
     UnknownSha {
         /// The source hash the caller asked for.
         sha: String,
+        /// The kind of item the caller addressed.
+        kind: ItemKind,
     },
 
     /// The library has not been built up to the layer this command
@@ -95,19 +99,48 @@ pub enum CmdInputError {
     /// The target moved between the dry-run leg and the execute leg,
     /// so the plan the caller confirmed no longer describes what the
     /// command would do.
-    #[error("plan target for book {intake_id} no longer matches the catalog")]
+    #[error(
+        "plan target for {} {intake_id} no longer matches the catalog",
+        .kind.as_scope_str()
+    )]
     TargetDrifted {
         /// The intake the plan was minted against.
         intake_id: i64,
+        /// The kind of item the plan addressed.
+        kind: ItemKind,
         /// How the target moved.
         detail: String,
     },
 }
 
-/// The next step for both "the selector resolved to nothing" variants.
-/// Shared as one constant because the two differ only in which
-/// selector was used, which the summary already says.
-const LIST_INTAKES: &str = "Run `bookrack list --library <name>` to see the registered intakes.";
+/// The summary of a refusal over an intake id the catalog does not
+/// hold. One wording for every kind and every type that raises it; the
+/// kind goes into the hint.
+pub(crate) fn unknown_intake_summary(intake_id: &i64) -> String {
+    format!("no intake registered for id {intake_id}")
+}
+
+/// The step that lists the items of `kind` with the ids and hashes a
+/// caller can name.
+pub(crate) fn list_items_step(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Book => {
+            "Run `bookrack list --scope book --library <name>` to see the registered books."
+        }
+        ItemKind::Paper => {
+            "Run `bookrack list --scope paper --library <name>` to see the registered papers."
+        }
+        ItemKind::Reference => {
+            "Run `bookrack distill list --library <name>` to see the registered reference books."
+        }
+    }
+}
+
+/// The three-part refusal of an intake id the catalog does not hold,
+/// addressed as an item of `kind`.
+pub(crate) fn unknown_intake_problem(kind: ItemKind, intake_id: i64) -> Problem {
+    Problem::new(unknown_intake_summary(&intake_id)).hint(list_items_step(kind))
+}
 
 impl Explain for CmdInputError {
     fn explain(&self) -> Problem {
@@ -119,14 +152,12 @@ impl Explain for CmdInputError {
         // the identical request cannot succeed; minting a fresh plan
         // is a different request, and that belongs in the hint.
         match self {
-            CmdInputError::UnknownIntake { intake_id } => {
-                Problem::new(format!("no intake registered for book {intake_id}"))
-                    .hint(LIST_INTAKES)
+            CmdInputError::UnknownIntake { intake_id, kind } => {
+                unknown_intake_problem(*kind, *intake_id)
             }
 
-            CmdInputError::UnknownSha { sha } => {
-                Problem::new(format!("no intake registered for source_sha256 {sha:?}"))
-                    .hint(LIST_INTAKES)
+            CmdInputError::UnknownSha { kind, .. } => {
+                Problem::new(self.to_string()).hint(list_items_step(*kind))
             }
 
             CmdInputError::NotIngested { what, hint } => {
@@ -150,11 +181,9 @@ impl Explain for CmdInputError {
                 }
             }
 
-            CmdInputError::TargetDrifted { intake_id, detail } => Problem::new(format!(
-                "plan target for book {intake_id} no longer matches the catalog"
-            ))
-            .detail(detail)
-            .hint("Re-run the command with dry_run=true and confirm the fresh plan."),
+            CmdInputError::TargetDrifted { detail, .. } => Problem::new(self.to_string())
+                .detail(detail)
+                .hint("Re-run the command with dry_run=true and confirm the fresh plan."),
         }
     }
 }
@@ -164,7 +193,10 @@ impl Explain for CmdInputError {
 /// makes the `match` below fail to compile.
 #[cfg(test)]
 pub(crate) fn one_of_each() -> Vec<CmdInputError> {
-    let sample = CmdInputError::UnknownIntake { intake_id: 1 };
+    let sample = CmdInputError::UnknownIntake {
+        intake_id: 1,
+        kind: ItemKind::Book,
+    };
     // Exhaustive on purpose: a new variant must be added to the
     // list that follows, not merely acknowledged here.
     match sample {
@@ -177,9 +209,13 @@ pub(crate) fn one_of_each() -> Vec<CmdInputError> {
         | CmdInputError::TargetDrifted { .. } => {}
     }
     vec![
-        CmdInputError::UnknownIntake { intake_id: 999_999 },
+        CmdInputError::UnknownIntake {
+            intake_id: 999_999,
+            kind: ItemKind::Book,
+        },
         CmdInputError::UnknownSha {
             sha: "deadbeef".into(),
+            kind: ItemKind::Paper,
         },
         CmdInputError::NotIngested {
             what: "catalog",
@@ -200,6 +236,7 @@ pub(crate) fn one_of_each() -> Vec<CmdInputError> {
         },
         CmdInputError::TargetDrifted {
             intake_id: 7,
+            kind: ItemKind::Paper,
             detail: "The intake was removed after the plan was minted.".into(),
         },
     ]
@@ -248,10 +285,13 @@ mod tests {
     /// split `OpsError::IntakeNotFound` already presents.
     #[test]
     fn string_selectors_are_quoted_and_numeric_ids_are_not() {
-        let numeric = CmdInputError::UnknownIntake { intake_id: 999_999 }
-            .explain()
-            .summary;
-        assert!(numeric.contains("book 999999"), "{numeric}");
+        let numeric = CmdInputError::UnknownIntake {
+            intake_id: 999_999,
+            kind: ItemKind::Book,
+        }
+        .explain()
+        .summary;
+        assert!(numeric.contains("id 999999"), "{numeric}");
         assert!(
             !numeric.contains('"'),
             "a numeric id takes no quotes: {numeric}"
@@ -259,10 +299,39 @@ mod tests {
 
         let textual = CmdInputError::UnknownSha {
             sha: "deadbeef".into(),
+            kind: ItemKind::Book,
         }
         .explain()
         .summary;
         assert!(textual.contains("\"deadbeef\""), "{textual}");
+    }
+
+    /// Every kind's refusal lists that kind's own items: a reference
+    /// book is not in `bookrack list`, so its step is the distill
+    /// listing.
+    #[test]
+    fn every_kind_lists_its_own_items() {
+        for (kind, listing) in [
+            (
+                ItemKind::Book,
+                "`bookrack list --scope book --library <name>`",
+            ),
+            (
+                ItemKind::Paper,
+                "`bookrack list --scope paper --library <name>`",
+            ),
+            (
+                ItemKind::Reference,
+                "`bookrack distill list --library <name>`",
+            ),
+        ] {
+            let hint = CmdInputError::UnknownIntake { intake_id: 1, kind }
+                .explain()
+                .data
+                .hint
+                .expect("a list step");
+            assert!(hint.contains(listing), "{kind:?}: {hint}");
+        }
     }
 
     /// The rejected value alone does not tell a caller what to send
@@ -287,6 +356,7 @@ mod tests {
     fn target_drifted_keeps_its_evidence_out_of_the_summary() {
         let problem = CmdInputError::TargetDrifted {
             intake_id: 7,
+            kind: ItemKind::Book,
             detail: "Fingerprint a1b2 was pinned; the catalog now reads c3d4.".into(),
         }
         .explain();

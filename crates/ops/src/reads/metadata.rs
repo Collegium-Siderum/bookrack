@@ -34,10 +34,16 @@ pub fn show_metadata_audit<E: Embedder>(
         {
             let view = ops.read_view(ItemKind::Book)?;
             let Some(catalog) = view.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
             let Some(intake) = catalog.intake_by_id(intake_id)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
             let effective =
                 catalog.effective_publication_attrs(intake.intake_id, ItemKind::Book)?;
@@ -85,7 +91,10 @@ pub fn show_metadata_report<E: Embedder>(
         serde_json::json!({ "intake_id": intake_id }),
         {
             let Some(catalog) = ops.read_view(ItemKind::Book)?.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
             let report = crate::pipeline::reaudit::build_audit_report(
                 &catalog,
@@ -95,7 +104,10 @@ pub fn show_metadata_report<E: Embedder>(
             )
             .map_err(|e| match e {
                 crate::pipeline::book::IngestError::UnknownIntake(intake_id) => {
-                    OpsError::IntakeNotFound { intake_id }
+                    OpsError::IntakeNotFound {
+                        intake_id,
+                        kind: ItemKind::Book,
+                    }
                 }
                 other => OpsError::Other(eyre::Report::new(other)),
             })?;
@@ -300,9 +312,12 @@ pub fn show_audit_trail<E: Embedder>(
         serde_json::json!({ "intake_id": intake_id }),
         {
             let Some(catalog) = ops.read_view(ItemKind::Book)?.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
-            show_audit_trail_inner(&catalog, intake_id)
+            show_audit_trail_inner(&catalog, ItemKind::Book, intake_id)
         }
     )
 }
@@ -315,12 +330,13 @@ pub fn show_audit_trail<E: Embedder>(
 /// between the two sides.
 pub(crate) fn show_audit_trail_inner(
     catalog: &Catalog,
+    kind: ItemKind,
     intake_id: i64,
 ) -> Result<Vec<AuditTrailEntry>> {
     let node_id = PartitionIdx::new(intake_id).root().get();
     let rows = catalog.metadata_audit_for_node(node_id)?;
     if rows.is_empty() && catalog.intake_by_id(intake_id)?.is_none() {
-        return Err(OpsError::IntakeNotFound { intake_id });
+        return Err(OpsError::IntakeNotFound { intake_id, kind });
     }
     Ok(rows.into_iter().map(AuditTrailEntry::from_row).collect())
 }

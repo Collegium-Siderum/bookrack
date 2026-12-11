@@ -414,7 +414,21 @@ async fn remove_refuses_a_selector_the_catalog_cannot_resolve() -> Result<()> {
     let driver = tokio::spawn(async move {
         let (mut reader, mut w) = connect(&sock).await?;
 
-        for (id, method) in [(1, "remove"), (2, "papers.remove")] {
+        // Each side lists its own items: a hint that lists the other
+        // side's, or both, points the operator away from the id they
+        // meant.
+        let listing = [
+            (
+                "remove",
+                "Run `bookrack list --scope book --library <name>` to see the registered books.",
+            ),
+            (
+                "papers.remove",
+                "Run `bookrack list --scope paper --library <name>` to see the registered papers.",
+            ),
+        ];
+
+        for (id, (method, list)) in [1, 2].into_iter().zip(listing) {
             let resp = call(
                 &mut w,
                 &mut reader,
@@ -429,13 +443,15 @@ async fn remove_refuses_a_selector_the_catalog_cannot_resolve() -> Result<()> {
                 "{method} unknown intake id: {resp}"
             );
             let message = resp["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                message.contains("999999"),
+            assert_eq!(
+                message, "no intake registered for id 999999",
                 "{method} must name the id it could not resolve: {resp}"
             );
+            let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
+            assert_eq!(hint, list, "{method} must list its own items: {resp}");
         }
 
-        for (id, method) in [(3, "remove"), (4, "papers.remove")] {
+        for (id, (method, list)) in [3, 4].into_iter().zip(listing) {
             let resp = call(
                 &mut w,
                 &mut reader,
@@ -454,6 +470,8 @@ async fn remove_refuses_a_selector_the_catalog_cannot_resolve() -> Result<()> {
                 message.contains("no-such-sha"),
                 "{method} must name the hash it could not resolve: {resp}"
             );
+            let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
+            assert_eq!(hint, list, "{method} must list its own items: {resp}");
         }
 
         // Positive control: the seeded ids still plan. Without it, a
@@ -518,6 +536,7 @@ async fn a_target_that_moved_since_the_dry_run_is_reported_as_drift() -> Result<
                 "remove",
                 catalog_db.clone(),
                 ItemKind::Book,
+                "book",
                 vanishing,
                 moving,
             ),
@@ -525,12 +544,18 @@ async fn a_target_that_moved_since_the_dry_run_is_reported_as_drift() -> Result<
                 "papers.remove",
                 papers_catalog_db.clone(),
                 ItemKind::Paper,
+                "paper",
                 paper_vanishing,
                 paper_moving,
             ),
         ];
+        // A paper's drift is reported as the paper's: the summary
+        // names the kind of the item the plan was minted against.
+        let drifted = |noun: &str, intake_id: i64| {
+            format!("plan target for {noun} {intake_id} no longer matches the catalog")
+        };
         let mut id = 1;
-        for (method, db, kind, vanishing, moving) in cases {
+        for (method, db, kind, noun, vanishing, moving) in cases {
             // Leg one: the intake the plan pinned is deleted between
             // the two RPCs, so the execute leg cannot resolve it.
             let resp = call(
@@ -559,6 +584,11 @@ async fn a_target_that_moved_since_the_dry_run_is_reported_as_drift() -> Result<
                 resp["error"]["code"].as_i64(),
                 Some(PLAN_TARGET_DRIFTED),
                 "{method}: the pinned intake vanished: {resp}"
+            );
+            assert_eq!(
+                resp["error"]["message"].as_str().unwrap_or_default(),
+                drifted(noun, vanishing),
+                "{method}: {resp}"
             );
 
             // Leg two: the intake is still there, but the state the
@@ -593,6 +623,11 @@ async fn a_target_that_moved_since_the_dry_run_is_reported_as_drift() -> Result<
                 resp["error"]["code"].as_i64(),
                 Some(PLAN_TARGET_DRIFTED),
                 "{method}: the pinned state moved: {resp}"
+            );
+            assert_eq!(
+                resp["error"]["message"].as_str().unwrap_or_default(),
+                drifted(noun, moving),
+                "{method}: {resp}"
             );
             let detail = resp["error"]["data"]["detail"].as_str().unwrap_or_default();
             assert!(

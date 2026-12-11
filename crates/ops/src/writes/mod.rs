@@ -31,9 +31,9 @@ use crate::dto::writes::WriteOutcome;
 /// The lookup's own failure is not folded into
 /// [`OpsError::IntakeNotFound`]: "the catalog says no" and "the catalog
 /// could not be asked" call for different next steps.
-pub(crate) fn require_intake(catalog: &Catalog, intake_id: i64) -> Result<()> {
+pub(crate) fn require_intake(catalog: &Catalog, kind: ItemKind, intake_id: i64) -> Result<()> {
     if catalog.intake_by_id(intake_id)?.is_none() {
-        return Err(OpsError::IntakeNotFound { intake_id });
+        return Err(OpsError::IntakeNotFound { intake_id, kind });
     }
     Ok(())
 }
@@ -88,7 +88,7 @@ pub(crate) fn write_review_status_inner(
     action: &'static str,
     reason: Option<String>,
 ) -> Result<WriteOutcome> {
-    require_intake(catalog, intake_id)?;
+    require_intake(catalog, kind, intake_id)?;
 
     let audit = build_audit(
         caller,

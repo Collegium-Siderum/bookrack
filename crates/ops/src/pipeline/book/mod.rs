@@ -140,7 +140,7 @@ pub enum IngestError {
     EmptyEmbedding,
 
     /// A driver was asked to operate on an intake id no row exists for.
-    #[error("no intake with id {0}")]
+    #[error("{}", crate::input_error::unknown_intake_summary(.0))]
     UnknownIntake(i64),
 
     /// The intake has no readable intake-store envelope, so its cached
@@ -254,6 +254,9 @@ impl bookrack_core::Explain for IngestError {
             // `Display` ("embed error") names a module, not a failure.
             IngestError::Embed(e) => e.explain(),
             IngestError::Rule(e) => e.explain(),
+            IngestError::UnknownIntake(intake_id) => {
+                crate::input_error::unknown_intake_problem(ItemKind::Book, *intake_id)
+            }
             IngestError::RuleKindNotBook { rule } => bookrack_core::Problem::new(format!(
                 "rule \"{}\" does not describe a book",
                 rule.display()

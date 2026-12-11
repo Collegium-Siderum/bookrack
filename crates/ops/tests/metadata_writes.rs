@@ -28,18 +28,23 @@ use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_embed::{Embedder, Result as EmbedResult};
 use bookrack_ops::dto::writes::{
     AcknowledgeMetadataGapRequest, AddContributorRequest, ApproveMetadataRequest,
-    ClearMetadataFieldRequest, RejectMetadataRequest, RemoveContributorRequest,
-    ReopenReviewRequest, SetMetadataFieldRequest, VoidMetadataFieldRequest,
+    ClearMetadataFieldRequest, ReauditMetadataRequest, RejectMetadataRequest,
+    RemoveContributorRequest, ReopenReviewRequest, SetMetadataFieldRequest,
+    VoidMetadataFieldRequest,
 };
 use bookrack_ops::reads::books::{find_books, show_book};
 use bookrack_ops::reads::metadata::show_audit_trail;
+use bookrack_ops::reads::papers_metadata::show_paper_audit_trail;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{Region, WriteSession};
 use bookrack_ops::writes::metadata::{
     acknowledge_metadata_gap, add_contributor, approve_metadata, clear_metadata_field,
-    reject_metadata, remove_contributor, reopen_review, set_metadata_field, void_metadata_field,
+    reaudit_metadata, reject_metadata, remove_contributor, reopen_review, set_metadata_field,
+    void_metadata_field,
 };
-use bookrack_ops::{Caller, KindStores, Ops, OpsError};
+use bookrack_ops::{
+    AuditData, AuditProfile, Caller, KindStores, Ops, OpsError, PaperAuditData, PaperAuditProfile,
+};
 use tempfile::TempDir;
 
 /// Both kinds a curation write addresses.
@@ -621,7 +626,7 @@ async fn write_ops_reject_unknown_intake_ids() {
         .expect_err("error");
         assert!(matches!(
             err,
-            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999 }
+            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999, kind: k } if k == kind
         ));
         let err = clear_metadata_field(
             &mut fx.session(),
@@ -635,7 +640,7 @@ async fn write_ops_reject_unknown_intake_ids() {
         .expect_err("error");
         assert!(matches!(
             err,
-            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999 }
+            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999, kind: k } if k == kind
         ));
         let err = acknowledge_metadata_gap(
             &mut fx.session(),
@@ -648,7 +653,7 @@ async fn write_ops_reject_unknown_intake_ids() {
         .expect_err("error");
         assert!(matches!(
             err,
-            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999 }
+            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999, kind: k } if k == kind
         ));
         let err = approve_metadata(
             &mut fx.session(),
@@ -661,7 +666,7 @@ async fn write_ops_reject_unknown_intake_ids() {
         .expect_err("error");
         assert!(matches!(
             err,
-            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999 }
+            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999, kind: k } if k == kind
         ));
         let err = reject_metadata(
             &mut fx.session(),
@@ -674,8 +679,135 @@ async fn write_ops_reject_unknown_intake_ids() {
         .expect_err("error");
         assert!(matches!(
             err,
-            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999 }
+            bookrack_ops::OpsError::IntakeNotFound { intake_id: 999, kind: k } if k == kind
         ));
+    }
+}
+
+/// A write refused over an id reaches the caller worded for the kind it
+/// addressed: an intake the catalog does not hold takes one summary for
+/// every kind and a hint listing that kind's items, and a contributor
+/// row the item does not own is refused under the item's own noun.
+#[tokio::test]
+async fn refusals_are_worded_for_the_addressed_kind() {
+    let fx = Fixture::build().await;
+    for (kind, noun, other, list) in [
+        (
+            ItemKind::Book,
+            "book",
+            "paper",
+            "Run `bookrack list --scope book --library <name>` to see the registered books.",
+        ),
+        (
+            ItemKind::Paper,
+            "paper",
+            "book",
+            "Run `bookrack list --scope paper --library <name>` to see the registered papers.",
+        ),
+    ] {
+        let err = set_metadata_field(
+            &mut fx.session(),
+            kind,
+            SetMetadataFieldRequest {
+                intake_id: 999,
+                field: "title".to_string(),
+                value: "X".to_string(),
+                reason: None,
+                confirmed: false,
+            },
+        )
+        .expect_err("unknown intake");
+        let problem = bookrack_ops::error_class::from_ops(&err).problem;
+        assert_eq!(
+            problem.summary, "no intake registered for id 999",
+            "{kind:?}"
+        );
+        assert_eq!(problem.data.hint.as_deref(), Some(list), "{kind:?}");
+
+        let owner = fx.seed(kind, "sha-worded-owner");
+        let bystander = fx.seed(kind, "sha-worded-bystander");
+        let added = add_contributor(
+            &mut fx.session(),
+            kind,
+            AddContributorRequest {
+                intake_id: owner,
+                role: "author".to_string(),
+                name: "Alex Sample".to_string(),
+                nationality: None,
+                family: Some("Sample".to_string()),
+                given: Some("Alex".to_string()),
+                orcid: None,
+                reason: None,
+            },
+        )
+        .expect("add contributor");
+        let err = remove_contributor(
+            &mut fx.session(),
+            kind,
+            RemoveContributorRequest {
+                intake_id: bystander,
+                contributor_id: added.contributor_id,
+                reason: None,
+            },
+        )
+        .expect_err("a row on another item");
+        let summary = bookrack_ops::error_class::from_ops(&err).problem.summary;
+        assert_eq!(
+            summary,
+            format!(
+                "no contributor row {} on {noun} {bystander}",
+                added.contributor_id
+            ),
+            "{kind:?}"
+        );
+        assert!(!summary.contains(other), "{kind:?}: {summary}");
+    }
+}
+
+/// A re-audit and an audit-trail read of an id the catalog does not
+/// hold report the kind the call addressed, which is what the refusal
+/// lists the items of.
+#[tokio::test]
+async fn reaudit_and_audit_trail_refusals_carry_the_addressed_kind() {
+    let fx = Fixture::build().await;
+    let unknown = || ReauditMetadataRequest { intake_id: 999 };
+    // One statement per write: the fixture holds one session at a time.
+    let book_reaudit = reaudit_metadata(
+        &mut fx.session(),
+        unknown(),
+        &AuditData::default_data(),
+        &AuditProfile::default(),
+    )
+    .map(|_| ());
+    let paper_reaudit = reaudit_metadata(
+        &mut fx.session(),
+        unknown(),
+        &PaperAuditData::default_data(),
+        &PaperAuditProfile::default_profile(),
+    )
+    .map(|_| ());
+    let refusals = [
+        ("book reaudit", ItemKind::Book, book_reaudit),
+        ("paper reaudit", ItemKind::Paper, paper_reaudit),
+        (
+            "book audit trail",
+            ItemKind::Book,
+            show_audit_trail(fx.ops(), &Caller::cli(), 999).map(|_| ()),
+        ),
+        (
+            "paper audit trail",
+            ItemKind::Paper,
+            show_paper_audit_trail(fx.ops(), &Caller::cli(), 999).map(|_| ()),
+        ),
+    ];
+    for (what, kind, result) in refusals {
+        assert!(
+            matches!(
+                result,
+                Err(OpsError::IntakeNotFound { intake_id: 999, kind: k }) if k == kind
+            ),
+            "{what}: {result:?}"
+        );
     }
 }
 
@@ -1021,7 +1153,10 @@ async fn contributor_remove_strips_a_wrong_extracted_attribution() {
     .expect_err("already removed");
     assert!(matches!(
         err,
-        bookrack_ops::OpsError::ContributorNotFound { .. }
+        bookrack_ops::OpsError::ContributorNotFound {
+            kind: ItemKind::Book,
+            ..
+        }
     ));
 }
 
@@ -1415,7 +1550,7 @@ async fn removing_a_contributor_is_bounded_by_the_item_that_owns_it() {
             },
         )
         .expect_err("a row on another item must not be removable");
-        assert!(matches!(err, OpsError::ContributorNotFound { .. }));
+        assert!(matches!(err, OpsError::ContributorNotFound { kind: k, .. } if k == kind));
 
         assert_eq!(
             fx.catalog_of(kind)

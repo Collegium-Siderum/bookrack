@@ -54,7 +54,10 @@ pub fn show_paper_metadata_report<E: Embedder>(
         serde_json::json!({ "intake_id": intake_id }),
         {
             let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let report = crate::pipeline::reaudit::build_audit_report(
                 &catalog,
@@ -64,7 +67,10 @@ pub fn show_paper_metadata_report<E: Embedder>(
             )
             .map_err(|e| match e {
                 crate::pipeline::paper::GleanError::UnknownIntake(intake_id) => {
-                    OpsError::IntakeNotFound { intake_id }
+                    OpsError::IntakeNotFound {
+                        intake_id,
+                        kind: ItemKind::Paper,
+                    }
                 }
                 other => OpsError::Other(eyre::Report::new(other)),
             })?;
@@ -104,9 +110,12 @@ pub fn show_paper_audit_trail<E: Embedder>(
         serde_json::json!({ "intake_id": intake_id }),
         {
             let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
-            show_audit_trail_inner(&catalog, intake_id)
+            show_audit_trail_inner(&catalog, ItemKind::Paper, intake_id)
         }
     )
 }

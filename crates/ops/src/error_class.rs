@@ -958,7 +958,10 @@ mod tests {
 
     #[test]
     fn ops_intake_not_found_is_invalid_params() {
-        let c = classified(OpsError::IntakeNotFound { intake_id: 42 });
+        let c = classified(OpsError::IntakeNotFound {
+            intake_id: 42,
+            kind: bookrack_core::ItemKind::Book,
+        });
         assert_eq!(c.kind, ErrorKind::InvalidParams);
         assert!(c.problem.summary.contains("42"), "{}", c.problem.summary);
     }
@@ -1121,7 +1124,10 @@ mod tests {
 
     #[test]
     fn user_input_error_message_is_unchanged_by_flattening() {
-        let e = OpsError::IntakeNotFound { intake_id: 42 };
+        let e = OpsError::IntakeNotFound {
+            intake_id: 42,
+            kind: bookrack_core::ItemKind::Paper,
+        };
         let expected = e.to_string(); // error-boundary-check: allow
         assert_eq!(from_ops(&e).problem.summary, expected);
     }
@@ -2198,7 +2204,10 @@ mod tests {
             "{hint}"
         );
 
-        let other = Report::from(OpsError::IntakeNotFound { intake_id: 1 });
+        let other = Report::from(OpsError::IntakeNotFound {
+            intake_id: 1,
+            kind: bookrack_core::ItemKind::Book,
+        });
         assert!(retired_labels_reason(Some("beta"), &other).is_none());
     }
 }

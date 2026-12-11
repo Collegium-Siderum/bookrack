@@ -118,11 +118,17 @@ fn audit_trail_reads_report_intake_not_found_for_a_ghost_id() {
     let fx = Fixture::build();
     assert!(matches!(
         show_audit_trail(&fx.ops, &Caller::cli(), 999),
-        Err(OpsError::IntakeNotFound { intake_id: 999 })
+        Err(OpsError::IntakeNotFound {
+            intake_id: 999,
+            kind: ItemKind::Book
+        })
     ));
     assert!(matches!(
         show_pipeline_trail(&fx.ops, &Caller::cli(), 999),
-        Err(OpsError::IntakeNotFound { intake_id: 999 })
+        Err(OpsError::IntakeNotFound {
+            intake_id: 999,
+            kind: ItemKind::Book
+        })
     ));
 }
 

@@ -214,10 +214,16 @@ pub fn show_book<E: Embedder>(ops: &Ops<E>, caller: &Caller, intake_id: i64) -> 
         {
             let view = ops.read_view(ItemKind::Book)?;
             let Some(catalog) = view.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
             let Some(intake) = catalog.intake_by_id(intake_id)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
             let effective =
                 catalog.effective_publication_attrs(intake.intake_id, ItemKind::Book)?;
@@ -267,10 +273,16 @@ pub fn show_toc<E: Embedder>(
         {
             let view = ops.read_view(ItemKind::Book)?;
             let Some(catalog) = view.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
             if catalog.intake_by_id(intake_id)?.is_none() {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             }
             let corpus = view.open_corpus()?;
             let book_root_id = PartitionIdx::new(intake_id).root();

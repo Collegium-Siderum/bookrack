@@ -32,12 +32,18 @@ pub fn show_pipeline_trail<E: Embedder>(
         serde_json::json!({ "intake_id": intake_id }),
         {
             let Some(catalog) = ops.read_view(ItemKind::Book)?.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
             let book_root_id = PartitionIdx::new(intake_id).root().get();
             let rows = catalog.pipeline_audit_for_book(book_root_id)?;
             if rows.is_empty() && catalog.intake_by_id(intake_id)?.is_none() {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             }
             Ok(rows.into_iter().map(PipelineAuditEntry::from_row).collect())
         }

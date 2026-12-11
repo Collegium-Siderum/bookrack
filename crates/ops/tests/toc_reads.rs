@@ -410,7 +410,10 @@ fn an_unknown_intake_is_intake_not_found() {
     let fx = Fixture::build();
     assert!(matches!(
         show_toc(&fx.ops, &Caller::cli(), 404, &ShowTocArgs::default()),
-        Err(OpsError::IntakeNotFound { intake_id: 404 })
+        Err(OpsError::IntakeNotFound {
+            intake_id: 404,
+            kind: ItemKind::Book
+        })
     ));
 }
 

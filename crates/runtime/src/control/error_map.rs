@@ -550,7 +550,11 @@ mod tests {
     #[test]
     fn the_outermost_recognised_cause_decides_across_tiers() {
         let over_command: Report = OpsError::Other(
-            Report::from(CmdInputError::UnknownIntake { intake_id: 7 }).wrap_err("remove step"),
+            Report::from(CmdInputError::UnknownIntake {
+                intake_id: 7,
+                kind: bookrack_core::ItemKind::Book,
+            })
+            .wrap_err("remove step"),
         )
         .into();
         assert!(
@@ -695,12 +699,16 @@ mod tests {
     fn cmd_input_cases() -> Vec<(CmdInputError, i32)> {
         vec![
             (
-                CmdInputError::UnknownIntake { intake_id: 999_999 },
+                CmdInputError::UnknownIntake {
+                    intake_id: 999_999,
+                    kind: bookrack_core::ItemKind::Book,
+                },
                 INVALID_PARAMS,
             ),
             (
                 CmdInputError::UnknownSha {
                     sha: "deadbeef".into(),
+                    kind: bookrack_core::ItemKind::Paper,
                 },
                 INVALID_PARAMS,
             ),
@@ -736,6 +744,7 @@ mod tests {
             (
                 CmdInputError::TargetDrifted {
                     intake_id: 7,
+                    kind: bookrack_core::ItemKind::Paper,
                     detail: "The intake was removed after the plan was minted.".into(),
                 },
                 PLAN_TARGET_DRIFTED,
@@ -758,12 +767,20 @@ mod tests {
     /// letting the residual channel flatten the chain.
     #[test]
     fn cmd_input_hint_survives_onto_the_wire() {
-        let err: Report = CmdInputError::UnknownIntake { intake_id: 999_999 }.into();
+        let err: Report = CmdInputError::UnknownIntake {
+            intake_id: 999_999,
+            kind: bookrack_core::ItemKind::Paper,
+        }
+        .into();
         let rpc = handler_err("remove", err);
         assert!(rpc.message.contains("999999"), "{}", rpc.message);
         let data: bookrack_core::ProblemData =
             serde_json::from_value(rpc.data.expect("data slot filled")).expect("ProblemData");
-        assert!(data.hint.expect("hint").contains("bookrack list"));
+        assert!(
+            data.hint
+                .expect("hint")
+                .contains("bookrack list --scope paper")
+        );
         assert!(!data.retryable);
     }
 
@@ -775,6 +792,7 @@ mod tests {
     fn cmd_input_error_walks_context_chain() {
         let inner: Result<(), CmdInputError> = Err(CmdInputError::TargetDrifted {
             intake_id: 7,
+            kind: bookrack_core::ItemKind::Book,
             detail: "The intake was removed after the plan was minted.".into(),
         });
         let err: Report = inner
@@ -914,11 +932,12 @@ mod tests {
         );
         assert!(problem.data.hint.is_some());
 
-        let caller_input: Report = OpsError::IntakeNotFound { intake_id: 7 }.into();
-        assert!(
-            handler_err("m", OpsError::IntakeNotFound { intake_id: 7 }.into()).code
-                != STATE_UNUSABLE
-        );
+        let not_found = || OpsError::IntakeNotFound {
+            intake_id: 7,
+            kind: bookrack_core::ItemKind::Book,
+        };
+        let caller_input: Report = not_found().into();
+        assert!(handler_err("m", not_found().into()).code != STATE_UNUSABLE);
         assert!(state_refusal(&caller_input).is_none());
 
         let unclassified = eyre::eyre!("disk on fire");
@@ -1045,7 +1064,11 @@ mod tests {
             ),
             (
                 "caller input",
-                OpsError::IntakeNotFound { intake_id: 42 }.into(),
+                OpsError::IntakeNotFound {
+                    intake_id: 42,
+                    kind: bookrack_core::ItemKind::Book,
+                }
+                .into(),
             ),
             (
                 "a wrapped fault",

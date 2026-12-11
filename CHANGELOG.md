@@ -202,6 +202,19 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **An id that names no item is refused in one wording, with a hint
+  that lists the side's items.** A control-plane method or MCP tool
+  that refuses a book or paper id the catalog does not hold answers
+  `no intake registered for id <n>`, where the book pipelines said
+  `no intake with id <n>`, the paper pipelines `unknown intake: <n>`,
+  and `remove` and `papers.remove` `no intake registered for book <n>`.
+  The hint is `bookrack list --scope book --library <name>` or
+  `--scope paper`, by the side the call addressed; only the removals
+  had a hint before, and it listed both sides. An unknown `sha` on a
+  removal takes the same hint. A paper removal whose target moved
+  since its dry run answers `plan target for paper <n> …`, and a
+  contributor row a paper does not own
+  `no contributor row <m> on paper <n>`; both said `book`.
 - **A registry names no default library — breaking.** A registry's
   `default = "<name>"` selects nothing any more: a command that acts on
   one library and names none is refused, whatever the key says. The

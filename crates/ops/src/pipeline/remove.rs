@@ -121,6 +121,7 @@ pub async fn execute_remove_from_plan(
         .context("look up intake")?
         .ok_or_else(|| CmdInputError::TargetDrifted {
             intake_id,
+            kind,
             detail: side.gone.to_string(),
         })?;
 
@@ -130,6 +131,7 @@ pub async fn execute_remove_from_plan(
         if actual != expected {
             return Err(CmdInputError::TargetDrifted {
                 intake_id,
+                kind,
                 detail: format!(
                     "The dry-run pinned fingerprint {expected}; the target now hashes to {actual}."
                 ),
@@ -420,7 +422,13 @@ fn resolve_intake(catalog: &Catalog, kind: ItemKind, target: &RemoveTarget) -> R
         catalog
             .intake_by_id(id)
             .context("look up intake")?
-            .ok_or_else(|| CmdInputError::UnknownIntake { intake_id: id }.into())
+            .ok_or_else(|| {
+                CmdInputError::UnknownIntake {
+                    intake_id: id,
+                    kind,
+                }
+                .into()
+            })
     } else {
         let sha = target.sha.as_deref().expect("checked by plan_remove");
         catalog
@@ -429,6 +437,7 @@ fn resolve_intake(catalog: &Catalog, kind: ItemKind, target: &RemoveTarget) -> R
             .ok_or_else(|| {
                 CmdInputError::UnknownSha {
                     sha: sha.to_string(),
+                    kind,
                 }
                 .into()
             })
@@ -485,6 +494,7 @@ mod tests {
     use bookrack_corpus::NewNode;
 
     use super::*;
+    use crate::error_class::classify_report;
     use crate::pipeline::test_roots::empty_root;
 
     const KINDS: [ItemKind; 2] = [ItemKind::Book, ItemKind::Paper];
@@ -1009,7 +1019,7 @@ mod tests {
             assert!(
                 matches!(
                     err.root_cause().downcast_ref::<CmdInputError>(),
-                    Some(CmdInputError::UnknownIntake { intake_id: 999 })
+                    Some(CmdInputError::UnknownIntake { intake_id: 999, kind: k }) if *k == kind
                 ),
                 "{kind:?}: unknown id must reach the caller as caller input: {err:#}"
             );
@@ -1171,11 +1181,85 @@ mod tests {
             assert!(
                 matches!(
                     err.root_cause().downcast_ref::<CmdInputError>(),
-                    Some(CmdInputError::TargetDrifted { intake_id: id, detail: d })
-                        if *id == intake_id && d == detail
+                    Some(CmdInputError::TargetDrifted { intake_id: id, kind: k, detail: d })
+                        if *id == intake_id && *k == kind && d == detail
                 ),
                 "{kind:?}: {err:#}"
             );
+        }
+    }
+
+    /// The refusals a removal can meet reach the caller worded for the
+    /// kind it addressed: a selector that names no intake lists that
+    /// kind's items, and a drifted target is called by that kind's noun.
+    #[tokio::test]
+    async fn refusals_are_worded_for_the_addressed_kind() {
+        for (kind, noun, other, list) in [
+            (
+                ItemKind::Book,
+                "book",
+                "paper",
+                "Run `bookrack list --scope book --library <name>` to see the registered books.",
+            ),
+            (
+                ItemKind::Paper,
+                "paper",
+                "book",
+                "Run `bookrack list --scope paper --library <name>` to see the registered papers.",
+            ),
+        ] {
+            let (_tmp, cfg) = empty_root();
+            let (intake_id, _) = seed(&cfg, kind, "sha-worded");
+
+            let by_unknown_id = plan_remove(&cfg, kind, &by_id(999))
+                .await
+                .expect_err("unknown id");
+            let problem = classify_report(&by_unknown_id).expect("judged").problem;
+            assert_eq!(
+                problem.summary, "no intake registered for id 999",
+                "{kind:?}"
+            );
+            assert_eq!(problem.data.hint.as_deref(), Some(list), "{kind:?}");
+
+            let by_unknown_sha = plan_remove(
+                &cfg,
+                kind,
+                &RemoveTarget {
+                    intake_id: None,
+                    sha: Some("sha-nowhere".to_string()),
+                },
+            )
+            .await
+            .expect_err("unknown sha");
+            let problem = classify_report(&by_unknown_sha).expect("judged").problem;
+            assert_eq!(
+                problem.summary, "no intake registered for source_sha256 \"sha-nowhere\"",
+                "{kind:?}"
+            );
+            assert_eq!(problem.data.hint.as_deref(), Some(list), "{kind:?}");
+
+            let pinned = plan_remove(&cfg, kind, &by_id(intake_id))
+                .await
+                .expect("plan")
+                .fingerprint();
+            plan_and_execute(&cfg, kind, &by_id(intake_id))
+                .await
+                .expect("an earlier removal");
+            let drifted = execute_remove_from_plan(
+                &cfg,
+                kind,
+                intake_id,
+                ExpectedFingerprint::Required(&pinned),
+            )
+            .await
+            .expect_err("a gone intake must be refused");
+            let summary = classify_report(&drifted).expect("judged").problem.summary;
+            assert_eq!(
+                summary,
+                format!("plan target for {noun} {intake_id} no longer matches the catalog"),
+                "{kind:?}"
+            );
+            assert!(!summary.contains(other), "{kind:?}: {summary}");
         }
     }
 

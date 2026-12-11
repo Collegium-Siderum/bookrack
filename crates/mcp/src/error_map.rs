@@ -166,8 +166,12 @@ mod tests {
             OpsError::ContributorNotFound {
                 contributor_id: 7,
                 intake_id: 1,
+                kind: bookrack_core::ItemKind::Paper,
             },
-            OpsError::IntakeNotFound { intake_id: 42 },
+            OpsError::IntakeNotFound {
+                intake_id: 42,
+                kind: bookrack_core::ItemKind::Book,
+            },
         ] {
             let mapped = ops_error_to_mcp(err);
             assert_eq!(mapped.code, ErrorCode::INVALID_PARAMS, "{}", mapped.message);

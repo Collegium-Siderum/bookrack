@@ -99,10 +99,12 @@ pub enum OpsError {
     Rerank(#[from] bookrack_rerank::RerankError),
 
     /// The named intake does not exist.
-    #[error("no intake registered for id {intake_id}")]
+    #[error("{}", crate::input_error::unknown_intake_summary(.intake_id))]
     IntakeNotFound {
         /// The intake id the caller asked for.
         intake_id: i64,
+        /// The kind of item the caller addressed.
+        kind: bookrack_core::ItemKind,
     },
 
     /// The named field is not a curator-editable bibliographic
@@ -134,13 +136,18 @@ pub enum OpsError {
         role: String,
     },
 
-    /// The named contributor row does not exist on the named book.
-    #[error("no contributor row {contributor_id} on book {intake_id}")]
+    /// The named contributor row does not exist on the named item.
+    #[error(
+        "no contributor row {contributor_id} on {} {intake_id}",
+        .kind.as_scope_str()
+    )]
     ContributorNotFound {
         /// The surrogate id the caller asked to remove.
         contributor_id: i64,
-        /// The book the caller addressed.
+        /// The item the caller addressed.
         intake_id: i64,
+        /// The kind of item the caller addressed.
+        kind: bookrack_core::ItemKind,
     },
 
     /// The named corpus node does not exist.
@@ -222,6 +229,9 @@ impl bookrack_core::Explain for OpsError {
             OpsError::Query(e) => e.explain(),
             OpsError::Rerank(e) => e.explain(),
             OpsError::WriteBusy(e) => e.explain(),
+            OpsError::IntakeNotFound { intake_id, kind } => {
+                crate::input_error::unknown_intake_problem(*kind, *intake_id)
+            }
             OpsError::UnknownAuditProfile { expected, .. } => {
                 bookrack_core::Problem::new(self.to_string())
                     .detail(format!("Supported values: {}.", expected.join(", ")))

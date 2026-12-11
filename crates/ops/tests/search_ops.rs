@@ -512,7 +512,13 @@ async fn search_in_book_reports_an_unknown_intake() {
     .await
     .expect_err("unknown intake");
     assert!(
-        matches!(err, OpsError::IntakeNotFound { intake_id: 999 }),
+        matches!(
+            err,
+            OpsError::IntakeNotFound {
+                intake_id: 999,
+                kind: ItemKind::Book
+            }
+        ),
         "{err:?}"
     );
 }
@@ -553,7 +559,13 @@ async fn search_in_paper_reports_an_unknown_intake() {
     .await
     .expect_err("unknown paper intake");
     assert!(
-        matches!(err, OpsError::IntakeNotFound { intake_id: 999 }),
+        matches!(
+            err,
+            OpsError::IntakeNotFound {
+                intake_id: 999,
+                kind: ItemKind::Paper
+            }
+        ),
         "{err:?}"
     );
 }
@@ -1017,14 +1029,26 @@ async fn single_item_search_without_a_catalog_reports_the_intake_on_both_sides()
         .await
         .expect_err("no book catalog on disk");
     assert!(
-        matches!(err, OpsError::IntakeNotFound { intake_id: 1 }),
+        matches!(
+            err,
+            OpsError::IntakeNotFound {
+                intake_id: 1,
+                kind: ItemKind::Book
+            }
+        ),
         "book side: {err:?}"
     );
     let err = search_in_paper(&ops, &Caller::cli(), 1, "q", SearchOptions::default(), None)
         .await
         .expect_err("no paper catalog on disk");
     assert!(
-        matches!(err, OpsError::IntakeNotFound { intake_id: 1 }),
+        matches!(
+            err,
+            OpsError::IntakeNotFound {
+                intake_id: 1,
+                kind: ItemKind::Paper
+            }
+        ),
         "paper side: {err:?}"
     );
 

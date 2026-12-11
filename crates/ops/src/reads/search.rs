@@ -158,7 +158,10 @@ pub async fn search_in_book<E: Embedder>(
             None => false,
         };
         if !known {
-            return Err(OpsError::IntakeNotFound { intake_id });
+            return Err(OpsError::IntakeNotFound {
+                intake_id,
+                kind: ItemKind::Book,
+            });
         }
         match ops.rerank_stage() {
             None => Ok(library
@@ -260,7 +263,10 @@ pub async fn search_in_paper<E: Embedder>(
             None => false,
         };
         if !known {
-            return Err(OpsError::IntakeNotFound { intake_id });
+            return Err(OpsError::IntakeNotFound {
+                intake_id,
+                kind: ItemKind::Paper,
+            });
         }
         match ops.rerank_stage() {
             None => Ok(papers_library

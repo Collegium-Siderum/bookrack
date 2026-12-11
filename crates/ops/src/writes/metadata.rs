@@ -190,7 +190,7 @@ pub fn set_metadata_field<E: Embedder>(
     record_call_with_caller_sync!(ops, caller, side.tool(Verb::Set), args, {
         side.require_editable(&req.field)?;
         let catalog = open_catalog_for_write(ops, side)?;
-        require_intake(&catalog, req.intake_id)?;
+        require_intake(&catalog, kind, req.intake_id)?;
 
         let effective = catalog.effective_publication_attrs(req.intake_id, kind)?;
         let old_value = effective.get(&req.field).map(str::to_string);
@@ -243,7 +243,7 @@ pub fn clear_metadata_field<E: Embedder>(
     });
     record_call_with_caller_sync!(ops, caller, side.tool(Verb::Clear), args, {
         let catalog = open_catalog_for_write(ops, side)?;
-        require_intake(&catalog, req.intake_id)?;
+        require_intake(&catalog, kind, req.intake_id)?;
 
         let effective = catalog.effective_publication_attrs(req.intake_id, kind)?;
         let old_value = effective.get(&req.field).map(str::to_string);
@@ -293,7 +293,7 @@ pub fn void_metadata_field<E: Embedder>(
     record_call_with_caller_sync!(ops, caller, side.tool(Verb::Void), args, {
         side.require_editable(&req.field)?;
         let catalog = open_catalog_for_write(ops, side)?;
-        require_intake(&catalog, req.intake_id)?;
+        require_intake(&catalog, kind, req.intake_id)?;
 
         let effective = catalog.effective_publication_attrs(req.intake_id, kind)?;
         let old_value = effective.get(&req.field).map(str::to_string);
@@ -388,7 +388,7 @@ pub fn add_contributor<E: Embedder>(
             )));
         }
         let catalog = open_catalog_for_write(ops, side)?;
-        require_intake(&catalog, req.intake_id)?;
+        require_intake(&catalog, kind, req.intake_id)?;
 
         let existing = catalog.contributors_for_address(req.intake_id, kind)?;
         let ordinal = next_contributor_ordinal(&existing, &req.role);
@@ -448,7 +448,7 @@ pub fn remove_contributor<E: Embedder>(
     });
     record_call_with_caller_sync!(ops, caller, side.tool(Verb::ContributorRemove), args, {
         let catalog = open_catalog_for_write(ops, side)?;
-        require_intake(&catalog, req.intake_id)?;
+        require_intake(&catalog, kind, req.intake_id)?;
 
         let existing = catalog.contributors_for_address(req.intake_id, kind)?;
         let Some(row) = existing
@@ -458,6 +458,7 @@ pub fn remove_contributor<E: Embedder>(
             return Err(OpsError::ContributorNotFound {
                 contributor_id: req.contributor_id,
                 intake_id: req.intake_id,
+                kind,
             });
         };
 
@@ -512,7 +513,10 @@ where
             audit_data,
         )
         .map_err(|e| match P::unknown_intake(&e) {
-            Some(intake_id) => OpsError::IntakeNotFound { intake_id },
+            Some(intake_id) => OpsError::IntakeNotFound {
+                intake_id,
+                kind: P::KIND,
+            },
             None => OpsError::Other(eyre::Report::new(e)),
         })?;
         Ok(ReauditOutcome {

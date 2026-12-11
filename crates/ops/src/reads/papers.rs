@@ -156,10 +156,16 @@ pub fn show_paper<E: Embedder>(
         {
             let view = ops.read_view(ItemKind::Paper)?;
             let Some(catalog) = view.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let Some(intake) = catalog.intake_by_id(intake_id)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let effective =
                 catalog.effective_publication_attrs(intake.intake_id, ItemKind::Paper)?;
@@ -215,10 +221,16 @@ pub fn show_paper_toc<E: Embedder>(
         {
             let view = ops.read_view(ItemKind::Paper)?;
             let Some(catalog) = view.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             if catalog.intake_by_id(intake_id)?.is_none() {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             }
             let corpus = view.open_corpus()?;
             let work_root_id = PartitionIdx::new(intake_id).root();
@@ -264,13 +276,22 @@ pub fn export_csl<E: Embedder>(
         serde_json::json!({ "intake_id": intake_id }),
         {
             let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             if catalog.intake_by_id(intake_id)?.is_none() {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             }
             let Some(attrs) = catalog.publication_attrs(intake_id, ItemKind::Paper)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let contributors = catalog.contributors_for_address(intake_id, ItemKind::Paper)?;
             Ok(bookrack_catalog::csl_from_catalog(&attrs, &contributors))
@@ -302,10 +323,16 @@ pub fn fetch_source<E: Embedder>(
         serde_json::json!({ "intake_id": intake_id }),
         {
             let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let Some(intake) = catalog.intake_by_id(intake_id)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let path = intake
                 .source_pdf_path

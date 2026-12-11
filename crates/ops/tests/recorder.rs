@@ -104,7 +104,13 @@ fn record_call_sync_writes_one_ok_row() {
 fn record_call_sync_writes_one_error_row_on_unknown_intake() {
     let fx = Fixture::cli();
     let err = show_book(&fx.ops, &fx.caller, 9999).expect_err("must miss");
-    assert!(matches!(err, OpsError::IntakeNotFound { intake_id: 9999 }));
+    assert!(matches!(
+        err,
+        OpsError::IntakeNotFound {
+            intake_id: 9999,
+            kind: ItemKind::Book
+        }
+    ));
     let rows = fx.rows("library.show_book");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].status, "error");

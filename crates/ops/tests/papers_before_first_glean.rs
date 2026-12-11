@@ -100,7 +100,10 @@ impl Fixture {
 
 fn assert_intake_not_found<T: std::fmt::Debug>(what: &str, result: Result<T, OpsError>) {
     match result {
-        Err(OpsError::IntakeNotFound { intake_id: 1 }) => {}
+        Err(OpsError::IntakeNotFound {
+            intake_id: 1,
+            kind: ItemKind::Paper,
+        }) => {}
         other => panic!("{what}: expected IntakeNotFound for intake 1, got {other:?}"),
     }
 }

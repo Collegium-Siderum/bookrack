@@ -215,7 +215,7 @@ pub enum GleanError {
     UnimplementedEmbedStrategy { label: &'static str },
     #[error("enrichment `{label}` is not implemented in this milestone")]
     UnimplementedEnrichment { label: &'static str },
-    #[error("unknown intake: {0}")]
+    #[error("{}", crate::input_error::unknown_intake_summary(.0))]
     UnknownIntake(i64),
     #[error("intake {0} is not in a rebuildable / re-embeddable state")]
     IntakeNotRebuildable(i64),
@@ -235,6 +235,9 @@ impl bookrack_core::Explain for GleanError {
             // The embed leaf writes its own wording; the wrapper's own
             // `Display` ("embed error") names a module, not a failure.
             GleanError::Embed(e) => e.explain(),
+            GleanError::UnknownIntake(intake_id) => {
+                crate::input_error::unknown_intake_problem(ItemKind::Paper, *intake_id)
+            }
             other => bookrack_core::Problem::from_error_chain(other),
         }
     }

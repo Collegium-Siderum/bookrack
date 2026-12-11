@@ -1387,6 +1387,35 @@ mod tests {
         );
     }
 
+    /// An intake id no catalog holds reaches the caller in the words
+    /// every surface uses for it, with the step that lists the items of
+    /// the kind the plan addressed.
+    #[test]
+    fn an_unknown_intake_in_a_plan_is_worded_for_the_addressed_kind() {
+        unknown_intake_wording::<IngestError>(
+            "Run `bookrack list --scope book --library <name>` to see the registered books.",
+        );
+        unknown_intake_wording::<GleanError>(
+            "Run `bookrack list --scope paper --library <name>` to see the registered papers.",
+        );
+    }
+
+    fn unknown_intake_wording<K: Fixture>(list: &str) {
+        let (_tmp, cfg) = empty_root();
+        let err = plan_rebuild(&cfg, K::KIND, Some(9_999_999), false)
+            .expect_err("an id no catalog holds cannot be planned");
+        let problem = crate::error_class::classify_report(&err)
+            .expect("judged")
+            .problem;
+        assert_eq!(
+            problem.summary,
+            "no intake registered for id 9999999",
+            "{:?}",
+            K::KIND
+        );
+        assert_eq!(problem.data.hint.as_deref(), Some(list), "{:?}", K::KIND);
+    }
+
     /// An embedder that is never asked for anything: the tests that
     /// build one never reach a chunk to embed.
     struct Unused;
