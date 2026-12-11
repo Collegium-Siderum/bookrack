@@ -47,7 +47,7 @@ use crate::pipeline::common::on_file::{
     Current, OnFile, OnFileError, on_file, stored_audit_outcome,
 };
 use crate::pipeline::common::overrides::OverrideOrigin;
-use crate::pipeline::common::trail::audit_as;
+use crate::pipeline::common::trail::{audit_as, set_state};
 
 /// Tuning parameters for STRUCTURE.
 #[derive(Debug, Clone)]
@@ -2143,14 +2143,6 @@ fn write_review(catalog: &Catalog, intake_id: i64, reviewer: &str, notes: &str) 
         }
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "metadata: failed to write node_reviews row"),
-    }
-}
-
-/// Upsert a book's pipeline state, best-effort for the same reason as
-/// [`audit`].
-pub(crate) fn set_state(catalog: &Catalog, state: NewItemState) {
-    if let Err(e) = catalog.upsert_book_state(&state) {
-        tracing::warn!(error = %e, "failed to update book state");
     }
 }
 

@@ -267,9 +267,6 @@ trait KindReset:
     /// listed in [`ResetReport::skipped_empty`], rather than ending at
     /// `Embedded` with no rows.
     const EMPTY_PLAN_STAYS_EXTRACTED: bool;
-    /// Whether a failed chunk plan leaves a `chunk` trail row before the
-    /// reset stops.
-    const CHUNK_FAILURE_ON_TRAIL: bool;
     /// The kind's names in `pipeline_runs` and in an error chain.
     const LABELS: Labels;
 
@@ -280,8 +277,6 @@ trait KindReset:
         intake_id: i64,
         params: &ChunkParams,
     ) -> std::result::Result<Option<Vec<ChunkPlan>>, Self>;
-    /// The `error_message` of the trail row a failed intake leaves.
-    fn trail_error(&self) -> String;
     /// The `metric_summary` of the trail row a re-embedded intake
     /// leaves.
     fn trail_metrics(run: &EmbedRunReport) -> String;
@@ -303,13 +298,12 @@ struct Labels {
 /// A book is re-chunked from its tree's prose leaves. With none, it
 /// stays at `Extracted`: its ingest refuses a tree without prose, so a
 /// book at `Embedded` with no rows is a state nothing else produces. Its
-/// trail is written as `reset`, with a failure's whole cause chain and
-/// the embed run's batch and character counts.
+/// trail is written as `reset`, with the embed run's batch and character
+/// counts.
 impl KindReset for IngestError {
     const KIND: ItemKind = ItemKind::Book;
     const TRAIL_ACTOR: &'static str = "reset";
     const EMPTY_PLAN_STAYS_EXTRACTED: bool = true;
-    const CHUNK_FAILURE_ON_TRAIL: bool = true;
     const LABELS: Labels = Labels {
         run_command: "reset",
         open_catalog: "open catalog",
@@ -325,10 +319,6 @@ impl KindReset for IngestError {
         plan_book_chunks(corpus, PartitionIdx::new(intake_id).root(), params).map(Some)
     }
 
-    fn trail_error(&self) -> String {
-        error_chain(self)
-    }
-
     fn trail_metrics(run: &EmbedRunReport) -> String {
         format!(
             r#"{{"chunks":{},"batches":{},"shrink_events":{},"chars":{},"reused":{}}}"#,
@@ -340,13 +330,11 @@ impl KindReset for IngestError {
 /// A paper is re-chunked from its abstract leaf. Without one, it ends
 /// at `Embedded` with no rows, as its glean leaves a paper with no
 /// abstract; only a paper with no tree at all stays at `Extracted`. Its
-/// trail is written as `glean-reset`, with a failure's outermost message
-/// and the chunk counts only.
+/// trail is written as `glean-reset`, with the chunk counts only.
 impl KindReset for GleanError {
     const KIND: ItemKind = ItemKind::Paper;
     const TRAIL_ACTOR: &'static str = "glean-reset";
     const EMPTY_PLAN_STAYS_EXTRACTED: bool = false;
-    const CHUNK_FAILURE_ON_TRAIL: bool = false;
     const LABELS: Labels = Labels {
         run_command: "papers_reset",
         open_catalog: "open papers catalog",
@@ -380,10 +368,6 @@ impl KindReset for GleanError {
             ),
             _ => Vec::new(),
         }))
-    }
-
-    fn trail_error(&self) -> String {
-        self.to_string()
     }
 
     fn trail_metrics(run: &EmbedRunReport) -> String {
@@ -533,21 +517,19 @@ async fn rebuild<K: KindReset, E: Embedder>(
                 continue;
             }
             Err(e) => {
-                if K::CHUNK_FAILURE_ON_TRAIL {
-                    audit_as(
-                        catalog,
-                        K::TRAIL_ACTOR,
-                        &run_id,
-                        sha,
-                        Some(root_raw),
-                        "chunk",
-                        "chunk",
-                        "fail",
-                        started,
-                        None,
-                        Some(&e.trail_error()),
-                    );
-                }
+                audit_as(
+                    catalog,
+                    K::TRAIL_ACTOR,
+                    &run_id,
+                    sha,
+                    Some(root_raw),
+                    "chunk",
+                    "chunk",
+                    "fail",
+                    started,
+                    None,
+                    Some(&error_chain(&e)),
+                );
                 return Err(e);
             }
         };
@@ -599,7 +581,7 @@ async fn rebuild<K: KindReset, E: Embedder>(
                     "fail",
                     started,
                     None,
-                    Some(&e.trail_error()),
+                    Some(&error_chain(&e)),
                 );
                 return Err(e);
             }
@@ -679,9 +661,6 @@ mod tests {
         fn trail_prefix() -> &'static str;
         /// The keys of the kind's ok embed trail row's `metric_summary`.
         fn metric_keys() -> &'static [&'static str];
-        /// The `error_message` an offline embedder's failure leaves on
-        /// the kind's trail.
-        fn offline_trail_error() -> &'static str;
         /// The command the kind's reset registers its run under.
         fn run_command() -> &'static str;
         /// Whether `self` is the embedder's own failure.
@@ -759,9 +738,6 @@ mod tests {
         fn metric_keys() -> &'static [&'static str] {
             &["batches", "chars", "chunks", "reused", "shrink_events"]
         }
-        fn offline_trail_error() -> &'static str {
-            "embed error: Ollama unreachable: test embedder offline"
-        }
         fn run_command() -> &'static str {
             "reset"
         }
@@ -826,9 +802,6 @@ mod tests {
         fn metric_keys() -> &'static [&'static str] {
             &["chunks", "reused"]
         }
-        fn offline_trail_error() -> &'static str {
-            "embed error"
-        }
         fn run_command() -> &'static str {
             "papers_reset"
         }
@@ -876,6 +849,10 @@ mod tests {
             )))
         }
     }
+
+    /// The `error_message` an [`Offline`] failure leaves on either
+    /// kind's trail: the whole cause chain, down to the backend's words.
+    const OFFLINE_TRAIL_ERROR: &str = "embed error: Ollama unreachable: test embedder offline";
 
     fn embed_cfg(model: &str) -> EmbedConfig {
         EmbedConfig {
@@ -975,6 +952,22 @@ mod tests {
                 catalog: Catalog::open_in_memory().expect("catalog"),
                 dir,
             }
+        }
+
+        /// A library whose corpus is the file [`Self::corpus_db`], so a
+        /// second connection can reach under the corpus's own reads.
+        fn with_corpus_on_disk() -> Library {
+            let dir = tempfile::tempdir().expect("tempdir");
+            Library {
+                lancedb_dir: dir.path().join("lancedb"),
+                corpus: Corpus::open_for_write(&dir.path().join("corpus.db")).expect("corpus"),
+                catalog: Catalog::open_in_memory().expect("catalog"),
+                dir,
+            }
+        }
+
+        fn corpus_db(&self) -> PathBuf {
+            self.dir.path().join("corpus.db")
         }
 
         async fn seed<K: Fixture>(&mut self, count: usize, dim: usize) -> Vec<i64> {
@@ -1160,7 +1153,7 @@ mod tests {
         );
         assert_eq!(
             failed[0].error_message.as_deref(),
-            Some(K::offline_trail_error()),
+            Some(OFFLINE_TRAIL_ERROR),
             "{:?}",
             K::KIND
         );
@@ -1201,6 +1194,62 @@ mod tests {
                 K::KIND
             );
         }
+    }
+
+    /// A chunk plan that cannot read the item's tree stops the reset, and
+    /// the item's trail records the failure with its whole cause chain.
+    #[tokio::test]
+    async fn a_chunk_plan_that_cannot_read_the_tree_leaves_a_fail_row() {
+        chunk_plan_that_cannot_read_the_tree_leaves_a_fail_row::<IngestError>().await;
+        chunk_plan_that_cannot_read_the_tree_leaves_a_fail_row::<GleanError>().await;
+    }
+
+    async fn chunk_plan_that_cannot_read_the_tree_leaves_a_fail_row<K: Fixture>() {
+        const DIM: usize = 4;
+        let mut lib = Library::with_corpus_on_disk();
+        let id = lib.seed::<K>(1, DIM).await[0];
+        // A root node whose type no build of the corpus knows: every read
+        // of the item's tree fails to decode it.
+        let changed = bookrack_dbkit::open_production(&lib.corpus_db())
+            .expect("second connection")
+            .execute(
+                "UPDATE nodes SET node_type = 'unheard-of' WHERE node_id = ?1",
+                [PartitionIdx::new(id).root().get()],
+            )
+            .expect("rewrite the root's type");
+        assert_eq!(changed, 1);
+
+        let err = lib
+            .reset::<K, _>(&Fake { dim: DIM, tag: 5.0 }, "old-model", false)
+            .await
+            .expect_err("a tree that cannot be read cannot be re-chunked");
+        assert_eq!(err.stage, ResetStage::Rebuilding, "{:?}", K::KIND);
+        const DECODE_FAILURE: &str = r#"unrecognized value "unheard-of""#;
+        assert!(
+            error_chain(&err.error).contains(DECODE_FAILURE),
+            "{:?}: {err:?}",
+            K::KIND
+        );
+        assert_eq!(lib.status(id), IntakeStatus::Extracted, "{:?}", K::KIND);
+
+        let row = lib
+            .trail(id)
+            .pop()
+            .unwrap_or_else(|| panic!("{:?}: the failed chunk plan left no trail row", K::KIND));
+        assert_eq!(
+            (
+                row.stage.as_str(),
+                row.sub_step.as_str(),
+                row.outcome.as_str()
+            ),
+            ("chunk", "chunk", "fail"),
+            "{:?}",
+            K::KIND
+        );
+        assert_eq!(row.actor_detail.as_deref(), Some(K::trail_actor()));
+        assert!(row.pipeline_run_id.starts_with(K::trail_prefix()));
+        let message = row.error_message.as_deref().expect("an error message");
+        assert!(message.contains(DECODE_FAILURE), "{:?}: {message}", K::KIND);
     }
 
     #[tokio::test]

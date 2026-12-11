@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bookrack_catalog::{Catalog, IntakeStatus};
 use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_corpus::{CHUNK_VERSION_KEY, Corpus, NORMALIZE_VERSION_KEY};
-use bookrack_embed::{Embedder, Result as EmbedResult};
+use bookrack_embed::{EmbedError, Embedder, Result as EmbedResult};
 use bookrack_ops::pipeline::paper::{
     GleanError, GleanParams, GleanReport, glean_paper, glean_paper_with_progress,
 };
@@ -647,4 +647,70 @@ async fn a_paper_without_an_abstract_reports_no_batch() {
             .is_none(),
         "nothing was written, so no index is declared"
     );
+}
+
+/// An embedder whose backend refuses every batch.
+struct Offline;
+
+impl Embedder for Offline {
+    fn embed_batch(
+        &self,
+        _texts: &[String],
+    ) -> impl Future<Output = EmbedResult<Vec<Vec<f32>>>> + Send {
+        std::future::ready(Err(EmbedError::Unreachable(
+            "test embedder offline".to_string(),
+        )))
+    }
+}
+
+/// A glean that fails in the embed stage leaves an embed fail row on the
+/// paper's trail and the failure on its state, each with the whole
+/// cause chain, down to the backend's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_embed_records_a_fail_row_and_the_error_on_the_state() {
+    const CHAIN: &str = "embed error: Ollama unreachable: test embedder offline";
+    let mut fx = Fixture::new(WITH_ABSTRACT);
+    let params = GleanParams::default();
+    let err = glean_paper(
+        &fx.file,
+        &mut fx.corpus,
+        &mut fx.catalog,
+        &fx.lancedb_dir,
+        &fx.papers_dir,
+        &Offline,
+        &params,
+    )
+    .await
+    .expect_err("the embed stage must fail");
+    assert!(matches!(err, GleanError::Embed(_)), "got {err:?}");
+
+    let root = PartitionIdx::new(1).root().get();
+    let rows = fx.catalog.pipeline_audit_for_book(root).expect("trail");
+    let embed = rows
+        .iter()
+        .find(|r| r.stage == "embed")
+        .unwrap_or_else(|| panic!("expected an embed row, got {rows:?}"));
+    assert_eq!(
+        (embed.sub_step.as_str(), embed.outcome.as_str()),
+        ("embed", "fail")
+    );
+    assert_eq!(embed.actor_detail.as_deref(), Some("glean"));
+    assert_eq!(embed.error_message.as_deref(), Some(CHAIN));
+
+    let state = fx
+        .catalog
+        .book_state(root)
+        .expect("state")
+        .expect("a state row");
+    assert_eq!(state.current_stage, "embed");
+    assert_eq!(state.last_error.as_deref(), Some(CHAIN));
+    assert_eq!(
+        state.embed_model.as_deref(),
+        Some(params.embed.model.as_str())
+    );
+    assert!(
+        state.parsed_at.is_some(),
+        "the structure stage's time stays"
+    );
+    assert!(state.embedded_at.is_none());
 }

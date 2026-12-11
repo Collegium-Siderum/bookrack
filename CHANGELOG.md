@@ -849,6 +849,18 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **A paper's failures leave the trace a book's do.** Three paper paths
+  recorded less than their book counterparts. A `papers vectors
+  reembed` or `papers vectors reset` that failed on a paper wrote an
+  audit row whose error held only the outermost wrapper, `embed error`;
+  it now holds the whole cause chain, down to the embedding backend's
+  own message. A `glean` that failed in its embed stage wrote no row for
+  that stage and left the paper's state at `structure` with no error;
+  it now writes an `embed` row with outcome `fail` and records the
+  stage as `embed` with the error, as `ingest` does. A `papers vectors
+  reset` that could not read a paper's tree to re-chunk it stopped
+  without a row; it now writes a `chunk` row with outcome `fail` first,
+  as `vectors reset` does.
 - **A re-embed is recorded on each item it rewrites.** `vectors
   reembed` and `papers vectors reembed`, and `corpus rebuild
   --include-vectors` and `papers corpus rebuild --include-vectors` after

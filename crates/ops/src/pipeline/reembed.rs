@@ -238,8 +238,6 @@ trait KindReembed:
     fn unknown_intake(id: i64) -> Self;
     /// The refusal of an intake that is not at `Embedded`.
     fn not_embedded(id: i64) -> Self;
-    /// The `error_message` of the trail row a failed intake leaves.
-    fn trail_error(&self) -> String;
     /// The `metric_summary` of the trail row a re-embedded intake
     /// leaves.
     fn trail_metrics(run: &EmbedRunReport) -> String;
@@ -260,8 +258,8 @@ struct Labels {
     pass: &'static str,
 }
 
-/// A book's pass writes its trail as `reembed`, with a failure's whole
-/// cause chain and the embed run's batch and character counts.
+/// A book's pass writes its trail as `reembed`, with the embed run's
+/// batch and character counts.
 impl KindReembed for IngestError {
     const KIND: ItemKind = ItemKind::Book;
     const TRAIL_ACTOR: &'static str = "reembed";
@@ -281,10 +279,6 @@ impl KindReembed for IngestError {
         IngestError::IntakeNotEmbedded(id)
     }
 
-    fn trail_error(&self) -> String {
-        error_chain(self)
-    }
-
     fn trail_metrics(run: &EmbedRunReport) -> String {
         format!(
             r#"{{"chunks":{},"batches":{},"shrink_events":{},"chars":{},"reused":{}}}"#,
@@ -293,8 +287,8 @@ impl KindReembed for IngestError {
     }
 }
 
-/// A paper's pass writes its trail as `glean-reembed`, with a failure's
-/// outermost message and the chunk counts only.
+/// A paper's pass writes its trail as `glean-reembed`, with the chunk
+/// counts only.
 impl KindReembed for GleanError {
     const KIND: ItemKind = ItemKind::Paper;
     const TRAIL_ACTOR: &'static str = "glean-reembed";
@@ -312,10 +306,6 @@ impl KindReembed for GleanError {
 
     fn not_embedded(id: i64) -> Self {
         GleanError::IntakeNotRebuildable(id)
-    }
-
-    fn trail_error(&self) -> String {
-        self.to_string()
     }
 
     fn trail_metrics(run: &EmbedRunReport) -> String {
@@ -460,7 +450,7 @@ async fn pass<K: KindReembed, E: Embedder>(
                         "fail",
                         started,
                         None,
-                        Some(&e.trail_error()),
+                        Some(&error_chain(&e)),
                     );
                     return Err(e);
                 }
@@ -619,9 +609,6 @@ mod tests {
         fn trail_prefix() -> &'static str;
         /// The keys of the kind's ok trail row's `metric_summary`.
         fn metric_keys() -> &'static [&'static str];
-        /// The `error_message` an offline embedder's failure leaves on
-        /// the kind's trail.
-        fn offline_trail_error() -> &'static str;
         /// The command the kind's execute leg registers its run under.
         fn run_command() -> &'static str;
         /// The id `self` refuses as unknown, when it is that refusal.
@@ -645,9 +632,6 @@ mod tests {
         }
         fn metric_keys() -> &'static [&'static str] {
             &["batches", "chars", "chunks", "reused", "shrink_events"]
-        }
-        fn offline_trail_error() -> &'static str {
-            "embed error: Ollama unreachable: test embedder offline"
         }
         fn run_command() -> &'static str {
             "reembed"
@@ -681,9 +665,6 @@ mod tests {
         }
         fn metric_keys() -> &'static [&'static str] {
             &["chunks", "reused"]
-        }
-        fn offline_trail_error() -> &'static str {
-            "embed error"
         }
         fn run_command() -> &'static str {
             "papers_reembed"
@@ -743,6 +724,10 @@ mod tests {
             )))
         }
     }
+
+    /// The `error_message` an [`Offline`] failure leaves on either
+    /// kind's trail: the whole cause chain, down to the backend's words.
+    const OFFLINE_TRAIL_ERROR: &str = "embed error: Ollama unreachable: test embedder offline";
 
     fn fake_row(intake_id: i64, offset: i64, text: &str) -> ChunkRow {
         let node = PartitionIdx::new(intake_id)
@@ -1096,7 +1081,9 @@ mod tests {
             .unwrap_or_else(|| panic!("expected a {} fail row, got {rows:?}", K::trail_actor()));
         assert_eq!(
             fail.error_message.as_deref(),
-            Some(K::offline_trail_error())
+            Some(OFFLINE_TRAIL_ERROR),
+            "{:?}",
+            K::KIND
         );
     }
 

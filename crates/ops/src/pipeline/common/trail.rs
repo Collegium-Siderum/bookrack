@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The per-item pipeline-audit trail (`item_pipeline_audit`) both
-//! pipelines and their maintenance passes append to.
+//! pipelines and their maintenance passes append to, and the per-item
+//! pipeline state (`item_state`) both pipelines keep beside it.
 
 use std::time::Instant;
 
-use bookrack_catalog::{ActorKind, Catalog, NewItemPipelineAudit};
+use bookrack_catalog::{ActorKind, Catalog, NewItemPipelineAudit, NewItemState};
 
 /// Append one pipeline-audit row, best-effort: the audit trail is
 /// observability, so a failure to record it is logged with its stage
@@ -41,6 +42,15 @@ pub(crate) fn audit_as(
     row.actor_detail = Some(actor_detail.to_string());
     if let Err(e) = catalog.record_pipeline_audit(&row) {
         tracing::warn!(error = %e, stage, "failed to record pipeline audit row");
+    }
+}
+
+/// Upsert an item's pipeline state, best-effort for the same reason as
+/// [`audit_as`]: on a failure path, a state that cannot be written must
+/// not take the place of the failure it records.
+pub(crate) fn set_state(catalog: &Catalog, state: NewItemState) {
+    if let Err(e) = catalog.upsert_book_state(&state) {
+        tracing::warn!(error = %e, "failed to update item state");
     }
 }
 

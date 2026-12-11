@@ -18,7 +18,7 @@ use bookrack_catalog::{
     STATUS_PENDING,
 };
 use bookrack_config::EmbedConfig;
-use bookrack_core::{ItemKind, NodeId, NodeType, PartitionIdx};
+use bookrack_core::{ItemKind, NodeId, NodeType, PartitionIdx, error_chain};
 use bookrack_corpus::{Corpus, NewNode};
 use bookrack_embed::Embedder;
 use bookrack_extract::{
@@ -35,7 +35,7 @@ use crate::pipeline::common::embed::{
     EmbedRunReport, EmbedSource, EmbedStageError, OnEmbedBatch, embed_chunks_with_progress,
 };
 use crate::pipeline::common::on_file::{OnFile, OnFileError, on_file};
-use crate::pipeline::common::trail::audit_as;
+use crate::pipeline::common::trail::{audit_as, set_state};
 
 pub mod audit;
 pub mod identify;
@@ -640,9 +640,35 @@ pub async fn glean_paper_with_progress<E: Embedder>(
             &params.embed,
             on_embed_batch,
         )
-        .await?
+        .await
+        .map_err(GleanError::from)
     } else {
-        EmbedRunReport::default()
+        Ok(EmbedRunReport::default())
+    };
+    let embed = match embed {
+        Ok(report) => report,
+        Err(e) => {
+            audit(
+                catalog,
+                &run_id,
+                &source_sha,
+                Some(structure.work_node_id.get()),
+                "embed",
+                "embed",
+                "fail",
+                started,
+                None,
+                Some(&error_chain(&e)),
+            );
+            set_state(
+                catalog,
+                NewItemState::new(structure.work_node_id.get(), intake_id, "embed")
+                    .parsed_at(&parsed_at)
+                    .embed_model(&params.embed.model)
+                    .last_error(error_chain(&e)),
+            );
+            return Err(e);
+        }
     };
     let (chunks_written, chunks_reused) = (embed.chunks_written, embed.chunks_reused);
     audit(
