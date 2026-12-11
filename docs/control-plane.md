@@ -991,6 +991,11 @@ entry.
     answer `-32602` (nothing ingested yet), and with the stamp present
     and the vector table missing they answer `-32018`, whose hint names
     `vectors reset`. The paper-side methods answer alike.
+  - A `vectors.reembed` execute leg whose plan selected no intake — an
+    empty library, or `stale_only` with nothing stale — replies with
+    zero counts and touches nothing: it opens no store, so creates
+    none, and registers no `pipeline_runs` row. `papers.vectors_reembed`
+    answers alike.
   - `vectors.reset` → `{ ok: true, resumed, intakes_reembedded,
     chunks_written, skipped_empty }`, the counts of this pass alone:
     a resume reports what it picked up, not the library's totals, and

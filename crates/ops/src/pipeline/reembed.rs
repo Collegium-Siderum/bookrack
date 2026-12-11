@@ -103,6 +103,10 @@ pub async fn plan_reembed(
 /// Opens the kind's catalog and corpus for writing, then calls `embed`
 /// once for the model and the client to embed with, then registers the
 /// pass in `pipeline_runs` and closes that row with the pass's outcome.
+///
+/// An empty `pinned_ids` returns an empty report before any of that: no
+/// store is opened or created, `embed` is not called, and no run is
+/// registered.
 pub async fn execute_reembed_from_plan<E, F>(
     cfg: &Config,
     kind: ItemKind,
@@ -356,6 +360,9 @@ where
     E: Embedder,
     F: FnOnce() -> Result<(EmbedConfig, E)>,
 {
+    if pinned_ids.is_empty() {
+        return Ok(ReembedReport::default());
+    }
     let stores = stores_of::<K>(cfg)?;
     let catalog = Catalog::open_for_write(&stores.catalog_db, &cfg.backup_dir())
         .context(K::LABELS.open_catalog)?;
@@ -1235,21 +1242,19 @@ mod tests {
 
     async fn registers_on_the_execute_leg_only<K: Fixture>() {
         let (_tmp, cfg) = empty_root();
-        let stores = KindStores::from_config(&cfg, K::KIND).expect("a kind with stores");
-        // The seed handles are released by falling out of the statement.
-        Catalog::open_for_write_unbacked(&stores.catalog_db).expect("seed catalog");
-        Corpus::open_for_write(&stores.corpus_db).expect("seed corpus");
+        seed_library::<K>(&cfg).await;
 
         let plan = plan_reembed(&cfg, K::KIND, None, false)
             .await
             .expect("plan");
-        assert!(plan.is_empty(), "an empty library plans no work");
+        let pinned: Vec<i64> = plan.iter().map(|p| p.intake_id).collect();
+        assert_eq!(pinned, vec![1], "the seeded intake is planned");
         assert!(
             runs(&cfg, K::KIND).is_empty(),
             "the plan leg registers nothing"
         );
 
-        execute_reembed_from_plan(&cfg, K::KIND, &[], || {
+        execute_reembed_from_plan(&cfg, K::KIND, &pinned, || {
             Ok((embed_cfg("fake-1"), Fake { generation: 1 }))
         })
         .await
@@ -1258,6 +1263,111 @@ mod tests {
         assert_eq!(
             runs(&cfg, K::KIND),
             vec![(K::run_command().to_string(), Some("ok".to_string()))]
+        );
+    }
+
+    /// Seed `K`'s stores under `cfg`'s data root with one intake at
+    /// `Embedded` and at this binary's extractor version, whose
+    /// partition holds two chunks.
+    async fn seed_library<K: Fixture>(cfg: &Config) {
+        let stores = KindStores::from_config(cfg, K::KIND).expect("a kind with stores");
+        let mut catalog =
+            Catalog::open_for_write_unbacked(&stores.catalog_db).expect("seed catalog");
+        seed_catalog_embedded::<K>(&mut catalog, &[1]);
+        catalog
+            .set_extraction(K::KIND, 1, "fake", EXTRACTOR_VERSION)
+            .expect("pin extractor_version");
+        drop(catalog);
+        // The seed handle is released by falling out of the statement.
+        Corpus::open_for_write(&stores.corpus_db).expect("seed corpus");
+        seed_partition(&stores.lancedb_dir, 1, 2).await;
+    }
+
+    /// An empty plan's execute leg on a data root with nothing under it
+    /// leaves the root as it found it, and never asks for an embedder.
+    #[tokio::test]
+    async fn executing_an_empty_reembed_plan_on_an_empty_root_creates_no_store() {
+        empty_plan_on_an_empty_root::<IngestError>().await;
+        empty_plan_on_an_empty_root::<GleanError>().await;
+    }
+
+    async fn empty_plan_on_an_empty_root<K: Fixture>() {
+        let (tmp, cfg) = empty_root();
+        let resolved = std::cell::Cell::new(false);
+
+        let report = execute_reembed_from_plan(&cfg, K::KIND, &[], || {
+            resolved.set(true);
+            Ok((embed_cfg("fake-1"), Fake { generation: 1 }))
+        })
+        .await
+        .expect("execute an empty plan on an empty root");
+
+        let left: Vec<String> = std::fs::read_dir(tmp.path())
+            .expect("read the data root")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "{:?}: an empty reembed plan created {left:?}",
+            K::KIND,
+        );
+        assert!(
+            report.intakes.is_empty() && report.skipped_empty.is_empty(),
+            "{:?}: {report:?}",
+            K::KIND,
+        );
+        assert!(
+            !resolved.get(),
+            "{:?}: an empty reembed plan resolved an embedder",
+            K::KIND,
+        );
+    }
+
+    /// An empty plan's execute leg on a library — here a `--stale-only`
+    /// plan with nothing stale — registers no run and rewrites no
+    /// vector.
+    #[tokio::test]
+    async fn executing_an_empty_reembed_plan_on_a_library_registers_no_run() {
+        empty_plan_on_a_library::<IngestError>().await;
+        empty_plan_on_a_library::<GleanError>().await;
+    }
+
+    async fn empty_plan_on_a_library<K: Fixture>() {
+        let (_tmp, cfg) = empty_root();
+        seed_library::<K>(&cfg).await;
+        let stores = KindStores::from_config(&cfg, K::KIND).expect("a kind with stores");
+        let resolved = std::cell::Cell::new(false);
+
+        let plan = plan_reembed(&cfg, K::KIND, None, true)
+            .await
+            .expect("plan the stale intakes");
+        assert!(plan.is_empty(), "{:?}: nothing is stale: {plan:?}", K::KIND);
+        let pinned: Vec<i64> = plan.iter().map(|p| p.intake_id).collect();
+
+        execute_reembed_from_plan(&cfg, K::KIND, &pinned, || {
+            resolved.set(true);
+            Ok((embed_cfg("fake-1"), Fake { generation: 1 }))
+        })
+        .await
+        .expect("execute an empty plan on a library");
+
+        assert_eq!(
+            runs(&cfg, K::KIND),
+            Vec::<(String, Option<String>)>::new(),
+            "{:?}: an empty reembed plan registered a run",
+            K::KIND,
+        );
+        assert_eq!(
+            partition_tags(&stores.lancedb_dir, 1).await,
+            vec![0.0, 0.0],
+            "{:?}: an empty reembed plan rewrote vectors",
+            K::KIND,
+        );
+        assert!(
+            !resolved.get(),
+            "{:?}: an empty reembed plan resolved an embedder",
+            K::KIND,
         );
     }
 

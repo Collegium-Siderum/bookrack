@@ -849,6 +849,16 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **A re-embed with nothing to do changes nothing.** The execute leg of
+  `vectors reembed` and `papers vectors reembed` opened the library's
+  catalog and corpus for writing and registered a run even when its
+  plan selected no item — an empty library, or `--stale-only` with
+  nothing stale. On a library holding no stores of that kind it
+  created `catalog.db` and `corpus.db` (`papers_catalog.db` and
+  `papers_corpus.db` on the paper side), and each such call added a
+  `reembed` or `papers_reembed` row to `runs list`. An empty plan now
+  returns zero counts without opening a store, reading the embedding
+  configuration, or registering a run.
 - **`papers dryrun` extracts with the library's overlays, as `glean`
   does.** A paper dry run extracted every file with the shipped audit
   profile and heading patterns, while a glean of the same file reads

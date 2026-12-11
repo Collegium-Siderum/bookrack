@@ -816,7 +816,8 @@ numbers need not add up to `n_books` / `n_papers`.
 The registered command names are `ingest`, `distill_build`,
 `distill_dryrun`, `glean`, and the whole-library maintenance passes
 `reembed`, `reset`, `papers_reembed`, and `papers_reset`; any of them
-is a valid `--command` filter. The passes write no audit rows, so
+is a valid `--command` filter. A re-embed whose plan selects no item
+registers nothing. The passes write no audit rows, so
 `runs show` renders them without the histograms. Of the previews only
 `distill_dryrun` registers: it writes the same `book_distill_audit`
 rows a build would, so its `runs show` carries the histograms of a
