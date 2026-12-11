@@ -23,9 +23,8 @@ use bookrack_text::{ChunkLeaf, plan_chunks};
 
 use crate::pipeline::common::embed::{EmbedSource, embed_chunks};
 use crate::pipeline::common::reset::{ResetFailed, ResetStage};
-use crate::pipeline::paper::{
-    ChunkParams, GleanError, Result, abstract_anchor, audit_as, new_run_id,
-};
+use crate::pipeline::common::trail::audit_as;
+use crate::pipeline::paper::{ChunkParams, GleanError, Result, abstract_anchor, new_run_id};
 
 /// What one [`reset_and_rechunk`] call produced.
 #[derive(Debug, Clone, Default)]

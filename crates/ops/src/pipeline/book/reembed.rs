@@ -23,8 +23,9 @@ use bookrack_embed::Embedder;
 use bookrack_extract::EXTRACTOR_VERSION;
 use bookrack_vectors::{ChunkReader, ChunkRow};
 
-use crate::pipeline::book::{IngestError, Result, audit_as, maintenance_run_id};
+use crate::pipeline::book::{IngestError, Result, maintenance_run_id};
 use crate::pipeline::common::embed::{EmbedRunReport, EmbedSource, embed_chunks};
+use crate::pipeline::common::trail::audit_as;
 use bookrack_text::ChunkPlan;
 
 /// A planned per-book reembed: what would happen if [`reembed_book`]

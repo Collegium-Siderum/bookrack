@@ -33,8 +33,7 @@ pub use rule::{
 use std::path::{Path, PathBuf};
 
 use bookrack_catalog::{
-    ActorKind, Catalog, IntakeStatus, NewContributor, NewIntake, NewItemPipelineAudit,
-    NewItemState, NewPublicationAttrs,
+    Catalog, IntakeStatus, NewContributor, NewIntake, NewItemState, NewPublicationAttrs,
 };
 use bookrack_config::EmbedConfig;
 use bookrack_core::{ItemKind, NodeId, NodeType, PartitionIdx, error_chain};
@@ -48,6 +47,8 @@ use crate::pipeline::common::embed::{EmbedSource, EmbedStageError, embed_chunks_
 use crate::pipeline::common::on_file::{
     Current, OnFile, OnFileError, on_file, stored_audit_outcome,
 };
+use crate::pipeline::common::overrides::OverrideOrigin;
+use crate::pipeline::common::trail::audit_as;
 
 /// Tuning parameters for STRUCTURE.
 #[derive(Debug, Clone)]
@@ -1443,39 +1444,6 @@ fn audit(
     );
 }
 
-/// Append one pipeline-audit row, best-effort: the audit trail is
-/// observability, so a failure to record it is logged and swallowed rather
-/// than failing the operation it describes.
-///
-/// `actor_detail` names the entry point that drove the stage ("ingest",
-/// "reset", "reembed"), so a trail reader can tell a first ingest from a
-/// later maintenance pass without decoding the run-id prefix.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn audit_as(
-    catalog: &Catalog,
-    actor_detail: &str,
-    run_id: &str,
-    source_sha: &str,
-    book_root_id: Option<i64>,
-    stage: &str,
-    sub_step: &str,
-    outcome: &str,
-    started: std::time::Instant,
-    metric_summary: Option<String>,
-    error_message: Option<&str>,
-) {
-    let mut row = NewItemPipelineAudit::new(stage, sub_step, outcome, run_id, ActorKind::Pipeline);
-    row.book_root_id = book_root_id;
-    row.source_sha256 = Some(source_sha.to_string());
-    row.metric_summary = metric_summary;
-    row.error_message = error_message.map(str::to_string);
-    row.duration_ms = Some(started.elapsed().as_millis() as i64);
-    row.actor_detail = Some(actor_detail.to_string());
-    if let Err(e) = catalog.record_pipeline_audit(&row) {
-        tracing::warn!(error = %e, stage, "failed to record pipeline audit row");
-    }
-}
-
 /// Build a run id for a maintenance pass that spans many books: the
 /// entry-point prefix plus a nanosecond timestamp. All books touched by
 /// one invocation share the id, so `pipeline_audit_for_run` groups the
@@ -2116,18 +2084,19 @@ pub(crate) fn body_sample(extraction: &Extraction) -> String {
 }
 
 /// Per-field origin view of one book's overrides, shaped for
-/// [`bookrack_metadata::AuditInput`]: a value-bearing row marks the
-/// field overridden (and confirmed when the curator signed it off
-/// against the source), a NULL row marks it voided.
+/// [`bookrack_metadata::AuditInput`], each row classified by
+/// [`OverrideOrigin::of`] — the classification the metadata report's
+/// origin labels read too.
 pub(crate) fn field_origins(
     catalog: &Catalog,
     intake_id: i64,
 ) -> Result<bookrack_metadata::FieldOrigins> {
     let mut origins = bookrack_metadata::FieldOrigins::empty();
     for over in catalog.overrides_for_address(intake_id, ItemKind::Book)? {
-        match over.value {
-            Some(_) => origins.add_override(&over.field, over.confirmed),
-            None => origins.add_voided(&over.field),
+        match OverrideOrigin::of(&over) {
+            OverrideOrigin::Override => origins.add_override(&over.field, false),
+            OverrideOrigin::OverrideConfirmed => origins.add_override(&over.field, true),
+            OverrideOrigin::Voided => origins.add_voided(&over.field),
         }
     }
     Ok(origins)

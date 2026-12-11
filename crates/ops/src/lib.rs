@@ -29,6 +29,8 @@ pub mod audit_overlay;
 pub mod dto;
 pub mod error_class;
 pub mod input_error;
+#[cfg(test)]
+pub(crate) mod log_capture;
 pub mod methods;
 pub mod pipeline;
 pub mod pipeline_runs;

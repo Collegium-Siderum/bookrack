@@ -14,8 +14,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use bookrack_catalog::{
-    ActorKind, Catalog, IntakeStatus, NewContributor, NewIntake, NewItemPipelineAudit,
-    NewItemState, NewPublicationAttrs, STATUS_PENDING,
+    Catalog, IntakeStatus, NewContributor, NewIntake, NewItemState, NewPublicationAttrs,
+    STATUS_PENDING,
 };
 use bookrack_config::EmbedConfig;
 use bookrack_core::{ItemKind, NodeId, NodeType, PartitionIdx};
@@ -35,6 +35,7 @@ use crate::pipeline::common::embed::{
     EmbedRunReport, EmbedSource, EmbedStageError, OnEmbedBatch, embed_chunks_with_progress,
 };
 use crate::pipeline::common::on_file::{OnFile, OnFileError, on_file};
+use crate::pipeline::common::trail::audit_as;
 
 pub mod audit;
 pub mod identify;
@@ -720,36 +721,6 @@ pub(crate) fn audit(
         metric_summary,
         error_message,
     );
-}
-
-/// Variant of [`audit`] that takes an explicit `actor_detail` label so
-/// maintenance modules (rebuild / reembed / reset) can distinguish
-/// their rows from the initial glean run in a mixed audit log.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn audit_as(
-    catalog: &Catalog,
-    actor_detail: &str,
-    run_id: &str,
-    source_sha: &str,
-    work_node_id: Option<i64>,
-    stage: &str,
-    sub_step: &str,
-    outcome: &str,
-    started: Instant,
-    metric_summary: Option<String>,
-    error_message: Option<&str>,
-) {
-    let duration_ms = started.elapsed().as_millis() as i64;
-    let mut row = NewItemPipelineAudit::new(stage, sub_step, outcome, run_id, ActorKind::Pipeline);
-    row.source_sha256 = Some(source_sha.to_string());
-    row.duration_ms = Some(duration_ms);
-    row.actor_detail = Some(actor_detail.to_string());
-    row.book_root_id = work_node_id;
-    row.metric_summary = metric_summary;
-    row.error_message = error_message.map(|s| s.to_string());
-    if let Err(e) = catalog.record_pipeline_audit(&row) {
-        tracing::warn!(error = %e, "failed to record pipeline audit row");
-    }
 }
 
 /// Outcome of the paper STRUCTURE step. `leaf_node_id` / `leaf_text`

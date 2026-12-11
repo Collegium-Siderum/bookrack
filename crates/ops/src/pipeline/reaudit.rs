@@ -38,6 +38,7 @@ use bookrack_metadata::paper::{
 use bookrack_metadata::{AuditData, AuditProfile, MetadataReport, Verdict};
 
 use crate::pipeline::book::{self, IngestError, maintenance_run_id};
+use crate::pipeline::common::trail::audit_as;
 use crate::pipeline::paper::{self, GleanError, audit::paper_report_to_audit_row};
 
 /// What one [`reaudit_item`] call computed and stored.
@@ -116,21 +117,6 @@ pub struct Rollup {
     pub clean: bool,
 }
 
-/// A kind's pipeline-audit row writer.
-pub type TrailWriter = fn(
-    &Catalog,
-    &str,
-    &str,
-    &str,
-    Option<i64>,
-    &str,
-    &str,
-    &str,
-    Instant,
-    Option<String>,
-    Option<&str>,
-);
-
 /// One kind's half of a metadata re-audit, implemented on the kind's
 /// audit profile.
 pub trait KindAudit {
@@ -141,8 +127,6 @@ pub trait KindAudit {
     /// which records whole-library passes; the id lives in
     /// `item_pipeline_audit`'s own namespace.
     const RUN_PREFIX: &'static str;
-    /// Writes the trail row.
-    const TRAIL: TrailWriter;
     /// The data set the profile grades with.
     type Data;
     /// What the audit returns for one item.
@@ -180,7 +164,6 @@ pub trait KindAudit {
 impl KindAudit for AuditProfile {
     const KIND: ItemKind = ItemKind::Book;
     const RUN_PREFIX: &'static str = "reaudit";
-    const TRAIL: TrailWriter = book::audit_as;
     type Data = AuditData;
     type Report = MetadataReport;
     type Error = IngestError;
@@ -226,7 +209,6 @@ impl KindAudit for AuditProfile {
 impl KindAudit for PaperAuditProfile {
     const KIND: ItemKind = ItemKind::Paper;
     const RUN_PREFIX: &'static str = "glean-reaudit";
-    const TRAIL: TrailWriter = paper::audit_as;
     type Data = PaperAuditData;
     type Report = PaperReport;
     type Error = GleanError;
@@ -346,7 +328,7 @@ pub fn reaudit_item<P: KindAudit>(
     )?;
 
     let outcome = if rollup.clean { "ok" } else { "partial" };
-    (P::TRAIL)(
+    audit_as(
         catalog,
         "reaudit",
         &run_id,
@@ -1026,6 +1008,84 @@ mod tests {
         let year = by_name("year");
         assert_eq!(year.grade, bookrack_metadata::FieldGrade::Medium);
         assert_eq!(year.flags, vec![bookrack_metadata::Flag::Voided]);
+    }
+
+    /// Each kind of override row reads alike to the grade and to the
+    /// report's origin label: a plain value is graded as the curator's
+    /// and labelled `override`, a confirmed value is pinned strong and
+    /// labelled `override_confirmed`, and a row with no value is graded
+    /// and labelled voided whether or not it is confirmed.
+    #[test]
+    fn the_grade_and_the_report_label_read_each_override_row_alike() {
+        use bookrack_metadata::{FieldGrade, Flag};
+
+        let dir = TempDir::new().unwrap();
+        let mut catalog = Catalog::open_in_memory().expect("catalog");
+        let id = seed_book(&mut catalog, dir.path(), "sha-labels");
+        let mut attrs = NewPublicationAttrs::new(id, ItemKind::Book);
+        attrs.title = Some("A Plain Title".to_string());
+        attrs.year = Some("2005".to_string());
+        attrs.language = Some("en".to_string());
+        catalog.upsert_publication_attrs(&attrs).expect("attrs");
+        for (field, value, confirmed) in [
+            ("publisher", Some("A Curated Publisher"), false),
+            ("title", Some("A Curated Title"), true),
+            ("year", None, false),
+            ("language", None, true),
+        ] {
+            let row = NewOverride::new(
+                id,
+                ItemKind::Book,
+                field,
+                value.map(str::to_string),
+                "human",
+            )
+            .confirmed(confirmed);
+            catalog.set_override(&row).expect("override");
+        }
+
+        let report = build_audit_report(
+            &catalog,
+            id,
+            &AuditProfile::default(),
+            &AuditData::default_data(),
+        )
+        .expect("report");
+        let overrides = catalog
+            .overrides_for_address(id, ItemKind::Book)
+            .expect("overrides");
+        let labelled = crate::dto::metadata_report::MetadataAuditReport::build(
+            id, "default", &report, &overrides, None, None, None,
+        );
+        let label = |name: &str| {
+            labelled
+                .fields
+                .iter()
+                .find(|f| f.field == name)
+                .map(|f| f.origin.clone())
+        };
+        let graded = |name: &str| {
+            report
+                .fields
+                .iter()
+                .find(|f| f.field == name)
+                .unwrap_or_else(|| panic!("{name} row"))
+                .clone()
+        };
+
+        assert_eq!(label("publisher").as_deref(), Some("override"));
+        let publisher = graded("publisher");
+        assert!(
+            !publisher.flags.contains(&Flag::SourcePriorWeak)
+                && !publisher.flags.contains(&Flag::Voided),
+            "{publisher:?}"
+        );
+        assert_eq!(label("title").as_deref(), Some("override_confirmed"));
+        assert_eq!(graded("title").grade, FieldGrade::Strong);
+        for field in ["year", "language"] {
+            assert_eq!(label(field).as_deref(), Some("voided"), "{field}");
+            assert_eq!(graded(field).flags, vec![Flag::Voided], "{field}");
+        }
     }
 
     // ── Paper ────────────────────────────────────────────────────────

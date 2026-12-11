@@ -21,7 +21,8 @@ use bookrack_vectors::ChunkReader;
 use bookrack_text::ChunkPlan;
 
 use crate::pipeline::common::embed::{EmbedRunReport, EmbedSource, embed_chunks};
-use crate::pipeline::paper::{GleanError, Result, audit_as, new_run_id};
+use crate::pipeline::common::trail::audit_as;
+use crate::pipeline::paper::{GleanError, Result, new_run_id};
 
 /// A planned per-paper reembed: what would happen if [`reembed_paper`]
 /// ran on this `intake_id`.

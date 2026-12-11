@@ -2761,47 +2761,6 @@ mod tests {
         }
     }
 
-    /// A writer the log events of one test land in.
-    #[derive(Clone, Default)]
-    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("lock").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-        type Writer = Captured;
-        fn make_writer(&'a self) -> Captured {
-            self.clone()
-        }
-    }
-
-    /// The events `f` logs at debug and above from this module, each as
-    /// its JSON record.
-    fn logged(f: impl FnOnce()) -> Vec<serde_json::Value> {
-        let dryrun_target = module_path!().strip_suffix("::tests");
-        let captured = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(captured.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let bytes = captured.0.lock().expect("lock").clone();
-        String::from_utf8(bytes)
-            .expect("utf-8 log")
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a JSON event"))
-            .filter(|event| Some(event["target"].as_str().unwrap_or("")) == dryrun_target)
-            .collect()
-    }
-
     /// A run logs its walk and each simulated file as events — the walk
     /// at info, with the kind and the file count; each file at debug,
     /// with its stem, format, and outcome — rather than writing them to
@@ -2821,7 +2780,10 @@ mod tests {
                 .expect("write input");
             }
 
-            let events = logged(|| {
+            let target = module_path!()
+                .strip_suffix("::tests")
+                .expect("the module's tests");
+            let events = crate::log_capture::logged(target, || {
                 run(&cfg, kind, &items, None, false, None).expect("dry run");
             });
 

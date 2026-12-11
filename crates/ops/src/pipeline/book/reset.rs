@@ -30,9 +30,10 @@ use bookrack_corpus::Corpus;
 use bookrack_embed::Embedder;
 use bookrack_vectors::ChunkStore;
 
-use crate::pipeline::book::{IngestError, Result, audit_as, maintenance_run_id, plan_book_chunks};
+use crate::pipeline::book::{IngestError, Result, maintenance_run_id, plan_book_chunks};
 use crate::pipeline::common::embed::{EmbedSource, embed_chunks};
 use crate::pipeline::common::reset::{ResetFailed, ResetStage};
+use crate::pipeline::common::trail::audit_as;
 use bookrack_text::ChunkParams;
 
 /// What one [`reset_and_rechunk`] call produced.

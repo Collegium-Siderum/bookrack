@@ -15,6 +15,7 @@
 use serde::Serialize;
 
 use crate::dto::BookDetail;
+use crate::pipeline::common::overrides::OverrideOrigin;
 
 /// The metadata-status read returned by
 /// [`crate::reads::metadata::show_metadata_audit`].
@@ -274,16 +275,15 @@ impl PaperMetadataAuditReport {
 }
 
 /// The origin label of `field` in a recomputed audit report, read off
-/// the item's override rows: `extracted` with no row, `voided` for a
-/// row that nulls the value (whether or not it is confirmed),
+/// the item's override rows: `extracted` with no row, otherwise the
+/// label of the row's [`OverrideOrigin`] — `voided` for a row that
+/// nulls the value (whether or not it is confirmed),
 /// `override_confirmed` for a confirmed value-bearing row, `override`
-/// otherwise.
+/// for any other.
 fn field_origin(overrides: &[bookrack_catalog::NodeOverride], field: &str) -> &'static str {
     match overrides.iter().find(|o| o.field == field) {
         None => "extracted",
-        Some(over) if over.value.is_none() => "voided",
-        Some(over) if over.confirmed => "override_confirmed",
-        Some(_) => "override",
+        Some(over) => OverrideOrigin::of(over).label(),
     }
 }
 
