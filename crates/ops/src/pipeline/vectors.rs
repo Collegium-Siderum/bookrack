@@ -181,7 +181,7 @@ const BOOK: Wording = Wording {
     chunks: "ingested chunks",
     rebuild_hint: "Ingest a book before rebuilding the index.",
     drop_hint: "There is no index to drop until a book has been ingested.",
-    reset_command: "bookrack vectors reset",
+    reset_command: "bookrack vectors reset --library <name>",
     open_corpus: "open corpus",
     open_store: "open vector store",
     build_index: "build ann index",
@@ -192,7 +192,7 @@ const PAPER: Wording = Wording {
     chunks: "ingested paper chunks",
     rebuild_hint: "Glean a paper before rebuilding the index.",
     drop_hint: "There is no index to drop until a paper has been gleaned.",
-    reset_command: "bookrack papers vectors reset",
+    reset_command: "bookrack papers vectors reset --library <name>",
     open_corpus: "open papers corpus",
     open_store: "open papers vector store",
     build_index: "build papers ann index",
@@ -277,6 +277,7 @@ mod tests {
     use bookrack_corpus::VECTOR_DIM_KEY;
     use bookrack_vectors::ChunkRow;
 
+    use crate::error_class::classify_report;
     use crate::pipeline::test_roots::{empty_root, store_files};
 
     const DIM: usize = 4;
@@ -436,9 +437,17 @@ mod tests {
 
     #[tokio::test]
     async fn ann_rebuild_and_drop_refuse_a_stamped_corpus_whose_vector_table_is_missing() {
-        for (kind, reset) in [
-            (ItemKind::Book, "bookrack vectors reset"),
-            (ItemKind::Paper, "bookrack papers vectors reset"),
+        for (kind, reset, other_side) in [
+            (
+                ItemKind::Book,
+                "`bookrack vectors reset --library <name>`",
+                "`bookrack papers vectors reset",
+            ),
+            (
+                ItemKind::Paper,
+                "`bookrack papers vectors reset --library <name>`",
+                "`bookrack vectors reset",
+            ),
         ] {
             let (_tmp, cfg) = empty_root();
             let stores = stores(&cfg, kind);
@@ -447,14 +456,28 @@ mod tests {
                 .meta_set(VECTOR_DIM_KEY, "4")
                 .expect("stamp vector_dim");
 
-            let is_table_missing = |err: &eyre::Report| {
-                err.chain().any(|cause| {
-                    matches!(
+            // The refusal is the missing-table state at the stamped
+            // width, and the hint the caller reads names this side's
+            // reset in a form the client accepts.
+            let assert_table_missing = |what: &str, err: &eyre::Report| {
+                assert!(
+                    err.chain().any(|cause| matches!(
                         cause.downcast_ref::<CmdStateError>(),
-                        Some(CmdStateError::VectorTableMissing { dim: 4, reset_command })
-                            if *reset_command == reset
-                    )
-                })
+                        Some(CmdStateError::VectorTableMissing { dim: 4, .. })
+                    )),
+                    "{kind:?} {what}: {err:?}"
+                );
+                let hint = classify_report(err)
+                    .and_then(|classified| classified.problem.data.hint)
+                    .unwrap_or_default();
+                assert!(
+                    hint.contains(reset),
+                    "{kind:?} {what}: the hint {hint:?} does not name {reset}"
+                );
+                assert!(
+                    !hint.contains(other_side),
+                    "{kind:?} {what}: the hint {hint:?} names the other side's reset"
+                );
             };
 
             let err = rebuild_ann(&cfg, kind, None, None, None, None, None, None)
@@ -464,7 +487,7 @@ mod tests {
                 !stores.lancedb_dir.exists(),
                 "{kind:?}: an index rebuild created the vector table it found missing",
             );
-            assert!(is_table_missing(&err), "{kind:?} rebuild: {err:?}");
+            assert_table_missing("rebuild", &err);
 
             let err = drop_ann(&cfg, kind)
                 .await
@@ -473,7 +496,7 @@ mod tests {
                 !stores.lancedb_dir.exists(),
                 "{kind:?}: an index drop created the vector table it found missing",
             );
-            assert!(is_table_missing(&err), "{kind:?} drop: {err:?}");
+            assert_table_missing("drop", &err);
         }
     }
 }

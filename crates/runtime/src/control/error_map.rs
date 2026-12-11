@@ -793,7 +793,7 @@ mod tests {
     fn a_command_state_refusal_takes_the_state_code_with_a_next_step() {
         let err: Report = CmdStateError::VectorTableMissing {
             dim: 1024,
-            reset_command: "bookrack vectors reset",
+            reset_command: "bookrack vectors reset --library <name>",
         }
         .into();
         let rpc = handler_err("vectors.rebuild", err);

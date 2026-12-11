@@ -849,6 +849,14 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **The hint for a missing vector table names the library.** On a
+  library whose corpus records a vector width but whose vector table is
+  gone, `vectors rebuild` and `vectors drop`, and their `papers vectors`
+  counterparts, answer `-32018` with a hint to run `bookrack vectors
+  reset` or `bookrack papers vectors reset`. The client refuses either
+  command without `--library`; the hint now reads `bookrack vectors
+  reset --library <name>` or `bookrack papers vectors reset --library
+  <name>`, as the other reset hints do.
 - **A re-embed with nothing to do changes nothing.** The execute leg of
   `vectors reembed` and `papers vectors reembed` opened the library's
   catalog and corpus for writing and registered a run even when its
