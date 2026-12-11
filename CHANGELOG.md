@@ -668,6 +668,20 @@ release workflow extracts the matching section verbatim from this file.
   as its cause chain, without the `dryrun failed:` or `papers.dryrun
   failed:` prefix. See
   [control-plane.md](docs/control-plane.md).
+- **A dry-run report's `error` carries its cause.** For a file that
+  could not be extracted, the `error` of a `dryrun` or `papers dryrun`
+  report held only the top-level message, such as `I/O error` for a
+  file that could not be read; a book whose later stages failed held
+  only `corpus error` or `catalog error`. It now holds the whole cause
+  chain, such as `I/O error: No such file or directory (os error 2)`,
+  as a paper's failed structure step already did.
+- **A dry run's progress is logged.** The line naming how many files a
+  `dryrun` or `papers dryrun` walk found, a line per file, and a count
+  every twentieth of the walk were written to the standard error of the
+  daemon serving the call, where no client saw them. They are now log
+  events under the `bookrack_ops::pipeline::dryrun` target: the walk
+  and the count at `info`, each file at `debug` with its stem, format,
+  and outcome.
 - **Papers go through the embedding stage books use.** After a paper
   is embedded its vector table is compacted, and the papers store gets
   an ANN index declared in its own `vectors_meta.json`, built under the

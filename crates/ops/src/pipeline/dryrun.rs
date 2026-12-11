@@ -28,8 +28,12 @@
 //!
 //! The walk and the simulate-write-prune sequence are shared. What each
 //! kind does its own way — the artifact names its sweep matches, the
-//! wording of its progress and errors — is held in [`Side`]; what it
-//! simulates per file, in its report type's [`Simulated`] impl.
+//! wording of its errors — is held in [`Side`]; what it simulates and
+//! logs per file, in its report type's [`Simulated`] impl.
+//!
+//! Progress is logged, not printed: the walk and every twentieth of it
+//! at info, each simulated file at debug. A dry run runs inside the
+//! daemon, so its events land in the daemon's log, never on a client.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -161,7 +165,7 @@ pub fn run(
 }
 
 /// Refuse a walk that found nothing to simulate, naming the extensions
-/// it accepts; otherwise say on stderr how many files it found.
+/// it accepts; otherwise log how many files it found.
 fn announce<E: AsRef<str>>(
     side: Side,
     path: &Path,
@@ -179,11 +183,11 @@ fn announce<E: AsRef<str>>(
         }
         .into());
     }
-    eprintln!(
-        "{}: {} files under {}",
-        side.command_line(),
-        files.len(),
-        path.display()
+    tracing::info!(
+        kind = side.kind().as_scope_str(),
+        files = files.len(),
+        path = %path.display(),
+        "dry run walking files",
     );
     Ok(())
 }
@@ -202,10 +206,15 @@ fn simulate_files<R: Simulated>(
     let report_step = (files.len() / 20).max(1);
     for (i, file) in files.iter().enumerate() {
         let rec = R::simulate(file, params);
-        eprintln!("{}", rec.progress_line());
+        rec.log_simulated();
         reports.push(rec);
         if (i + 1).is_multiple_of(report_step) && i + 1 < files.len() {
-            eprintln!("  {}/{}", i + 1, files.len());
+            tracing::info!(
+                kind = side.kind().as_scope_str(),
+                done = i + 1,
+                files = files.len(),
+                "dry run progress",
+            );
         }
     }
     let summary = R::summarize(&reports);
@@ -224,7 +233,7 @@ fn simulate_files<R: Simulated>(
 }
 
 /// A per-file report: how one kind simulates a file, and how the shared
-/// driver prints and folds the result.
+/// driver logs and folds the result.
 trait Simulated: Serialize + Sized {
     /// The knobs one run hands every file.
     type Params;
@@ -236,23 +245,11 @@ trait Simulated: Serialize + Sized {
     /// error: a source that cannot be extracted, or a stage that fails
     /// after extraction, is recorded in the report.
     fn simulate(file: &Path, params: &Self::Params) -> Self;
-    /// One progress line for stderr, kept tight so even a
-    /// thousand-file walk does not flood the terminal: the format and
-    /// the kind's own key facts first, then the stem and the time.
-    fn progress_line(&self) -> String;
+    /// Log the simulated file at debug, with its stem, format, and
+    /// time, and the kind's own key facts.
+    fn log_simulated(&self);
     /// Fold the reports into the sidecar's aggregate.
     fn summarize(reports: &[Self]) -> Self::Summary;
-}
-
-/// `stem` cut to 57 characters and an ellipsis when it runs past 60.
-fn short_stem(stem: &str) -> String {
-    if stem.chars().count() > 60 {
-        let mut s: String = stem.chars().take(57).collect();
-        s.push('…');
-        s
-    } else {
-        stem.to_string()
-    }
 }
 
 /// The kinds a dry run exists for, and what each does its own way.
@@ -271,11 +268,11 @@ impl Side {
         }
     }
 
-    /// The command as an operator types it, leading the walk's line.
-    fn command_line(self) -> &'static str {
+    /// The kind this side simulates.
+    fn kind(self) -> ItemKind {
         match self {
-            Self::Book => "bookrack dryrun",
-            Self::Paper => "bookrack papers dryrun",
+            Self::Book => ItemKind::Book,
+            Self::Paper => ItemKind::Paper,
         }
     }
 
@@ -593,7 +590,7 @@ fn extract_source(
             } else {
                 "error"
             };
-            Err((outcome, e.to_string()))
+            Err((outcome, bookrack_core::error_chain(&e)))
         }
     }
 }
@@ -904,17 +901,17 @@ impl Simulated for DryrunBookReport {
         record
     }
 
-    fn progress_line(&self) -> String {
-        let verdict = self.verdict.as_deref().unwrap_or("-");
-        let confidence = self.confidence.as_deref().unwrap_or("-");
-        format!(
-            "  [{:6}] {:10} {:10} {} ({} ms)",
-            self.format,
-            verdict,
-            confidence,
-            short_stem(&self.stem),
-            self.elapsed_ms
-        )
+    fn log_simulated(&self) {
+        tracing::debug!(
+            kind = ItemKind::Book.as_scope_str(),
+            stem = %self.stem,
+            format = %self.format,
+            outcome = %self.extract_outcome,
+            verdict = self.verdict.as_deref(),
+            confidence = self.confidence.as_deref(),
+            elapsed_ms = self.elapsed_ms,
+            "dry run simulated file",
+        );
     }
 
     /// Count the verdicts, confidences, per-field grades and flags,
@@ -1006,7 +1003,7 @@ fn finish_report(
         Ok(()) => record.extract_outcome = "extracted".to_string(),
         Err(e) => {
             record.extract_outcome = "error".to_string();
-            record.error = Some(format!("{e}"));
+            record.error = Some(bookrack_core::error_chain(&e));
         }
     }
 }
@@ -1503,23 +1500,18 @@ impl Simulated for DryrunPaperReport {
         record
     }
 
-    fn progress_line(&self) -> String {
-        let abstract_src = self.abstract_source.as_deref().unwrap_or("-");
-        let doi = if self.doi.is_some() { "doi" } else { "-" };
-        let arxiv = if self.arxiv_id.is_some() {
-            "arxiv"
-        } else {
-            "-"
-        };
-        format!(
-            "  [{:6}] {:10} {:5} {:5} {} ({} ms)",
-            self.format,
-            abstract_src,
-            doi,
-            arxiv,
-            short_stem(&self.stem),
-            self.elapsed_ms
-        )
+    fn log_simulated(&self) {
+        tracing::debug!(
+            kind = ItemKind::Paper.as_scope_str(),
+            stem = %self.stem,
+            format = %self.format,
+            outcome = %self.extract_outcome,
+            abstract_source = self.abstract_source.as_deref(),
+            doi = self.doi.is_some(),
+            arxiv = self.arxiv_id.is_some(),
+            elapsed_ms = self.elapsed_ms,
+            "dry run simulated file",
+        );
     }
 
     /// Count the formats, extract outcomes, identifier and abstract
@@ -2730,5 +2722,136 @@ mod tests {
         assert_eq!(report.year.map(|y| y.to_string()), attrs.year);
         assert_eq!(report.issn, attrs.issn);
         assert_eq!(report.predicted_nodes, Some(glean.nodes_written));
+    }
+
+    // -----------------------------------------------------------------
+    // What a failed file records, and what a run logs.
+    // -----------------------------------------------------------------
+
+    /// The report of the file at `path` under `kind`'s simulation.
+    fn simulated(kind: ItemKind, path: &Path) -> (String, Option<String>) {
+        match kind {
+            ItemKind::Book => {
+                let r = DryrunBookReport::simulate(path, &DryrunParams::default());
+                (r.extract_outcome, r.error)
+            }
+            _ => {
+                let r = DryrunPaperReport::simulate(path, &DryrunPaperParams::default());
+                (r.extract_outcome, r.error)
+            }
+        }
+    }
+
+    /// A file that is gone by the time it is read — removed after the
+    /// walk listed it — records the reason the read failed, not only
+    /// that reading failed.
+    #[test]
+    fn a_file_that_cannot_be_read_records_the_cause() {
+        let dir = tempdir().expect("tempdir");
+        let gone = dir.path().join("gone.txt");
+        let cause = fs::read(&gone).expect_err("the file does not exist");
+        for kind in KINDS {
+            let (outcome, error) = simulated(kind, &gone);
+            assert_eq!(outcome, "error", "{kind:?}");
+            assert_eq!(
+                error.as_deref(),
+                Some(format!("I/O error: {cause}").as_str()),
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// A writer the log events of one test land in.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    /// The events `f` logs at debug and above from this module, each as
+    /// its JSON record.
+    fn logged(f: impl FnOnce()) -> Vec<serde_json::Value> {
+        let dryrun_target = module_path!().strip_suffix("::tests");
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(captured.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = captured.0.lock().expect("lock").clone();
+        String::from_utf8(bytes)
+            .expect("utf-8 log")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a JSON event"))
+            .filter(|event| Some(event["target"].as_str().unwrap_or("")) == dryrun_target)
+            .collect()
+    }
+
+    /// A run logs its walk and each simulated file as events — the walk
+    /// at info, with the kind and the file count; each file at debug,
+    /// with its stem, format, and outcome — rather than writing them to
+    /// the stderr of whatever process serves it.
+    #[test]
+    fn a_dry_run_logs_its_walk_and_each_file_as_events() {
+        for kind in KINDS {
+            let tmp = tempdir().expect("tempdir");
+            let cfg = Config::new(tmp.path().to_path_buf());
+            let items = tmp.path().join("items");
+            fs::create_dir_all(&items).expect("create input dir");
+            for stem in ["first", "second"] {
+                fs::write(
+                    items.join(format!("{stem}.txt")),
+                    b"A title\n\nA paragraph.\n",
+                )
+                .expect("write input");
+            }
+
+            let events = logged(|| {
+                run(&cfg, kind, &items, None, false, None).expect("dry run");
+            });
+
+            let walk: Vec<_> = events
+                .iter()
+                .filter(|e| e["level"] == "INFO")
+                .filter(|e| e["fields"]["message"] == "dry run walking files")
+                .collect();
+            assert_eq!(walk.len(), 1, "{kind:?}: {events:#?}");
+            assert_eq!(walk[0]["fields"]["files"], 2, "{kind:?}: {events:#?}");
+            assert_eq!(
+                walk[0]["fields"]["kind"],
+                kind.as_scope_str(),
+                "{kind:?}: {events:#?}"
+            );
+            let files: Vec<_> = events
+                .iter()
+                .filter(|e| e["level"] == "DEBUG")
+                .map(|e| {
+                    let field = |key: &str| e["fields"][key].as_str().unwrap_or("").to_owned();
+                    (field("stem"), field("format"), field("outcome"))
+                })
+                .collect();
+            let simulated =
+                |stem: &str| (stem.to_owned(), "txt".to_owned(), "extracted".to_owned());
+            assert_eq!(
+                files,
+                [simulated("first"), simulated("second")],
+                "{kind:?}: {events:#?}"
+            );
+        }
     }
 }
