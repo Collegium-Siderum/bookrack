@@ -118,8 +118,6 @@ paths = [
   "crates/runtime/src/cmd/diagnose.rs",
   "crates/runtime/src/cmd/index_profile.rs",
   "crates/runtime/src/cmd/libraries.rs",
-  "crates/runtime/src/cmd/remove.rs",
-  "crates/runtime/src/cmd/remove_paper.rs",
 ]
 reason = "transitional"
 exit = "command bodies live in ops"
@@ -127,8 +125,6 @@ exit = "command bodies live in ops"
 [[file]]
 paths = [
   "crates/runtime/src/control/methods/diagnose.rs",
-  "crates/runtime/src/control/methods/papers_remove.rs",
-  "crates/runtime/src/control/methods/remove.rs",
 ]
 reason = "transitional"
 exit = "handlers call ops methods and map ops errors only"
@@ -206,6 +202,10 @@ site = "crates/ops/src/pipeline/reembed.rs::execute_pinned"
 access = "write"
 
 [[write_door]]
+site = "crates/ops/src/pipeline/remove.rs::execute_remove_from_plan"
+access = "write"
+
+[[write_door]]
 site = "crates/ops/src/pipeline/reset.rs::clear"
 access = "write"
 
@@ -278,14 +278,6 @@ site = "crates/ops/src/writes/metadata.rs::void_metadata_field"
 access = "write"
 
 [[write_door]]
-site = "crates/runtime/src/cmd/remove.rs::execute_remove_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/remove_paper.rs::execute_remove_from_plan"
-access = "write"
-
-[[write_door]]
 site = "crates/runtime/src/daemon.rs::build_library_handle"
 access = "write"
 
@@ -299,28 +291,6 @@ access = "write"
 
 # Methods implemented in more than one place. Each site carries the comment
 # line `// Parallel implementation: <id>.`
-
-[[parallel]]
-id = "runtime-cmd-remove"
-summary = "remove command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/remove.rs",
-  "crates/runtime/src/cmd/remove_paper.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
-id = "control-remove"
-summary = "remove control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/remove.rs",
-  "crates/runtime/src/control/methods/papers_remove.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
 
 [[parallel]]
 id = "control-intake"

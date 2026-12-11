@@ -328,7 +328,20 @@ async fn remove_on_a_library_with_no_catalog_is_caller_input() -> Result<()> {
     let driver = tokio::spawn(async move {
         let (mut reader, mut w) = connect(&sock).await?;
 
-        for (id, method) in [(1, "remove"), (2, "papers.remove")] {
+        for (id, method, layer, first) in [
+            (
+                1,
+                "remove",
+                "library has no catalog yet",
+                "Ingest a book into this library first.",
+            ),
+            (
+                2,
+                "papers.remove",
+                "library has no papers catalog yet",
+                "Glean a paper into this library first.",
+            ),
+        ] {
             let resp = call(
                 &mut w,
                 &mut reader,
@@ -347,14 +360,14 @@ async fn remove_on_a_library_with_no_catalog_is_caller_input() -> Result<()> {
             // proves the operator is being told to ingest something
             // rather than to correct the id.
             let message = resp["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                message.contains("catalog"),
-                "{method} must name the layer the library is missing: {resp}"
+            assert_eq!(
+                message, layer,
+                "{method} must name the layer its own kind is missing: {resp}"
             );
             let hint = resp["error"]["data"]["hint"].as_str().unwrap_or_default();
-            assert!(
-                !hint.is_empty(),
-                "{method} must say what would give the library a catalog: {resp}"
+            assert_eq!(
+                hint, first,
+                "{method} must say what would give its own kind a catalog: {resp}"
             );
         }
 

@@ -79,7 +79,6 @@ pub mod libraries;
 mod library;
 pub mod logs;
 pub mod meta;
-pub mod papers_remove;
 pub mod queue_writes;
 pub mod reads;
 pub mod remove;
@@ -188,7 +187,6 @@ use corpus::{CorpusRebuildParams, PapersCorpusRebuildParams};
 use glean::GleanSubmitParams;
 use ingest::IngestSubmitParams;
 use libraries::LibraryForkParams;
-use papers_remove::PapersRemoveParams;
 use remove::RemoveParams;
 use stamps::ReconcileParams;
 use vectors::{
@@ -398,7 +396,7 @@ methods! {
     write queue    async   routed(RemoveParams)       "remove" => remove::run,
 
     // paper maintenance triplet
-    write queue    async   routed(PapersRemoveParams) "papers.remove" => papers_remove::run,
+    write queue    async   routed(RemoveParams)       "papers.remove" => remove::papers_run,
     write queue    async   routed(PapersCorpusRebuildParams)
         "papers.corpus_rebuild" => corpus::papers_rebuild,
     write queue    async   routed(PapersVectorsRebuildParams)

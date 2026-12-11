@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `remove` JSON-RPC handler.
+//! `remove` and `papers.remove` JSON-RPC handlers.
 //!
-//! Drives the two-step pinned protocol for book removal: dry_run
-//! computes the plan and registers it; execute presents the
-//! returned plan_id and removes the intake that was confirmed,
-//! independent of any catalog drift between the two RPCs.
+//! Drives the two-step pinned protocol for item removal: dry_run
+//! computes the plan and registers it; execute presents the returned
+//! plan_id and removes the intake that was confirmed, independent of
+//! any catalog drift between the two RPCs.
+//!
+//! One body serves both kinds, given the [`ItemKind`] and the method
+//! name; both methods take the same params.
 
-// Parallel implementation: control-remove.
-
+use bookrack_core::ItemKind;
+use bookrack_ops::pipeline::remove::{
+    ExpectedFingerprint, ItemRemovalCounts, RemoveTarget, execute_remove_from_plan, plan_remove,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{MethodContext, require_yes, run_dry_run, run_write};
-use crate::cmd::remove::{ExpectedFingerprint, RemoveArgs, execute_remove_from_plan, plan_remove};
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::control::plan_registry::PlanId;
@@ -37,7 +41,7 @@ pub struct RemoveParams {
     library: String,
 }
 
-/// Serialized form of a registered `remove` plan. The `fingerprint`
+/// Serialized form of a registered removal plan. The `fingerprint`
 /// pins the targeted state observed at dry-run time so the execute
 /// leg can reject a drifted target instead of deleting under an
 /// unconfirmed payload.
@@ -47,36 +51,64 @@ struct RegisteredRemovePlan {
     fingerprint: String,
 }
 
+/// `remove`: remove a book.
 pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
+    run_kind(params, ctx, ItemKind::Book, "remove").await
+}
+
+/// `papers.remove`: remove a paper.
+pub async fn papers_run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
+    run_kind(params, ctx, ItemKind::Paper, "papers.remove").await
+}
+
+async fn run_kind(
+    params: &Option<Value>,
+    ctx: &MethodContext,
+    kind: ItemKind,
+    method: &'static str,
+) -> Result<Value, RpcError> {
     let parsed: RemoveParams = match params {
         Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-            .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid remove params: {e}")))?,
-        _ => return Err(RpcError::new(INVALID_PARAMS, "missing remove params")),
+            .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid {method} params: {e}")))?,
+        _ => {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                format!("missing {method} params"),
+            ));
+        }
     };
 
     if parsed.dry_run {
         if parsed.intake_id.is_none() && parsed.sha.is_none() {
             return Err(RpcError::new(
                 INVALID_PARAMS,
-                "remove: pass intake_id or sha",
+                format!("{method}: pass intake_id or sha"),
             ));
         }
-        return remove_dry_run(parsed, ctx).await;
+        return remove_dry_run(ctx, kind, method, parsed).await;
     }
     match parsed.plan_id.as_deref() {
         Some(id) => {
-            require_yes("remove", parsed.yes, false)?;
-            remove_execute_from_plan(id.to_string(), parsed.library.as_str(), ctx).await
+            require_yes(method, parsed.yes, false)?;
+            remove_execute_from_plan(ctx, kind, method, id.to_string(), parsed.library.as_str())
+                .await
         }
         None => Err(RpcError::new(
             INVALID_PARAMS,
-            "remove: plan_id required on execute; call with dry_run=true first and \
-             present the returned plan_id",
+            format!(
+                "{method}: plan_id required on execute; call with dry_run=true first and \
+                 present the returned plan_id"
+            ),
         )),
     }
 }
 
-async fn remove_dry_run(parsed: RemoveParams, ctx: &MethodContext) -> Result<Value, RpcError> {
+async fn remove_dry_run(
+    ctx: &MethodContext,
+    kind: ItemKind,
+    method: &'static str,
+    parsed: RemoveParams,
+) -> Result<Value, RpcError> {
     let handle = ctx
         .registry
         .get(parsed.library.as_str())
@@ -84,25 +116,23 @@ async fn remove_dry_run(parsed: RemoveParams, ctx: &MethodContext) -> Result<Val
     let cfg = handle.cfg_arc();
     let library_name = handle.name().to_string();
     let registry = ctx.plan_registry.clone();
-    let args = RemoveArgs {
+    let target = RemoveTarget {
         intake_id: parsed.intake_id,
         sha: parsed.sha,
-        dry_run: true,
-        yes: parsed.yes,
     };
     run_dry_run(ctx, &handle, async move |_session| {
-        let plan = plan_remove(&cfg, &args)
+        let plan = plan_remove(&cfg, kind, &target)
             .await
-            .map_err(|e| handler_err("remove", e))?;
+            .map_err(|e| handler_err(method, e))?;
         let fingerprint = plan.fingerprint();
         let registered = RegisteredRemovePlan {
             intake_id: plan.intake.intake_id,
             fingerprint,
         };
         let plan_id = registry
-            .register("remove", library_name, &registered)
+            .register(method, library_name, &registered)
             .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("register plan: {e}")))?;
-        Ok(json!({
+        let mut reply = json!({
             "plan_id": plan_id.as_str(),
             "intake_id": plan.intake.intake_id,
             "source_sha256": plan.intake.source_sha256,
@@ -112,15 +142,22 @@ async fn remove_dry_run(parsed: RemoveParams, ctx: &MethodContext) -> Result<Val
             "envelope_path": plan.envelope_path,
             "envelope_exists": plan.envelope_exists,
             "catalog_counts": serialize_counts(&plan.counts),
-        }))
+        });
+        if let Some(pdf) = &plan.source_pdf {
+            reply["source_pdf_path"] = json!(pdf.path);
+            reply["source_pdf_exists"] = json!(pdf.exists);
+        }
+        Ok(reply)
     })
     .await
 }
 
 async fn remove_execute_from_plan(
+    ctx: &MethodContext,
+    kind: ItemKind,
+    method: &'static str,
     plan_id: String,
     library: &str,
-    ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
     // Resolve the target before the plan: the plan registry scopes an
     // id to the library it was minted against, and that comparison is
@@ -129,18 +166,19 @@ async fn remove_execute_from_plan(
     let cfg = handle.cfg_arc();
     let payload = ctx
         .plan_registry
-        .take(&PlanId::from(plan_id), "remove", handle.name())
+        .take(&PlanId::from(plan_id), method, handle.name())
         .map_err(plan_lookup_err)?;
     let plan: RegisteredRemovePlan = serde_json::from_slice(&payload)
         .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("decode plan payload: {e}")))?;
     run_write(ctx, &handle, async move |_session| {
         let outcome = execute_remove_from_plan(
             &cfg,
+            kind,
             plan.intake_id,
             ExpectedFingerprint::Required(&plan.fingerprint),
         )
         .await
-        .map_err(|e| handler_err("remove", e))?;
+        .map_err(|e| handler_err(method, e))?;
         Ok(json!({
             "intake_id": outcome.intake_id,
             "source_sha256": outcome.source_sha256,
@@ -151,7 +189,7 @@ async fn remove_execute_from_plan(
     .await
 }
 
-fn serialize_counts(c: &bookrack_catalog::ItemRemovalCounts) -> Value {
+fn serialize_counts(c: &ItemRemovalCounts) -> Value {
     json!({
         "total": c.total(),
         "book_state": c.book_state,

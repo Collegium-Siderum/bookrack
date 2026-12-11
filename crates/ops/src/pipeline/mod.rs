@@ -9,6 +9,7 @@ pub mod paper;
 pub mod reaudit;
 pub mod rebuild;
 pub mod reembed;
+pub mod remove;
 pub mod reset;
 #[cfg(test)]
 pub(crate) mod test_roots;
