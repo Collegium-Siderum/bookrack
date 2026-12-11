@@ -1150,7 +1150,7 @@ async fn a_dry_run_failure_no_type_explains_is_a_fault_carrying_its_chain() {
 /// Every method of the table, in the order
 /// [`every_library_method_honours_its_declared_access_and_region`] calls
 /// them: a write that needs an earlier one's row runs after it.
-const EVERY_METHOD: [&str; 52] = [
+const EVERY_METHOD: [&str; 53] = [
     "library.info",
     "library.stats",
     "library.categories",
@@ -1192,6 +1192,7 @@ const EVERY_METHOD: [&str; 52] = [
     "metadata.contributor_remove",
     "metadata.ack",
     "metadata.approve",
+    "metadata.reopen",
     "metadata.reject",
     "papers.metadata.reaudit",
     "papers.metadata.set",
@@ -1245,7 +1246,7 @@ fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Valu
         "metadata.set" => json!({ "book": book, "field": "publisher", "value": "Press" }),
         "metadata.clear" => json!({ "book": book, "field": "publisher" }),
         "metadata.void" => json!({ "book": book, "field": "subtitle" }),
-        "metadata.reaudit" | "metadata.approve" => json!({ "book": book }),
+        "metadata.reaudit" | "metadata.approve" | "metadata.reopen" => json!({ "book": book }),
         "metadata.contributor_add" => json!({ "book": book, "role": "author", "name": "Ada" }),
         "metadata.contributor_remove" => json!({
             "book": book,

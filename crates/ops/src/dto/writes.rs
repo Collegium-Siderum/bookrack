@@ -159,10 +159,10 @@ pub struct RejectMetadataRequest {
     pub reason: String,
 }
 
-/// Request body for [`crate::writes::metadata::reopen_paper_review`].
+/// Request body for [`crate::writes::metadata::reopen_review`].
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ReopenReviewRequest {
-    /// Catalog intake id of the paper.
+    /// Catalog intake id of the book or paper.
     pub intake_id: i64,
     /// Why the review is being reopened; recorded on the audit row.
     #[serde(default)]

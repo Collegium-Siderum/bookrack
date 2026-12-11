@@ -581,15 +581,17 @@ pub fn reject_metadata<E: Embedder>(
     )
 }
 
-/// Demote a paper's review row back to `pending`, so it surfaces in
-/// the review queue again. The book side has no matching verb.
-pub fn reopen_paper_review<E: Embedder>(
+/// Return the review row to `pending`, so the item is on the review
+/// queue again. The audit verdict is unchanged; the reason lands on
+/// the audit row only.
+pub fn reopen_review<E: Embedder>(
     session: &mut WriteSession<E>,
+    kind: ItemKind,
     req: ReopenReviewRequest,
 ) -> Result<WriteOutcome> {
     review(
         session,
-        ItemKind::Paper,
+        kind,
         Verb::Reopen,
         req.intake_id,
         STATUS_PENDING,

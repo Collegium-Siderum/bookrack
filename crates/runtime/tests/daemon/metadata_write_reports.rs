@@ -266,6 +266,75 @@ async fn an_approve_off_the_gate_reports_the_edit() -> Result<()> {
     .await
 }
 
+/// A reopen returns an approved book's review row to `pending`: the
+/// reply carries the keys an approval's does, the audit row records a
+/// `reopen` with the reason, and the call row is recorded under the
+/// book side's tool name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_returns_an_approved_book_to_pending() -> Result<()> {
+    with_daemon(|sock, root| async move {
+        let catalog_db = root.join("catalog.db");
+        let book = Catalog::open_for_write_unbacked(&catalog_db)?
+            .register_intake(ItemKind::Book, &NewIntake::new("sha-reopen").format("epub"))?
+            .into_intake()
+            .intake_id;
+        let (mut r, mut w) = connect(&sock).await?;
+        ok_result(
+            &mut r,
+            &mut w,
+            1,
+            "metadata.approve",
+            json!({ "library": LIBRARY, "book": book }),
+        )
+        .await?;
+
+        let reopened = ok_result(
+            &mut r,
+            &mut w,
+            2,
+            "metadata.reopen",
+            json!({ "library": LIBRARY, "book": book, "reason": "the title page disagrees" }),
+        )
+        .await?;
+        assert_eq!(
+            keys(&reopened),
+            [
+                "actor_detail",
+                "actor_kind",
+                "audit_id",
+                "book",
+                "changed",
+                "library",
+                "ok"
+            ],
+            "{reopened}"
+        );
+        assert_eq!(reopened["book"], book, "{reopened}");
+
+        let catalog = Catalog::open_for_write_unbacked(&catalog_db)?;
+        let review = catalog
+            .review(book, ItemKind::Book)?
+            .context("the book's review row")?;
+        assert_eq!(review.status, bookrack_catalog::STATUS_PENDING);
+        let audit_id = reopened["audit_id"].as_i64().context("no audit_id")?;
+        let row = catalog
+            .metadata_audit_for_node(PartitionIdx::new(book).root().get())?
+            .into_iter()
+            .find(|row| row.audit_id == audit_id)
+            .context("the reply's audit row")?;
+        assert_eq!(row.action, "reopen");
+        assert_eq!(row.reason.as_deref(), Some("the title page disagrees"));
+        let sources: Vec<String> = catalog
+            .tool_calls_for_tool("library.metadata.reopen")?
+            .into_iter()
+            .map(|call| call.source)
+            .collect();
+        assert_eq!(sources, ["control_plane"]);
+        Ok(())
+    })
+    .await
+}
+
 /// A re-audit reports the verdict it stored, beside the one it
 /// replaced, and writes no audit row of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

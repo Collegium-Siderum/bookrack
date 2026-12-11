@@ -564,6 +564,14 @@ pub const LIBRARY_METHODS: &[MethodSpec] = &[
          filter on `rejected`. Records the reason on the audit row.",
     ),
     method!(
+        "metadata.reopen" => None,
+        CURATION,
+        MetadataApproveParams => MetadataApproveParams,
+        Output::TextOnly,
+        "Return one book's review row to `pending`, so it is on the \
+         review queue again. The audit verdict is unchanged.",
+    ),
+    method!(
         "papers.metadata.reaudit" => None,
         CURATION,
         PapersMetadataReauditParams => PapersMetadataReauditParams,
@@ -755,13 +763,14 @@ mod tests {
     }
 
     /// The table holds the 29 library reads, the two dry runs, the
-    /// reference lookup and overlay edit, the nine book-side metadata
+    /// reference lookup and overlay edit, the ten book-side metadata
     /// writes, and the ten paper-side ones; every name is unique on its
-    /// surface, and only `papers.export_csl`, the dry runs, and the
-    /// paper-side metadata writes are left off MCP.
+    /// surface, and only `papers.export_csl`, the dry runs,
+    /// `metadata.reopen`, and the paper-side metadata writes are left
+    /// off MCP.
     #[test]
-    fn the_table_holds_fifty_two_methods_with_unique_names() {
-        assert_eq!(LIBRARY_METHODS.len(), 52);
+    fn the_table_holds_fifty_three_methods_with_unique_names() {
+        assert_eq!(LIBRARY_METHODS.len(), 53);
         let reads = LIBRARY_METHODS
             .iter()
             .filter(|spec| spec.access == Access::Read)
@@ -786,6 +795,7 @@ mod tests {
                 "papers.export_csl",
                 "dryrun",
                 "papers.dryrun",
+                "metadata.reopen",
                 "papers.metadata.reaudit",
                 "papers.metadata.set",
                 "papers.metadata.clear",

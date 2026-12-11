@@ -564,7 +564,8 @@ where
         | "metadata.contributor_remove"
         | "metadata.ack"
         | "metadata.approve"
-        | "metadata.reject" => {
+        | "metadata.reject"
+        | "metadata.reopen" => {
             let call = curation_call(spec.name, method, surface, params)?;
             curation_write(ctx, spec, surface, ItemKind::Book, call).await
         }
@@ -637,7 +638,7 @@ struct CurationCall {
     action: CurationWrite,
 }
 
-/// The curation writes. `Reopen` is served on the paper side only.
+/// The curation writes.
 enum CurationWrite {
     Set(SetMetadataFieldRequest),
     Clear(ClearMetadataFieldRequest),
@@ -664,8 +665,9 @@ enum CurationOutcome {
 
 /// Read a curation write's params in the shape `surface` takes for the
 /// method the control plane calls `name`. The book-side writes take one
-/// shape per surface; the paper-side ones, served on the control plane
-/// alone, take one.
+/// shape per surface, but `metadata.reopen`, served on the control
+/// plane alone, takes only the control plane's; the paper-side ones,
+/// also served on the control plane alone, take one.
 fn curation_call(
     name: &str,
     method: &'static str,
@@ -857,6 +859,14 @@ fn curation_call(
                 reason: p.reason,
             };
             call(p.library, p.intake_id, CurationWrite::Reject(request))
+        }
+        (Surface::ControlPlane, "metadata.reopen") => {
+            let p: MetadataApproveParams = parse(method, params)?;
+            let request = ReopenReviewRequest {
+                intake_id: p.book,
+                reason: p.reason,
+            };
+            call(p.library, p.book, CurationWrite::Reopen(request))
         }
         (_, "papers.metadata.reaudit") => {
             let p: PapersMetadataReauditParams = parse(method, params)?;
@@ -1061,7 +1071,7 @@ async fn run_curation_write<E: Embedder + Send + Sync + 'static>(
             CurationOutcome::Edit(None, w::reject_metadata(session, kind, request)?)
         }
         CurationWrite::Reopen(request) => {
-            CurationOutcome::Edit(None, w::reopen_paper_review(session, request)?)
+            CurationOutcome::Edit(None, w::reopen_review(session, kind, request)?)
         }
     })
 }

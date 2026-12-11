@@ -939,13 +939,14 @@ entry.
   structure → audit → embed). Directory paths are not expanded here.
 - `metadata.set` / `metadata.clear` / `metadata.void` /
   `metadata.reaudit` / `metadata.ack` / `metadata.approve` /
-  `metadata.reject` — same params as the
-  `bookrack metadata` subcommands, plus `library`. Each returns
-  `ok: true`, `library`, and `book` with what the write recorded, in
-  the field names the MCP write tools use:
+  `metadata.reject` / `metadata.reopen` — same params as the
+  `bookrack metadata` subcommands, plus `library`; `metadata.reopen`,
+  which has no subcommand, takes `approve`'s `{ book, reason?,
+  library }`. Each returns `ok: true`, `library`, and `book` with what
+  the write recorded, in the field names the MCP write tools use:
   - `set` / `clear` / `void` → `{ field, audit_id, actor_kind,
-    actor_detail, changed }`; `ack` / `approve` / `reject` /
-    `contributor_remove` → the same without `field`;
+    actor_detail, changed }`; `ack` / `approve` / `reject` / `reopen`
+    / `contributor_remove` → the same without `field`;
     `contributor_add` adds `contributor_id`. `audit_id` names the
     `metadata_audit` row the edit wrote; `changed` is false for an
     edit that changed nothing, which is still audited.
@@ -960,7 +961,10 @@ entry.
   the audit and reject the field at the CLI white-list; the
   daemon-side helper passes `None` for them. `metadata.approve`
   records the review and nothing else: a book parked at the metadata
-  gate stays there until it is ingested again. `metadata.void`
+  gate stays there until it is ingested again. `metadata.reopen`
+  returns the review row to `pending` after an ack, approve, or
+  reject, so the book is on the review queue again; the reason, when
+  given, lands on the audit row. `metadata.void`
   (added post-Phase 5) writes a NULL override that suppresses a
   field's extracted value until a correct one is set;
   `metadata.clear` removes it. `metadata.reaudit` (same vintage)
@@ -1215,10 +1219,10 @@ must carry `yes = true`.
 Operator-facing read pathway: each method below is a row of the one
 method table in `bookrack-ops` that the MCP tools are served from too —
 the `library.*` reads, `reference.lookup` and `reference.overlay_set`,
-and the book-side `metadata.*` writes. The dry runs `dryrun` and
-`papers.dryrun` and the paper-side `papers.metadata.*` writes are rows
-of the same table, described under *Methods (Phase 2)*; MCP does not
-carry them. A row declares its params once
+and the book-side `metadata.*` writes but `metadata.reopen`. The dry
+runs `dryrun` and `papers.dryrun`, `metadata.reopen`, and the
+paper-side `papers.metadata.*` writes are rows of the same table,
+described under *Methods (Phase 2)*; MCP does not carry them. A row declares its params once
 and runs one body whichever transport the call arrived on, so `bookrack
 rpc call <method> '<json>'` over the control socket reaches the same
 code path agents exercise over MCP HTTP, and a read returns the body

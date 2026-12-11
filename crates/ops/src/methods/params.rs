@@ -806,7 +806,10 @@ pub struct MetadataAckParams {
     pub library: String,
 }
 
-/// Arguments for the control plane's `metadata.approve`.
+/// Arguments for the control plane's `metadata.approve` and
+/// `metadata.reopen`: review verbs that may be left unexplained, since
+/// `approve` agrees with what the pipeline judged and `reopen` undoes
+/// an earlier call.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MetadataApproveParams {
     /// Catalog intake id of the book.

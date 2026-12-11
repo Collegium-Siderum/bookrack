@@ -10,6 +10,14 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Added
 
+- **The control plane's `metadata.reopen` returns a book's review row
+  to `pending`.** The paper side's `papers.metadata.reopen` had no book
+  counterpart: a book once acknowledged, approved, or rejected could
+  not be put back on the review queue. `metadata.reopen` takes
+  `{ book, reason?, library }`, the params of `metadata.approve`, and
+  answers as the other review writes do; the reason, when given, lands
+  on the audit row. It is reached with `bookrack rpc call`; MCP does not
+  carry it. See [control-plane.md](docs/control-plane.md).
 - **`daemon.methods` lists the host paths each method takes.** Every
   row gains `locations`, an array of `{ key, access }`: the params keys
   through which the caller names a path on the daemon's host, and

@@ -29,7 +29,7 @@ use bookrack_embed::{Embedder, Result as EmbedResult};
 use bookrack_ops::dto::writes::{
     AcknowledgeMetadataGapRequest, AddContributorRequest, ApproveMetadataRequest,
     ClearMetadataFieldRequest, RejectMetadataRequest, RemoveContributorRequest,
-    SetMetadataFieldRequest, VoidMetadataFieldRequest,
+    ReopenReviewRequest, SetMetadataFieldRequest, VoidMetadataFieldRequest,
 };
 use bookrack_ops::reads::books::{find_books, show_book};
 use bookrack_ops::reads::metadata::show_audit_trail;
@@ -37,7 +37,7 @@ use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{Region, WriteSession};
 use bookrack_ops::writes::metadata::{
     acknowledge_metadata_gap, add_contributor, approve_metadata, clear_metadata_field,
-    reject_metadata, remove_contributor, set_metadata_field, void_metadata_field,
+    reject_metadata, remove_contributor, reopen_review, set_metadata_field, void_metadata_field,
 };
 use bookrack_ops::{Caller, KindStores, Ops, OpsError};
 use tempfile::TempDir;
@@ -516,6 +516,50 @@ async fn reject_records_a_review_and_a_reject_audit_row() {
             .metadata_audit_for_node(book_root_id)
             .expect("audit");
         assert!(audit.iter().any(|r| r.action == "reject"));
+    }
+}
+
+#[tokio::test]
+async fn reopen_returns_an_approved_review_to_pending_and_records_a_reopen_row() {
+    let fx = Fixture::build().await;
+    for kind in KINDS {
+        let id = fx.seed(kind, "sha-reopen");
+        approve_metadata(
+            &mut fx.session(),
+            kind,
+            ApproveMetadataRequest {
+                intake_id: id,
+                reason: None,
+            },
+        )
+        .expect("approve");
+        reopen_review(
+            &mut fx.session(),
+            kind,
+            ReopenReviewRequest {
+                intake_id: id,
+                reason: Some("the title page disagrees".to_string()),
+            },
+        )
+        .expect("reopen");
+        let review = fx
+            .catalog_of(kind)
+            .review(id, kind)
+            .expect("review")
+            .expect("present");
+        assert_eq!(review.status, bookrack_catalog::STATUS_PENDING, "{kind:?}");
+        assert_eq!(review.notes, None, "{kind:?}");
+
+        let reopen = fx
+            .audit_rows(kind, id)
+            .into_iter()
+            .find(|r| r.action == "reopen")
+            .unwrap_or_else(|| panic!("{kind:?}: no reopen audit row"));
+        assert_eq!(
+            reopen.reason.as_deref(),
+            Some("the title page disagrees"),
+            "{kind:?}"
+        );
     }
 }
 
