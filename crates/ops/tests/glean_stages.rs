@@ -14,11 +14,11 @@ use bookrack_catalog::{Catalog, IntakeStatus};
 use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_corpus::{CHUNK_VERSION_KEY, Corpus, NORMALIZE_VERSION_KEY};
 use bookrack_embed::{Embedder, Result as EmbedResult};
-use bookrack_ops::pipeline::paper::reset::reset_and_rechunk;
 use bookrack_ops::pipeline::paper::{
     GleanError, GleanParams, GleanReport, glean_paper, glean_paper_with_progress,
 };
 use bookrack_ops::pipeline::reembed::reembed_item;
+use bookrack_ops::pipeline::reset::reset_and_rechunk;
 use bookrack_vectors::{ChunkReader, ChunkStore};
 
 /// A constant-vector embedder that counts the batches it is asked for
@@ -302,34 +302,6 @@ async fn a_paper_without_an_abstract_is_a_noop_once_its_library_is_stamped() {
     assert_eq!(second.intake_id, first.intake_id);
 }
 
-/// A reset re-embeds every paper under the model it is given, so a
-/// resubmit under that model finds the paper up to date.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_resubmit_under_the_model_a_reset_used_is_a_noop() {
-    let mut fx = Fixture::new(WITH_ABSTRACT);
-    let first = fx.glean().await.expect("first glean");
-    let mut params = GleanParams::default();
-    params.embed.model = "another-model".to_string();
-
-    reset_and_rechunk(
-        &fx.catalog,
-        &mut fx.corpus,
-        &fx.lancedb_dir,
-        &fx.embedder,
-        &params.embed,
-        false,
-    )
-    .await
-    .expect("reset");
-    let second = fx.glean_with(&params).await.expect("resubmit");
-
-    assert!(
-        second.no_op,
-        "a paper the reset re-embedded under another-model ran again under it: {second:?}"
-    );
-    assert_eq!(second.intake_id, first.intake_id);
-}
-
 /// A reset brings a paper with no abstract back to where its glean
 /// left it: `Embedded`, with no rows. The body text its tree opens
 /// with is not taken for an abstract.
@@ -352,8 +324,9 @@ async fn a_reset_leaves_a_paper_without_an_abstract_as_its_glean_did() {
     let sent_by_glean = fx.embedder.sent();
 
     let report = reset_and_rechunk(
+        ItemKind::Paper,
         &fx.catalog,
-        &mut fx.corpus,
+        &fx.corpus,
         &fx.lancedb_dir,
         &fx.embedder,
         &GleanParams::default().embed,

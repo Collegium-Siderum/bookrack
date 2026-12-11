@@ -13,45 +13,11 @@ pub mod index_profile;
 pub mod libraries;
 pub mod papers_corpus;
 pub mod papers_stamps;
-pub mod papers_vectors;
 pub mod remove;
 pub mod remove_paper;
 pub mod stamps;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
-pub mod vectors;
-
-/// Context a vector reset attaches to a failure of the reset itself, as
-/// opposed to the setup ahead of it — opening the stores, resolving the
-/// embedding configuration — naming the stage it stopped in. The
-/// control plane reads it to decide which rerun to offer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResetInterrupted {
-    /// Stopped while clearing the side, before any item waited at
-    /// `Extracted`: only the whole reset again finishes it.
-    WhileClearing,
-    /// Stopped while re-embedding: a resumed reset continues it.
-    WhileRebuilding,
-}
-
-impl From<bookrack_ops::pipeline::common::reset::ResetStage> for ResetInterrupted {
-    fn from(stage: bookrack_ops::pipeline::common::reset::ResetStage) -> Self {
-        use bookrack_ops::pipeline::common::reset::ResetStage;
-        match stage {
-            ResetStage::Clearing => ResetInterrupted::WhileClearing,
-            ResetStage::Rebuilding => ResetInterrupted::WhileRebuilding,
-        }
-    }
-}
-
-impl std::fmt::Display for ResetInterrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            ResetInterrupted::WhileClearing => "reset stopped while clearing the library",
-            ResetInterrupted::WhileRebuilding => "reset did not finish",
-        })
-    }
-}
 
 #[cfg(test)]
 mod tests {

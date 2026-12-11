@@ -45,6 +45,21 @@ pub fn effective_embedder(
     Ok((embed_cfg, client))
 }
 
+/// The embed configuration `cfg`'s library is built with, read afresh,
+/// and a client for it, once the dimension its index profile declares
+/// has been checked against the backend with
+/// [`refuse_dimension_mismatch`]: the embedder a vector reset rebuilds
+/// the vectors with.
+pub async fn checked_embedder(
+    cfg: &Config,
+    daemon: &DaemonConfig,
+) -> Result<(EmbedConfig, OllamaEmbedClient)> {
+    let (embed_cfg, declaration) = crate::profile::effective_embed_declaration(cfg, daemon)?;
+    let client = embedder(&embed_cfg)?;
+    refuse_dimension_mismatch(&client, &embed_cfg.model, declaration.as_ref()).await?;
+    Ok((embed_cfg, client))
+}
+
 /// Refuse when the backend's output dimension for `model` differs from
 /// the one `declared` names. `None` — no profile in effect — has nothing
 /// to compare and passes.

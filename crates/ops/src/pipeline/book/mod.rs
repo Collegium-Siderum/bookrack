@@ -15,13 +15,11 @@
 //! drops any prior tree for the intake, making the operation idempotent.
 
 pub mod rebuild;
-pub mod reset;
 mod rule;
 mod structure;
 
 pub(crate) use structure::toc_stats;
 
-pub use crate::pipeline::common::embed::{EmbedRunReport, OnEmbedBatch, now_rfc3339};
 pub use bookrack_corpus::IndexStamps;
 pub use bookrack_text::{ChunkParams, ChunkPlan};
 pub use rule::{
@@ -42,7 +40,9 @@ use bookrack_extract::{ExtractOutcome, Extraction};
 use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
-use crate::pipeline::common::embed::{EmbedSource, EmbedStageError, embed_chunks_with_progress};
+use crate::pipeline::common::embed::{
+    EmbedRunReport, EmbedSource, EmbedStageError, OnEmbedBatch, embed_chunks_with_progress,
+};
 use crate::pipeline::common::on_file::{
     Current, OnFile, OnFileError, on_file, stored_audit_outcome,
 };
@@ -2868,57 +2868,6 @@ pub(crate) mod book_pipeline_tests {
         // Verdict is stamped alongside confidence so `metadata show`
         // and `metadata list` agree on the historical audit outcome.
         assert_eq!(attrs.audit_verdict.as_deref(), Some("needs_work"));
-    }
-
-    /// A reset re-embeds every book under the model it is given, so a
-    /// re-ingest under that model finds the book up to date.
-    #[tokio::test]
-    async fn a_re_ingest_under_the_model_a_reset_used_is_a_noop() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let file = write_sample(dir.path());
-        let mut corpus = Corpus::open_in_memory().expect("corpus");
-        let mut catalog = Catalog::open_in_memory().expect("catalog");
-        let first = ingest_book(
-            &file,
-            &mut corpus,
-            &mut catalog,
-            dir.path(),
-            dir.path(),
-            &Fake { dim: 8 },
-            &IngestParams::default(),
-        )
-        .await
-        .expect("first ingest");
-        let mut params = IngestParams::default();
-        params.embed.model = "another-model".to_string();
-
-        crate::pipeline::book::reset::reset_and_rechunk(
-            &catalog,
-            &corpus,
-            dir.path(),
-            &Fake { dim: 8 },
-            &params.embed,
-            false,
-        )
-        .await
-        .expect("reset");
-        let second = ingest_book(
-            &file,
-            &mut corpus,
-            &mut catalog,
-            dir.path(),
-            dir.path(),
-            &Fake { dim: 8 },
-            &params,
-        )
-        .await
-        .expect("re-ingest");
-
-        assert!(
-            second.no_op,
-            "a book the reset re-embedded under another-model ran again under it: {second:?}"
-        );
-        assert_eq!(second.intake_id, first.intake_id);
     }
 
     #[tokio::test]

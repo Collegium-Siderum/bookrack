@@ -121,11 +121,9 @@ paths = [
   "crates/runtime/src/cmd/libraries.rs",
   "crates/runtime/src/cmd/papers_corpus.rs",
   "crates/runtime/src/cmd/papers_stamps.rs",
-  "crates/runtime/src/cmd/papers_vectors.rs",
   "crates/runtime/src/cmd/remove.rs",
   "crates/runtime/src/cmd/remove_paper.rs",
   "crates/runtime/src/cmd/stamps.rs",
-  "crates/runtime/src/cmd/vectors.rs",
 ]
 reason = "transitional"
 exit = "command bodies live in ops"
@@ -196,10 +194,6 @@ site = "crates/cli/src/distill_cmd.rs::write_distill_audit"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/paper/reset.rs::clear"
-access = "write"
-
-[[write_door]]
 site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
 access = "write"
 
@@ -208,7 +202,23 @@ site = "crates/ops/src/pipeline/reembed.rs::execute_pinned"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/book/reset.rs::clear"
+site = "crates/ops/src/pipeline/reset.rs::clear"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/reset.rs::execute"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/vectors.rs::drop_ann"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/vectors.rs::open_ann_store_for_write"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/vectors.rs::rebuild_ann"
 access = "write"
 
 [[write_door]]
@@ -276,22 +286,6 @@ site = "crates/runtime/src/cmd/papers_stamps.rs::reconcile"
 access = "write"
 
 [[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::drop"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::open_ann_store_for_write"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::rebuild"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::reset"
-access = "write"
-
-[[write_door]]
 site = "crates/runtime/src/cmd/remove.rs::execute_remove_from_plan"
 access = "write"
 
@@ -301,22 +295,6 @@ access = "write"
 
 [[write_door]]
 site = "crates/runtime/src/cmd/stamps.rs::reconcile"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::drop"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::open_ann_store_for_write"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::rebuild"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::reset"
 access = "write"
 
 [[write_door]]
@@ -351,17 +329,6 @@ summary = "index stamp command bodies, one per kind"
 sites = [
   "crates/runtime/src/cmd/stamps.rs",
   "crates/runtime/src/cmd/papers_stamps.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
-id = "runtime-cmd-vectors"
-summary = "vector maintenance command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/vectors.rs",
-  "crates/runtime/src/cmd/papers_vectors.rs",
 ]
 reason = "transitional"
 agreement = "unverified"
@@ -406,17 +373,6 @@ summary = "stamp control-plane handlers, one file per kind"
 sites = [
   "crates/runtime/src/control/methods/stamps.rs",
   "crates/runtime/src/control/methods/papers_stamps.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
-id = "control-vectors"
-summary = "vector control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/vectors.rs",
-  "crates/runtime/src/control/methods/papers_vectors.rs",
 ]
 reason = "transitional"
 agreement = "unverified"
@@ -548,18 +504,6 @@ sites = [
 ]
 reason = "transitional"
 detail = "the book side compares a source behind on the extractor alone with its envelope and restamps it; the paper side has an identify stage and reruns in full"
-agreement = "divergent"
-exit = "the pipeline takes the kind as a parameter"
-
-[[parallel]]
-id = "pipeline-reset"
-summary = "vector reset, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/reset.rs",
-  "crates/ops/src/pipeline/paper/reset.rs",
-]
-reason = "transitional"
-detail = "the destructive part differs only in the kind; each side derives the chunks to re-embed from its own kind's tree. With nothing to chunk the two part on purpose: a paper without an abstract ends Embedded with no rows, as its glean leaves it, while a book stays Extracted, since its ingest refuses a tree without prose"
 agreement = "divergent"
 exit = "the pipeline takes the kind as a parameter"
 

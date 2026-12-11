@@ -6,6 +6,5 @@
 pub mod embed;
 pub(crate) mod on_file;
 pub(crate) mod overrides;
-pub mod reset;
 pub mod stamps;
 pub(crate) mod trail;

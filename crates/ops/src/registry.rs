@@ -19,7 +19,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use crate::pipeline::book::{IngestParams, IngestReport, OnEmbedBatch, RuleIngestParams};
+use crate::pipeline::book::{IngestParams, IngestReport, RuleIngestParams};
+use crate::pipeline::common::embed::OnEmbedBatch;
 use crate::pipeline::paper::{GleanParams, GleanReport};
 use bookrack_catalog::Catalog;
 use bookrack_config::Config;

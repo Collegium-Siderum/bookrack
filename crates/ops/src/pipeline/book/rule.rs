@@ -16,9 +16,10 @@ use bookrack_extract::Extraction;
 use bookrack_extract::rule::{RuleFile, RuleKind, UnitsBy};
 
 use crate::pipeline::book::{
-    IngestError, IngestParams, IngestReport, OnEmbedBatch, Result, Staged, audit,
-    finish_extraction_ingest, new_run_id, noop_report, sha256_hex,
+    IngestError, IngestParams, IngestReport, Result, Staged, audit, finish_extraction_ingest,
+    new_run_id, noop_report, sha256_hex,
 };
+use crate::pipeline::common::embed::OnEmbedBatch;
 use crate::pipeline::common::on_file::{OnFile, on_file};
 
 /// What one [`ingest_rule`] run is told beyond the rule file itself.

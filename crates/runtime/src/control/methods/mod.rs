@@ -82,7 +82,6 @@ pub mod meta;
 pub mod papers_corpus;
 pub mod papers_remove;
 pub mod papers_stamps;
-pub mod papers_vectors;
 pub mod queue_writes;
 pub mod reads;
 pub mod remove;
@@ -194,13 +193,13 @@ use libraries::LibraryForkParams;
 use papers_corpus::PapersCorpusRebuildParams;
 use papers_remove::PapersRemoveParams;
 use papers_stamps::ReconcileParams as PaperStampsReconcileParams;
-use papers_vectors::{
-    PapersVectorsDropParams, PapersVectorsRebuildParams, PapersVectorsReembedParams,
-    PapersVectorsResetParams,
-};
 use remove::RemoveParams;
 use stamps::ReconcileParams as BookStampsReconcileParams;
-use vectors::{VectorsDropParams, VectorsRebuildParams, VectorsReembedParams, VectorsResetParams};
+use vectors::{
+    PapersVectorsDropParams, PapersVectorsRebuildParams, PapersVectorsReembedParams,
+    PapersVectorsResetParams, VectorsDropParams, VectorsRebuildParams, VectorsReembedParams,
+    VectorsResetParams,
+};
 use verify::VerifyParams;
 
 /// Single source of truth for every control-plane method the host
@@ -408,13 +407,13 @@ methods! {
     write queue    async   routed(PapersCorpusRebuildParams)
         "papers.corpus_rebuild" => papers_corpus::rebuild,
     write queue    async   routed(PapersVectorsRebuildParams)
-        "papers.vectors_rebuild" => papers_vectors::rebuild,
+        "papers.vectors_rebuild" => vectors::papers_rebuild,
     write queue    async   routed(PapersVectorsReembedParams)
-        "papers.vectors_reembed" => papers_vectors::reembed,
+        "papers.vectors_reembed" => vectors::papers_reembed,
     write queue    async   routed(PapersVectorsResetParams)
-        "papers.vectors_reset" => papers_vectors::reset,
+        "papers.vectors_reset" => vectors::papers_reset,
     write queue    async   routed(PapersVectorsDropParams)
-        "papers.vectors_drop" => papers_vectors::drop_index,
+        "papers.vectors_drop" => vectors::papers_drop,
     write queue    async   routed(PaperStampsReconcileParams)
         "papers.stamps_reconcile" => papers_stamps::reconcile,
 

@@ -32,11 +32,12 @@ use bookrack_embed::Embedder;
 use bookrack_extract::EXTRACTOR_VERSION;
 use bookrack_text::ChunkPlan;
 use bookrack_vectors::{ChunkReader, ChunkRow, VectorsError};
-use eyre::{Context, Result, eyre};
+use eyre::{Context, Result};
 
 use crate::pipeline::book::{IngestError, maintenance_run_id};
 use crate::pipeline::common::embed::{EmbedRunReport, EmbedSource, EmbedStageError, embed_chunks};
 use crate::pipeline::common::trail::audit_as;
+use crate::pipeline::no_vector_store;
 use crate::pipeline::paper::GleanError;
 use crate::pipeline_runs::{close_run, open_run};
 use crate::reads::view::KindStores;
@@ -322,12 +323,6 @@ impl KindReembed for GleanError {
     }
 }
 
-/// The failure of a call naming the reference kind, whose entries have
-/// no chunks to re-embed.
-fn no_vector_store() -> eyre::Report {
-    eyre!("the reference kind has no vector store")
-}
-
 /// The stores `cfg`'s data root holds for `K`'s kind.
 fn stores_of<K: KindReembed>(cfg: &Config) -> Result<KindStores> {
     KindStores::from_config(cfg, K::KIND).ok_or_else(no_vector_store)
@@ -607,6 +602,7 @@ mod tests {
     use bookrack_vectors::ChunkStore;
 
     use crate::pipeline::common::stamps::current_index_stamps;
+    use crate::pipeline::test_roots::{empty_root, runs, store_files};
 
     /// One kind's fixture for the tests both kinds run, with what the
     /// kind writes and refuses written out by hand.
@@ -1193,42 +1189,6 @@ mod tests {
             !lancedb_dir.exists(),
             "reembedding created the vector table it found missing",
         );
-    }
-
-    /// A data root with nothing under it.
-    fn empty_root() -> (tempfile::TempDir, Config) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::new(dir.path().to_path_buf());
-        (dir, cfg)
-    }
-
-    /// The stores sitting directly under `root`, sorted: every `*.db`
-    /// file and every `lancedb*` directory. SQLite's `-shm` / `-wal`
-    /// sidecars are left out, since a read-only connection to a WAL
-    /// database creates them.
-    fn store_files(root: &Path) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(root) else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".db") || name.starts_with("lancedb"))
-            .collect();
-        names.sort();
-        names
-    }
-
-    /// The command and status of every run `kind`'s catalog registers.
-    fn runs(cfg: &Config, kind: ItemKind) -> Vec<(String, Option<String>)> {
-        let stores = KindStores::from_config(cfg, kind).expect("a kind with stores");
-        let catalog = Catalog::open_read_only(&stores.catalog_db).expect("open read-only");
-        catalog
-            .list_pipeline_runs(None, None)
-            .expect("list pipeline_runs")
-            .into_iter()
-            .map(|run| (run.command, run.status))
-            .collect()
     }
 
     /// The pass registers on its execute leg, on the kind's own catalog

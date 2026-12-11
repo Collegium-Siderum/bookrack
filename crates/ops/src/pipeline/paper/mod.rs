@@ -40,7 +40,6 @@ use crate::pipeline::common::trail::audit_as;
 pub mod audit;
 pub mod identify;
 pub mod rebuild;
-pub mod reset;
 
 pub use bookrack_text::ChunkParams;
 

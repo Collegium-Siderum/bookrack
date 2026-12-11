@@ -8,3 +8,13 @@ pub mod dryrun;
 pub mod paper;
 pub mod reaudit;
 pub mod reembed;
+pub mod reset;
+#[cfg(test)]
+pub(crate) mod test_roots;
+pub mod vectors;
+
+/// The failure of a call naming the reference kind, whose entries have
+/// no chunks and no vector store.
+pub(crate) fn no_vector_store() -> eyre::Report {
+    eyre::eyre!("the reference kind has no vector store")
+}

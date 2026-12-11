@@ -51,6 +51,11 @@
 //! attaches the step beside the kind it chose. That is the classifier
 //! stating what its own judgement implies, not the leaf inventing facts
 //! about itself: the summary stays the leaf's flattened chain.
+//!
+//! The rerun a vector reset that stopped partway calls for is worded
+//! here too, by [`reset_rerun_step`]: the stage the reset stopped in
+//! decides it, and a transport appends it after the hint the failure's
+//! own judgement writes.
 
 use std::error::Error;
 use std::ops::ControlFlow;
@@ -73,6 +78,7 @@ use crate::input_error::CmdInputError;
 use crate::methods::params::ParamsError;
 use crate::pipeline::book::IngestError;
 use crate::pipeline::paper::GleanError;
+use crate::pipeline::reset::ResetInterrupted;
 use crate::reads::reference::ReferenceError;
 use crate::registry::RegistryError;
 use crate::state_error::CmdStateError;
@@ -264,6 +270,33 @@ fn retired_labels_problem(
     .hint(format!(
         "This build cannot open the catalog, and no step repairs it in place. {removal}"
     ))
+}
+
+/// The step a reset that stopped while re-embedding leaves the operator.
+pub const RESET_RESUME_STEP: &str =
+    "Once the cause is addressed, rerun the reset with `--resume` to continue where it stopped.";
+
+/// The step a reset that stopped while clearing the library leaves the
+/// operator: no item waits at `Extracted` for a resume to pick up.
+pub const RESET_RESTART_STEP: &str = "Once the cause is addressed, run the whole reset again: it \
+                                      stopped before re-embedding began, so a resumed reset \
+                                      would find nothing to continue.";
+
+/// The rerun a vector reset that failed with `err` calls for, by the
+/// stage it stopped in: a resumed reset after a stop while re-embedding,
+/// the whole reset again after a stop while clearing. `None` when the
+/// chain carries no [`ResetInterrupted`]: a failure while setting the
+/// reset up changed nothing, so it calls for no rerun beyond its own
+/// hint.
+///
+/// The step goes after the hint the failure's own judgement writes; it
+/// does not change that judgement.
+pub fn reset_rerun_step(err: &Report) -> Option<&'static str> {
+    err.downcast_ref::<ResetInterrupted>()
+        .map(|stopped| match stopped {
+            ResetInterrupted::WhileClearing => RESET_RESTART_STEP,
+            ResetInterrupted::WhileRebuilding => RESET_RESUME_STEP,
+        })
 }
 
 /// Judge a reference read or write failure.
