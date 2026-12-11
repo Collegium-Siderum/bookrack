@@ -115,11 +115,9 @@ exit = "diagnose is called through ops"
 
 [[file]]
 paths = [
-  "crates/runtime/src/cmd/corpus.rs",
   "crates/runtime/src/cmd/diagnose.rs",
   "crates/runtime/src/cmd/index_profile.rs",
   "crates/runtime/src/cmd/libraries.rs",
-  "crates/runtime/src/cmd/papers_corpus.rs",
   "crates/runtime/src/cmd/papers_stamps.rs",
   "crates/runtime/src/cmd/remove.rs",
   "crates/runtime/src/cmd/remove_paper.rs",
@@ -195,6 +193,10 @@ access = "write"
 
 [[write_door]]
 site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/rebuild.rs::execute"
 access = "write"
 
 [[write_door]]
@@ -274,14 +276,6 @@ site = "crates/ops/src/writes/metadata.rs::void_metadata_field"
 access = "write"
 
 [[write_door]]
-site = "crates/runtime/src/cmd/corpus.rs::execute_rebuild_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_corpus.rs::execute_rebuild_from_plan"
-access = "write"
-
-[[write_door]]
 site = "crates/runtime/src/cmd/papers_stamps.rs::reconcile"
 access = "write"
 
@@ -313,17 +307,6 @@ access = "write"
 # line `// Parallel implementation: <id>.`
 
 [[parallel]]
-id = "runtime-cmd-corpus"
-summary = "corpus rebuild command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/corpus.rs",
-  "crates/runtime/src/cmd/papers_corpus.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
 id = "runtime-cmd-stamps"
 summary = "index stamp command bodies, one per kind"
 sites = [
@@ -344,17 +327,6 @@ sites = [
 reason = "transitional"
 agreement = "unverified"
 exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
-id = "control-corpus"
-summary = "corpus control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/corpus.rs",
-  "crates/runtime/src/control/methods/papers_corpus.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
 
 [[parallel]]
 id = "control-remove"
@@ -505,17 +477,6 @@ sites = [
 reason = "transitional"
 detail = "the book side compares a source behind on the extractor alone with its envelope and restamps it; the paper side has an identify stage and reruns in full"
 agreement = "divergent"
-exit = "the pipeline takes the kind as a parameter"
-
-[[parallel]]
-id = "pipeline-rebuild"
-summary = "corpus rebuild from envelopes, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/rebuild.rs",
-  "crates/ops/src/pipeline/paper/rebuild.rs",
-]
-reason = "transitional"
-agreement = "unverified"
 exit = "the pipeline takes the kind as a parameter"
 
 [[parallel]]

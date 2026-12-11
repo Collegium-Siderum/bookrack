@@ -79,7 +79,6 @@ pub mod libraries;
 mod library;
 pub mod logs;
 pub mod meta;
-pub mod papers_corpus;
 pub mod papers_remove;
 pub mod papers_stamps;
 pub mod queue_writes;
@@ -186,11 +185,10 @@ pub enum DispatchOutcome {
 // Params types the table below names. Importing them keeps each row
 // on one line; the module each belongs to is the module that owns the
 // handler beside it.
-use corpus::CorpusRebuildParams;
+use corpus::{CorpusRebuildParams, PapersCorpusRebuildParams};
 use glean::GleanSubmitParams;
 use ingest::IngestSubmitParams;
 use libraries::LibraryForkParams;
-use papers_corpus::PapersCorpusRebuildParams;
 use papers_remove::PapersRemoveParams;
 use papers_stamps::ReconcileParams as PaperStampsReconcileParams;
 use remove::RemoveParams;
@@ -405,7 +403,7 @@ methods! {
     // paper maintenance triplet
     write queue    async   routed(PapersRemoveParams) "papers.remove" => papers_remove::run,
     write queue    async   routed(PapersCorpusRebuildParams)
-        "papers.corpus_rebuild" => papers_corpus::rebuild,
+        "papers.corpus_rebuild" => corpus::papers_rebuild,
     write queue    async   routed(PapersVectorsRebuildParams)
         "papers.vectors_rebuild" => vectors::papers_rebuild,
     write queue    async   routed(PapersVectorsReembedParams)
@@ -761,6 +759,20 @@ pub(crate) fn ok_reply<T: serde::Serialize>(report: &T) -> Result<Value, RpcErro
     };
     map.insert("ok".to_string(), Value::Bool(true));
     Ok(value)
+}
+
+/// Read a method's params as `T`, or `T::default()` when the request
+/// carries none or `null`. A value that does not deserialize is
+/// [`INVALID_PARAMS`], naming `method`.
+pub(crate) fn parse_params<T: serde::de::DeserializeOwned + Default>(
+    params: &Option<Value>,
+    method: &str,
+) -> Result<T, RpcError> {
+    match params {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid {method} params: {e}"))),
+        _ => Ok(T::default()),
+    }
 }
 
 /// Reject a destructive RPC with [`CONFIRMATION_REQUIRED`] unless the

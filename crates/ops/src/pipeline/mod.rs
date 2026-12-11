@@ -7,6 +7,7 @@ pub mod common;
 pub mod dryrun;
 pub mod paper;
 pub mod reaudit;
+pub mod rebuild;
 pub mod reembed;
 pub mod reset;
 #[cfg(test)]
@@ -17,4 +18,10 @@ pub mod vectors;
 /// no chunks and no vector store.
 pub(crate) fn no_vector_store() -> eyre::Report {
     eyre::eyre!("the reference kind has no vector store")
+}
+
+/// The failure of a call naming the reference kind, whose entries have
+/// no corpus tree of their own.
+pub(crate) fn no_corpus() -> eyre::Report {
+    eyre::eyre!("the reference kind has no corpus")
 }

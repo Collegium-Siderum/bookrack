@@ -16,11 +16,10 @@
 use bookrack_core::ItemKind;
 use bookrack_ops::error_class::reset_rerun_step;
 use bookrack_ops::pipeline::{reembed, reset, vectors};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{MethodContext, ok_reply, require_yes, run_dry_run, run_write};
+use super::{MethodContext, ok_reply, parse_params, require_yes, run_dry_run, run_write};
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::control::plan_registry::PlanId;
@@ -75,7 +74,7 @@ struct RebuildCall {
 
 /// `vectors.rebuild`: the book index.
 pub async fn rebuild(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: VectorsRebuildParams = parse(params, "vectors.rebuild")?;
+    let parsed: VectorsRebuildParams = parse_params(params, "vectors.rebuild")?;
     let call = RebuildCall {
         library: parsed.library,
         ann_kind: parsed.kind,
@@ -93,7 +92,7 @@ pub async fn papers_rebuild(
     params: &Option<Value>,
     ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
-    let parsed: PapersVectorsRebuildParams = parse(params, "papers.vectors_rebuild")?;
+    let parsed: PapersVectorsRebuildParams = parse_params(params, "papers.vectors_rebuild")?;
     let call = RebuildCall {
         library: parsed.library,
         ann_kind: parsed.kind,
@@ -193,7 +192,7 @@ struct RegisteredReembedPlan {
 
 /// `vectors.reembed`: re-embed books.
 pub async fn reembed(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: VectorsReembedParams = parse(params, "vectors.reembed")?;
+    let parsed: VectorsReembedParams = parse_params(params, "vectors.reembed")?;
     let call = ReembedCall {
         library: parsed.library,
         only: parsed.book,
@@ -210,7 +209,7 @@ pub async fn papers_reembed(
     params: &Option<Value>,
     ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
-    let parsed: PapersVectorsReembedParams = parse(params, "papers.vectors_reembed")?;
+    let parsed: PapersVectorsReembedParams = parse_params(params, "papers.vectors_reembed")?;
     let call = ReembedCall {
         library: parsed.library,
         only: parsed.paper,
@@ -347,7 +346,7 @@ pub struct PapersVectorsResetParams {
 
 /// `vectors.reset`: reset the book vectors.
 pub async fn reset(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: VectorsResetParams = parse(params, "vectors.reset")?;
+    let parsed: VectorsResetParams = parse_params(params, "vectors.reset")?;
     reset_kind(
         ctx,
         ItemKind::Book,
@@ -361,7 +360,7 @@ pub async fn reset(params: &Option<Value>, ctx: &MethodContext) -> Result<Value,
 
 /// `papers.vectors_reset`: reset the paper vectors.
 pub async fn papers_reset(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: PapersVectorsResetParams = parse(params, "papers.vectors_reset")?;
+    let parsed: PapersVectorsResetParams = parse_params(params, "papers.vectors_reset")?;
     reset_kind(
         ctx,
         ItemKind::Paper,
@@ -412,7 +411,7 @@ pub struct PapersVectorsDropParams {
 
 /// `vectors.drop`: drop the book index.
 pub async fn drop_index(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: VectorsDropParams = parse(params, "vectors.drop")?;
+    let parsed: VectorsDropParams = parse_params(params, "vectors.drop")?;
     drop_kind(
         ctx,
         ItemKind::Book,
@@ -425,7 +424,7 @@ pub async fn drop_index(params: &Option<Value>, ctx: &MethodContext) -> Result<V
 
 /// `papers.vectors_drop`: drop the paper index.
 pub async fn papers_drop(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: PapersVectorsDropParams = parse(params, "papers.vectors_drop")?;
+    let parsed: PapersVectorsDropParams = parse_params(params, "papers.vectors_drop")?;
     drop_kind(
         ctx,
         ItemKind::Paper,
@@ -453,17 +452,6 @@ async fn drop_kind(
         ok_reply(&report)
     })
     .await
-}
-
-fn parse<T: DeserializeOwned + Default>(
-    params: &Option<Value>,
-    method: &str,
-) -> Result<T, RpcError> {
-    match params {
-        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-            .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid {method} params: {e}"))),
-        _ => Ok(T::default()),
-    }
 }
 
 /// Map a reset failure like any other handler error, then add the rerun

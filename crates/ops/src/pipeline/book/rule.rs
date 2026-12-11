@@ -480,8 +480,8 @@ mod tests {
     use super::*;
     use crate::pipeline::book::book_pipeline_tests::{Fake, Offline, rewrite_envelope};
     use crate::pipeline::book::plan_book_chunks;
-    use crate::pipeline::book::rebuild::{RebuildParams, rebuild_from_intakes};
     use crate::pipeline::reaudit;
+    use crate::pipeline::rebuild::{RebuildParams, rebuild_from_intakes};
     use bookrack_catalog::{IntakeFilter, NewIntake};
     use bookrack_core::Explain;
     use bookrack_extract::rule::RULE_ENGINE_VERSION;
@@ -1489,9 +1489,13 @@ language = \"en\"
         let report = bench.plain(&rule).await;
         std::fs::remove_dir_all(bench.material()).expect("remove material");
 
-        let rebuilt =
-            rebuild_from_intakes(&mut bench.corpus, &bench.catalog, &RebuildParams::default())
-                .expect("rebuild");
+        let rebuilt = rebuild_from_intakes(
+            ItemKind::Book,
+            &mut bench.corpus,
+            &bench.catalog,
+            &RebuildParams::default(),
+        )
+        .expect("rebuild");
         assert_eq!(rebuilt.rebuilt, [report.intake_id]);
         assert!(rebuilt.missing_envelope.is_empty() && rebuilt.failed.is_empty());
     }

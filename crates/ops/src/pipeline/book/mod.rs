@@ -14,7 +14,6 @@
 //! re-ingest of the same file reproduces identical ids; STRUCTURE first
 //! drops any prior tree for the intake, making the operation idempotent.
 
-pub mod rebuild;
 mod rule;
 mod structure;
 
@@ -3617,10 +3616,11 @@ pub(crate) mod book_pipeline_tests {
         );
 
         std::fs::remove_dir(&canonical).expect("unblock the canonical path");
-        let rebuilt = crate::pipeline::book::rebuild::rebuild_from_intakes(
+        let rebuilt = crate::pipeline::rebuild::rebuild_from_intakes(
+            ItemKind::Book,
             &mut corpus,
             &catalog,
-            &crate::pipeline::book::rebuild::RebuildParams::default(),
+            &crate::pipeline::rebuild::RebuildParams::default(),
         )
         .expect("rebuild");
         assert_eq!(rebuilt.missing_envelope, [first.intake_id]);
@@ -3780,10 +3780,11 @@ pub(crate) mod book_pipeline_tests {
                 .exists(),
             "no envelope may describe a tree that was never built"
         );
-        let rebuilt = crate::pipeline::book::rebuild::rebuild_from_intakes(
+        let rebuilt = crate::pipeline::rebuild::rebuild_from_intakes(
+            ItemKind::Book,
             &mut corpus,
             &catalog,
-            &crate::pipeline::book::rebuild::RebuildParams {
+            &crate::pipeline::rebuild::RebuildParams {
                 dry_run: true,
                 ..Default::default()
             },
@@ -4129,10 +4130,11 @@ pub(crate) mod book_pipeline_tests {
         let (first, stale) =
             ingest_then_mark_stale(&file, dir.path(), &mut corpus, &mut catalog).await;
 
-        let rebuilt = crate::pipeline::book::rebuild::rebuild_from_intakes(
+        let rebuilt = crate::pipeline::rebuild::rebuild_from_intakes(
+            ItemKind::Book,
             &mut corpus,
             &catalog,
-            &crate::pipeline::book::rebuild::RebuildParams {
+            &crate::pipeline::rebuild::RebuildParams {
                 stale_only: true,
                 ..Default::default()
             },

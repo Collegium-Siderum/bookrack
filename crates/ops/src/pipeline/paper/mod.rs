@@ -39,7 +39,6 @@ use crate::pipeline::common::trail::{audit_as, set_state};
 
 pub mod audit;
 pub mod identify;
-pub mod rebuild;
 
 pub use bookrack_text::ChunkParams;
 

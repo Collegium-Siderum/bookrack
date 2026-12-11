@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `corpus.rebuild` JSON-RPC handler.
+//! `corpus.rebuild` and `papers.corpus_rebuild` JSON-RPC handlers.
 //!
 //! The control plane never prompts on the caller's behalf. A
 //! destructive rebuild runs as two RPCs: the first carries
@@ -10,17 +10,21 @@
 //! and `plan_id = <id>`, the daemon consumes the registered plan,
 //! and the execute leg acts on the exact pinned target set —
 //! independent of any catalog drift between the two RPCs.
+//!
+//! Each method keeps its own params type; one body serves both kinds,
+//! given the [`ItemKind`] and the method name.
 
-// Parallel implementation: control-corpus.
-
+use bookrack_core::ItemKind;
+use bookrack_ops::pipeline::rebuild::{self, ExecuteRebuildOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{MethodContext, require_yes, run_dry_run, run_write};
-use crate::cmd::corpus;
+use super::{MethodContext, parse_params, require_yes, run_dry_run, run_write};
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::control::plan_registry::PlanId;
+use crate::embed_helpers::embedder;
+use crate::profile::effective_embed_config;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct CorpusRebuildParams {
@@ -43,65 +47,131 @@ pub struct CorpusRebuildParams {
     library: String,
 }
 
-/// Serialized form of a registered `corpus.rebuild` plan. The
-/// pinned set is the dry-run report's `rebuilt` bucket; the
-/// include_vectors flag is captured because it shapes the execute
-/// leg's sidecar work (stamp vs reembed) and would otherwise need
-/// the client to re-send the original params verbatim.
+#[derive(Debug, Default, Deserialize)]
+pub struct PapersCorpusRebuildParams {
+    #[serde(default)]
+    include_vectors: bool,
+    #[serde(default)]
+    paper: Option<i64>,
+    #[serde(default)]
+    stale_only: bool,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    yes: bool,
+    /// Returned by the dry-run leg and presented by the execute leg
+    /// to commit the exact plan the operator confirmed. Required on
+    /// execute; the call returns INVALID_PARAMS when this is absent.
+    #[serde(default)]
+    plan_id: Option<String>,
+    /// The library this call acts on.
+    library: String,
+}
+
+/// One rebuild leg, as either kind's params resolve to it.
+struct RebuildCall {
+    library: String,
+    /// The one intake the dry-run leg plans, when named.
+    only: Option<i64>,
+    include_vectors: bool,
+    stale_only: bool,
+    dry_run: bool,
+    yes: bool,
+    plan_id: Option<String>,
+}
+
+/// Serialized form of a registered rebuild plan. The pinned set is the
+/// dry-run report's `rebuilt` bucket; the include_vectors flag is
+/// captured because it shapes the execute leg's sidecar work (stamp vs
+/// reembed) and would otherwise need the client to re-send the original
+/// params verbatim.
 #[derive(Debug, Serialize, Deserialize)]
 struct RegisteredRebuildPlan {
     pinned_ids: Vec<i64>,
     include_vectors: bool,
 }
 
+/// `corpus.rebuild`: rebuild the book corpus.
 pub async fn rebuild(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: CorpusRebuildParams = match params {
-        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
-            RpcError::new(
-                INVALID_PARAMS,
-                format!("invalid corpus.rebuild params: {e}"),
-            )
-        })?,
-        _ => CorpusRebuildParams::default(),
+    let parsed: CorpusRebuildParams = parse_params(params, "corpus.rebuild")?;
+    let call = RebuildCall {
+        library: parsed.library,
+        only: parsed.book,
+        include_vectors: parsed.include_vectors,
+        stale_only: parsed.stale_only,
+        dry_run: parsed.dry_run,
+        yes: parsed.yes,
+        plan_id: parsed.plan_id,
     };
-    require_yes("corpus.rebuild", parsed.yes, parsed.dry_run)?;
+    rebuild_kind(ctx, ItemKind::Book, "corpus.rebuild", call).await
+}
 
-    if parsed.dry_run {
-        return rebuild_dry_run(parsed, ctx).await;
+/// `papers.corpus_rebuild`: rebuild the paper corpus.
+pub async fn papers_rebuild(
+    params: &Option<Value>,
+    ctx: &MethodContext,
+) -> Result<Value, RpcError> {
+    let parsed: PapersCorpusRebuildParams = parse_params(params, "papers.corpus_rebuild")?;
+    let call = RebuildCall {
+        library: parsed.library,
+        only: parsed.paper,
+        include_vectors: parsed.include_vectors,
+        stale_only: parsed.stale_only,
+        dry_run: parsed.dry_run,
+        yes: parsed.yes,
+        plan_id: parsed.plan_id,
+    };
+    rebuild_kind(ctx, ItemKind::Paper, "papers.corpus_rebuild", call).await
+}
+
+async fn rebuild_kind(
+    ctx: &MethodContext,
+    kind: ItemKind,
+    method: &'static str,
+    call: RebuildCall,
+) -> Result<Value, RpcError> {
+    require_yes(method, call.yes, call.dry_run)?;
+
+    if call.dry_run {
+        return rebuild_dry_run(ctx, kind, method, call).await;
     }
-    match parsed.plan_id.as_deref() {
-        Some(id) => run_execute_from_plan(id.to_string(), parsed.library.as_str(), ctx).await,
+    match call.plan_id {
+        Some(id) => run_execute_from_plan(ctx, kind, method, id, call.library.as_str()).await,
         None => Err(RpcError::new(
             INVALID_PARAMS,
-            "corpus.rebuild: plan_id required on execute; call with dry_run=true first \
-             and present the returned plan_id",
+            format!(
+                "{method}: plan_id required on execute; call with dry_run=true first and \
+                 present the returned plan_id"
+            ),
         )),
     }
 }
 
 async fn rebuild_dry_run(
-    parsed: CorpusRebuildParams,
     ctx: &MethodContext,
+    kind: ItemKind,
+    method: &'static str,
+    call: RebuildCall,
 ) -> Result<Value, RpcError> {
     let handle = ctx
         .registry
-        .get(parsed.library.as_str())
+        .get(call.library.as_str())
         .map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     let library_name = handle.name().to_string();
     let registry = ctx.plan_registry.clone();
-    let include_vectors = parsed.include_vectors;
-    let book = parsed.book;
-    let stale_only = parsed.stale_only;
+    let include_vectors = call.include_vectors;
+    let only = call.only;
+    let stale_only = call.stale_only;
     run_dry_run(ctx, &handle, async move |_session| {
-        let report = corpus::plan_rebuild(&cfg, book, stale_only)
-            .map_err(|e| handler_err("corpus.rebuild", e))?;
+        let report = rebuild::plan_rebuild(&cfg, kind, only, stale_only)
+            .map_err(|e| handler_err(method, e))?;
         let registered = RegisteredRebuildPlan {
             pinned_ids: report.rebuilt.clone(),
             include_vectors,
         };
         let plan_id = registry
-            .register("corpus.rebuild", library_name, &registered)
+            .register(method, library_name, &registered)
             .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("register plan: {e}")))?;
         Ok(json!({
             "plan_id": plan_id.as_str(),
@@ -119,9 +189,11 @@ async fn rebuild_dry_run(
 }
 
 async fn run_execute_from_plan(
+    ctx: &MethodContext,
+    kind: ItemKind,
+    method: &'static str,
     plan_id: String,
     library: &str,
-    ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
     // Resolve the target before the plan: the plan registry scopes an
     // id to the library it was minted against, and that comparison is
@@ -130,22 +202,28 @@ async fn run_execute_from_plan(
     let cfg = handle.cfg_arc();
     let payload = ctx
         .plan_registry
-        .take(&PlanId::from(plan_id), "corpus.rebuild", handle.name())
+        .take(&PlanId::from(plan_id), method, handle.name())
         .map_err(plan_lookup_err)?;
     let plan: RegisteredRebuildPlan = serde_json::from_slice(&payload)
         .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("decode plan payload: {e}")))?;
     let daemon = std::sync::Arc::clone(&ctx.daemon_config);
     run_write(ctx, &handle, async move |_session| {
-        let outcome =
-            corpus::execute_rebuild_from_plan(&cfg, &daemon, plan.pinned_ids, plan.include_vectors)
-                .await
-                .map_err(|e| handler_err("corpus.rebuild", e))?;
+        let outcome = rebuild::execute_rebuild_from_plan(
+            &cfg,
+            kind,
+            &plan.pinned_ids,
+            plan.include_vectors,
+            || effective_embed_config(&cfg, &daemon),
+            embedder,
+        )
+        .await
+        .map_err(|e| handler_err(method, e))?;
         Ok(serialize_execute_outcome(&outcome))
     })
     .await
 }
 
-fn serialize_execute_outcome(o: &corpus::ExecuteRebuildOutcome) -> Value {
+fn serialize_execute_outcome(o: &ExecuteRebuildOutcome) -> Value {
     let mut v = json!({
         "rebuilt": o.report.rebuilt,
         "missing_envelope": o.report.missing_envelope,
@@ -166,7 +244,7 @@ fn serialize_execute_outcome(o: &corpus::ExecuteRebuildOutcome) -> Value {
     v
 }
 
-routed_params!(CorpusRebuildParams);
+routed_params!(CorpusRebuildParams, PapersCorpusRebuildParams);
 
 #[cfg(test)]
 mod tests {
@@ -192,8 +270,31 @@ mod tests {
     }
 
     #[test]
+    fn papers_params_round_trip_with_plan_id() {
+        let parsed: PapersCorpusRebuildParams = serde_json::from_value(json!({
+            "include_vectors": true,
+            "paper": 7,
+            "stale_only": true,
+            "yes": true,
+            "plan_id": "plan_abc",
+            "library": "alpha",
+        }))
+        .unwrap();
+        assert!(parsed.include_vectors);
+        assert_eq!(parsed.paper, Some(7));
+        assert!(parsed.stale_only);
+        assert!(parsed.yes);
+        assert!(!parsed.dry_run);
+        assert_eq!(parsed.plan_id.as_deref(), Some("plan_abc"));
+    }
+
+    #[test]
     fn params_default_to_dry_run_false_and_plan_id_none() {
         let parsed: CorpusRebuildParams =
+            serde_json::from_value(json!({ "library": "alpha" })).unwrap();
+        assert!(!parsed.dry_run);
+        assert!(parsed.plan_id.is_none());
+        let parsed: PapersCorpusRebuildParams =
             serde_json::from_value(json!({ "library": "alpha" })).unwrap();
         assert!(!parsed.dry_run);
         assert!(parsed.plan_id.is_none());

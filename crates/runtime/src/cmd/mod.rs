@@ -7,11 +7,9 @@
 //! `crate::*`, not on each other.
 
 pub mod audit_profile;
-pub mod corpus;
 pub mod diagnose;
 pub mod index_profile;
 pub mod libraries;
-pub mod papers_corpus;
 pub mod papers_stamps;
 pub mod remove;
 pub mod remove_paper;

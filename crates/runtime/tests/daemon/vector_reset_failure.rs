@@ -17,9 +17,9 @@
 //! the stamps, and the catalog are left exactly as they were, and the
 //! refusal is caller input with no resume step.
 //!
-//! A job, a re-embed, or a resumed reset that meets a corpus chunked
-//! under another version is repaired by its own pipeline's reset, and
-//! its failure's hint names that one.
+//! A job, a re-embed, a corpus rebuild, or a resumed reset that meets a
+//! corpus chunked under another version is repaired by its own
+//! pipeline's reset, and its failure's hint names that one.
 //!
 //! The daemon reads its embedder URL from the process environment, so
 //! the switch this file flips is the shared stub's and it relies on the
@@ -53,6 +53,7 @@ struct Side {
     submit: &'static str,
     reset: &'static str,
     reembed: &'static str,
+    rebuild: &'static str,
     catalog: &'static str,
     /// The corpus database the side's stamps live in.
     corpus: &'static str,
@@ -67,6 +68,7 @@ const BOOKS: Side = Side {
     submit: "ingest.submit",
     reset: "vectors.reset",
     reembed: "vectors.reembed",
+    rebuild: "corpus.rebuild",
     catalog: "catalog.db",
     kind: bookrack_core::ItemKind::Book,
     corpus: "corpus.db",
@@ -78,6 +80,7 @@ const PAPERS: Side = Side {
     submit: "glean.submit",
     reset: "papers.vectors_reset",
     reembed: "papers.vectors_reembed",
+    rebuild: "papers.corpus_rebuild",
     catalog: "papers_catalog.db",
     kind: bookrack_core::ItemKind::Paper,
     corpus: "papers_corpus.db",
@@ -546,6 +549,64 @@ async fn a_reembed_meeting_another_chunk_stamp_names_its_pipelines_reset(
     Ok(())
 }
 
+/// The corpus rebuild's execute leg finds the side's corpus stamped
+/// under another chunk version once the trees are rebuilt: stamping it
+/// from the vectors on disk refuses, and so does re-embedding with
+/// `include_vectors`. Either refusal's hint names the reset of the
+/// pipeline the call wrote to, and not the other pipeline's.
+async fn a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
+    Corpus::open_for_write(&root.join(side.corpus))?.meta_set(CHUNK_VERSION_KEY, "9999")?;
+
+    for include_vectors in [false, true] {
+        let plan = call(
+            &mut r,
+            &mut w,
+            3,
+            side.rebuild,
+            json!({ "library": LIBRARY, "dry_run": true, "include_vectors": include_vectors }),
+        )
+        .await?;
+        let plan_id = plan["result"]["plan_id"]
+            .as_str()
+            .with_context(|| format!("no plan id: {plan}"))?
+            .to_string();
+        let err = error_of(
+            &mut r,
+            &mut w,
+            4,
+            side.rebuild,
+            json!({ "library": LIBRARY, "yes": true, "plan_id": plan_id }),
+        )
+        .await?;
+
+        let hint = err["data"]["hint"].as_str().unwrap_or_default();
+        let (own, other) = match side.kind {
+            bookrack_core::ItemKind::Paper => (
+                "`bookrack papers vectors reset --library <name>`",
+                "`bookrack vectors reset",
+            ),
+            _ => (
+                "`bookrack vectors reset --library <name>`",
+                "`bookrack papers vectors reset",
+            ),
+        };
+        assert!(
+            hint.contains(own) && !hint.contains(other),
+            "{} (include_vectors {include_vectors}): the hint names another pipeline's repair: \
+             {err}",
+            side.rebuild
+        );
+    }
+    Ok(())
+}
+
 /// A resumed reset finds an item waiting at `Extracted` in a corpus
 /// stamped under another chunk version, and stops before it embeds
 /// anything. The failure's hint names the reset of the pipeline the
@@ -627,6 +688,22 @@ async fn a_book_reembed_meeting_another_chunk_stamp_names_the_book_reset() -> Re
 async fn a_paper_reembed_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
     with_daemon(|sock, root| {
         a_reembed_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_rebuild_meeting_another_chunk_stamp_names_the_book_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paper_rebuild_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
     })
     .await
 }
