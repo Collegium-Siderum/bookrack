@@ -8,7 +8,7 @@
 //! anything: the profile's declared `embed.dim` against what the backend
 //! returns.
 
-use bookrack_config::EmbedConfig;
+use bookrack_config::{Config, DaemonConfig, EmbedConfig};
 use bookrack_embed::{DIMENSION_PROBE_TEXT, Embedder, OllamaEmbedClient};
 use bookrack_index_profile::{Severity, embed_model, validate};
 use eyre::{Context, Result, eyre};
@@ -32,6 +32,17 @@ pub fn embedder(embed_cfg: &EmbedConfig) -> Result<OllamaEmbedClient> {
         embed_cfg.backoff_base,
     )
     .context("build embedding client")
+}
+
+/// The embed configuration `cfg`'s library is built with, read afresh,
+/// and a client for it.
+pub fn effective_embedder(
+    cfg: &Config,
+    daemon: &DaemonConfig,
+) -> Result<(EmbedConfig, OllamaEmbedClient)> {
+    let embed_cfg = crate::profile::effective_embed_config(cfg, daemon)?;
+    let client = embedder(&embed_cfg)?;
+    Ok((embed_cfg, client))
 }
 
 /// Refuse when the backend's output dimension for `model` differs from

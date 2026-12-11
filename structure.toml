@@ -204,6 +204,10 @@ site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
 access = "write"
 
 [[write_door]]
+site = "crates/ops/src/pipeline/reembed.rs::execute_pinned"
+access = "write"
+
+[[write_door]]
 site = "crates/ops/src/pipeline/book/reset.rs::clear"
 access = "write"
 
@@ -280,10 +284,6 @@ site = "crates/runtime/src/cmd/papers_vectors.rs::open_ann_store_for_write"
 access = "write"
 
 [[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::execute_reembed_from_plan"
-access = "write"
-
-[[write_door]]
 site = "crates/runtime/src/cmd/papers_vectors.rs::rebuild"
 access = "write"
 
@@ -309,10 +309,6 @@ access = "write"
 
 [[write_door]]
 site = "crates/runtime/src/cmd/vectors.rs::open_ann_store_for_write"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::execute_reembed_from_plan"
 access = "write"
 
 [[write_door]]
@@ -529,17 +525,6 @@ reason = "transitional"
 detail = "the paper card carries audit and profile rows the book card does not"
 agreement = "divergent"
 exit = "one renderer takes the kind"
-
-[[parallel]]
-id = "pipeline-reembed"
-summary = "re-embedding, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/reembed.rs",
-  "crates/ops/src/pipeline/paper/reembed.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "the pipeline takes the kind as a parameter"
 
 [[parallel]]
 id = "pipeline-body-sample"

@@ -7,3 +7,4 @@ pub mod common;
 pub mod dryrun;
 pub mod paper;
 pub mod reaudit;
+pub mod reembed;

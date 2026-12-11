@@ -3,7 +3,7 @@
 //! L2 reset: drop the chunks table and re-derive vectors with the
 //! current embedder model, from the corpus node tree.
 //!
-//! Unlike [`reembed_all`](crate::pipeline::book::reembed::reembed_all), which reuses the
+//! Unlike [`reembed_all`](crate::pipeline::reembed::reembed_all), which reuses the
 //! chunk text already in the chunks table, `reset_and_rechunk` is the
 //! legitimate path through a model swap — the table is dropped before
 //! being rebuilt at the new vector dimension. The catalog and the corpus

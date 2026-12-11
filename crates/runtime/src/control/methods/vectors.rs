@@ -10,6 +10,8 @@
 
 // Parallel implementation: control-vectors.
 
+use bookrack_core::ItemKind;
+use bookrack_ops::pipeline::reembed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,6 +20,7 @@ use crate::cmd::{ResetInterrupted, vectors};
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::control::plan_registry::PlanId;
+use crate::embed_helpers::effective_embedder;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct VectorsRebuildParams {
@@ -118,7 +121,7 @@ async fn reembed_dry_run(
     let book = parsed.book;
     let stale_only = parsed.stale_only;
     run_dry_run(ctx, &handle, async move |_session| {
-        let plans = vectors::plan_reembed(&cfg, book, stale_only)
+        let plans = reembed::plan_reembed(&cfg, ItemKind::Book, book, stale_only)
             .await
             .map_err(|e| handler_err("vectors.reembed", e))?;
         let registered = RegisteredReembedPlan {
@@ -161,7 +164,10 @@ async fn reembed_execute_from_plan(
         .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("decode plan payload: {e}")))?;
     let daemon = std::sync::Arc::clone(&ctx.daemon_config);
     run_write(ctx, &handle, async move |_session| {
-        let report = vectors::execute_reembed_from_plan(&cfg, &daemon, plan.pinned_ids)
+        let report =
+            reembed::execute_reembed_from_plan(&cfg, ItemKind::Book, &plan.pinned_ids, || {
+                effective_embedder(&cfg, &daemon)
+            })
             .await
             .map_err(|e| handler_err("vectors.reembed", e))?;
         let chunks_written: usize = report

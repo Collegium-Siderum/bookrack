@@ -111,9 +111,10 @@ pub async fn execute_rebuild_from_plan(
         let lancedb_dir = cfg.papers_lancedb_dir();
         let embed_cfg = crate::profile::effective_embed_config(cfg, daemon)?;
         let embedder_client = embedder(&embed_cfg)?;
-        let reembed = bookrack_ops::pipeline::paper::reembed::reembed_all(
+        let reembed = bookrack_ops::pipeline::reembed::reembed_all(
+            bookrack_core::ItemKind::Paper,
             &catalog,
-            &mut corpus,
+            &corpus,
             &lancedb_dir,
             &embed_cfg,
             &embedder_client,
@@ -123,7 +124,11 @@ pub async fn execute_rebuild_from_plan(
         )
         .await
         .context("papers reembed after rebuild")?;
-        let chunks_written: usize = reembed.intakes.iter().map(|o| o.chunks_written).sum();
+        let chunks_written: usize = reembed
+            .intakes
+            .iter()
+            .map(|o| o.embed_run.chunks_written)
+            .sum();
         outcome.reembed = Some(ReembedSummary {
             intakes: reembed.intakes.len(),
             chunks_written,

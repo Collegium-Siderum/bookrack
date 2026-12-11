@@ -109,7 +109,8 @@ pub async fn execute_rebuild_from_plan(
         let lancedb_dir = cfg.lancedb_dir();
         let embed_cfg = crate::profile::effective_embed_config(cfg, daemon)?;
         let embedder_client = embedder(&embed_cfg)?;
-        let reembed = bookrack_ops::pipeline::book::reembed::reembed_all(
+        let reembed = bookrack_ops::pipeline::reembed::reembed_all(
+            bookrack_core::ItemKind::Book,
             &catalog,
             &corpus,
             &lancedb_dir,

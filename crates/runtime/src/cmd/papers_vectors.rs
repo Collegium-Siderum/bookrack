@@ -215,76 +215,6 @@ pub async fn reset(
     })
 }
 
-/// Compute a papers reembed plan without writing anything. Returns
-/// the per-intake plan rows a subsequent
-/// [`execute_reembed_from_plan`] call will pin to.
-///
-/// The catalog is read through its read-only door. With no catalog on
-/// disk the plan is empty, unless `paper` names an intake, which is
-/// then reported as unknown.
-pub async fn plan_reembed(
-    cfg: &Config,
-    paper: Option<i64>,
-    stale_only: bool,
-) -> Result<Vec<bookrack_ops::pipeline::paper::reembed::ReembedPlan>> {
-    let lancedb_dir = cfg.papers_lancedb_dir();
-    let Some(catalog) = Catalog::open(&cfg.papers_catalog_db()).context("open papers catalog")?
-    else {
-        return match paper {
-            Some(id) => Err(bookrack_ops::pipeline::paper::GleanError::UnknownIntake(id))
-                .context("plan papers reembed"),
-            None => Ok(Vec::new()),
-        };
-    };
-    bookrack_ops::pipeline::paper::reembed::plan_reembed(
-        &catalog,
-        &lancedb_dir,
-        paper,
-        None,
-        stale_only,
-    )
-    .await
-    .context("plan papers reembed")
-}
-
-/// Execute a papers reembed against the exact pinned set computed by
-/// an earlier [`plan_reembed`] call. Strict: every id in
-/// `pinned_ids` must still resolve to an Embedded catalog row, else
-/// the call aborts without writing.
-pub async fn execute_reembed_from_plan(
-    cfg: &Config,
-    daemon: &bookrack_config::DaemonConfig,
-    pinned_ids: Vec<i64>,
-) -> Result<bookrack_ops::pipeline::paper::reembed::ReembedReport> {
-    let lancedb_dir = cfg.papers_lancedb_dir();
-    let catalog = Catalog::open_for_write(&cfg.papers_catalog_db(), &cfg.backup_dir())
-        .context("open papers catalog")?;
-    let mut corpus =
-        Corpus::open_for_write(&cfg.papers_corpus_db()).context("open papers corpus")?;
-    let embed_cfg = crate::profile::effective_embed_config(cfg, daemon)?;
-    let embedder_client = embedder(&embed_cfg)?;
-    let run = open_run(
-        &catalog,
-        &cfg.papers_catalog_db(),
-        "papers_reembed",
-        cfg.data_dir().to_str(),
-    );
-    let result = bookrack_ops::pipeline::paper::reembed::reembed_all(
-        &catalog,
-        &mut corpus,
-        &lancedb_dir,
-        &embed_cfg,
-        &embedder_client,
-        None,
-        Some(&pinned_ids),
-        false,
-    )
-    .await
-    .context("papers reembed_all");
-    close_run(&catalog, run, result.is_ok());
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,26 +287,6 @@ mod tests {
         assert!(runs(&cfg).is_empty(), "{:?}", runs(&cfg));
     }
 
-    /// The reembed pass registers on its execute leg; the plan leg is
-    /// a dry run and stays out of the registry.
-    #[tokio::test]
-    async fn reembed_registers_on_the_execute_leg_only() {
-        let (_tmp, cfg) = temp_cfg();
-
-        let plan = plan_reembed(&cfg, None, false).await.expect("plan");
-        assert!(plan.is_empty(), "an empty library plans no work");
-        assert!(runs(&cfg).is_empty(), "the plan leg registers nothing");
-
-        execute_reembed_from_plan(&cfg, &crate::cmd::test_fixtures::test_daemon(), Vec::new())
-            .await
-            .expect("execute");
-
-        assert_eq!(
-            runs(&cfg),
-            vec![("papers_reembed".to_string(), Some("ok".to_string()))]
-        );
-    }
-
     use crate::cmd::test_fixtures::{store_files, temp_cfg as empty_cfg};
 
     fn is_not_ingested(err: &eyre::Report) -> bool {
@@ -386,47 +296,6 @@ mod tests {
                 Some(CmdInputError::NotIngested { .. })
             )
         })
-    }
-
-    #[tokio::test]
-    async fn plan_reembed_on_an_empty_root_creates_no_store() {
-        let (tmp, cfg) = empty_cfg();
-
-        let plan = plan_reembed(&cfg, None, false)
-            .await
-            .expect("plan on an empty root");
-
-        assert!(plan.is_empty(), "an empty root plans no work");
-        assert!(
-            store_files(tmp.path()).is_empty(),
-            "a reembed plan created {:?}",
-            store_files(tmp.path()),
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_reembed_naming_an_unknown_paper_on_an_empty_root_reports_it_and_creates_no_store()
-    {
-        let (tmp, cfg) = empty_cfg();
-
-        let err = plan_reembed(&cfg, Some(9_999_999), false)
-            .await
-            .expect_err("an id no catalog holds cannot be planned");
-
-        assert!(
-            err.chain().any(|cause| matches!(
-                cause.downcast_ref::<bookrack_ops::pipeline::paper::GleanError>(),
-                Some(bookrack_ops::pipeline::paper::GleanError::UnknownIntake(
-                    9_999_999
-                ))
-            )),
-            "{err:?}",
-        );
-        assert!(
-            store_files(tmp.path()).is_empty(),
-            "a reembed plan created {:?}",
-            store_files(tmp.path()),
-        );
     }
 
     #[tokio::test]

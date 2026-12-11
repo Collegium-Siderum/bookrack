@@ -14,7 +14,7 @@
 //! Pair with [`reembed_all`] for a `--include-vectors` flow: nodes are
 //! rebuilt here, vectors are refreshed there.
 //!
-//! [`reembed_all`]: crate::pipeline::book::reembed::reembed_all
+//! [`reembed_all`]: crate::pipeline::reembed::reembed_all
 
 // Parallel implementation: pipeline-rebuild.
 

@@ -15,7 +15,6 @@
 //! drops any prior tree for the intake, making the operation idempotent.
 
 pub mod rebuild;
-pub mod reembed;
 pub mod reset;
 mod rule;
 mod structure;
@@ -4199,7 +4198,8 @@ pub(crate) mod book_pipeline_tests {
         )
         .expect("rebuild");
         assert_eq!(rebuilt.rebuilt, [first.intake_id]);
-        let reembedded = crate::pipeline::book::reembed::reembed_all(
+        let reembedded = crate::pipeline::reembed::reembed_all(
+            ItemKind::Book,
             &catalog,
             &corpus,
             dir.path(),

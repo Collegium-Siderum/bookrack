@@ -14,11 +14,11 @@ use bookrack_catalog::{Catalog, IntakeStatus};
 use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_corpus::{CHUNK_VERSION_KEY, Corpus, NORMALIZE_VERSION_KEY};
 use bookrack_embed::{Embedder, Result as EmbedResult};
-use bookrack_ops::pipeline::paper::reembed::reembed_paper;
 use bookrack_ops::pipeline::paper::reset::reset_and_rechunk;
 use bookrack_ops::pipeline::paper::{
     GleanError, GleanParams, GleanReport, glean_paper, glean_paper_with_progress,
 };
+use bookrack_ops::pipeline::reembed::reembed_item;
 use bookrack_vectors::{ChunkReader, ChunkStore};
 
 /// A constant-vector embedder that counts the batches it is asked for
@@ -434,10 +434,11 @@ async fn a_rerun_replaces_the_rows_of_its_own_paper_only() {
     assert_ne!(second.intake_id, first.intake_id);
     assert_eq!(fx.rows().await, 2);
 
-    let rewritten = reembed_paper(
+    let rewritten = reembed_item(
+        ItemKind::Paper,
         first.intake_id,
         &fx.embedder,
-        &mut fx.corpus,
+        &fx.corpus,
         &fx.lancedb_dir,
         &GleanParams::default().embed,
     )
@@ -496,10 +497,11 @@ async fn the_first_paper_builds_the_index_and_later_runs_count_churn() {
         "a rerun that finds its row in place writes nothing",
     );
 
-    reembed_paper(
+    reembed_item(
+        ItemKind::Paper,
         second.intake_id,
         &fx.embedder,
-        &mut fx.corpus,
+        &fx.corpus,
         &fx.lancedb_dir,
         &GleanParams::default().embed,
     )

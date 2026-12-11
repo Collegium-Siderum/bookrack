@@ -12,6 +12,8 @@
 
 // Parallel implementation: control-vectors.
 
+use bookrack_core::ItemKind;
+use bookrack_ops::pipeline::reembed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -21,6 +23,7 @@ use crate::cmd::papers_vectors;
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::control::plan_registry::PlanId;
+use crate::embed_helpers::effective_embedder;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct PapersVectorsRebuildParams {
@@ -120,7 +123,7 @@ async fn reembed_dry_run(
     let paper = parsed.paper;
     let stale_only = parsed.stale_only;
     run_dry_run(ctx, &handle, async move |_session| {
-        let plans = papers_vectors::plan_reembed(&cfg, paper, stale_only)
+        let plans = reembed::plan_reembed(&cfg, ItemKind::Paper, paper, stale_only)
             .await
             .map_err(|e| handler_err("papers.vectors_reembed", e))?;
         let registered = RegisteredPapersReembedPlan {
@@ -167,10 +170,17 @@ async fn reembed_execute_from_plan(
         .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("decode plan payload: {e}")))?;
     let daemon = std::sync::Arc::clone(&ctx.daemon_config);
     run_write(ctx, &handle, async move |_session| {
-        let report = papers_vectors::execute_reembed_from_plan(&cfg, &daemon, plan.pinned_ids)
+        let report =
+            reembed::execute_reembed_from_plan(&cfg, ItemKind::Paper, &plan.pinned_ids, || {
+                effective_embedder(&cfg, &daemon)
+            })
             .await
             .map_err(|e| handler_err("papers.vectors_reembed", e))?;
-        let chunks_written: usize = report.intakes.iter().map(|o| o.chunks_written).sum();
+        let chunks_written: usize = report
+            .intakes
+            .iter()
+            .map(|o| o.embed_run.chunks_written)
+            .sum();
         Ok(json!({
             "reembedded_intakes": report.intakes.len(),
             "reembedded_chunks": chunks_written,
