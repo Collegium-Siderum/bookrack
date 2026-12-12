@@ -10,6 +10,14 @@
 //! answers with the report its command returned, in the same shape for
 //! either kind.
 //!
+//! The dry-run leg of `vectors.reembed` is the one read: it goes
+//! through [`super::run_dry_run`], takes no write session, and registers
+//! the intakes it plans under a fresh `plan_id`. Nothing holds them
+//! still between the two RPCs. The execute leg re-embeds the pinned set
+//! only while every intake in it is still at `Embedded`; otherwise it
+//! refuses the call whole before it writes a vector. An intake embedded
+//! after the dry run is not in the set and is left alone.
+//!
 //! Each method keeps its own params type; one body per verb serves both
 //! kinds, given the [`ItemKind`] and the method name.
 
@@ -259,7 +267,7 @@ async fn reembed_dry_run(
     let registry = ctx.plan_registry.clone();
     let only = call.only;
     let stale_only = call.stale_only;
-    run_dry_run(ctx, &handle, async move |_session| {
+    run_dry_run(&handle, async move || {
         let plans = reembed::plan_reembed(&cfg, kind, only, stale_only)
             .await
             .map_err(|e| handler_err(method, e))?;

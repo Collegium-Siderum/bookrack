@@ -613,54 +613,9 @@ pub fn resolve_submit_target(ctx: &MethodContext, name: &str) -> Result<String, 
     Ok(select_library(ctx, name)?.name().to_string())
 }
 
-/// Whether a write session ends with a `library.changed` broadcast.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Announce {
-    /// The session may have changed the library: announce it.
-    Changed,
-    /// The session left every library as it found it: a dry run.
-    Nothing,
-}
-
-/// Run a write command on `handle`'s library: a write session (see
-/// [`run_library_session`]) that announces `library.changed` on
-/// success, so every subscriber refreshes what it believes about the
-/// library.
-pub(crate) async fn run_write<F>(
-    ctx: &MethodContext,
-    handle: &Arc<LibraryHandle<OllamaEmbedClient>>,
-    op: F,
-) -> Result<Value, RpcError>
-where
-    F: AsyncFnOnce(&mut WriteSession<OllamaEmbedClient>) -> Result<Value, RpcError>
-        + Send
-        + 'static,
-{
-    run_library_session(ctx, handle, Announce::Changed, op).await
-}
-
-/// Run a dry-run leg: a write session (see [`run_library_session`])
-/// that publishes no `library.changed`. The leg takes the write mutex
-/// like the write it previews — the plan it registers is a snapshot
-/// nothing may move under, and `mcp.availability` pauses and resumes
-/// around it as around any holder of the mutex — but it leaves every
-/// library as it found it, so there is nothing for a subscriber to
-/// refresh.
-pub(crate) async fn run_dry_run<F>(
-    ctx: &MethodContext,
-    handle: &Arc<LibraryHandle<OllamaEmbedClient>>,
-    op: F,
-) -> Result<Value, RpcError>
-where
-    F: AsyncFnOnce(&mut WriteSession<OllamaEmbedClient>) -> Result<Value, RpcError>
-        + Send
-        + 'static,
-{
-    run_library_session(ctx, handle, Announce::Nothing, op).await
-}
-
-/// Open a write session on `handle`'s library through the registry and
-/// run `op` in it.
+/// Run a write command on `handle`'s library in a write session opened
+/// through the registry, announcing `library.changed` on success so
+/// every subscriber refreshes what it believes about the library.
 ///
 /// The registry's session takes the daemon's one write mutex without
 /// waiting, so a concurrent writer sees `-32001 busy` and may retry; it
@@ -676,12 +631,10 @@ where
 /// A success reply that is a JSON object names the library the write
 /// acted on: `library` is set to the handle's name unless `op` already
 /// put a `library` key there. A reply of any other shape, and every
-/// error, passes through unchanged. `announce` decides whether a
-/// successful `op` ends with `library.changed { library }`.
-async fn run_library_session<F>(
+/// error, passes through unchanged.
+pub(crate) async fn run_write<F>(
     ctx: &MethodContext,
     handle: &Arc<LibraryHandle<OllamaEmbedClient>>,
-    announce: Announce,
     op: F,
 ) -> Result<Value, RpcError>
 where
@@ -697,14 +650,44 @@ where
     session
         .run_blocking(async move |s| {
             let value = name_the_library(op(s).await?, &library);
-            let changes = match announce {
-                Announce::Changed => ChangeSet::announced(library),
-                Announce::Nothing => ChangeSet::unchanged(),
-            };
-            Ok((value, changes))
+            Ok((value, ChangeSet::announced(library)))
         })
         .await
         .map_err(session_failure)
+}
+
+/// Run the dry-run leg of a two-step destructive write: a read of
+/// `handle`'s library that plans the write and registers the plan.
+///
+/// The leg opens no write session. It takes no write mutex, so it
+/// answers while another write is in flight; it pauses no MCP write
+/// tool and announces no `library.changed`. Nothing holds the plan's
+/// target still until the execute leg presents the plan: that leg
+/// checks its target again before it writes and refuses one that
+/// moved.
+///
+/// `op` runs on a blocking task, so it can hold non-`Send` store
+/// handles across `await` points. A success reply that is a JSON object
+/// names the library the leg planned against, as [`run_write`]'s does.
+pub(crate) async fn run_dry_run<F>(
+    handle: &LibraryHandle<OllamaEmbedClient>,
+    op: F,
+) -> Result<Value, RpcError>
+where
+    F: AsyncFnOnce() -> Result<Value, RpcError> + Send + 'static,
+{
+    let library = handle.name().to_string();
+    let value = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async move { op().await })
+    })
+    .await
+    .map_err(|e| {
+        RpcError::new(
+            crate::control::jsonrpc::INTERNAL_ERROR,
+            format!("dry-run leg join failed: {e}"),
+        )
+    })??;
+    Ok(name_the_library(value, &library))
 }
 
 /// `value` with a `library` key naming `library`, when it is a JSON
@@ -989,27 +972,28 @@ mod tests {
         );
     }
 
+    /// A dry-run leg runs while another session holds the write mutex,
+    /// names the library it planned against, and publishes nothing: no
+    /// pause, no resume, no `library.changed`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_dry_run_pauses_mcp_and_announces_nothing() {
+    async fn a_dry_run_leg_opens_no_session_and_announces_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_method_context(dir.path(), Some("alpha"));
-        let mut rx = ctx.event_stream.subscribe();
         let handle = select_library(&ctx, "alpha").expect("alpha resolves");
+        let held = ctx
+            .registry
+            .begin_host_write(bookrack_ops::Caller::control_plane(), "alpha", None)
+            .expect("the mutex is free");
+        let mut rx = ctx.event_stream.subscribe();
 
-        let reply = run_dry_run(&ctx, &handle, async move |_session| Ok(json!({})))
+        let reply = run_dry_run(&handle, async move || Ok(json!({})))
             .await
-            .unwrap();
+            .expect("the leg answers beside the held session");
         assert_eq!(reply["library"], json!("alpha"), "{reply}");
 
         let events = session_events(&mut rx);
-        assert_eq!(
-            events,
-            vec![
-                r#"mcp.availability {"paused":true}"#,
-                r#"mcp.availability {"paused":false}"#,
-            ],
-            "{events:?}"
-        );
+        assert!(events.is_empty(), "a dry-run leg published {events:?}");
+        drop(held);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

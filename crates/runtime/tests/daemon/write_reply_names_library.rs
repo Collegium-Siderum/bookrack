@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A write that goes through the daemon's write mutex names, in its
-//! success reply, the library it acted on.
+//! success reply, the library it acted on; so does the dry-run leg that
+//! plans one, though it takes no write session.
 //!
 //! The name is the one the call's `library` parameter carries. Two
 //! libraries, both served, so a reply that named another library than

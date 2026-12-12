@@ -2,10 +2,17 @@
 
 //! `remove` and `papers.remove` JSON-RPC handlers.
 //!
-//! Drives the two-step pinned protocol for item removal: dry_run
-//! computes the plan and registers it; execute presents the returned
-//! plan_id and removes the intake that was confirmed, independent of
-//! any catalog drift between the two RPCs.
+//! Drives the two-step pinned protocol for item removal. The dry-run
+//! leg is a read that takes no write session: it computes the plan and
+//! registers the intake and the plan's fingerprint under a fresh
+//! `plan_id`. Nothing holds the intake still between the two RPCs. The
+//! execute leg presents the `plan_id`, derives the plan again against
+//! the stores as they are, and removes the intake only while the
+//! fingerprint still matches — the intake's status and source hash, its
+//! corpus nodes and vector rows, its envelope and whether it is on disk
+//! (a paper's source PDF too), and the count of every catalog row the
+//! removal deletes. An intake that is gone, or whose fingerprint moved,
+//! is refused with `PLAN_TARGET_DRIFTED` before anything is deleted.
 //!
 //! One body serves both kinds, given the [`ItemKind`] and the method
 //! name; both methods take the same params.
@@ -120,7 +127,7 @@ async fn remove_dry_run(
         intake_id: parsed.intake_id,
         sha: parsed.sha,
     };
-    run_dry_run(ctx, &handle, async move |_session| {
+    run_dry_run(&handle, async move || {
         let plan = plan_remove(&cfg, kind, &target)
             .await
             .map_err(|e| handler_err(method, e))?;

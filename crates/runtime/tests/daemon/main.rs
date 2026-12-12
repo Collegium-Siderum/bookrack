@@ -18,7 +18,7 @@ mod daemon_config;
 mod daemon_identity;
 mod daemon_lifecycle;
 mod doctor_gather;
-mod dry_run_events;
+mod dry_run_legs;
 mod eager_mount;
 mod glean_submit;
 mod host_reads;

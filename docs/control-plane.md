@@ -1172,7 +1172,9 @@ Every method that goes through the write mutex names the library it
 acted on in its success reply: `library` is the registry name the call
 named. A method that already returns
 an object keeps
-every field it had; `library` is added beside them. `library.fork`
+every field it had; `library` is added beside them. The dry-run leg of
+a two-step write names the library it planned against the same way,
+though it takes no mutex. `library.fork`
 reports the source library there, next to `new_name`;
 `library.mount` and `library.unmount` report the same name in `name`
 and `library`.
@@ -1200,11 +1202,31 @@ not take the mutex: a write command runs alongside a queue job (see
 `working` under the `daemon.state` event). The dry-run legs — the
 `dry_run` legs of `remove`, `papers.remove`, `corpus.rebuild`,
 `papers.corpus_rebuild`, `vectors.reembed` and
-`papers.vectors_reembed` — take the mutex too, so the plan they
-register is a snapshot nothing moves under, and a concurrent write sees
-`-32001 busy` for their duration. They change no library and publish
-no `library.changed`. The dry runs `dryrun` and `papers.dryrun` are
-reads and take no mutex.
+`papers.vectors_reembed` — are reads and take no mutex: each answers
+while a write is in flight, pauses no MCP write tool, changes no
+library, and publishes no `library.changed`. Nothing holds a plan's
+target still between the two legs. The execute leg checks it again
+before it writes, and refuses one that moved:
+
+- A removal (`remove`, `papers.remove`) derives the plan again and
+  compares its fingerprint: the intake's status and source hash, its
+  corpus nodes and vector rows, its envelope and whether it is on disk
+  (a paper's source PDF too), and the count of every catalog row the
+  removal deletes. An intake that is gone, or a fingerprint that moved,
+  is `-32016`, and nothing is deleted.
+- A rebuild (`corpus.rebuild`, `papers.corpus_rebuild`) requires every
+  pinned intake to be in the catalog still, at `extracted`,
+  `dedup_hold`, or `embedded`. One that is not is `-32602`, and nothing
+  is rebuilt. An intake whose envelope went missing or no longer
+  matches its source hash is reported in `missing_envelope` or
+  `mismatched` instead.
+- A re-embed (`vectors.reembed`, `papers.vectors_reembed`) requires
+  every pinned intake to be at `embedded` still. One that is not is
+  `-32602`, and no vector is written.
+
+An intake registered after the dry run is not in the plan, and the
+execute leg leaves it alone. The dry runs `dryrun` and `papers.dryrun`
+are reads too and take no mutex.
 
 Destructive methods that take a `yes` parameter — `corpus.rebuild`,
 `papers.corpus_rebuild`, `vectors.reembed`, `vectors.reset`,
@@ -1674,8 +1696,7 @@ whether the write was refused or its answer was lost.
   and the `library.metadata.*` tools. The payload does not say *what*
   happened, because every subscriber's response is the same one: refresh
   what it believes the library set to be. A dry-run leg publishes none:
-  it holds the write mutex but leaves every library as it found it, so a
-  subscriber that refreshed would find nothing changed.
+  it takes no write session and leaves every library as it found it.
 
   The queue worker publishes it as well, once for every job it settles
   that names a library, whatever the outcome — `done`,
@@ -1687,8 +1708,9 @@ whether the write was refused or its answer was lost.
   no `mcp.availability` accompanies it. A job cancelled while it is
   still pending never reaches the worker and announces nothing.
 - `mcp.availability` — `{ paused }` published `true` at the start of
-  every write session — every control-plane write command, dry-run
-  legs included, and every MCP write tool — and `false` after it ends,
+  every write session — every control-plane write command and every
+  MCP write tool, though not a dry-run leg, which takes none — and
+  `false` after it ends,
   so subscribers can advertise the MCP write surface as temporarily
   paused. It reports the state of the runtime write mutex: a client
   that ignores it and issues a write tool mid-session is refused with

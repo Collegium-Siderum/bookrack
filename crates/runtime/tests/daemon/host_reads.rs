@@ -6,9 +6,10 @@
 //! A write session pauses MCP around itself, so a subscriber sees an
 //! `mcp.availability` pair for every session the daemon opens. Every
 //! row of the host table declared `read` is called on a live daemon,
-//! and one write closes the walk: a dry run and the execute leg of the
-//! plan it mints, whose `library.changed` marks the end. The only
-//! `mcp.availability` frames before it must be that write's own. The
+//! and one write closes the walk: a dry run, which opens no session
+//! either, and the execute leg of the plan it mints, whose
+//! `library.changed` marks the end. The only `mcp.availability` frame
+//! before it must be that execute leg's own pause. The
 //! queue as `queue.list` reports it before the walk must equal the
 //! queue after it. The one `stream` row is the subscription the
 //! observer itself holds.
@@ -185,9 +186,9 @@ async fn every_host_read_opens_no_write_session_and_leaves_the_queue() -> Result
         }
         assert_eq!(
             availability,
-            vec![true, false, true],
-            "the closing write's dry run and execute leg are the only sessions; a read \
-             among {reads:?} opened another",
+            vec![true],
+            "the closing write's execute leg is the only session; a read among {reads:?} \
+             or the dry run before it opened another",
         );
 
         send(

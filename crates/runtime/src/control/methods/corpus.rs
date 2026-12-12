@@ -8,8 +8,16 @@
 //! under a freshly minted `plan_id`, and returns the id together
 //! with the plan classification; the second carries `yes = true`
 //! and `plan_id = <id>`, the daemon consumes the registered plan,
-//! and the execute leg acts on the exact pinned target set —
-//! independent of any catalog drift between the two RPCs.
+//! and the execute leg acts on the exact pinned target set.
+//!
+//! The dry-run leg is a read that takes no write session, and nothing
+//! holds the pinned set still between the two RPCs. The execute leg
+//! checks it again before it writes: every pinned intake must still be
+//! in the catalog at a rebuildable status, or the call is refused whole
+//! with nothing written, and an intake whose envelope is missing or no
+//! longer matches its source hash is reported in `missing_envelope` or
+//! `mismatched` instead of rebuilt. An intake registered after the dry
+//! run is not in the set and is left alone.
 //!
 //! Each method keeps its own params type; one body serves both kinds,
 //! given the [`ItemKind`] and the method name.
@@ -163,7 +171,7 @@ async fn rebuild_dry_run(
     let include_vectors = call.include_vectors;
     let only = call.only;
     let stale_only = call.stale_only;
-    run_dry_run(ctx, &handle, async move |_session| {
+    run_dry_run(&handle, async move || {
         let report = rebuild::plan_rebuild(&cfg, kind, only, stale_only)
             .map_err(|e| handler_err(method, e))?;
         let registered = RegisteredRebuildPlan {

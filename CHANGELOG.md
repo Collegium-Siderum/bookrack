@@ -683,11 +683,23 @@ release workflow extracts the matching section verbatim from this file.
   run no longer registers a `pipeline_runs` row, so `bookrack runs
   list` lists only runs that wrote; the rows an older build registered
   under `dryrun` and `papers_dryrun` remain, and `--command` still
-  selects them. The reply no longer carries `library`, which only the
-  methods that take the write mutex add, and a failure no error type
-  explains, such as a report directory that cannot be created, reads
-  as its cause chain, without the `dryrun failed:` or `papers.dryrun
-  failed:` prefix. See
+  selects them. The reply no longer carries `library`, which the write
+  methods and the dry-run legs that plan one add, and a failure no
+  error type explains, such as a report directory that cannot be
+  created, reads as its cause chain, without the `dryrun failed:` or
+  `papers.dryrun failed:` prefix. See
+  [control-plane.md](docs/control-plane.md).
+- **The dry-run legs of the two-step writes take no write mutex.**
+  `remove`, `corpus.rebuild`, `vectors.reembed`, and their `papers.*`
+  peers called with `dry_run = true` answer while another write is in
+  flight, where they were refused with `-32001 busy`, and pause no MCP
+  write tool: a subscriber sees no `mcp.availability` pair around them.
+  Each still registers its plan, answers as before, and names the
+  library it planned against. The window between the two legs was never
+  locked; what keeps an execute leg off a target that moved is the check
+  it makes before it writes, now documented: a removal whose target
+  changed is refused with `-32016`, and a rebuild or re-embed whose
+  pinned intake left the states it acts on with `-32602`. See
   [control-plane.md](docs/control-plane.md).
 - **The paper-side curation writes are served from the method table.**
   The ten `papers.metadata.*` methods run through the same body as the
