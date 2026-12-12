@@ -1282,6 +1282,15 @@ release workflow extracts the matching section verbatim from this file.
   `rusqlite_migration` moves to 2.7.0, the release that takes
   `rusqlite` 0.41. The database file format is unchanged and no
   migration runs.
+- **deps: `serde_json` moves from 1.0.154 to 1.0.157, clearing
+  RUSTSEC-2026-0649, -0650, and -0659.** Two concern `RawValue`: one
+  deserialized from a map skipped validation, and the token key it
+  answers to let a crafted document overflow the stack while parsing a
+  `Value`. Both live behind the `raw_value` feature, which nothing in
+  the dependency graph enables. The third is an error message that
+  could carry invalid UTF-8 when a map with `bool` keys is
+  deserialized; bookrack deserializes no such map. This clears lockfile
+  advisories rather than fixing anything that reaches a binary.
 
 ## [0.14.0] - 2026-11-07
 
