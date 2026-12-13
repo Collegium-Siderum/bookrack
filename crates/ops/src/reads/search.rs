@@ -17,7 +17,7 @@
 use std::path::Path;
 
 use bookrack_catalog::NewRetrievalCall;
-use bookrack_core::PartitionIdx;
+use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_embed::Embedder;
 use bookrack_query::{Citation, Library, QueryError, SearchOptions};
 
@@ -153,12 +153,15 @@ pub async fn search_in_book<E: Embedder>(
     let result = async {
         bookrack_search::reject_empty_query(query).map_err(QueryError::from)?;
         let library = ops.library().ok_or(OpsError::SearchUnavailable)?;
-        let known = match crate::reads::open_book_catalog(ops)? {
+        let known = match ops.read_view(ItemKind::Book)?.open_catalog()? {
             Some(catalog) => catalog.intake_by_id(intake_id)?.is_some(),
             None => false,
         };
         if !known {
-            return Err(OpsError::IntakeNotFound { intake_id });
+            return Err(OpsError::IntakeNotFound {
+                intake_id,
+                kind: ItemKind::Book,
+            });
         }
         match ops.rerank_stage() {
             None => Ok(library
@@ -255,12 +258,15 @@ pub async fn search_in_paper<E: Embedder>(
         let papers_library = ops
             .papers_library()
             .ok_or(OpsError::PapersBackendNotConfigured)?;
-        let known = match crate::reads::open_papers_catalog(ops)? {
+        let known = match ops.read_view(ItemKind::Paper)?.open_catalog()? {
             Some(catalog) => catalog.intake_by_id(intake_id)?.is_some(),
             None => false,
         };
         if !known {
-            return Err(OpsError::IntakeNotFound { intake_id });
+            return Err(OpsError::IntakeNotFound {
+                intake_id,
+                kind: ItemKind::Paper,
+            });
         }
         match ops.rerank_stage() {
             None => Ok(papers_library

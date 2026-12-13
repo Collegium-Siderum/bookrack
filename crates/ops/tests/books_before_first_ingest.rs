@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use bookrack_catalog::IntakeStatus;
+use bookrack_core::ItemKind;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_ops::dto::{BookFilter, MetadataFilter, ShowTocArgs};
 use bookrack_ops::reads::books::{
@@ -73,7 +74,10 @@ impl Fixture {
 
 fn assert_intake_not_found<T: std::fmt::Debug>(what: &str, result: Result<T, OpsError>) {
     match result {
-        Err(OpsError::IntakeNotFound { intake_id: 1 }) => {}
+        Err(OpsError::IntakeNotFound {
+            intake_id: 1,
+            kind: ItemKind::Book,
+        }) => {}
         other => panic!("{what}: expected IntakeNotFound for intake 1, got {other:?}"),
     }
 }

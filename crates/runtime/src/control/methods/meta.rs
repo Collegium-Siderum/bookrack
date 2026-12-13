@@ -145,6 +145,7 @@ mod tests {
                     ],
                 ),
                 ("glean.submit".to_owned(), vec![at("paths", "read")]),
+                ("diagnose.run".to_owned(), vec![at("out", "write")]),
                 (
                     "dryrun".to_owned(),
                     vec![at("path", "read"), at("out", "write")],
@@ -153,7 +154,6 @@ mod tests {
                     "papers.dryrun".to_owned(),
                     vec![at("path", "read"), at("out", "write")],
                 ),
-                ("diagnose.run".to_owned(), vec![at("out", "write")]),
             ]
         );
         assert!(locations_for("library.no_such_method").is_empty());
@@ -309,7 +309,6 @@ mod tests {
             "papers.vectors_reset",
             "papers.vectors_drop",
             "papers.stamps_reconcile",
-            "papers.dryrun",
         ] {
             let entry = method_signatures()
                 .iter()
@@ -331,7 +330,6 @@ mod tests {
             "papers.vectors_reset",
             "papers.vectors_drop",
             "papers.stamps_reconcile",
-            "papers.dryrun",
         ] {
             assert!(
                 super::super::is_queue_bound_method(name),

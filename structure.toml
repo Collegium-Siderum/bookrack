@@ -84,18 +84,6 @@ reason = "transitional"
 exit = "command bodies live in ops, and store facts are read through ops"
 
 [[edge]]
-from = "runtime"
-to = "metadata"
-reason = "transitional"
-exit = "command bodies live in ops, and store facts are read through ops"
-
-[[edge]]
-from = "runtime"
-to = "extract"
-reason = "transitional"
-exit = "ops re-exports the PDFium pin and the envelope reader"
-
-[[edge]]
 from = "metadata"
 to = "catalog"
 reason = "transitional"
@@ -127,22 +115,9 @@ exit = "diagnose is called through ops"
 
 [[file]]
 paths = [
-  "crates/runtime/src/cmd/corpus.rs",
   "crates/runtime/src/cmd/diagnose.rs",
-  "crates/runtime/src/cmd/dryrun.rs",
   "crates/runtime/src/cmd/index_profile.rs",
-  "crates/runtime/src/cmd/ingest.rs",
   "crates/runtime/src/cmd/libraries.rs",
-  "crates/runtime/src/cmd/papers_corpus.rs",
-  "crates/runtime/src/cmd/papers_dryrun.rs",
-  "crates/runtime/src/cmd/papers_stamps.rs",
-  "crates/runtime/src/cmd/papers_vectors.rs",
-  "crates/runtime/src/cmd/remove.rs",
-  "crates/runtime/src/cmd/remove_paper.rs",
-  "crates/runtime/src/cmd/stamps.rs",
-  "crates/runtime/src/cmd/vectors.rs",
-  "crates/runtime/src/cmd/verify.rs",
-  "crates/runtime/src/pipeline_run_helpers.rs",
 ]
 reason = "transitional"
 exit = "command bodies live in ops"
@@ -150,9 +125,6 @@ exit = "command bodies live in ops"
 [[file]]
 paths = [
   "crates/runtime/src/control/methods/diagnose.rs",
-  "crates/runtime/src/control/methods/papers_metadata.rs",
-  "crates/runtime/src/control/methods/papers_remove.rs",
-  "crates/runtime/src/control/methods/remove.rs",
 ]
 reason = "transitional"
 exit = "handlers call ops methods and map ops errors only"
@@ -160,21 +132,17 @@ exit = "handlers call ops methods and map ops errors only"
 [[file]]
 paths = [
   "crates/runtime/src/daemon.rs",
-  "crates/runtime/src/doctor.rs",
-  "crates/runtime/src/open_runs.rs",
-  "crates/runtime/src/profile.rs",
   "crates/runtime/src/wizard/runner.rs",
 ]
 reason = "transitional"
-exit = "store facts are read through ops"
+exit = "library handle construction and smoke ingest live in ops"
 
 [[file]]
 paths = [
-  "crates/runtime/src/pdfium_install.rs",
-  "crates/runtime/src/queue.rs",
+  "crates/runtime/src/open_runs.rs",
 ]
 reason = "transitional"
-exit = "ops re-exports the PDFium pin and the envelope reader"
+exit = "store facts are read through ops"
 
 # Direct dependencies on a text library outside the text crate.
 
@@ -218,15 +186,43 @@ site = "crates/cli/src/distill_cmd.rs::write_distill_audit"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/paper/reset.rs::reset_and_rechunk"
-access = "write"
-
-[[write_door]]
 site = "crates/ops/src/pipeline/common/embed.rs::embed_chunks_with_progress"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/pipeline/book/reset.rs::reset_and_rechunk"
+site = "crates/ops/src/pipeline/common/stamps.rs::reconcile_stamps"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/rebuild.rs::execute"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/reembed.rs::execute_pinned"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/remove.rs::execute_remove_from_plan"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/reset.rs::clear"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/reset.rs::execute"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/vectors.rs::drop_ann"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/vectors.rs::open_ann_store_for_write"
+access = "write"
+
+[[write_door]]
+site = "crates/ops/src/pipeline/vectors.rs::rebuild_ann"
 access = "write"
 
 [[write_door]]
@@ -250,15 +246,7 @@ site = "crates/ops/src/registry.rs::ingest_rule"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/writes/metadata.rs::acknowledge_metadata_gap"
-access = "write"
-
-[[write_door]]
 site = "crates/ops/src/writes/metadata.rs::add_contributor"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/metadata.rs::approve_metadata"
 access = "write"
 
 [[write_door]]
@@ -266,15 +254,19 @@ site = "crates/ops/src/writes/metadata.rs::clear_metadata_field"
 access = "write"
 
 [[write_door]]
+site = "crates/ops/src/writes/metadata.rs::open_catalog_for_write"
+access = "write"
+
+[[write_door]]
 site = "crates/ops/src/writes/metadata.rs::reaudit_metadata"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/writes/metadata.rs::reject_metadata"
+site = "crates/ops/src/writes/metadata.rs::remove_contributor"
 access = "write"
 
 [[write_door]]
-site = "crates/ops/src/writes/metadata.rs::remove_contributor"
+site = "crates/ops/src/writes/metadata.rs::review"
 access = "write"
 
 [[write_door]]
@@ -283,134 +275,6 @@ access = "write"
 
 [[write_door]]
 site = "crates/ops/src/writes/metadata.rs::void_metadata_field"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::acknowledge_paper_metadata_gap"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::add_paper_contributor"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::approve_paper_metadata"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::clear_paper_metadata_field"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::open_paper_catalog_for_write"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::reaudit_paper_metadata"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::reject_paper_metadata"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::remove_paper_contributor"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::reopen_paper_review"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::set_paper_metadata_field"
-access = "write"
-
-[[write_door]]
-site = "crates/ops/src/writes/papers_metadata.rs::void_paper_metadata_field"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/corpus.rs::execute_rebuild_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/dryrun.rs::close_dryrun_pipeline_run"
-access = "bookkeeping"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/dryrun.rs::open_dryrun_pipeline_run"
-access = "bookkeeping"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/ingest.rs::run"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_corpus.rs::execute_rebuild_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_dryrun.rs::close_papers_dryrun_pipeline_run"
-access = "bookkeeping"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_dryrun.rs::open_papers_dryrun_pipeline_run"
-access = "bookkeeping"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_stamps.rs::reconcile"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::drop"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::open_ann_store_for_write"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::execute_reembed_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::rebuild"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/papers_vectors.rs::reset"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/remove.rs::execute_remove_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/remove_paper.rs::execute_remove_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/stamps.rs::reconcile"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::drop"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::open_ann_store_for_write"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::execute_reembed_from_plan"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::rebuild"
-access = "write"
-
-[[write_door]]
-site = "crates/runtime/src/cmd/vectors.rs::reset"
 access = "write"
 
 [[write_door]]
@@ -427,129 +291,6 @@ access = "write"
 
 # Methods implemented in more than one place. Each site carries the comment
 # line `// Parallel implementation: <id>.`
-
-[[parallel]]
-id = "runtime-cmd-corpus"
-summary = "corpus rebuild command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/corpus.rs",
-  "crates/runtime/src/cmd/papers_corpus.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
-id = "runtime-cmd-stamps"
-summary = "index stamp command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/stamps.rs",
-  "crates/runtime/src/cmd/papers_stamps.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
-id = "runtime-cmd-vectors"
-summary = "vector maintenance command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/vectors.rs",
-  "crates/runtime/src/cmd/papers_vectors.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
-id = "runtime-cmd-dryrun"
-summary = "dry-run command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/dryrun.rs",
-  "crates/runtime/src/cmd/papers_dryrun.rs",
-]
-reason = "transitional"
-detail = "artifact names differ: dryrun-<stamp>-<sha> for a book, dryrun-paper-<stamp>-<sha> for a paper"
-agreement = "divergent"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
-id = "runtime-cmd-remove"
-summary = "remove command bodies, one per kind"
-sites = [
-  "crates/runtime/src/cmd/remove.rs",
-  "crates/runtime/src/cmd/remove_paper.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one command body takes the kind as a parameter"
-
-[[parallel]]
-id = "control-corpus"
-summary = "corpus control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/corpus.rs",
-  "crates/runtime/src/control/methods/papers_corpus.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
-id = "control-dryrun"
-summary = "dry-run control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/dryrun.rs",
-  "crates/runtime/src/control/methods/papers_dryrun.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
-id = "control-remove"
-summary = "remove control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/remove.rs",
-  "crates/runtime/src/control/methods/papers_remove.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
-id = "control-stamps"
-summary = "stamp control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/stamps.rs",
-  "crates/runtime/src/control/methods/papers_stamps.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
-id = "control-vectors"
-summary = "vector control-plane handlers, one file per kind"
-sites = [
-  "crates/runtime/src/control/methods/vectors.rs",
-  "crates/runtime/src/control/methods/papers_vectors.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one handler takes the kind as a parameter"
-
-[[parallel]]
-id = "control-metadata"
-summary = "metadata control-plane handlers, one file per kind"
-sites = [
-  "crates/ops/src/methods/dispatch.rs",
-  "crates/runtime/src/control/methods/papers_metadata.rs",
-]
-reason = "transitional"
-detail = "book writes run in the method table's dispatcher, one body for both transports; paper handlers call the handle's ops directly; reopen exists only for papers"
-agreement = "divergent"
-exit = "one handler takes the kind as a parameter"
 
 [[parallel]]
 id = "control-intake"
@@ -576,19 +317,6 @@ agreement = "divergent"
 exit = "the merged pipeline has one error type"
 
 [[parallel]]
-id = "runtime-audit-helpers"
-summary = "audit profile and audit data loaders, one per kind"
-sites = [
-  "crates/ops/src/audit_overlay.rs::load_audit_data",
-  "crates/ops/src/audit_overlay.rs::load_paper_audit_data",
-  "crates/ops/src/audit_overlay.rs::load_audit_profile",
-  "crates/ops/src/audit_overlay.rs::load_paper_audit_profile",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one audit loader serves both kinds"
-
-[[parallel]]
 id = "ops-reads-items"
 summary = "item list, find, show, and table-of-contents reads, one file per kind"
 sites = [
@@ -612,18 +340,6 @@ agreement = "divergent"
 exit = "reads go through one view keyed by kind"
 
 [[parallel]]
-id = "ops-writes-metadata"
-summary = "metadata curation writes, one file per kind"
-sites = [
-  "crates/ops/src/writes/metadata.rs",
-  "crates/ops/src/writes/papers_metadata.rs",
-]
-reason = "transitional"
-detail = "the paper side opens its catalog through a helper that reports a missing papers backend, and has reopen_paper_review, which the book side lacks"
-agreement = "divergent"
-exit = "curation writes take the kind as a parameter"
-
-[[parallel]]
 id = "ops-reads-search"
 summary = "search reads and their retrieval-record payloads, one per kind"
 sites = [
@@ -636,21 +352,9 @@ sites = [
   "crates/ops/src/reads/search.rs::paper_retrieval_payload",
 ]
 reason = "transitional"
-detail = "search_in_book opens the catalog with open_read_only and fails on a missing file; search_in_paper probes for it and answers IntakeNotFound"
+detail = "both sides answer an unknown intake alike; they differ in the store they search and how they report it absent (a catalog-only book side is SearchUnavailable, a missing papers backend PapersBackendNotConfigured), in the Library method a one-item search calls, and in the tool name each call records"
 agreement = "divergent"
 exit = "search reads take the kind as a parameter"
-
-[[parallel]]
-id = "ops-open-catalog"
-summary = "read-only probes for one kind's catalog"
-sites = [
-  "crates/ops/src/reads/mod.rs::open_book_catalog",
-  "crates/ops/src/reads/mod.rs::open_papers_catalog",
-]
-reason = "transitional"
-detail = "the paper side also reports a missing papers backend"
-agreement = "divergent"
-exit = "one read view opens either catalog"
 
 [[parallel]]
 id = "ops-handle-pipeline"
@@ -693,41 +397,6 @@ agreement = "divergent"
 exit = "one renderer takes the kind"
 
 [[parallel]]
-id = "pipeline-reembed"
-summary = "re-embedding, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/reembed.rs",
-  "crates/ops/src/pipeline/paper/reembed.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "the pipeline takes the kind as a parameter"
-
-[[parallel]]
-id = "pipeline-reaudit"
-summary = "metadata re-audit, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/reaudit.rs",
-  "crates/ops/src/pipeline/paper/reaudit.rs",
-]
-reason = "transitional"
-detail = "the book side writes the rollup only; the paper side also writes the node_paper_audit projection; the profile and data arguments come in opposite order"
-agreement = "divergent"
-exit = "the pipeline takes the kind as a parameter"
-
-[[parallel]]
-id = "pipeline-dryrun"
-summary = "dry run, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/dryrun.rs",
-  "crates/ops/src/pipeline/paper/dryrun.rs",
-]
-reason = "transitional"
-detail = "the book side runs the real path on in-memory stores; the paper side predicts the structure statically and runs no audit"
-agreement = "divergent"
-exit = "the paper dry run takes the book side's approach"
-
-[[parallel]]
 id = "pipeline-body-sample"
 summary = "body sample handed to the metadata audit"
 sites = [
@@ -753,36 +422,12 @@ agreement = "divergent"
 exit = "the pipeline takes the kind as a parameter"
 
 [[parallel]]
-id = "pipeline-reset"
-summary = "vector reset, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/reset.rs",
-  "crates/ops/src/pipeline/paper/reset.rs",
-]
-reason = "transitional"
-detail = "the destructive part differs only in the kind; each side derives the chunks to re-embed from its own kind's tree"
-agreement = "divergent"
-exit = "the pipeline takes the kind as a parameter"
-
-[[parallel]]
-id = "pipeline-rebuild"
-summary = "corpus rebuild from envelopes, one module per pipeline"
-sites = [
-  "crates/ops/src/pipeline/book/rebuild.rs",
-  "crates/ops/src/pipeline/paper/rebuild.rs",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "the pipeline takes the kind as a parameter"
-
-[[parallel]]
 id = "pipeline-run-id"
 summary = "run ids built from a prefix and the clock"
 sites = [
   "crates/ops/src/pipeline/book/mod.rs::new_run_id",
   "crates/ops/src/pipeline/book/mod.rs::maintenance_run_id",
   "crates/ops/src/pipeline/paper/mod.rs::new_run_id",
-  "crates/ops/src/pipeline/paper/reaudit.rs::maintenance_run_id",
 ]
 reason = "transitional"
 agreement = "unverified"
@@ -840,65 +485,12 @@ agreement = "unverified"
 exit = "one context builder takes the kind"
 
 [[parallel]]
-id = "metadata-report-origin"
-summary = "the origin label of a reported metadata field"
-sites = [
-  "crates/ops/src/dto/metadata_report.rs::MetadataAuditReport",
-  "crates/ops/src/dto/metadata_report.rs::PaperMetadataAuditReport",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one report builder takes the kind"
-
-[[parallel]]
-id = "corpus-stamp-read"
-summary = "reading the stamps a corpus was built with"
-sites = [
-  "crates/ops/src/reads/info.rs::read_corpus_stamps",
-  "crates/diagnose/src/collectors/corpus.rs::collect_into",
-  "crates/runtime/src/profile.rs::built_stamps",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "store facts are read through one function in ops"
-
-[[parallel]]
-id = "store-health"
-summary = "judging whether a store opens and what its absence means"
-sites = [
-  "crates/runtime/src/doctor.rs::store_row",
-  "crates/runtime/src/cmd/verify.rs::verify_pipeline",
-  "crates/ops/src/reads/info.rs::show_library_info",
-  "crates/diagnose/src/collectors/mod.rs::write_open_error",
-]
-reason = "transitional"
-detail = "each gives a store that does not exist a different meaning"
-agreement = "divergent"
-exit = "store facts are read through one function in ops"
-
-[[parallel]]
-id = "kind-to-paths"
-summary = "the map from a kind to its stores' paths"
-sites = [
-  "crates/ops/src/lib.rs::PapersPaths",
-  "crates/runtime/src/profile.rs::Pipeline",
-  "crates/runtime/src/cmd/verify.rs::PipelinePaths",
-  "crates/ops/src/reads/passages.rs::read_context",
-  "crates/ops/src/reads/passages.rs::read_span",
-  "crates/cli/src/cmd/cli_client/listing.rs::Side",
-]
-reason = "transitional"
-agreement = "unverified"
-exit = "one map keyed by kind lives in ops"
-
-[[parallel]]
 id = "recursive-walk"
 summary = "collecting the files under a directory"
 sites = [
   "crates/cli/src/util.rs::collect_pdf_files",
   "crates/runtime/src/queue.rs::collect_supported_files",
-  "crates/ops/src/pipeline/book/dryrun.rs::collect_files",
-  "crates/ops/src/pipeline/paper/dryrun.rs::collect_files",
+  "crates/ops/src/pipeline/dryrun.rs::collect_files",
 ]
 reason = "transitional"
 detail = "the accepted extensions differ: .pdf only on the client, every supported type in the daemon, and a list of its own in each dry run"

@@ -27,7 +27,6 @@ pub mod mcp_endpoint;
 pub mod mount;
 pub mod open_runs;
 pub mod pdfium_install;
-pub mod pipeline_run_helpers;
 pub mod profile;
 pub mod queue;
 pub mod render;

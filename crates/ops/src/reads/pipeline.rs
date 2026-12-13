@@ -2,7 +2,7 @@
 
 //! Read ops over the book-level pipeline audit trail.
 
-use bookrack_core::PartitionIdx;
+use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_embed::Embedder;
 
 use crate::Caller;
@@ -10,7 +10,6 @@ use crate::Ops;
 use crate::OpsError;
 use crate::Result;
 use crate::dto::audit::PipelineAuditEntry;
-use crate::reads::open_book_catalog;
 use crate::recorder::record_call_with_caller_sync;
 
 /// Read the book-level pipeline audit trail for one book, oldest first.
@@ -32,13 +31,19 @@ pub fn show_pipeline_trail<E: Embedder>(
         "library.show_pipeline_trail",
         serde_json::json!({ "intake_id": intake_id }),
         {
-            let Some(catalog) = open_book_catalog(ops)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+            let Some(catalog) = ops.read_view(ItemKind::Book)?.open_catalog()? else {
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             };
             let book_root_id = PartitionIdx::new(intake_id).root().get();
             let rows = catalog.pipeline_audit_for_book(book_root_id)?;
             if rows.is_empty() && catalog.intake_by_id(intake_id)?.is_none() {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Book,
+                });
             }
             Ok(rows.into_iter().map(PipelineAuditEntry::from_row).collect())
         }

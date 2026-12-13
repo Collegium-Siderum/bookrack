@@ -2,21 +2,23 @@
 
 //! The two stages the paper pipeline shares with the book pipeline,
 //! seen through the paper entry point: the decision that a resubmitted
-//! source needs no rerun, and the embed stage.
+//! source needs no rerun, and the embed stage; and a vector reset of
+//! what the pipeline wrote.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bookrack_catalog::Catalog;
+use bookrack_catalog::{Catalog, IntakeStatus};
 use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_corpus::{CHUNK_VERSION_KEY, Corpus, NORMALIZE_VERSION_KEY};
-use bookrack_embed::{Embedder, Result as EmbedResult};
-use bookrack_ops::pipeline::paper::reembed::reembed_paper;
+use bookrack_embed::{EmbedError, Embedder, Result as EmbedResult};
 use bookrack_ops::pipeline::paper::{
     GleanError, GleanParams, GleanReport, glean_paper, glean_paper_with_progress,
 };
+use bookrack_ops::pipeline::reembed::reembed_item;
+use bookrack_ops::pipeline::reset::reset_and_rechunk;
 use bookrack_vectors::{ChunkReader, ChunkStore};
 
 /// A constant-vector embedder that counts the batches it is asked for
@@ -300,6 +302,71 @@ async fn a_paper_without_an_abstract_is_a_noop_once_its_library_is_stamped() {
     assert_eq!(second.intake_id, first.intake_id);
 }
 
+/// A reset brings a paper with no abstract back to where its glean
+/// left it: `Embedded`, with no rows. The body text its tree opens
+/// with is not taken for an abstract.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_leaves_a_paper_without_an_abstract_as_its_glean_did() {
+    if !bookrack_extract::pdfium_gate::available() {
+        eprintln!("pdfium binary not available; skipping");
+        return;
+    }
+    let mut fx = Fixture::at(without_abstract());
+    let bare = fx
+        .glean()
+        .await
+        .expect("glean the paper without an abstract");
+    assert_eq!(bare.chunks_written, 0);
+    fx.file = fx.papers_dir.with_file_name("with_abstract.txt");
+    std::fs::write(&fx.file, WITH_ABSTRACT).expect("write paper");
+    let stamping = fx.glean().await.expect("glean a paper with an abstract");
+    assert_eq!(stamping.chunks_written, 1);
+    let sent_by_glean = fx.embedder.sent();
+
+    let report = reset_and_rechunk(
+        ItemKind::Paper,
+        &fx.catalog,
+        &fx.corpus,
+        &fx.lancedb_dir,
+        &fx.embedder,
+        &GleanParams::default().embed,
+        false,
+    )
+    .await
+    .expect("reset");
+
+    let status = fx
+        .catalog
+        .intake_by_id(bare.intake_id)
+        .expect("read intake")
+        .expect("intake row")
+        .status;
+    assert_eq!(status, IntakeStatus::Embedded, "{report:?}");
+    let rows = ChunkReader::open(&fx.lancedb_dir)
+        .await
+        .expect("open store")
+        .expect("chunks table")
+        .scan_partition(PartitionIdx::new(bare.intake_id))
+        .await
+        .expect("scan");
+    assert!(
+        rows.is_empty(),
+        "the reset embedded {} row(s) for a paper its glean gave none: {:?}",
+        rows.len(),
+        rows.iter().map(|row| &row.text).collect::<Vec<_>>()
+    );
+    assert!(report.skipped_empty.is_empty(), "{report:?}");
+    assert_eq!(report.chunks_written, 1, "{report:?}");
+    let mut sent_by_both = sent_by_glean.clone();
+    sent_by_both.extend(sent_by_glean);
+    sent_by_both.sort();
+    assert_eq!(
+        fx.embedder.sent(),
+        sent_by_both,
+        "the reset sends what the glean sent, and nothing else"
+    );
+}
+
 const SECOND_PAPER: &str = "Another Synthetic Paper\n\n\
     Abstract. This second synthetic paper exists to add one more chunk to a \
     store that already holds one, in enough words to be taken as an abstract.\n";
@@ -340,10 +407,11 @@ async fn a_rerun_replaces_the_rows_of_its_own_paper_only() {
     assert_ne!(second.intake_id, first.intake_id);
     assert_eq!(fx.rows().await, 2);
 
-    let rewritten = reembed_paper(
+    let rewritten = reembed_item(
+        ItemKind::Paper,
         first.intake_id,
         &fx.embedder,
-        &mut fx.corpus,
+        &fx.corpus,
         &fx.lancedb_dir,
         &GleanParams::default().embed,
     )
@@ -402,10 +470,11 @@ async fn the_first_paper_builds_the_index_and_later_runs_count_churn() {
         "a rerun that finds its row in place writes nothing",
     );
 
-    reembed_paper(
+    reembed_item(
+        ItemKind::Paper,
         second.intake_id,
         &fx.embedder,
-        &mut fx.corpus,
+        &fx.corpus,
         &fx.lancedb_dir,
         &GleanParams::default().embed,
     )
@@ -578,4 +647,70 @@ async fn a_paper_without_an_abstract_reports_no_batch() {
             .is_none(),
         "nothing was written, so no index is declared"
     );
+}
+
+/// An embedder whose backend refuses every batch.
+struct Offline;
+
+impl Embedder for Offline {
+    fn embed_batch(
+        &self,
+        _texts: &[String],
+    ) -> impl Future<Output = EmbedResult<Vec<Vec<f32>>>> + Send {
+        std::future::ready(Err(EmbedError::Unreachable(
+            "test embedder offline".to_string(),
+        )))
+    }
+}
+
+/// A glean that fails in the embed stage leaves an embed fail row on the
+/// paper's trail and the failure on its state, each with the whole
+/// cause chain, down to the backend's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_embed_records_a_fail_row_and_the_error_on_the_state() {
+    const CHAIN: &str = "embed error: Ollama unreachable: test embedder offline";
+    let mut fx = Fixture::new(WITH_ABSTRACT);
+    let params = GleanParams::default();
+    let err = glean_paper(
+        &fx.file,
+        &mut fx.corpus,
+        &mut fx.catalog,
+        &fx.lancedb_dir,
+        &fx.papers_dir,
+        &Offline,
+        &params,
+    )
+    .await
+    .expect_err("the embed stage must fail");
+    assert!(matches!(err, GleanError::Embed(_)), "got {err:?}");
+
+    let root = PartitionIdx::new(1).root().get();
+    let rows = fx.catalog.pipeline_audit_for_book(root).expect("trail");
+    let embed = rows
+        .iter()
+        .find(|r| r.stage == "embed")
+        .unwrap_or_else(|| panic!("expected an embed row, got {rows:?}"));
+    assert_eq!(
+        (embed.sub_step.as_str(), embed.outcome.as_str()),
+        ("embed", "fail")
+    );
+    assert_eq!(embed.actor_detail.as_deref(), Some("glean"));
+    assert_eq!(embed.error_message.as_deref(), Some(CHAIN));
+
+    let state = fx
+        .catalog
+        .book_state(root)
+        .expect("state")
+        .expect("a state row");
+    assert_eq!(state.current_stage, "embed");
+    assert_eq!(state.last_error.as_deref(), Some(CHAIN));
+    assert_eq!(
+        state.embed_model.as_deref(),
+        Some(params.embed.model.as_str())
+    );
+    assert!(
+        state.parsed_at.is_some(),
+        "the structure stage's time stays"
+    );
+    assert!(state.embedded_at.is_none());
 }

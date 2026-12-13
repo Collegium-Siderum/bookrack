@@ -111,8 +111,21 @@ async fn library_info_reports_unreadable_stores_instead_of_posing_as_missing() {
     let info = show_library_info(&fx.ops, &Caller::cli(), fx.info_ctx())
         .await
         .expect("info stays informational on a broken library");
-    assert!(info.catalog_error.is_some(), "catalog_error must be set");
-    assert!(info.corpus_error.is_some(), "corpus_error must be set");
+    // Both store errors are wrapper variants whose Display names the
+    // store alone; SQLite's own message is what says why, and it only
+    // survives if the chain was flattened.
+    for (field, reason) in [
+        ("catalog_error", &info.catalog_error),
+        ("corpus_error", &info.corpus_error),
+    ] {
+        let reason = reason
+            .as_deref()
+            .unwrap_or_else(|| panic!("{field} must be set"));
+        assert!(
+            reason.contains("file is not a database"),
+            "{field} did not carry SQLite's reason: {reason}"
+        );
+    }
     // The count-class fields stay absent rather than failing the call.
     assert!(info.intake_count.is_none());
 }

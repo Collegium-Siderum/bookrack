@@ -28,13 +28,18 @@
 pub mod audit_overlay;
 pub mod dto;
 pub mod error_class;
+pub mod input_error;
+#[cfg(test)]
+pub(crate) mod log_capture;
 pub mod methods;
 pub mod pipeline;
+pub mod pipeline_runs;
 pub mod reads;
 pub(crate) mod recorder;
 pub mod registry;
 pub mod rule;
 pub mod settings;
+pub mod state_error;
 pub mod write_session;
 pub mod writes;
 
@@ -47,14 +52,24 @@ use bookrack_query::{Library, QueryError};
 use bookrack_rerank::RerankClient;
 
 pub use crate::pipeline::book::{AuditData, AuditProfile};
+/// The build stamps an index records, as a host compares them.
+pub use bookrack_corpus::IndexStamps;
 pub use bookrack_extract::pdfium_pin::PDFIUM_RELEASE_TAG;
+/// The extractor's surface a host reaches through ops: the formats an
+/// intake accepts, the envelope file naming, and the PDFium build this
+/// binary is pinned to.
+pub use bookrack_extract::{SUPPORTED_EXTENSIONS, envelope, pdfium_pin};
 pub use bookrack_metadata::paper::{
     ALL_BUILT_IN_NAMES as PAPER_AUDIT_BUILT_IN_NAMES, PROFILE_DEFAULT as PAPER_PROFILE_DEFAULT,
     PROFILE_STRICT as PAPER_PROFILE_STRICT, PROFILE_TRUST_SOURCE as PAPER_PROFILE_TRUST_SOURCE,
     PaperAuditData, PaperAuditProfile,
 };
 pub use bookrack_query::{Citation, SearchOptions};
+/// The ANN configuration a vector store's sidecar persists, as a host
+/// plans an index change against it.
+pub use bookrack_vectors::AnnConfig;
 pub use dto::audit::Caller;
+pub use reads::view::KindStores;
 
 /// Why an op failed.
 #[derive(Debug, thiserror::Error)]
@@ -84,10 +99,12 @@ pub enum OpsError {
     Rerank(#[from] bookrack_rerank::RerankError),
 
     /// The named intake does not exist.
-    #[error("no intake registered for id {intake_id}")]
+    #[error("{}", crate::input_error::unknown_intake_summary(.intake_id))]
     IntakeNotFound {
         /// The intake id the caller asked for.
         intake_id: i64,
+        /// The kind of item the caller addressed.
+        kind: bookrack_core::ItemKind,
     },
 
     /// The named field is not a curator-editable bibliographic
@@ -119,13 +136,18 @@ pub enum OpsError {
         role: String,
     },
 
-    /// The named contributor row does not exist on the named book.
-    #[error("no contributor row {contributor_id} on book {intake_id}")]
+    /// The named contributor row does not exist on the named item.
+    #[error(
+        "no contributor row {contributor_id} on {} {intake_id}",
+        .kind.as_scope_str()
+    )]
     ContributorNotFound {
         /// The surrogate id the caller asked to remove.
         contributor_id: i64,
-        /// The book the caller addressed.
+        /// The item the caller addressed.
         intake_id: i64,
+        /// The kind of item the caller addressed.
+        kind: bookrack_core::ItemKind,
     },
 
     /// The named corpus node does not exist.
@@ -207,6 +229,9 @@ impl bookrack_core::Explain for OpsError {
             OpsError::Query(e) => e.explain(),
             OpsError::Rerank(e) => e.explain(),
             OpsError::WriteBusy(e) => e.explain(),
+            OpsError::IntakeNotFound { intake_id, kind } => {
+                crate::input_error::unknown_intake_problem(*kind, *intake_id)
+            }
             OpsError::UnknownAuditProfile { expected, .. } => {
                 bookrack_core::Problem::new(self.to_string())
                     .detail(format!("Supported values: {}.", expected.join(", ")))
@@ -227,22 +252,6 @@ impl bookrack_core::Explain for OpsError {
 
 /// A fallible op.
 pub type Result<T> = std::result::Result<T, OpsError>;
-
-/// Paths the paper-side stack of an [`Ops`] is configured against.
-/// Mirrors the book-side path bundle (`corpus_db`, `catalog_db`,
-/// `lancedb_dir`, `books_dir`) but for the paper pipeline.
-// Parallel implementation: kind-to-paths.
-#[derive(Debug, Clone)]
-pub struct PapersPaths {
-    /// Path to `papers_corpus.db`.
-    pub corpus_db: PathBuf,
-    /// Path to `papers_catalog.db`.
-    pub catalog_db: PathBuf,
-    /// Directory hosting `lancedb_papers`.
-    pub lancedb_dir: PathBuf,
-    /// Opaque intake store under `<data>/papers/`.
-    pub papers_dir: PathBuf,
-}
 
 /// The reranker stage the search ops apply when the effective profile
 /// enables one: the client for the serving backend and the profile's
@@ -270,13 +279,10 @@ pub struct RerankStage {
 /// pipeline does not pick up a paper handle by accident.
 pub struct Ops<E: Embedder> {
     library: Option<Library<E>>,
-    corpus_db: PathBuf,
-    catalog_db: PathBuf,
-    lancedb_dir: PathBuf,
-    books_dir: PathBuf,
+    books: KindStores,
     backup_dir: PathBuf,
     papers_library: Option<Library<E>>,
-    papers_paths: Option<PapersPaths>,
+    papers: Option<KindStores>,
     rerank: Option<RerankStage>,
 }
 
@@ -293,24 +299,26 @@ impl<E: Embedder> Ops<E> {
     ) -> Ops<E> {
         Ops {
             library: Some(library),
-            corpus_db,
-            catalog_db,
-            lancedb_dir: lancedb_dir.to_path_buf(),
-            books_dir,
+            books: KindStores {
+                catalog_db,
+                corpus_db,
+                lancedb_dir: lancedb_dir.to_path_buf(),
+                intake_dir: books_dir,
+            },
             backup_dir,
             papers_library: None,
-            papers_paths: None,
+            papers: None,
             rerank: None,
         }
     }
 
-    /// Attach a warm paper-side library and its paths to this `Ops`.
-    /// The book-side fields are unchanged; callers that should not
-    /// know about papers continue to see `papers_library() == None`
+    /// Attach a warm paper-side library and the paper stores to this
+    /// `Ops`. The book-side fields are unchanged; callers that should
+    /// not know about papers continue to see `papers_library() == None`
     /// and the paper-side path getters return `None`.
-    pub fn with_papers(mut self, library: Library<E>, paths: PapersPaths) -> Self {
+    pub fn with_papers(mut self, library: Library<E>, stores: KindStores) -> Self {
         self.papers_library = Some(library);
-        self.papers_paths = Some(paths);
+        self.papers = Some(stores);
         self
     }
 
@@ -342,13 +350,15 @@ impl<E: Embedder> Ops<E> {
     ) -> Ops<E> {
         Ops {
             library: None,
-            corpus_db,
-            catalog_db,
-            lancedb_dir: lancedb_dir.to_path_buf(),
-            books_dir,
+            books: KindStores {
+                catalog_db,
+                corpus_db,
+                lancedb_dir: lancedb_dir.to_path_buf(),
+                intake_dir: books_dir,
+            },
             backup_dir,
             papers_library: None,
-            papers_paths: None,
+            papers: None,
             rerank: None,
         }
     }
@@ -381,30 +391,30 @@ impl<E: Embedder> Ops<E> {
 
     /// Path to `papers_corpus.db`, when a papers backend is attached.
     pub(crate) fn papers_corpus_db(&self) -> Option<&Path> {
-        self.papers_paths.as_ref().map(|p| p.corpus_db.as_path())
+        self.papers.as_ref().map(|p| p.corpus_db.as_path())
     }
 
     /// Path to `papers_catalog.db`, when a papers backend is attached.
     pub(crate) fn papers_catalog_db(&self) -> Option<&Path> {
-        self.papers_paths.as_ref().map(|p| p.catalog_db.as_path())
+        self.papers.as_ref().map(|p| p.catalog_db.as_path())
     }
 
     /// Path to the `lancedb_papers` directory, when a papers backend
     /// is attached.
     pub(crate) fn papers_lancedb_dir(&self) -> Option<&Path> {
-        self.papers_paths.as_ref().map(|p| p.lancedb_dir.as_path())
+        self.papers.as_ref().map(|p| p.lancedb_dir.as_path())
     }
 
     /// Path to the opaque intake store at `<data>/papers/`, when a
     /// papers backend is attached.
     pub(crate) fn papers_dir(&self) -> Option<&Path> {
-        self.papers_paths.as_ref().map(|p| p.papers_dir.as_path())
+        self.papers.as_ref().map(|p| p.intake_dir.as_path())
     }
 
     /// Path of the corpus database. The in-crate readers open it per
     /// call, and so does the MCP `translate.*` read surface.
     pub fn corpus_db(&self) -> &Path {
-        &self.corpus_db
+        &self.books.corpus_db
     }
 
     /// The catalog database this `Ops` opens. Identifies which library
@@ -412,15 +422,15 @@ impl<E: Embedder> Ops<E> {
     /// [`bookrack_config::Config`] can check the two are the same
     /// library's.
     pub fn catalog_db(&self) -> &Path {
-        &self.catalog_db
+        &self.books.catalog_db
     }
 
     pub(crate) fn lancedb_dir(&self) -> &Path {
-        &self.lancedb_dir
+        &self.books.lancedb_dir
     }
 
     pub(crate) fn books_dir(&self) -> &Path {
-        &self.books_dir
+        &self.books.intake_dir
     }
 
     /// The directory a store of this library is snapshotted into
@@ -435,7 +445,11 @@ impl<E: Embedder> Ops<E> {
     /// `distill build / verify` invocation; no warm handle is held
     /// here because both call paths are stateless across requests.
     pub fn reference_db_path(&self) -> PathBuf {
-        let data_root = self.catalog_db.parent().unwrap_or_else(|| Path::new(""));
+        let data_root = self
+            .books
+            .catalog_db
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
         bookrack_config::reference_db_in(data_root)
     }
 
@@ -444,7 +458,11 @@ impl<E: Embedder> Ops<E> {
     /// every MCP `translate.*` call; no warm handle is held because
     /// the read surface is stateless across requests.
     pub fn translate_db_path(&self) -> PathBuf {
-        let data_root = self.catalog_db.parent().unwrap_or_else(|| Path::new(""));
+        let data_root = self
+            .books
+            .catalog_db
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
         bookrack_config::translate_db_in(data_root)
     }
 
@@ -453,7 +471,11 @@ impl<E: Embedder> Ops<E> {
     /// it per call; it is derived from the translation store and
     /// rebuilt from it.
     pub fn translate_lancedb_dir(&self) -> PathBuf {
-        let data_root = self.catalog_db.parent().unwrap_or_else(|| Path::new(""));
+        let data_root = self
+            .books
+            .catalog_db
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
         bookrack_config::translate_lancedb_in(data_root)
     }
 

@@ -2,12 +2,14 @@
 
 //! A store state a write command will not act on.
 //!
-//! [`CmdInputError`](crate::cmd::input_error::CmdInputError) covers a
+//! [`CmdInputError`](crate::input_error::CmdInputError) covers a
 //! refusal the caller resolves by changing what it passed. The refusals
 //! here are resolved by the operator bringing the library into a state
 //! the command can work on: resending the call with other parameters
-//! cannot help, so the control plane maps them onto the state code
-//! rather than onto invalid params.
+//! cannot help, so [`crate::error_class`] judges them
+//! [`ErrorKind::StateUnusable`] rather than invalid params.
+//!
+//! [`ErrorKind::StateUnusable`]: crate::error_class::ErrorKind::StateUnusable
 
 use bookrack_core::{Explain, Problem};
 
@@ -97,4 +99,30 @@ impl Explain for CmdStateError {
             }
         }
     }
+}
+
+/// One of each variant, so a test that walks the set cannot go stale
+/// by omission: adding a variant without extending this makes the
+/// `match` below fail to compile.
+#[cfg(test)]
+pub(crate) fn one_of_each() -> Vec<CmdStateError> {
+    let sample = CmdStateError::VectorTableMissing {
+        dim: 0,
+        reset_command: "",
+    };
+    match sample {
+        CmdStateError::VectorTableMissing { .. } | CmdStateError::ProfileReferenceLost { .. } => {}
+    }
+    vec![
+        CmdStateError::VectorTableMissing {
+            dim: 1024,
+            reset_command: "bookrack vectors reset --library <name>",
+        },
+        CmdStateError::ProfileReferenceLost {
+            library: "alpha".into(),
+            built: vec![("book", "model-a".into(), "1024".into())],
+            expected: ("model-b".into(), 768),
+            candidates: vec!["wide".into()],
+        },
+    ]
 }

@@ -16,9 +16,10 @@ use bookrack_extract::Extraction;
 use bookrack_extract::rule::{RuleFile, RuleKind, UnitsBy};
 
 use crate::pipeline::book::{
-    IngestError, IngestParams, IngestReport, OnEmbedBatch, Result, Staged, audit,
-    finish_extraction_ingest, new_run_id, noop_report, sha256_hex,
+    IngestError, IngestParams, IngestReport, Result, Staged, audit, finish_extraction_ingest,
+    new_run_id, noop_report, sha256_hex,
 };
+use crate::pipeline::common::embed::OnEmbedBatch;
 use crate::pipeline::common::on_file::{OnFile, on_file};
 
 /// What one [`ingest_rule`] run is told beyond the rule file itself.
@@ -478,8 +479,9 @@ fn check_coverage(
 mod tests {
     use super::*;
     use crate::pipeline::book::book_pipeline_tests::{Fake, Offline, rewrite_envelope};
-    use crate::pipeline::book::rebuild::{RebuildParams, rebuild_from_intakes};
-    use crate::pipeline::book::{plan_book_chunks, reaudit};
+    use crate::pipeline::book::plan_book_chunks;
+    use crate::pipeline::reaudit;
+    use crate::pipeline::rebuild::{RebuildParams, rebuild_from_intakes};
     use bookrack_catalog::{IntakeFilter, NewIntake};
     use bookrack_core::Explain;
     use bookrack_extract::rule::RULE_ENGINE_VERSION;
@@ -933,11 +935,11 @@ language = \"en\"
         let mut bench = bench;
         let report = bench.plain(&rule).await;
 
-        let fresh = reaudit::build_report(
+        let fresh = reaudit::build_audit_report(
             &bench.catalog,
             report.intake_id,
-            &bench.params.audit_data,
             &bench.params.audit_profile,
+            &bench.params.audit_data,
         )
         .expect("reaudit report");
         let title = fresh
@@ -1487,9 +1489,13 @@ language = \"en\"
         let report = bench.plain(&rule).await;
         std::fs::remove_dir_all(bench.material()).expect("remove material");
 
-        let rebuilt =
-            rebuild_from_intakes(&mut bench.corpus, &bench.catalog, &RebuildParams::default())
-                .expect("rebuild");
+        let rebuilt = rebuild_from_intakes(
+            ItemKind::Book,
+            &mut bench.corpus,
+            &bench.catalog,
+            &RebuildParams::default(),
+        )
+        .expect("rebuild");
         assert_eq!(rebuilt.rebuilt, [report.intake_id]);
         assert!(rebuilt.missing_envelope.is_empty() && rebuilt.failed.is_empty());
     }

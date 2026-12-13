@@ -195,7 +195,13 @@ fn unknown_book_maps_to_intake_not_found() {
         &AuditProfile::default(),
     )
     .expect_err("no intake");
-    assert!(matches!(err, OpsError::IntakeNotFound { intake_id: 9999 }));
+    assert!(matches!(
+        err,
+        OpsError::IntakeNotFound {
+            intake_id: 9999,
+            kind: ItemKind::Book
+        }
+    ));
 }
 
 #[test]

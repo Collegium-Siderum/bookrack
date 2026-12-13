@@ -3,25 +3,28 @@
 //! Library-status reads.
 //!
 //! The on-disk facts — corpus stamps, vectors metadata, catalog counts,
-//! file sizes — live in this crate. The static facts about where the
+//! file sizes — live in this crate, read through the read-only store
+//! probes defined here. The static facts about where the
 //! library is open and how it was configured ride in on
 //! [`LibraryInfoContext`], which the caller fills from its
 //! [`bookrack_config::Config`].
 
 use std::path::Path;
 
-use bookrack_catalog::Catalog;
+use bookrack_catalog::{Catalog, CatalogError};
 use bookrack_config::Config;
-use bookrack_corpus::{
-    CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
-};
+use bookrack_core::ItemKind;
+use bookrack_corpus::{Corpus, CorpusError, RawCorpusStamps};
+pub use bookrack_dbkit::StoreHealth;
 use bookrack_embed::Embedder;
-use bookrack_vectors::{AnnConfig, ChunkReader};
+use bookrack_refs::{Refs, RefsError};
+use bookrack_vectors::{AnnConfig, ChunkReader, VectorsError, VectorsMeta};
 
 use crate::Caller;
 use crate::Ops;
 use crate::Result;
 use crate::dto::info::{CorpusStamps, DiskUsage, LibraryInfo, PapersInfo};
+use crate::reads::view::KindStores;
 use crate::recorder::record_call_with_caller_async;
 
 /// Static facts about the library being inspected. The caller fills
@@ -50,41 +53,24 @@ pub struct LibraryInfoContext {
 /// counts, disk sizes) so the card stays informational on a half-built
 /// library. Store-open failures are health signals, not counts: a
 /// database or vector store that exists but cannot be read reports the
-/// reason in the `*_error` fields instead of collapsing into the same
-/// absent values a fresh library shows.
-// Parallel implementation: store-health.
+/// reason, flattened to its full cause chain, in the `*_error` fields
+/// instead of collapsing into the same absent values a fresh library
+/// shows.
 pub async fn show_library_info<E: Embedder>(
     ops: &Ops<E>,
     caller: &Caller,
     ctx: LibraryInfoContext,
 ) -> Result<LibraryInfo> {
     record_call_with_caller_async!(ops, caller, "library.info", serde_json::Value::Null, {
-        let (corpus_stamps, corpus_error) = match read_corpus_stamps(ops.corpus_db()) {
-            Ok(stamps) => (stamps, None),
-            Err(e) => (CorpusStamps::default(), Some(e.to_string())),
-        };
-        // `MetaIo` / `MetaParse` are wrapper variants whose Display
-        // names the sidecar alone; the IO or serde reason is the source.
-        let (vectors_meta, meta_error) = match bookrack_vectors::meta::load(ops.lancedb_dir()) {
-            Ok(meta) => (meta, None),
-            Err(e) => (None, Some(bookrack_core::error_chain(&e))),
-        };
+        let stores = KindStoreHealth::probe(&ops.books);
+        let (corpus_stamps, corpus_error) = stamps_field(stores.corpus);
+        let (vectors_meta, meta_error) = meta_field(stores.vectors_meta);
         let (current_chunks, chunks_error) = read_current_chunk_count(ops.lancedb_dir()).await;
         let vectors_error = meta_error.or(chunks_error);
-        // A missing catalog is a fresh root, not an error; an existing
-        // one that fails to open carries the reason instead of posing
-        // as missing.
-        let (catalog, mut catalog_error) = if ops.catalog_db().exists() {
-            match Catalog::open_read_only(ops.catalog_db()) {
-                Ok(c) => (Some(c), None),
-                Err(e) => (None, Some(e.to_string())),
-            }
-        } else {
-            (None, None)
-        };
+        let (catalog, mut catalog_error) = catalog_field(stores.catalog);
         let intake_count = catalog
             .as_ref()
-            .and_then(|c| c.count_intakes(bookrack_core::ItemKind::Book).ok());
+            .and_then(|c| c.count_intakes(ItemKind::Book).ok());
         let ready_book_count = catalog
             .as_ref()
             .and_then(|c| c.count_book_states_by_stage("ready").ok());
@@ -92,7 +78,7 @@ pub async fn show_library_info<E: Embedder>(
             match catalog.as_ref().map(|c| c.schema_version_on_disk()) {
                 Some(Ok(version)) => version,
                 Some(Err(e)) => {
-                    catalog_error.get_or_insert_with(|| e.to_string());
+                    catalog_error.get_or_insert_with(|| bookrack_core::error_chain(&e));
                     None
                 }
                 None => None,
@@ -126,30 +112,16 @@ pub async fn show_library_info<E: Embedder>(
 /// and unreadable stores report through the same `*_error` fields the
 /// book-side path uses.
 async fn read_papers_info<E: Embedder>(ops: &Ops<E>) -> Option<PapersInfo> {
-    let corpus_db = ops.papers_corpus_db()?;
-    let catalog_db = ops.papers_catalog_db()?;
-    let lancedb_dir = ops.papers_lancedb_dir()?;
-    let (corpus_stamps, corpus_error) = match read_corpus_stamps(corpus_db) {
-        Ok(stamps) => (stamps, None),
-        Err(e) => (CorpusStamps::default(), Some(e.to_string())),
-    };
-    let (vectors_meta, meta_error) = match bookrack_vectors::meta::load(lancedb_dir) {
-        Ok(meta) => (meta, None),
-        Err(e) => (None, Some(bookrack_core::error_chain(&e))),
-    };
-    let (current_chunks, chunks_error) = read_current_chunk_count(lancedb_dir).await;
+    let paths = ops.papers.as_ref()?;
+    let stores = KindStoreHealth::probe(paths);
+    let (corpus_stamps, corpus_error) = stamps_field(stores.corpus);
+    let (vectors_meta, meta_error) = meta_field(stores.vectors_meta);
+    let (current_chunks, chunks_error) = read_current_chunk_count(&paths.lancedb_dir).await;
     let vectors_error = meta_error.or(chunks_error);
-    let (catalog, catalog_error) = if catalog_db.exists() {
-        match Catalog::open_read_only(catalog_db) {
-            Ok(c) => (Some(c), None),
-            Err(e) => (None, Some(e.to_string())),
-        }
-    } else {
-        (None, None)
-    };
+    let (catalog, catalog_error) = catalog_field(stores.catalog);
     let intake_count = catalog
         .as_ref()
-        .and_then(|c| c.count_intakes(bookrack_core::ItemKind::Paper).ok());
+        .and_then(|c| c.count_intakes(ItemKind::Paper).ok());
     Some(PapersInfo {
         corpus_stamps,
         corpus_error,
@@ -158,8 +130,128 @@ async fn read_papers_info<E: Embedder>(ops: &Ops<E>) -> Option<PapersInfo> {
         vectors_error,
         intake_count,
         catalog_error,
-        disk: disk_usage(catalog_db, corpus_db, lancedb_dir),
+        disk: disk_usage(&paths.catalog_db, &paths.corpus_db, &paths.lancedb_dir),
     })
+}
+
+/// The status card's stamps and the reason they could not be read. An
+/// absent corpus carries no stamps and no reason.
+fn stamps_field(
+    health: StoreHealth<RawCorpusStamps, CorpusError>,
+) -> (CorpusStamps, Option<String>) {
+    match health {
+        StoreHealth::Absent => (CorpusStamps::default(), None),
+        StoreHealth::Healthy(stamps) => (stamps.into(), None),
+        StoreHealth::Unreadable(e) => (
+            CorpusStamps::default(),
+            Some(bookrack_core::error_chain(&e)),
+        ),
+    }
+}
+
+/// The status card's vector metadata and the reason it could not be
+/// read. `MetaIo` and `MetaParse` are wrapper variants whose Display
+/// names the sidecar alone; the IO or serde reason is the source.
+fn meta_field(
+    health: StoreHealth<Option<VectorsMeta>, VectorsError>,
+) -> (Option<VectorsMeta>, Option<String>) {
+    match health {
+        StoreHealth::Absent => (None, None),
+        StoreHealth::Healthy(meta) => (meta, None),
+        StoreHealth::Unreadable(e) => (None, Some(bookrack_core::error_chain(&e))),
+    }
+}
+
+/// The status card's catalog and the reason it could not be opened. A
+/// missing catalog is a fresh root, not an error.
+fn catalog_field(health: StoreHealth<Catalog, CatalogError>) -> (Option<Catalog>, Option<String>) {
+    match health {
+        StoreHealth::Absent => (None, None),
+        StoreHealth::Healthy(catalog) => (Some(catalog), None),
+        StoreHealth::Unreadable(e) => (None, Some(bookrack_core::error_chain(&e))),
+    }
+}
+
+/// Probe a catalog through its read-only door.
+pub fn probe_catalog(catalog_db: &Path) -> StoreHealth<Catalog, CatalogError> {
+    StoreHealth::probe(catalog_db, Catalog::open_read_only)
+}
+
+/// Probe a corpus through its read-only door and read the stamps it
+/// records.
+pub fn probe_corpus_stamps(corpus_db: &Path) -> StoreHealth<RawCorpusStamps, CorpusError> {
+    StoreHealth::probe(corpus_db, |path| {
+        Ok(Corpus::open_read_only(path)?.read_raw_stamps())
+    })
+}
+
+/// Probe a vector store's metadata sidecar: absent when the vector
+/// directory is, healthy with `None` when the directory holds no
+/// sidecar, as a fresh or legacy store does. Opening LanceDB itself is
+/// neither cheap nor synchronous; the sidecar is what carries the
+/// build's ANN configuration and what a reader parses.
+pub fn probe_vectors_meta(lancedb_dir: &Path) -> StoreHealth<Option<VectorsMeta>, VectorsError> {
+    StoreHealth::probe(lancedb_dir, bookrack_vectors::meta::load)
+}
+
+/// Probe `reference.db` through its read-only door, which checks the
+/// schema version in both directions.
+pub fn probe_reference(reference_db: &Path) -> StoreHealth<(), RefsError> {
+    StoreHealth::probe(reference_db, |path| Refs::open_read_only(path).map(drop))
+}
+
+/// The three stores of one kind, each probed through its read-only
+/// door.
+pub struct KindStoreHealth {
+    /// The catalog.
+    pub catalog: StoreHealth<Catalog, CatalogError>,
+    /// The corpus, with the stamps it records.
+    pub corpus: StoreHealth<RawCorpusStamps, CorpusError>,
+    /// The vector store's metadata sidecar; see [`probe_vectors_meta`].
+    pub vectors_meta: StoreHealth<Option<VectorsMeta>, VectorsError>,
+}
+
+impl KindStoreHealth {
+    /// Probe the catalog, corpus, and vector sidecar at `stores`.
+    pub fn probe(stores: &KindStores) -> Self {
+        Self {
+            catalog: probe_catalog(&stores.catalog_db),
+            corpus: probe_corpus_stamps(&stores.corpus_db),
+            vectors_meta: probe_vectors_meta(&stores.lancedb_dir),
+        }
+    }
+}
+
+/// Every store under a data root, each probed through its read-only
+/// door.
+pub struct LibraryStoreHealth {
+    /// The book stores.
+    pub books: KindStoreHealth,
+    /// The paper stores.
+    pub papers: KindStoreHealth,
+    /// `reference.db`.
+    pub reference: StoreHealth<(), RefsError>,
+}
+
+/// Probe every store under `cfg`'s data root.
+///
+/// Every door is a read-only connection or a sidecar read: no write
+/// lock is taken, no migration is applied, and nothing is created, so
+/// a probe is safe beside a running daemon. What it buys is the schema
+/// verification each door performs on the way in: a store written by
+/// a newer binary, or corrupted, is reported here rather than at the
+/// next command that needs it.
+pub fn probe_library_stores(cfg: &Config) -> LibraryStoreHealth {
+    let [books, papers] = [ItemKind::Book, ItemKind::Paper].map(|kind| {
+        KindStoreHealth::probe(
+            &KindStores::from_config(cfg, kind).expect("books and papers have stores of their own"),
+        )
+    });
+    LibraryStoreHealth {
+        books,
+        papers,
+        reference: probe_reference(&cfg.reference_db()),
+    }
 }
 
 /// What one side of a data root holds about the vectors it serves.
@@ -198,10 +290,12 @@ pub async fn read_root_facts(cfg: &Config) -> Result<RootFacts> {
     let papers = read_store_facts(&cfg.papers_corpus_db(), &cfg.papers_lancedb_dir()).await?;
     let mut first_intake_at: Option<String> = None;
     for catalog_db in [cfg.catalog_db(), cfg.papers_catalog_db()] {
-        if !catalog_db.exists() {
-            continue;
-        }
-        let first = Catalog::open_read_only(&catalog_db)?
+        let catalog = match probe_catalog(&catalog_db) {
+            StoreHealth::Absent => continue,
+            StoreHealth::Healthy(catalog) => catalog,
+            StoreHealth::Unreadable(e) => return Err(e.into()),
+        };
+        let first = catalog
             .intakes_head(1)?
             .pop()
             .map(|intake| intake.intake_at);
@@ -218,34 +312,24 @@ pub async fn read_root_facts(cfg: &Config) -> Result<RootFacts> {
 }
 
 async fn read_store_facts(corpus_db: &Path, lancedb_dir: &Path) -> Result<StoreFacts> {
-    let stamps = read_corpus_stamps(corpus_db)?;
+    let stamps = match probe_corpus_stamps(corpus_db) {
+        StoreHealth::Absent => CorpusStamps::default(),
+        StoreHealth::Healthy(stamps) => stamps.into(),
+        StoreHealth::Unreadable(e) => return Err(e.into()),
+    };
     let has_vectors = match ChunkReader::open(lancedb_dir).await? {
         Some(store) => store.count_rows().await? > 0,
         None => false,
     };
-    let ann = match bookrack_vectors::meta::load(lancedb_dir)? {
-        Some(meta) => Some(AnnConfig::from_meta(&meta)?),
-        None => None,
+    let ann = match probe_vectors_meta(lancedb_dir) {
+        StoreHealth::Absent | StoreHealth::Healthy(None) => None,
+        StoreHealth::Healthy(Some(meta)) => Some(AnnConfig::from_meta(&meta)?),
+        StoreHealth::Unreadable(e) => return Err(e.into()),
     };
     Ok(StoreFacts {
         stamps,
         has_vectors,
         ann,
-    })
-}
-
-// Parallel implementation: corpus-stamp-read.
-fn read_corpus_stamps(corpus_db: &Path) -> Result<CorpusStamps> {
-    if !corpus_db.exists() {
-        return Ok(CorpusStamps::default());
-    }
-    let corpus = Corpus::open_read_only(corpus_db)?;
-    Ok(CorpusStamps {
-        embed_model: corpus.meta_get(EMBED_MODEL_KEY).ok().flatten(),
-        vector_dim: corpus.meta_get(VECTOR_DIM_KEY).ok().flatten(),
-        chunk_version: corpus.meta_get(CHUNK_VERSION_KEY).ok().flatten(),
-        normalize_version: corpus.meta_get(NORMALIZE_VERSION_KEY).ok().flatten(),
-        schema_version_on_disk: corpus.meta_get("schema_version").ok().flatten(),
     })
 }
 
@@ -308,6 +392,135 @@ fn accumulate(read_dir: std::fs::ReadDir, total: &mut u64, stack: &mut Vec<std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state a probe found, by name, so a failure message says
+    /// which state came back instead of printing a store handle.
+    fn state<T, E>(health: &StoreHealth<T, E>) -> &'static str {
+        match health {
+            StoreHealth::Absent => "absent",
+            StoreHealth::Healthy(_) => "healthy",
+            StoreHealth::Unreadable(_) => "unreadable",
+        }
+    }
+
+    fn sidecar() -> VectorsMeta {
+        VectorsMeta {
+            schema_version: bookrack_vectors::SCHEMA_VERSION,
+            min_reader_version: None,
+            kind: "ivf-flat".to_string(),
+            num_partitions: 3,
+            num_sub_vectors: None,
+            num_bits: None,
+            default_nprobes: 5,
+            default_refine_factor: None,
+            built_at: "2026-01-01T00:00:00Z".to_string(),
+            built_at_chunk_count: 11,
+            churn_since_rebuild: 2,
+            lance_index_name: bookrack_vectors::DEFAULT_INDEX_NAME.to_string(),
+        }
+    }
+
+    /// Lay out every store of one kind so that it opens.
+    fn seed_healthy(stores: &KindStores) {
+        drop(Catalog::open_for_write_unbacked(&stores.catalog_db).expect("create catalog"));
+        drop(Corpus::open_for_write(&stores.corpus_db).expect("create corpus"));
+        std::fs::create_dir_all(&stores.lancedb_dir).expect("create vector dir");
+        bookrack_vectors::meta::store(&stores.lancedb_dir, &sidecar()).expect("write sidecar");
+    }
+
+    /// Put bytes that are no store at every store path of one kind.
+    fn seed_unreadable(stores: &KindStores) {
+        std::fs::write(&stores.catalog_db, b"not a database").expect("catalog garbage");
+        std::fs::write(&stores.corpus_db, b"not a database").expect("corpus garbage");
+        std::fs::create_dir_all(&stores.lancedb_dir).expect("create vector dir");
+        std::fs::write(
+            stores.lancedb_dir.join(bookrack_vectors::META_FILENAME),
+            b"not json",
+        )
+        .expect("sidecar garbage");
+    }
+
+    fn kind_states(health: &KindStoreHealth) -> [&'static str; 3] {
+        [
+            state(&health.catalog),
+            state(&health.corpus),
+            state(&health.vectors_meta),
+        ]
+    }
+
+    #[test]
+    fn probe_library_stores_separates_absent_healthy_and_unreadable_across_both_kinds() {
+        let empty = tempfile::tempdir().expect("tempdir");
+        let probed = probe_library_stores(&Config::new(empty.path().to_path_buf()));
+        assert_eq!(kind_states(&probed.books), ["absent"; 3]);
+        assert_eq!(kind_states(&probed.papers), ["absent"; 3]);
+        assert_eq!(state(&probed.reference), "absent");
+        assert!(
+            std::fs::read_dir(empty.path())
+                .expect("read root")
+                .next()
+                .is_none(),
+            "probing an empty root created something in it"
+        );
+
+        // One kind healthy and the other unreadable, then the other way
+        // round, so a probe reading the wrong kind's paths shows. The
+        // reference store takes the unreadable state in the first round
+        // and the healthy one in the second.
+        for (healthy, unreadable) in [
+            (ItemKind::Book, ItemKind::Paper),
+            (ItemKind::Paper, ItemKind::Book),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cfg = Config::new(dir.path().to_path_buf());
+            let stores = |kind| KindStores::from_config(&cfg, kind).expect("kind has stores");
+            seed_healthy(&stores(healthy));
+            seed_unreadable(&stores(unreadable));
+            let reference_healthy = healthy == ItemKind::Paper;
+            if reference_healthy {
+                drop(
+                    Refs::open_for_write(&cfg.reference_db(), &cfg.backup_dir())
+                        .expect("create reference store"),
+                );
+            } else {
+                std::fs::write(cfg.reference_db(), b"not a database").expect("reference garbage");
+            }
+
+            let probed = probe_library_stores(&cfg);
+            let (good, bad) = match healthy {
+                ItemKind::Book => (&probed.books, &probed.papers),
+                _ => (&probed.papers, &probed.books),
+            };
+            assert_eq!(kind_states(good), ["healthy"; 3], "{healthy:?} stores");
+            assert_eq!(kind_states(bad), ["unreadable"; 3], "{unreadable:?} stores");
+            assert!(
+                matches!(&good.corpus, StoreHealth::Healthy(stamps)
+                    if stamps.schema_version == Some(bookrack_corpus::SCHEMA_VERSION.to_string())),
+                "the corpus probe did not read the stamps of the store it opened"
+            );
+            assert!(
+                matches!(&good.vectors_meta, StoreHealth::Healthy(Some(meta)) if *meta == sidecar()),
+                "the sidecar probe did not read the sidecar it was pointed at"
+            );
+            assert_eq!(
+                state(&probed.reference),
+                if reference_healthy {
+                    "healthy"
+                } else {
+                    "unreadable"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_vector_directory_without_a_sidecar_is_healthy_with_no_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(
+            matches!(probe_vectors_meta(dir.path()), StoreHealth::Healthy(None)),
+            "a directory holding no sidecar read as absent or unreadable"
+        );
+    }
 
     #[test]
     fn dir_size_returns_none_when_root_is_absent() {

@@ -23,11 +23,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{MethodContext, input_err};
-use crate::cmd::input_error::CmdInputError;
 use crate::control::error_map::{handler_err, ops_err};
 use crate::control::events::Event;
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::queue::{self, Priority};
+use bookrack_ops::input_error::CmdInputError;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct IngestSubmitParams {

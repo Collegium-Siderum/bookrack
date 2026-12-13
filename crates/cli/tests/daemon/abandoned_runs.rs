@@ -112,7 +112,7 @@ async fn a_run_without_a_record_is_left_alone() {
     let sandbox = Sandbox::new();
     let root = sandbox.data_root(LIBRARY);
     std::fs::create_dir_all(&root).expect("create data root");
-    let unjudged = open_run(&root, "dryrun");
+    let unjudged = open_run(&root, "reset");
 
     let (code, text) = close_abandoned_runs(&sandbox, &root, &[]).await;
     assert_eq!(code, 0, "{text}");

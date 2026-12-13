@@ -321,9 +321,6 @@ async fn a_write_method_acts_on_the_library_its_parameter_names() -> Result<()> 
     let beta_root = sandbox.data_root("beta-root");
 
     let mut opts = bookrack_runtime::RuntimeOpts::headless(None);
-    // `dryrun` is queue-bound; a headless daemon without a worker
-    // short-circuits it before the handler runs.
-    opts.spawn_queue_worker = true;
     opts.runtime_dir = Some(runtime_root.path().to_path_buf());
     let runtime = bookrack_runtime::DaemonRuntime::start(opts).await?;
     let sock = runtime.control_sock.path.clone();

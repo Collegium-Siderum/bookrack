@@ -389,6 +389,80 @@ pub fn extract_abstract(
         .map(|b| (b.text.clone(), "first_long_para"))
 }
 
+/// What the IDENTIFY pass recovers for one paper.
+#[derive(Debug, Clone)]
+pub struct Identification {
+    /// The extractor's record with the title sniffed, each identifier
+    /// the extractor left empty filled by its detector, the year
+    /// recovered, and `abstract_text` set to the picked abstract when
+    /// the extractor carried none.
+    pub biblio: Biblio,
+    /// The picked abstract and the label of the path that picked it
+    /// (see [`extract_abstract`]); `None` when no body block could
+    /// serve.
+    pub abstract_pick: Option<(String, &'static str)>,
+}
+
+/// Run the IDENTIFY pass over the extraction of the source at `file`.
+///
+/// For a PDF the detectors also read the raw page text
+/// [`bookrack_extract::extract_paper_metadata_text`] recovers; every
+/// other adapter is identified from its extracted record and the file
+/// stem alone. A value the extractor already carries is kept, except
+/// the title, which [`sniff_title`] always passes through.
+pub fn identify(
+    file: &Path,
+    extraction: &Extraction,
+    strategy: AbstractStrategy,
+) -> Identification {
+    let metadata_text = if extraction.provenance.adapter == "pdf" {
+        bookrack_extract::extract_paper_metadata_text(file)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let filename_stem = file.file_stem().map(|s| s.to_string_lossy().into_owned());
+    let mut biblio = extraction.biblio.clone();
+    // Title sniff overrides the PDF /Info /Title field unconditionally:
+    // template-rendered titles (`XMPL0101_100-105.indd`, rotated arXiv
+    // banners) are noisier than `None` for the downstream metadata
+    // audit.
+    biblio.title = sniff_title(biblio.title.as_deref());
+    if biblio.doi.is_none() {
+        biblio.doi = detect_doi(metadata_text.as_deref(), filename_stem.as_deref());
+    }
+    if biblio.arxiv_id.is_none() {
+        biblio.arxiv_id = detect_arxiv_id(
+            extraction.biblio.title.as_deref(),
+            metadata_text.as_deref(),
+            filename_stem.as_deref(),
+        );
+    }
+    if biblio.container_title.is_none() {
+        biblio.container_title = detect_venue(metadata_text.as_deref());
+    }
+    if biblio.issn.is_none() {
+        biblio.issn = detect_issn(metadata_text.as_deref());
+    }
+    biblio.year = detect_year_from_biblio(
+        biblio.arxiv_id.as_deref(),
+        biblio.doi.as_deref(),
+        &biblio,
+        metadata_text.as_deref(),
+    );
+    let abstract_pick = extract_abstract(file, extraction, strategy);
+    if let Some((text, _)) = &abstract_pick
+        && biblio.abstract_text.is_none()
+    {
+        biblio.abstract_text = Some(text.clone());
+    }
+    Identification {
+        biblio,
+        abstract_pick,
+    }
+}
+
 /// Convenience wrapper: pull the fields [`detect_year`] needs out of a
 /// [`Biblio`] so the caller does not have to spell them out at every
 /// call site.

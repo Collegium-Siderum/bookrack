@@ -7,38 +7,11 @@
 //! `crate::*`, not on each other.
 
 pub mod audit_profile;
-pub mod corpus;
 pub mod diagnose;
-pub mod dryrun;
 pub mod index_profile;
-pub mod ingest;
-pub mod input_error;
 pub mod libraries;
-pub mod papers_corpus;
-pub mod papers_dryrun;
-pub mod papers_stamps;
-pub mod papers_vectors;
-pub mod remove;
-pub mod remove_paper;
-pub mod stamps;
-pub mod state_error;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
-pub mod vectors;
-pub mod verify;
-
-/// Context a vector reset attaches to a failure of the reset pass
-/// itself, as opposed to the setup ahead of it — opening the stores,
-/// resolving the embedding configuration. The control plane reads it
-/// to decide whether a resumed reset is a next step worth offering.
-#[derive(Debug)]
-pub(crate) struct ResetInterrupted;
-
-impl std::fmt::Display for ResetInterrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("reset did not finish")
-    }
-}
 
 #[cfg(test)]
 mod tests {

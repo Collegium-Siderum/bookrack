@@ -68,9 +68,9 @@ const CURATION: Access = Access::Write {
     region: RegionKind::Curation,
 };
 
-/// Every method that acts on one library: the library reads, the
-/// reference book's lookup and overlay edit, and the book-side
-/// metadata writes.
+/// Every method that acts on one library: the library reads, the two
+/// dry runs, the reference book's lookup and overlay edit, and the
+/// metadata writes of both kinds.
 pub const LIBRARY_METHODS: &[MethodSpec] = &[
     method!(
         "library.info" => Some("library.info"),
@@ -413,6 +413,26 @@ pub const LIBRARY_METHODS: &[MethodSpec] = &[
          and the indices LanceDB actually carries.",
     ),
     method!(
+        "dryrun" => None,
+        READ,
+        located DryrunMethodParams => DryrunMethodParams,
+        Output::TextOnly,
+        "Simulate a book ingest of the sources at `path` up to but not \
+         including embedding, and write a JSONL report of one record \
+         per file plus a summary beside it. Nothing is written to the \
+         library's stores.",
+    ),
+    method!(
+        "papers.dryrun" => None,
+        READ,
+        located PapersDryrunMethodParams => PapersDryrunMethodParams,
+        Output::TextOnly,
+        "Simulate a paper glean of the sources at `path` up to but not \
+         including embedding, and write a JSONL report of one record \
+         per file plus a summary beside it. Nothing is written to the \
+         library's stores.",
+    ),
+    method!(
         "reference.lookup",
         READ,
         ReferenceLookupParams,
@@ -543,6 +563,101 @@ pub const LIBRARY_METHODS: &[MethodSpec] = &[
          Pipeline rows stay in place so downstream consumers can \
          filter on `rejected`. Records the reason on the audit row.",
     ),
+    method!(
+        "metadata.reopen" => None,
+        CURATION,
+        MetadataApproveParams => MetadataApproveParams,
+        Output::TextOnly,
+        "Return one book's review row to `pending`, so it is on the \
+         review queue again. The audit verdict is unchanged.",
+    ),
+    method!(
+        "papers.metadata.reaudit" => None,
+        CURATION,
+        PapersMetadataReauditParams => PapersMetadataReauditParams,
+        Output::TextOnly,
+        "Re-run the paper-side metadata audit for one paper from its \
+         cached extraction and store the whole judgement: the \
+         verdict and confidence, the audit projection, and the report \
+         in the review row's notes. Grades under the named built-in \
+         paper profile, or the library's paper overlays; waits for a \
+         running glean on the library. The review status is untouched.",
+    ),
+    method!(
+        "papers.metadata.set" => None,
+        CURATION,
+        PapersMetadataSetParams => PapersMetadataSetParams,
+        Output::TextOnly,
+        "Set an override on one editable bibliographic field of one \
+         paper. An unknown field name is rejected with the paper's \
+         editable list in the error. Appends one audit row.",
+    ),
+    method!(
+        "papers.metadata.clear" => None,
+        CURATION,
+        PapersMetadataClearParams => PapersMetadataClearParams,
+        Output::TextOnly,
+        "Remove an override on one field of one paper, reverting to \
+         the extracted value. Appends one audit row whether or not an \
+         override was there.",
+    ),
+    method!(
+        "papers.metadata.void" => None,
+        CURATION,
+        PapersMetadataVoidParams => PapersMetadataVoidParams,
+        Output::TextOnly,
+        "Suppress one field's extracted value on one paper without \
+         supplying a replacement. `papers.metadata.clear` removes the \
+         suppression. Appends one audit row.",
+    ),
+    method!(
+        "papers.metadata.ack" => None,
+        CURATION,
+        PapersMetadataJustifiedReviewParams => PapersMetadataJustifiedReviewParams,
+        Output::TextOnly,
+        "Acknowledge a metadata gap on one paper: the review row is \
+         flipped to `acknowledged` with the required reason.",
+    ),
+    method!(
+        "papers.metadata.approve" => None,
+        CURATION,
+        PapersMetadataReviewParams => PapersMetadataReviewParams,
+        Output::TextOnly,
+        "Approve the metadata record on one paper: the review row is \
+         flipped to `approved`.",
+    ),
+    method!(
+        "papers.metadata.reject" => None,
+        CURATION,
+        PapersMetadataJustifiedReviewParams => PapersMetadataJustifiedReviewParams,
+        Output::TextOnly,
+        "Reject one paper: the review row is flipped to `rejected` \
+         with the required reason.",
+    ),
+    method!(
+        "papers.metadata.reopen" => None,
+        CURATION,
+        PapersMetadataReviewParams => PapersMetadataReviewParams,
+        Output::TextOnly,
+        "Return one paper's review row to `pending`, so it is on the \
+         review queue again.",
+    ),
+    method!(
+        "papers.metadata.contributor_add" => None,
+        CURATION,
+        PapersMetadataContributorAddParams => PapersMetadataContributorAddParams,
+        Output::TextOnly,
+        "Attribute a contributor to one paper, with the name parts and \
+         ORCID when known. The row is written with origin `user`.",
+    ),
+    method!(
+        "papers.metadata.contributor_remove" => None,
+        CURATION,
+        PapersMetadataContributorRemoveParams => PapersMetadataContributorRemoveParams,
+        Output::TextOnly,
+        "Remove one contributor row from one paper by its \
+         `contributor_id`. A row on another paper is refused.",
+    ),
 ];
 
 #[cfg(test)]
@@ -647,18 +762,23 @@ mod tests {
             .unwrap_or_else(|| panic!("an object schema with properties: {schema:?}"))
     }
 
-    /// The table holds the 29 library reads, the reference lookup and
-    /// overlay edit, and the nine book-side metadata writes; every name
-    /// is unique on its surface, and only `papers.export_csl` is left
+    /// The table holds the 29 library reads, the two dry runs, the
+    /// reference lookup and overlay edit, the ten book-side metadata
+    /// writes, and the ten paper-side ones; every name is unique on its
+    /// surface, and only `papers.export_csl`, the dry runs,
+    /// `metadata.reopen`, and the paper-side metadata writes are left
     /// off MCP.
     #[test]
-    fn the_table_holds_forty_methods_with_unique_names() {
-        assert_eq!(LIBRARY_METHODS.len(), 40);
+    fn the_table_holds_fifty_three_methods_with_unique_names() {
+        assert_eq!(LIBRARY_METHODS.len(), 53);
         let reads = LIBRARY_METHODS
             .iter()
             .filter(|spec| spec.access == Access::Read)
             .count();
-        assert_eq!(reads, 30, "29 library reads and the reference lookup");
+        assert_eq!(
+            reads, 32,
+            "29 library reads, the two dry runs, and the reference lookup"
+        );
 
         let names: HashSet<_> = LIBRARY_METHODS.iter().map(|spec| spec.name).collect();
         assert_eq!(names.len(), LIBRARY_METHODS.len(), "a control name repeats");
@@ -669,7 +789,25 @@ mod tests {
             .filter(|spec| spec.mcp_name.is_none())
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(off_mcp, ["papers.export_csl"]);
+        assert_eq!(
+            off_mcp,
+            [
+                "papers.export_csl",
+                "dryrun",
+                "papers.dryrun",
+                "metadata.reopen",
+                "papers.metadata.reaudit",
+                "papers.metadata.set",
+                "papers.metadata.clear",
+                "papers.metadata.void",
+                "papers.metadata.ack",
+                "papers.metadata.approve",
+                "papers.metadata.reject",
+                "papers.metadata.reopen",
+                "papers.metadata.contributor_add",
+                "papers.metadata.contributor_remove",
+            ]
+        );
         for spec in LIBRARY_METHODS {
             assert!(
                 !spec.summary.trim().is_empty(),

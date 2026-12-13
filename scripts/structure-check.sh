@@ -142,7 +142,6 @@ fn ops lancedb_dir papers_lancedb_dir
 fn core book paper
 fn cli-grammar book_intake_id paper_intake_id
 file crates/extract/src/pdf.rs crates/extract/src/pdf_paper.rs
-site crates/ops/src/registry.rs::reaudit_paper crates/ops/src/pipeline/book/reaudit.rs::reaudit_book
 '
 REASONS='dependency-direction stamp-isolation compile-boundary wire-pin external-constraint transitional'
 export TIERS ALLOWED ONE_GROUP UNPAIRED LEGITIMATE

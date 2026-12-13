@@ -33,7 +33,7 @@ use super::{
     Call, Class, InstanceKind, Outcome, PAUSE_START_AFTER_INTENT, STAGE_INSTANCE, STAGE_STUB,
     Session, SessionOpts, ToolPaths, ToolResult, now, write_atomic, write_json,
 };
-use crate::embed_stub::{EmbedFailure, EmbedStub, StubSpec, StubSpecError, Vectors};
+use crate::embed_stub::{EmbedFailure, EmbedStub, HoldScope, StubSpec, StubSpecError, Vectors};
 
 /// How long `stub start` waits for the stub's URL once it said go.
 // setting: internal -- how long a stub start waits for the stub's address
@@ -462,13 +462,7 @@ impl Session {
                         .hint("use none, model-not-found, overloaded or unusable-vector"),
                 )
             })?;
-            let url = self.refresh_stub().await?.ok_or_else(|| {
-                Outcome::refused(
-                    STAGE_STUB,
-                    Problem::new("the sandbox has no stub to switch")
-                        .hint("start one with 'bookrack-sandbox stub start <dir>'"),
-                )
-            })?;
+            let url = self.running_stub("switch").await?;
             let answer = http(&url, "POST", "/__stub/failure", failure.token().as_bytes())
                 .await
                 .map_err(silent_stub)?;
@@ -482,6 +476,79 @@ impl Session {
         }
         .await;
         self.end(call, result)
+    }
+
+    /// `stub hold`: open a hold of `scope` on the running stub. Changes
+    /// nothing a daemon took when it started, so it is allowed while one
+    /// runs.
+    pub async fn stub_hold(&mut self, scope: HoldScope) -> ToolResult<Outcome> {
+        let call = self
+            .begin("stub hold", vec![scope.token().to_string()], true)
+            .await?;
+        let result = async {
+            let url = self.running_stub("hold").await?;
+            let answer = http(&url, "POST", "/__stub/hold", scope.token().as_bytes())
+                .await
+                .map_err(silent_stub)?;
+            let body: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+            match answer.status {
+                200 if body["hold"] == scope.token() => Ok(Outcome::ok()),
+                409 => Err(Outcome::refused(
+                    STAGE_STUB,
+                    Problem::new("cannot open a hold: the stub already holds its embed requests")
+                        .detail(body["error"].as_str().unwrap_or_default().to_string())
+                        .hint("run 'bookrack-sandbox stub release <dir>' first"),
+                )),
+                status => Err(silent_stub(format!(
+                    "the hold switch answered {status} with {body}"
+                ))),
+            }
+        }
+        .await;
+        self.end(call, result)
+    }
+
+    /// `stub release`: close the running stub's hold, answering every
+    /// request it parked. The answer is `{"released": ...}`: the closed
+    /// hold's scope and parked count, or null when none was open.
+    pub async fn stub_release(&mut self) -> ToolResult<Value> {
+        let call = self.begin("stub release", Vec::new(), true).await?;
+        let result = async {
+            let url = self.running_stub("release").await?;
+            let answer = http(&url, "POST", "/__stub/release", b"")
+                .await
+                .map_err(silent_stub)?;
+            let body: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+            match body.get("released") {
+                Some(released) if answer.status == 200 => {
+                    Ok(json!({ "released": released.clone() }))
+                }
+                _ => Err(silent_stub(format!(
+                    "the release answered {} with {body}",
+                    answer.status
+                ))),
+            }
+        }
+        .await;
+        match result {
+            Ok(value) => {
+                self.end(call, Ok(Outcome::ok()))?;
+                Ok(value)
+            }
+            Err(outcome) => Err(self.end(call, Err(outcome)).unwrap_err()),
+        }
+    }
+
+    /// The running stub's URL, or the refusal for `verb` when the
+    /// sandbox has none.
+    async fn running_stub(&self, verb: &str) -> ToolResult<String> {
+        self.refresh_stub().await?.ok_or_else(|| {
+            Outcome::refused(
+                STAGE_STUB,
+                Problem::new(format!("the sandbox has no stub to {verb}"))
+                    .hint("start one with 'bookrack-sandbox stub start <dir>'"),
+            )
+        })
     }
 
     /// `stub stop`: stop the running stub, or close an instance whose
@@ -614,6 +681,10 @@ impl Session {
                     StubState::Held { detail } => ("held", Some(detail.clone())),
                     other => (other.as_str(), None),
                 };
+                let embed_hold = match (&state, &view.url) {
+                    (StubState::Running, Some(url)) => embed_hold(url).await,
+                    _ => Value::Null,
+                };
                 let idle_ms = read_state_opt::<StubStartRecord>(
                     &paths,
                     &paths.stub_instance(n).join("start.json"),
@@ -627,6 +698,7 @@ impl Session {
                     "url": view.url,
                     "pids": { "serve": view.registration.as_ref().map(|r| r.pid) },
                     "idle_ms": idle_ms,
+                    "embed_hold": embed_hold,
                     "detail": detail,
                 }));
             }
@@ -643,6 +715,24 @@ impl Session {
             }
             Err(outcome) => Err(self.end(call, Err(outcome)).unwrap_err()),
         }
+    }
+}
+
+/// The hold open on the stub at `url`, for `stub status`: its scope and
+/// parked count, null when none is open, or `{"error": ...}` when the
+/// stub's answer cannot be read. Not the `held` state, which is an
+/// instance whose process lives but whose endpoint does not answer.
+async fn embed_hold(url: &str) -> Value {
+    let answer = match http(url, "GET", "/__stub/hold", b"").await {
+        Ok(answer) => answer,
+        Err(why) => return json!({ "error": why }),
+    };
+    let body: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+    match body.get("hold") {
+        Some(hold) if answer.status == 200 => hold.clone(),
+        _ => json!({
+            "error": format!("the hold path answered {} with {body}", answer.status),
+        }),
     }
 }
 

@@ -13,6 +13,7 @@ use bookrack_dbkit::{ColumnSpec, TableSpec};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
+use crate::db::SCHEMA_VERSION_KEY;
 use crate::{Corpus, CorpusError, Result};
 
 /// The single source of truth for the `index_meta` table's schema. Its
@@ -85,7 +86,41 @@ pub struct IndexIdentity {
     pub normalize_version: u32,
 }
 
+/// The values `index_meta` holds for the four build stamps and the
+/// schema version, as stored: unparsed, and `None` for a key that is
+/// unset or could not be read.
+///
+/// A reader that reports what a corpus says rather than checking it
+/// against an expectation takes this record; a reader that checks
+/// takes [`IndexStamps`] through [`Corpus::verify_index_stamps`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawCorpusStamps {
+    /// The `embed_model` value.
+    pub embed_model: Option<String>,
+    /// The `vector_dim` value.
+    pub vector_dim: Option<String>,
+    /// The `chunk_version` value.
+    pub chunk_version: Option<String>,
+    /// The `normalize_version` value.
+    pub normalize_version: Option<String>,
+    /// The `schema_version` value.
+    pub schema_version: Option<String>,
+}
+
 impl Corpus {
+    /// Read the four build stamps and the schema version as stored. A
+    /// key whose read fails reads as unset, so one bad row does not
+    /// hide the others.
+    pub fn read_raw_stamps(&self) -> RawCorpusStamps {
+        let get = |key: &str| self.meta_get(key).ok().flatten();
+        RawCorpusStamps {
+            embed_model: get(EMBED_MODEL_KEY),
+            vector_dim: get(VECTOR_DIM_KEY),
+            chunk_version: get(CHUNK_VERSION_KEY),
+            normalize_version: get(NORMALIZE_VERSION_KEY),
+            schema_version: get(SCHEMA_VERSION_KEY),
+        }
+    }
     /// Read an `index_meta` scalar, or `None` if the key is unset.
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
         Ok(bookrack_dbkit::meta_get(&self.conn, SPEC.name, key)?)
@@ -324,6 +359,41 @@ mod tests {
         assert_eq!(
             corpus.meta_get(NORMALIZE_VERSION_KEY).expect("get"),
             Some("1".to_string())
+        );
+    }
+
+    #[test]
+    fn raw_stamps_read_each_key_as_stored() {
+        let corpus = Corpus::open_in_memory().expect("open");
+        let fresh = corpus.read_raw_stamps();
+        assert_eq!(
+            fresh,
+            RawCorpusStamps {
+                schema_version: Some(crate::SCHEMA_VERSION.to_string()),
+                ..RawCorpusStamps::default()
+            },
+            "a fresh corpus carries its schema version and no build stamp"
+        );
+
+        // Distinct values per key, so a key read into the wrong field
+        // shows.
+        corpus
+            .reconcile_index_stamps(&IndexStamps {
+                embed_model: "model-a".to_string(),
+                vector_dim: 768,
+                chunk_version: 3,
+                normalize_version: 5,
+            })
+            .expect("stamp");
+        assert_eq!(
+            corpus.read_raw_stamps(),
+            RawCorpusStamps {
+                embed_model: Some("model-a".to_string()),
+                vector_dim: Some("768".to_string()),
+                chunk_version: Some("3".to_string()),
+                normalize_version: Some("5".to_string()),
+                schema_version: Some(crate::SCHEMA_VERSION.to_string()),
+            }
         );
     }
 

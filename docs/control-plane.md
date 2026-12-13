@@ -220,9 +220,9 @@ ignores it sees exactly what it saw before the slot was filled.
 #### Error mapping
 
 Write-class RPCs — `metadata.*`, `corpus.rebuild`, `vectors.*`,
-`remove`, `dryrun`, `stamps.reconcile`, `library.fork`, and their
-`papers.*` counterparts — and the `library.*` read proxies route their
-failure through one mapping layer, which walks the error's cause chain
+`remove`, `stamps.reconcile`, `library.fork`, and their `papers.*`
+counterparts — the `library.*` read proxies, and the dry runs `dryrun`
+and `papers.dryrun` route their failure through one mapping layer, which walks the error's cause chain
 looking for a **typed** error it recognises. That is where the split is
 drawn, and it is drawn by the type the failing layer raised, not by the
 method that was called or the class it belongs to: a step that folds
@@ -939,13 +939,14 @@ entry.
   structure → audit → embed). Directory paths are not expanded here.
 - `metadata.set` / `metadata.clear` / `metadata.void` /
   `metadata.reaudit` / `metadata.ack` / `metadata.approve` /
-  `metadata.reject` — same params as the
-  `bookrack metadata` subcommands, plus `library`. Each returns
-  `ok: true`, `library`, and `book` with what the write recorded, in
-  the field names the MCP write tools use:
+  `metadata.reject` / `metadata.reopen` — same params as the
+  `bookrack metadata` subcommands, plus `library`; `metadata.reopen`,
+  which has no subcommand, takes `approve`'s `{ book, reason?,
+  library }`. Each returns `ok: true`, `library`, and `book` with what
+  the write recorded, in the field names the MCP write tools use:
   - `set` / `clear` / `void` → `{ field, audit_id, actor_kind,
-    actor_detail, changed }`; `ack` / `approve` / `reject` /
-    `contributor_remove` → the same without `field`;
+    actor_detail, changed }`; `ack` / `approve` / `reject` / `reopen`
+    / `contributor_remove` → the same without `field`;
     `contributor_add` adds `contributor_id`. `audit_id` names the
     `metadata_audit` row the edit wrote; `changed` is false for an
     edit that changed nothing, which is still audited.
@@ -960,7 +961,10 @@ entry.
   the audit and reject the field at the CLI white-list; the
   daemon-side helper passes `None` for them. `metadata.approve`
   records the review and nothing else: a book parked at the metadata
-  gate stays there until it is ingested again. `metadata.void`
+  gate stays there until it is ingested again. `metadata.reopen`
+  returns the review row to `pending` after an ack, approve, or
+  reject, so the book is on the review queue again; the reason, when
+  given, lands on the audit row. `metadata.void`
   (added post-Phase 5) writes a NULL override that suppresses a
   field's extracted value until a correct one is set;
   `metadata.clear` removes it. `metadata.reaudit` (same vintage)
@@ -987,25 +991,37 @@ entry.
     answer `-32602` (nothing ingested yet), and with the stamp present
     and the vector table missing they answer `-32018`, whose hint names
     `vectors reset`. The paper-side methods answer alike.
+  - A `vectors.reembed` execute leg whose plan selected no intake — an
+    empty library, or `stale_only` with nothing stale — replies with
+    zero counts and touches nothing: it opens no store, so creates
+    none, and registers no `pipeline_runs` row. `papers.vectors_reembed`
+    answers alike.
   - `vectors.reset` → `{ ok: true, resumed, intakes_reembedded,
     chunks_written, skipped_empty }`, the counts of this pass alone:
     a resume reports what it picked up, not the library's totals, and
     a resume with nothing waiting at `Extracted` reports zeros. A
-    failure inside the reset pass appends to the error's hint the
-    step to rerun with `resume = true`; a failure while the reset is
-    being set up — before anything changed — does not. When the
+    failure while the reset re-embeds appends to the error's hint the
+    step to rerun with `resume = true`. A failure while it clears the
+    library — the stamps, the vector table and its sidecar, the items
+    it puts back to `Extracted` — leaves no item for a resume to pick
+    up, and appends the step to run the whole reset again instead. A
+    failure while the reset is being set up — before anything changed
+    — appends neither. When the
     library's index profile declares `embed.dim`, the reset checks it
     against the backend's output dimension before it changes anything,
     confirming a mismatch with a request the dimension cache cannot
     answer, and refuses a mismatch with `-32602` and no resume step.
     The code alone does not say whether a reset changed anything — a
-    model that goes missing mid-pass is `-32602` too — only the resume
+    model that goes missing mid-pass is `-32602` too — only the rerun
     step in the hint does.
 - `corpus.rebuild` — `{ include_vectors?, book?, stale_only?, dry_run?,
   yes?, library }`.
 - `stamps.reconcile` — `{ library }` → `{ ok: true, embed_model,
-  vector_dim, chunk_version, normalize_version, library }`; rewrites
-  the corpus index stamps and reports the values written.
+  vector_dim, chunk_version, normalize_version, library }`; stamps a
+  corpus that carries no index stamps with this build's values, or
+  confirms the ones it carries, and reports them. A corpus stamped
+  with other values is refused with the `-32018` of the mismatch and
+  left as it was: the stamps are not rewritten.
 - `papers.corpus_rebuild` —
   `{ include_vectors?, paper?, stale_only?, dry_run?, yes? }`. Peer of
   `corpus.rebuild` for the paper pipeline; reconstructs
@@ -1018,14 +1034,17 @@ entry.
   `papers.vectors_drop` takes `{ yes? }` with the same
   `-32012` gate as `vectors.drop`. Each replies in the shape of its
   book-side peer.
-- `papers.stamps_reconcile` — `{ library }`; rewrites the
-  `papers_corpus.db` index stamps from the active embedder and replies
-  in the shape of `stamps.reconcile`.
+- `papers.stamps_reconcile` — `{ library }`; peer of
+  `stamps.reconcile` against `papers_corpus.db`, with the same
+  refusal of a corpus stamped with other values, replying in the
+  shape of `stamps.reconcile`.
 - `papers.dryrun` — `{ path, out?, no_chunk?, library }`. Peer of `dryrun` for
   the paper pipeline; writes a paper-shaped JSONL plus a summary
   sidecar under `<data_root>/dryruns/dryrun-paper-...`. Reports
   IDENTIFY hit rates (DOI / arXiv / ISSN / venue / title / year /
-  abstract) and the predicted STRUCTURE node shape per file.
+  abstract) and the predicted STRUCTURE node shape per file. Extracts
+  with the library's audit profile and heading patterns, overlays
+  included, as a glean does. A read, as `dryrun` is.
 - `papers.metadata.reaudit` — `{ intake_id, audit_profile?,
   library }`. Re-runs the paper-side metadata audit against the
   intake's cached extraction envelope and writes back everything the
@@ -1120,8 +1139,16 @@ entry.
   Writes the JSONL plus a summary sidecar under `<data_root>/dryruns/`.
   `audit_profile`, when set to a built-in, resolves through the shared
   set for this dryrun only; absent means the daemon's overlay-resolved
-  default profile; any other name is refused with `-32602` before the
-  write session is taken.
+  default profile; any other name is refused with `-32602` before any
+  source is read.
+  `dryrun` and `papers.dryrun` are reads (`kind` `read`, not
+  queue-bound): they take no write session, so they answer while a
+  write is in flight, pause no MCP write tool, and are served on a host
+  without a queue worker. They write their report and nothing to the
+  library's stores, and register no `pipeline_runs` row, so `bookrack
+  runs list` does not list them. The reply is the outcome alone, with
+  no `library` key: `jsonl_path`, `summary_path`, `summary`, and
+  `file_count`.
 
 Every write method requires `library`: the registry name of the
 library it acts on (*Library-level calls name their library*). The
@@ -1145,7 +1172,9 @@ Every method that goes through the write mutex names the library it
 acted on in its success reply: `library` is the registry name the call
 named. A method that already returns
 an object keeps
-every field it had; `library` is added beside them. `library.fork`
+every field it had; `library` is added beside them. The dry-run leg of
+a two-step write names the library it planned against the same way,
+though it takes no mutex. `library.fork`
 reports the source library there, next to `new_name`;
 `library.mount` and `library.unmount` report the same name in `name`
 and `library`.
@@ -1170,13 +1199,34 @@ the library; `doctor.gather` reports the process alone without one.
 Every write command takes the runtime-wide write mutex on entry; a
 second concurrent write returns `-32001 busy`. The queue worker does
 not take the mutex: a write command runs alongside a queue job (see
-`working` under the `daemon.state` event). The dry-run legs —
-`dryrun`, `papers.dryrun`, and the `dry_run` legs of `remove`,
-`papers.remove`, `corpus.rebuild`, `papers.corpus_rebuild`,
-`vectors.reembed` and `papers.vectors_reembed` — take the mutex too,
-so the plan they register is a snapshot nothing moves under, and a
-concurrent write sees `-32001 busy` for their duration. They change
-no library and publish no `library.changed`.
+`working` under the `daemon.state` event). The dry-run legs — the
+`dry_run` legs of `remove`, `papers.remove`, `corpus.rebuild`,
+`papers.corpus_rebuild`, `vectors.reembed` and
+`papers.vectors_reembed` — are reads and take no mutex: each answers
+while a write is in flight, pauses no MCP write tool, changes no
+library, and publishes no `library.changed`. Nothing holds a plan's
+target still between the two legs. The execute leg checks it again
+before it writes, and refuses one that moved:
+
+- A removal (`remove`, `papers.remove`) derives the plan again and
+  compares its fingerprint: the intake's status and source hash, its
+  corpus nodes and vector rows, its envelope and whether it is on disk
+  (a paper's source PDF too), and the count of every catalog row the
+  removal deletes. An intake that is gone, or a fingerprint that moved,
+  is `-32016`, and nothing is deleted.
+- A rebuild (`corpus.rebuild`, `papers.corpus_rebuild`) requires every
+  pinned intake to be in the catalog still, at `extracted`,
+  `dedup_hold`, or `embedded`. One that is not is `-32602`, and nothing
+  is rebuilt. An intake whose envelope went missing or no longer
+  matches its source hash is reported in `missing_envelope` or
+  `mismatched` instead.
+- A re-embed (`vectors.reembed`, `papers.vectors_reembed`) requires
+  every pinned intake to be at `embedded` still. One that is not is
+  `-32602`, and no vector is written.
+
+An intake registered after the dry run is not in the plan, and the
+execute leg leaves it alone. The dry runs `dryrun` and `papers.dryrun`
+are reads too and take no mutex.
 
 Destructive methods that take a `yes` parameter — `corpus.rebuild`,
 `papers.corpus_rebuild`, `vectors.reembed`, `vectors.reset`,
@@ -1196,7 +1246,10 @@ must carry `yes = true`.
 Operator-facing read pathway: each method below is a row of the one
 method table in `bookrack-ops` that the MCP tools are served from too —
 the `library.*` reads, `reference.lookup` and `reference.overlay_set`,
-and the book-side `metadata.*` writes. A row declares its params once
+and the book-side `metadata.*` writes but `metadata.reopen`. The dry
+runs `dryrun` and `papers.dryrun`, `metadata.reopen`, and the
+paper-side `papers.metadata.*` writes are rows of the same table,
+described under *Methods (Phase 2)*; MCP does not carry them. A row declares its params once
 and runs one body whichever transport the call arrived on, so `bookrack
 rpc call <method> '<json>'` over the control socket reaches the same
 code path agents exercise over MCP HTTP, and a read returns the body
@@ -1728,8 +1781,7 @@ whether the write was refused or its answer was lost.
   and the `library.metadata.*` tools. The payload does not say *what*
   happened, because every subscriber's response is the same one: refresh
   what it believes the library set to be. A dry-run leg publishes none:
-  it holds the write mutex but leaves every library as it found it, so a
-  subscriber that refreshed would find nothing changed.
+  it takes no write session and leaves every library as it found it.
 
   The queue worker publishes it as well, once for every job it settles
   that names a library, whatever the outcome — `done`,
@@ -1741,8 +1793,9 @@ whether the write was refused or its answer was lost.
   no `mcp.availability` accompanies it. A job cancelled while it is
   still pending never reaches the worker and announces nothing.
 - `mcp.availability` — `{ paused }` published `true` at the start of
-  every write session — every control-plane write command, dry-run
-  legs included, and every MCP write tool — and `false` after it ends,
+  every write session — every control-plane write command and every
+  MCP write tool, though not a dry-run leg, which takes none — and
+  `false` after it ends,
   so subscribers can advertise the MCP write surface as temporarily
   paused. It reports the state of the runtime write mutex: a client
   that ignores it and issues a write tool mid-session is refused with

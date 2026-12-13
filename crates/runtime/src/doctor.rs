@@ -36,7 +36,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use bookrack_catalog::Catalog;
 use bookrack_config::{
     Config, ConfigError, ConfigNotice, DEFAULT_EMBED_MODEL, DaemonConfig, DaemonFlags, EnvSnapshot,
     LibraryEntry, LibrarySelection, MANIFEST_FILENAME, ManifestError, ProfileRefDrift,
@@ -45,9 +44,10 @@ use bookrack_config::{
     profile_reference_drift,
 };
 use bookrack_core::bytes_human;
-use bookrack_corpus::IndexStamps;
 use bookrack_embed::{DEFAULT_PROBE_TIMEOUT, pull_command};
 use bookrack_index_profile::{ProfileOrigin, has_errors, resolve, validate};
+use bookrack_ops::IndexStamps;
+use bookrack_ops::reads::info::{StoreHealth, probe_library_stores};
 use eyre::{Context, Result};
 use serde::Serialize;
 
@@ -415,7 +415,7 @@ fn scan_envelopes(
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(bookrack_extract::envelope::ENVELOPE_FILE_SUFFIX))
+                .is_some_and(|n| n.ends_with(bookrack_ops::envelope::ENVELOPE_FILE_SUFFIX))
         })
         .collect();
     // Deterministic order so `--dry-run` and the real run agree.
@@ -431,13 +431,13 @@ fn scan_envelopes(
             continue;
         }
         let stem = basename
-            .strip_suffix(bookrack_extract::envelope::ENVELOPE_FILE_SUFFIX)
+            .strip_suffix(bookrack_ops::envelope::ENVELOPE_FILE_SUFFIX)
             .unwrap_or(basename);
         let intake_id: i64 = match stem.parse() {
             Ok(n) => n,
             Err(_) => continue,
         };
-        let to_name = bookrack_extract::envelope_filename(kind, intake_id);
+        let to_name = bookrack_ops::envelope::envelope_filename(kind, intake_id);
         let to = from.with_file_name(&to_name);
         let action = RenameAction {
             kind: kind.as_scope_str().to_string(),
@@ -560,7 +560,7 @@ fn data_root_status(source: &str, bundle: Option<&Path>) -> Status {
 
 fn push_pdfium_row(rows: &mut Vec<Row>) {
     let filename = pdfium_library_filename();
-    let location = locate_pdfium(bookrack_extract::pdfium_pin::PDFIUM_RELEASE_TAG);
+    let location = locate_pdfium(bookrack_ops::pdfium_pin::PDFIUM_RELEASE_TAG);
     let flat = bookrack_config::pdfium_managed_root()
         .map(|root| root.join(filename))
         .filter(|path| path.is_file());
@@ -934,48 +934,6 @@ fn open_runs_row(survey: &crate::open_runs::OpenRunSurvey) -> Row {
     }
 }
 
-/// The read-only door a present store is checked through.
-///
-/// Every one of these is a `query_only` connection or a sidecar read:
-/// no write lock is taken, no migration is applied, and nothing is
-/// materialised, so the check is safe beside a running daemon. What it
-/// buys is the schema verification each door already performs on the
-/// way in — a store written by a newer binary, or corrupted, is
-/// reported here rather than at the next command that needs it.
-#[derive(Clone, Copy)]
-enum Door {
-    Catalog,
-    Corpus,
-    Refs,
-    /// The vector store's metadata sidecar. Opening LanceDB itself is
-    /// neither cheap nor synchronous; the sidecar is what carries the
-    /// build's ANN configuration and what a reader parses.
-    VectorsMeta,
-}
-
-impl Door {
-    /// Open the store at `path`, discarding the handle. `Err` carries
-    /// the flattened cause chain, which is what an operator needs to
-    /// tell a newer schema from a corrupt file.
-    fn open(self, path: &std::path::Path) -> Result<(), String> {
-        fn flatten(e: impl std::error::Error + 'static) -> String {
-            bookrack_core::error_chain(&e)
-        }
-        match self {
-            Door::Catalog => Catalog::open_read_only(path).map(drop).map_err(flatten),
-            Door::Corpus => bookrack_corpus::Corpus::open_read_only(path)
-                .map(drop)
-                .map_err(flatten),
-            Door::Refs => bookrack_refs::Refs::open_read_only(path)
-                .map(drop)
-                .map_err(flatten),
-            Door::VectorsMeta => bookrack_vectors::meta::load(path)
-                .map(drop)
-                .map_err(flatten),
-        }
-    }
-}
-
 /// What a retired endpoint key in a library's `config.toml` held,
 /// against what the daemon resolved for the same endpoint.
 ///
@@ -1099,7 +1057,8 @@ enum Absent {
 
 /// Every store under the resolved data root, in a fixed order: present
 /// or not, and — when present — whether it opens through its read-only
-/// door. See [`Door`] for why opening one is safe beside a daemon.
+/// door. See [`probe_library_stores`] for why opening one is safe
+/// beside a daemon.
 ///
 /// A vector store is expected exactly when its pipeline's corpus is
 /// there: content that is ingested but not indexed is unsearchable,
@@ -1108,71 +1067,68 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
     const BOOKS_ABSENT: &str = "no books ingested yet; the first `bookrack ingest` creates it";
     const PAPERS_ABSENT: &str = "no papers ingested yet; the first `bookrack glean` creates it";
     let on = library_flag(cfg.library());
+    let stores = probe_library_stores(cfg);
 
-    let books_index = if cfg.corpus_db().exists() {
+    let books_index = if stores.books.corpus.is_absent() {
+        Absent::Optional("no vector index built yet; ingesting books builds one".to_string())
+    } else {
         Absent::Expected(format!(
             "books are ingested but no vector index is built; run `bookrack vectors rebuild{on}`"
         ))
-    } else {
-        Absent::Optional("no vector index built yet; ingesting books builds one".to_string())
     };
-    let papers_index = if cfg.papers_corpus_db().exists() {
+    let papers_index = if stores.papers.corpus.is_absent() {
+        Absent::Optional("no paper vector index built yet; ingesting papers builds one".to_string())
+    } else {
         Absent::Expected(format!(
             "papers are ingested but no vector index is built; run \
              `bookrack papers vectors rebuild{on}`"
         ))
-    } else {
-        Absent::Optional("no paper vector index built yet; ingesting papers builds one".to_string())
     };
 
-    for (label, path, door, absent) in [
-        (
-            "catalog.db",
-            cfg.catalog_db(),
-            Door::Catalog,
-            Absent::Expected(BOOKS_ABSENT.to_string()),
+    rows.push(store_row(
+        "catalog.db",
+        &cfg.catalog_db(),
+        stores.books.catalog,
+        Absent::Expected(BOOKS_ABSENT.to_string()),
+    ));
+    rows.push(store_row(
+        "corpus.db",
+        &cfg.corpus_db(),
+        stores.books.corpus,
+        Absent::Expected(BOOKS_ABSENT.to_string()),
+    ));
+    rows.push(store_row(
+        "lancedb/",
+        &cfg.lancedb_dir(),
+        stores.books.vectors_meta,
+        books_index,
+    ));
+    rows.push(store_row(
+        "papers_catalog.db",
+        &cfg.papers_catalog_db(),
+        stores.papers.catalog,
+        Absent::Optional(PAPERS_ABSENT.to_string()),
+    ));
+    rows.push(store_row(
+        "papers_corpus.db",
+        &cfg.papers_corpus_db(),
+        stores.papers.corpus,
+        Absent::Optional(PAPERS_ABSENT.to_string()),
+    ));
+    rows.push(store_row(
+        "lancedb_papers/",
+        &cfg.papers_lancedb_dir(),
+        stores.papers.vectors_meta,
+        papers_index,
+    ));
+    rows.push(store_row(
+        "reference.db",
+        &cfg.reference_db(),
+        stores.reference,
+        Absent::Optional(
+            "no reference books distilled yet; `bookrack distill build` creates it".to_string(),
         ),
-        (
-            "corpus.db",
-            cfg.corpus_db(),
-            Door::Corpus,
-            Absent::Expected(BOOKS_ABSENT.to_string()),
-        ),
-        (
-            "lancedb/",
-            cfg.lancedb_dir(),
-            Door::VectorsMeta,
-            books_index,
-        ),
-        (
-            "papers_catalog.db",
-            cfg.papers_catalog_db(),
-            Door::Catalog,
-            Absent::Optional(PAPERS_ABSENT.to_string()),
-        ),
-        (
-            "papers_corpus.db",
-            cfg.papers_corpus_db(),
-            Door::Corpus,
-            Absent::Optional(PAPERS_ABSENT.to_string()),
-        ),
-        (
-            "lancedb_papers/",
-            cfg.papers_lancedb_dir(),
-            Door::VectorsMeta,
-            papers_index,
-        ),
-        (
-            "reference.db",
-            cfg.reference_db(),
-            Door::Refs,
-            Absent::Optional(
-                "no reference books distilled yet; `bookrack distill build` creates it".to_string(),
-            ),
-        ),
-    ] {
-        rows.push(store_row(label, &path, door, absent));
-    }
+    ));
     rows.push(backup_dir_row(
         &cfg.backup_dir(),
         !same_path(&cfg.backup_dir(), &cfg.data_dir().join("backup")),
@@ -1192,30 +1148,39 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// One store's row: its path and the outcome of opening it when
-/// present, and the reading of its absence when not.
-// Parallel implementation: store-health.
-fn store_row(label: &str, path: &std::path::Path, door: Door, absent: Absent) -> Row {
-    if path.exists() {
-        return Row {
-            label: label.to_string(),
-            value: path.display().to_string(),
-            status: match door.open(path) {
-                Ok(()) => Status::Ok { note: None },
-                Err(reason) => Status::Fail { note: reason },
-            },
-        };
-    }
-    match absent {
-        Absent::Expected(note) => Row {
-            label: label.to_string(),
-            value: "(not initialised)".to_string(),
-            status: Status::Warn { note },
+/// present, with the flattened cause chain when it did not open, and
+/// the reading of its absence when not. The chain is what an operator
+/// needs to tell a newer schema from a corrupt file.
+fn store_row<T, E: std::error::Error + 'static>(
+    label: &str,
+    path: &std::path::Path,
+    health: StoreHealth<T, E>,
+    absent: Absent,
+) -> Row {
+    let status = match health {
+        StoreHealth::Healthy(_) => Status::Ok { note: None },
+        StoreHealth::Unreadable(e) => Status::Fail {
+            note: bookrack_core::error_chain(&e),
         },
-        Absent::Optional(note) => Row {
-            label: label.to_string(),
-            value: "(absent)".to_string(),
-            status: Status::Ok { note: Some(note) },
-        },
+        StoreHealth::Absent => {
+            return match absent {
+                Absent::Expected(note) => Row {
+                    label: label.to_string(),
+                    value: "(not initialised)".to_string(),
+                    status: Status::Warn { note },
+                },
+                Absent::Optional(note) => Row {
+                    label: label.to_string(),
+                    value: "(absent)".to_string(),
+                    status: Status::Ok { note: Some(note) },
+                },
+            };
+        }
+    };
+    Row {
+        label: label.to_string(),
+        value: path.display().to_string(),
+        status,
     }
 }
 

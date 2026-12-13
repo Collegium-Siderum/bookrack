@@ -27,7 +27,7 @@ use bookrack_ops::pipeline::book::{StructureParams, ingest_structure};
 use bookrack_ops::reads::search::{
     search, search_in_book, search_in_paper, search_paper, search_unified,
 };
-use bookrack_ops::{Caller, Ops, OpsError, PapersPaths, RerankStage};
+use bookrack_ops::{Caller, KindStores, Ops, OpsError, RerankStage};
 use bookrack_query::{Library, QueryError, SearchOptions};
 use bookrack_rerank::RerankClient;
 use bookrack_search::SearchError;
@@ -355,11 +355,11 @@ fn attach_papers<E: Embedder>(
 ) -> Ops<E> {
     ops.with_papers(
         library,
-        PapersPaths {
+        KindStores {
             corpus_db: paths.corpus_db.clone(),
             catalog_db: paths.catalog_db.clone(),
             lancedb_dir: paths.lancedb_dir.clone(),
-            papers_dir: tmp.path().join("papers"),
+            intake_dir: tmp.path().join("papers"),
         },
     )
 }
@@ -512,7 +512,13 @@ async fn search_in_book_reports_an_unknown_intake() {
     .await
     .expect_err("unknown intake");
     assert!(
-        matches!(err, OpsError::IntakeNotFound { intake_id: 999 }),
+        matches!(
+            err,
+            OpsError::IntakeNotFound {
+                intake_id: 999,
+                kind: ItemKind::Book
+            }
+        ),
         "{err:?}"
     );
 }
@@ -553,7 +559,13 @@ async fn search_in_paper_reports_an_unknown_intake() {
     .await
     .expect_err("unknown paper intake");
     assert!(
-        matches!(err, OpsError::IntakeNotFound { intake_id: 999 }),
+        matches!(
+            err,
+            OpsError::IntakeNotFound {
+                intake_id: 999,
+                kind: ItemKind::Paper
+            }
+        ),
         "{err:?}"
     );
 }
@@ -1017,14 +1029,26 @@ async fn single_item_search_without_a_catalog_reports_the_intake_on_both_sides()
         .await
         .expect_err("no book catalog on disk");
     assert!(
-        matches!(err, OpsError::IntakeNotFound { intake_id: 1 }),
+        matches!(
+            err,
+            OpsError::IntakeNotFound {
+                intake_id: 1,
+                kind: ItemKind::Book
+            }
+        ),
         "book side: {err:?}"
     );
     let err = search_in_paper(&ops, &Caller::cli(), 1, "q", SearchOptions::default(), None)
         .await
         .expect_err("no paper catalog on disk");
     assert!(
-        matches!(err, OpsError::IntakeNotFound { intake_id: 1 }),
+        matches!(
+            err,
+            OpsError::IntakeNotFound {
+                intake_id: 1,
+                kind: ItemKind::Paper
+            }
+        ),
         "paper side: {err:?}"
     );
 

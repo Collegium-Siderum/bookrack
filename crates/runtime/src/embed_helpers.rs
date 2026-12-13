@@ -8,13 +8,13 @@
 //! anything: the profile's declared `embed.dim` against what the backend
 //! returns.
 
-use bookrack_config::EmbedConfig;
+use bookrack_config::{Config, DaemonConfig, EmbedConfig};
 use bookrack_embed::{DIMENSION_PROBE_TEXT, Embedder, OllamaEmbedClient};
 use bookrack_index_profile::{Severity, embed_model, validate};
 use eyre::{Context, Result, eyre};
 
-use crate::cmd::input_error::CmdInputError;
 use crate::profile::EmbedDeclaration;
+use bookrack_ops::input_error::CmdInputError;
 
 /// The text the confirming request embeds when the probe disagrees with
 /// a declaration. Only [`DIMENSION_PROBE_TEXT`] is answered from the
@@ -32,6 +32,32 @@ pub fn embedder(embed_cfg: &EmbedConfig) -> Result<OllamaEmbedClient> {
         embed_cfg.backoff_base,
     )
     .context("build embedding client")
+}
+
+/// The embed configuration `cfg`'s library is built with, read afresh,
+/// and a client for it.
+pub fn effective_embedder(
+    cfg: &Config,
+    daemon: &DaemonConfig,
+) -> Result<(EmbedConfig, OllamaEmbedClient)> {
+    let embed_cfg = crate::profile::effective_embed_config(cfg, daemon)?;
+    let client = embedder(&embed_cfg)?;
+    Ok((embed_cfg, client))
+}
+
+/// The embed configuration `cfg`'s library is built with, read afresh,
+/// and a client for it, once the dimension its index profile declares
+/// has been checked against the backend with
+/// [`refuse_dimension_mismatch`]: the embedder a vector reset rebuilds
+/// the vectors with.
+pub async fn checked_embedder(
+    cfg: &Config,
+    daemon: &DaemonConfig,
+) -> Result<(EmbedConfig, OllamaEmbedClient)> {
+    let (embed_cfg, declaration) = crate::profile::effective_embed_declaration(cfg, daemon)?;
+    let client = embedder(&embed_cfg)?;
+    refuse_dimension_mismatch(&client, &embed_cfg.model, declaration.as_ref()).await?;
+    Ok((embed_cfg, client))
 }
 
 /// Refuse when the backend's output dimension for `model` differs from

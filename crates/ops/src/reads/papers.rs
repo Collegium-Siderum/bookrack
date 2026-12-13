@@ -15,7 +15,6 @@
 
 use bookrack_catalog::{IntakeFilter, MatchLayer};
 use bookrack_core::{ItemKind, PartitionIdx};
-use bookrack_corpus::Corpus;
 use bookrack_embed::Embedder;
 
 use crate::Caller;
@@ -27,7 +26,6 @@ use crate::dto::{
     ShowTocArgs, Toc, TocNodes, TocStats, clamp_limit,
 };
 use crate::reads::books::toc_call_args;
-use crate::reads::open_papers_catalog;
 use crate::recorder::record_call_with_caller_sync;
 
 /// List papers in catalog order, paginated.
@@ -74,7 +72,7 @@ pub fn find_papers<E: Embedder>(
         "offset": offset,
     });
     record_call_with_caller_sync!(ops, caller, "library.find_papers", args, {
-        let Some(catalog) = open_papers_catalog(ops)? else {
+        let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
             return Ok(ListPapersResult {
                 papers: Vec::new(),
                 total: 0,
@@ -156,14 +154,18 @@ pub fn show_paper<E: Embedder>(
         "library.show_paper",
         serde_json::json!({ "intake_id": intake_id }),
         {
-            let corpus_db = ops
-                .papers_corpus_db()
-                .ok_or(OpsError::PapersBackendNotConfigured)?;
-            let Some(catalog) = open_papers_catalog(ops)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+            let view = ops.read_view(ItemKind::Paper)?;
+            let Some(catalog) = view.open_catalog()? else {
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let Some(intake) = catalog.intake_by_id(intake_id)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let effective =
                 catalog.effective_publication_attrs(intake.intake_id, ItemKind::Paper)?;
@@ -179,7 +181,7 @@ pub fn show_paper<E: Embedder>(
                     profile_name: row.profile_name,
                     profile_fingerprint: row.profile_fingerprint,
                 });
-            let corpus = Corpus::open_read_only(corpus_db)?;
+            let corpus = view.open_corpus()?;
             let toc_stats = corpus
                 .toc_stats_for_book(PartitionIdx::new(intake_id).root())?
                 .map(TocStats::from);
@@ -217,16 +219,20 @@ pub fn show_paper_toc<E: Embedder>(
         "library.show_paper_toc",
         toc_call_args(intake_id, args),
         {
-            let corpus_db = ops
-                .papers_corpus_db()
-                .ok_or(OpsError::PapersBackendNotConfigured)?;
-            let Some(catalog) = open_papers_catalog(ops)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+            let view = ops.read_view(ItemKind::Paper)?;
+            let Some(catalog) = view.open_catalog()? else {
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             if catalog.intake_by_id(intake_id)?.is_none() {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             }
-            let corpus = Corpus::open_read_only(corpus_db)?;
+            let corpus = view.open_corpus()?;
             let work_root_id = PartitionIdx::new(intake_id).root();
             let q = args.to_query();
             let total = corpus.count_toc_nodes(work_root_id, &q)?;
@@ -269,14 +275,23 @@ pub fn export_csl<E: Embedder>(
         "papers.export_csl",
         serde_json::json!({ "intake_id": intake_id }),
         {
-            let Some(catalog) = open_papers_catalog(ops)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+            let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             if catalog.intake_by_id(intake_id)?.is_none() {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             }
             let Some(attrs) = catalog.publication_attrs(intake_id, ItemKind::Paper)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let contributors = catalog.contributors_for_address(intake_id, ItemKind::Paper)?;
             Ok(bookrack_catalog::csl_from_catalog(&attrs, &contributors))
@@ -307,11 +322,17 @@ pub fn fetch_source<E: Embedder>(
         "papers.fetch_source",
         serde_json::json!({ "intake_id": intake_id }),
         {
-            let Some(catalog) = open_papers_catalog(ops)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+            let Some(catalog) = ops.read_view(ItemKind::Paper)?.open_catalog()? else {
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let Some(intake) = catalog.intake_by_id(intake_id)? else {
-                return Err(OpsError::IntakeNotFound { intake_id });
+                return Err(OpsError::IntakeNotFound {
+                    intake_id,
+                    kind: ItemKind::Paper,
+                });
             };
             let path = intake
                 .source_pdf_path

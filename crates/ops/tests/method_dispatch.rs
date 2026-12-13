@@ -35,7 +35,7 @@ use bookrack_ops::methods::{
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
 use bookrack_ops::write_session::{ChangeSink, Region, WriteIntent};
-use bookrack_ops::{Caller, Ops, PapersPaths};
+use bookrack_ops::{Caller, KindStores, Ops};
 use bookrack_refs::{NewBook, NewEntry, Refs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -124,6 +124,9 @@ struct Targets {
     paragraph: NodeId,
     /// A paper with a cached extraction and an archived source PDF.
     paper: i64,
+    /// A directory outside the library holding one text source, for
+    /// the dry runs to walk.
+    sources: PathBuf,
 }
 
 /// `params` with the fixture's library under the key `name` reads it
@@ -172,11 +175,11 @@ impl Fixture {
         )
         .with_papers(
             papers_library,
-            PapersPaths {
+            KindStores {
                 corpus_db: root.join("papers_corpus.db"),
                 catalog_db: root.join("papers_catalog.db"),
                 lancedb_dir: root.join("lancedb_papers"),
-                papers_dir: root.join("papers"),
+                intake_dir: root.join("papers"),
             },
         );
         let handle = LibraryHandle::new("alpha", Arc::new(Config::new(root.clone())), ops);
@@ -244,11 +247,16 @@ impl Fixture {
         })
         .expect("reference entry");
 
+        let sources = self.root.join("sources");
+        std::fs::create_dir_all(&sources).expect("sources dir");
+        std::fs::write(sources.join("a.txt"), "A title\n\nA paragraph.\n").expect("source");
+
         Targets {
             book,
             chapter,
             paragraph,
             paper,
+            sources,
         }
     }
 
@@ -1036,10 +1044,113 @@ async fn a_metadata_listing_refuses_a_filter_value_outside_the_vocabulary() {
     }
 }
 
+/// Both dry runs extract under the library's own heading overlay: two
+/// `Section N` lines are chapter markers only once the overlay adds
+/// `section` as a chapter unit. The book report counts them as TOC
+/// entries, the paper report as heading blocks.
+#[tokio::test]
+async fn both_dry_runs_extract_under_the_librarys_heading_overlay() {
+    let fx = Fixture::build().await;
+    let sources = fx.root.join("sectioned");
+    std::fs::create_dir_all(&sources).expect("sources dir");
+    std::fs::write(
+        sources.join("sectioned.txt"),
+        "A Synthetic Item\n\n\
+         Section 1\n\nThe first section describes the method in plain terms.\n\n\
+         Section 2\n\nThe second section reports what the method found.\n",
+    )
+    .expect("write source");
+    /// The heading count `method`'s one report over `sources` gives.
+    async fn headings(fx: &Fixture, method: &str, sources: &Path, round: &str) -> Value {
+        let out = fx
+            .root
+            .join("reports")
+            .join(format!("{method}-{round}.jsonl"));
+        let params = json!({ "path": sources, "out": out });
+        fx.call(
+            method,
+            Surface::ControlPlane,
+            &Caller::control_plane(),
+            params,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{method}: {e:?}"));
+        let jsonl = std::fs::read_to_string(&out).expect("read report");
+        let report: Value =
+            serde_json::from_str(jsonl.lines().next().expect("one report")).expect("a report line");
+        match method {
+            "dryrun" => report["toc_stats"]["total_toc_entries"].clone(),
+            _ => report["heading_blocks"].clone(),
+        }
+    }
+
+    for method in ["dryrun", "papers.dryrun"] {
+        let count = headings(&fx, method, &sources, "shipped").await;
+        assert_eq!(count, json!(0), "{method} under the shipped patterns");
+    }
+    fx.write_audit_rule(
+        "headings.toml",
+        "schema_version = 1\n\n[latin]\nchapter_units = [\"section\"]\n",
+    );
+    for method in ["dryrun", "papers.dryrun"] {
+        let count = headings(&fx, method, &sources, "overlaid").await;
+        assert_eq!(count, json!(2), "{method} under the library's overlay");
+    }
+}
+
+/// A dry run that fails for a reason no error type explains — here, a
+/// report directory whose path runs through a regular file — is a fault
+/// whose summary is the failure's cause chain, opening with the step
+/// that failed; a refusal a type explains keeps its own kind.
+#[tokio::test]
+async fn a_dry_run_failure_no_type_explains_is_a_fault_carrying_its_chain() {
+    let fx = Fixture::build().await;
+    let targets = fx.seed_targets();
+    let blocker = fx.root.join("blocker");
+    std::fs::write(&blocker, b"").expect("blocker file");
+    for method in ["dryrun", "papers.dryrun"] {
+        let fault = judged(
+            fx.call(
+                method,
+                Surface::ControlPlane,
+                &Caller::control_plane(),
+                json!({
+                    "path": targets.sources,
+                    "out": blocker.join(format!("{method}.jsonl")),
+                }),
+            )
+            .await,
+        );
+        assert_eq!(fault.kind, ErrorKind::Internal, "{method}");
+        assert!(
+            fault.problem.summary.starts_with("create ")
+                && fault
+                    .problem
+                    .summary
+                    .contains(&format!("{}: ", blocker.display())),
+            "{method}: {}",
+            fault.problem.summary
+        );
+
+        let empty = fx.root.join("empty");
+        std::fs::create_dir_all(&empty).expect("empty dir");
+        let refused = judged(
+            fx.call(
+                method,
+                Surface::ControlPlane,
+                &Caller::control_plane(),
+                json!({ "path": empty }),
+            )
+            .await,
+        );
+        assert_eq!(refused.kind, ErrorKind::InvalidParams, "{method}");
+    }
+}
+
 /// Every method of the table, in the order
 /// [`every_library_method_honours_its_declared_access_and_region`] calls
 /// them: a write that needs an earlier one's row runs after it.
-const EVERY_METHOD: [&str; 40] = [
+const EVERY_METHOD: [&str; 53] = [
     "library.info",
     "library.stats",
     "library.categories",
@@ -1069,6 +1180,8 @@ const EVERY_METHOD: [&str; 40] = [
     "library.search_in_book",
     "library.search_in_paper",
     "library.vectors_status",
+    "dryrun",
+    "papers.dryrun",
     "reference.lookup",
     "reference.overlay_set",
     "metadata.set",
@@ -1079,12 +1192,23 @@ const EVERY_METHOD: [&str; 40] = [
     "metadata.contributor_remove",
     "metadata.ack",
     "metadata.approve",
+    "metadata.reopen",
     "metadata.reject",
+    "papers.metadata.reaudit",
+    "papers.metadata.set",
+    "papers.metadata.clear",
+    "papers.metadata.void",
+    "papers.metadata.ack",
+    "papers.metadata.approve",
+    "papers.metadata.reject",
+    "papers.metadata.reopen",
+    "papers.metadata.contributor_add",
+    "papers.metadata.contributor_remove",
 ];
 
 /// Control-plane params that make the method `name` succeed against
-/// `targets`. `contributor` is the row `metadata.contributor_add`
-/// created, once it has run.
+/// `targets`. `contributor` is the row the last `contributor_add` of
+/// either kind created, once one has run.
 fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Value {
     let book = targets.book;
     let paper = targets.paper;
@@ -1108,6 +1232,10 @@ fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Valu
         "library.search" => json!({ "query": "sample" }),
         "library.search_in_book" => json!({ "intake_id": book, "query": "sample" }),
         "library.search_in_paper" => json!({ "intake_id": paper, "query": "sample" }),
+        "dryrun" | "papers.dryrun" => json!({
+            "path": targets.sources,
+            "out": targets.sources.with_file_name("reports").join(format!("{name}.jsonl")),
+        }),
         "reference.lookup" => json!({ "book": "book_a", "entry_key": "smith" }),
         "reference.overlay_set" => json!({
             "book_slug": "book_a",
@@ -1118,7 +1246,7 @@ fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Valu
         "metadata.set" => json!({ "book": book, "field": "publisher", "value": "Press" }),
         "metadata.clear" => json!({ "book": book, "field": "publisher" }),
         "metadata.void" => json!({ "book": book, "field": "subtitle" }),
-        "metadata.reaudit" | "metadata.approve" => json!({ "book": book }),
+        "metadata.reaudit" | "metadata.approve" | "metadata.reopen" => json!({ "book": book }),
         "metadata.contributor_add" => json!({ "book": book, "role": "author", "name": "Ada" }),
         "metadata.contributor_remove" => json!({
             "book": book,
@@ -1126,6 +1254,23 @@ fn valid_params(name: &str, targets: &Targets, contributor: Option<i64>) -> Valu
         }),
         "metadata.ack" => json!({ "book": book, "reason": "checked" }),
         "metadata.reject" => json!({ "book": book, "reason": "rejected" }),
+        "papers.metadata.reaudit" | "papers.metadata.approve" | "papers.metadata.reopen" => {
+            json!({ "intake_id": paper })
+        }
+        "papers.metadata.set" => {
+            json!({ "intake_id": paper, "field": "publisher", "value": "Press" })
+        }
+        "papers.metadata.clear" => json!({ "intake_id": paper, "field": "publisher" }),
+        "papers.metadata.void" => json!({ "intake_id": paper, "field": "subtitle" }),
+        "papers.metadata.ack" => json!({ "intake_id": paper, "reason": "checked" }),
+        "papers.metadata.reject" => json!({ "intake_id": paper, "reason": "rejected" }),
+        "papers.metadata.contributor_add" => {
+            json!({ "intake_id": paper, "role": "author", "name": "Ada" })
+        }
+        "papers.metadata.contributor_remove" => json!({
+            "intake_id": paper,
+            "contributor_id": contributor.expect("papers.metadata.contributor_add ran first"),
+        }),
         _ => json!({}),
     }
 }
@@ -1175,7 +1320,7 @@ async fn every_library_method_honours_its_declared_access_and_region() {
                 );
             }
         }
-        if name == "metadata.contributor_add" {
+        if name.ends_with("contributor_add") {
             contributor = reply.value["contributor_id"].as_i64();
         }
     }
@@ -1189,7 +1334,11 @@ async fn every_library_method_honours_its_declared_access_and_region() {
 async fn a_write_branch_refuses_a_mismatched_declared_access() {
     let fx = Fixture::build().await;
     let targets = fx.seed_targets();
-    for name in ["reference.overlay_set", "metadata.set"] {
+    for name in [
+        "reference.overlay_set",
+        "metadata.set",
+        "papers.metadata.set",
+    ] {
         let row = library_method(name).expect("a table row");
         let Access::Write { region } = row.access else {
             panic!("{name} is declared a write");

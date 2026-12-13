@@ -813,17 +813,18 @@ for it the section is counted live and headed
 `profiles (counted now, not at run close)` with a note that the
 numbers need not add up to `n_books` / `n_papers`.
 
-The registered command names are `ingest`, `dryrun`, `papers_dryrun`,
-`distill_build`, `distill_dryrun`, `glean`, and the whole-library
-maintenance passes `reembed`, `reset`, `papers_reembed`, and
-`papers_reset`; any of them is a valid `--command` filter. The passes
-write no audit rows, so `runs show` renders them without the
-histograms. Each pipeline's preview registers under its own name, but
-the three differ in what they leave behind: `dryrun` and
-`papers_dryrun` write their report to disk and register header-only,
-while `distill_dryrun` writes the same `book_distill_audit` rows a
-build would, so its `runs show` carries the histograms of a build that
-never touched `reference.db`.
+The registered command names are `ingest`, `distill_build`,
+`distill_dryrun`, `glean`, and the whole-library maintenance passes
+`reembed`, `reset`, `papers_reembed`, and `papers_reset`; any of them
+is a valid `--command` filter. A re-embed whose plan selects no item
+registers nothing. The passes write no audit rows, so
+`runs show` renders them without the histograms. Of the previews only
+`distill_dryrun` registers: it writes the same `book_distill_audit`
+rows a build would, so its `runs show` carries the histograms of a
+build that never touched `reference.db`. `bookrack dryrun` and
+`bookrack papers dryrun` write their report to disk and register
+nothing; rows an older build registered under `dryrun` and
+`papers_dryrun` remain, and `--command` still selects them.
 
 A run still reading `running` whose owning process is gone prints its
 status as `abandoned?` — the question mark marks the column as this

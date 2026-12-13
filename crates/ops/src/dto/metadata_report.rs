@@ -15,6 +15,7 @@
 use serde::Serialize;
 
 use crate::dto::BookDetail;
+use crate::pipeline::common::overrides::OverrideOrigin;
 
 /// The metadata-status read returned by
 /// [`crate::reads::metadata::show_metadata_audit`].
@@ -90,7 +91,6 @@ impl MetadataAuditReport {
     /// Project an in-memory audit report onto the wire shape, with the
     /// per-field origins read off the override rows and the stored
     /// rollup and review status attached for comparison.
-    // Parallel implementation: metadata-report-origin.
     pub fn build(
         intake_id: i64,
         profile: &str,
@@ -100,14 +100,6 @@ impl MetadataAuditReport {
         stored_confidence: Option<String>,
         review_status: Option<String>,
     ) -> MetadataAuditReport {
-        let origin_of = |field: &str| -> &'static str {
-            match overrides.iter().find(|o| o.field == field) {
-                None => "extracted",
-                Some(over) if over.value.is_none() => "voided",
-                Some(over) if over.confirmed => "override_confirmed",
-                Some(_) => "override",
-            }
-        };
         MetadataAuditReport {
             intake_id,
             profile: profile.to_string(),
@@ -116,7 +108,7 @@ impl MetadataAuditReport {
                 .iter()
                 .map(|f| FieldAuditEntry {
                     field: f.field.clone(),
-                    origin: origin_of(&f.field).to_string(),
+                    origin: field_origin(overrides, &f.field).to_string(),
                     grade: f.grade.as_str().to_string(),
                     flags: f
                         .flags
@@ -241,7 +233,6 @@ impl PaperMetadataAuditReport {
     /// with the per-field origins read off the override rows and the
     /// stored judgement attached for comparison.
     #[allow(clippy::too_many_arguments)] // One argument per independent source the report is assembled from; a bundle struct would exist only to be destructured here.
-    // Parallel implementation: metadata-report-origin.
     pub fn build(
         intake_id: i64,
         profile: &str,
@@ -250,14 +241,6 @@ impl PaperMetadataAuditReport {
         stored: Option<&bookrack_catalog::NodePaperAudit>,
         review_status: Option<String>,
     ) -> PaperMetadataAuditReport {
-        let origin_of = |field: &str| -> &'static str {
-            match overrides.iter().find(|o| o.field == field) {
-                None => "extracted",
-                Some(over) if over.value.is_none() => "voided",
-                Some(over) if over.confirmed => "override_confirmed",
-                Some(_) => "override",
-            }
-        };
         PaperMetadataAuditReport {
             intake_id,
             profile: profile.to_string(),
@@ -266,7 +249,7 @@ impl PaperMetadataAuditReport {
                 .iter()
                 .map(|(name, f)| PaperFieldAuditEntry {
                     field: (*name).to_string(),
-                    origin: origin_of(name).to_string(),
+                    origin: field_origin(overrides, name).to_string(),
                     grade: f.grade.as_token().to_string(),
                     flags: f.flags.iter().map(|f| f.as_token().to_string()).collect(),
                     hint: f.hint.clone(),
@@ -288,5 +271,119 @@ impl PaperMetadataAuditReport {
             stored_profile_name: stored.map(|s| s.profile_name.clone()),
             review_status,
         }
+    }
+}
+
+/// The origin label of `field` in a recomputed audit report, read off
+/// the item's override rows: `extracted` with no row, otherwise the
+/// label of the row's [`OverrideOrigin`] — `voided` for a row that
+/// nulls the value (whether or not it is confirmed),
+/// `override_confirmed` for a confirmed value-bearing row, `override`
+/// for any other.
+fn field_origin(overrides: &[bookrack_catalog::NodeOverride], field: &str) -> &'static str {
+    match overrides.iter().find(|o| o.field == field) {
+        None => "extracted",
+        Some(over) => OverrideOrigin::of(over).label(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use bookrack_catalog::NodeOverride;
+    use bookrack_metadata::paper::{
+        PaperConfidence, PaperFieldGrade, PaperFieldReport, PaperReport, PaperVerdict,
+    };
+    use bookrack_metadata::{Confidence, FieldGrade, FieldReport, MetadataReport, Verdict};
+
+    use super::{MetadataAuditReport, PaperMetadataAuditReport};
+
+    /// The graded fields both reports are built over, one per origin
+    /// case.
+    const FIELDS: [&str; 5] = ["title", "publisher", "year", "isbn", "language"];
+
+    /// One override row per non-extracted origin case, under `scope`.
+    fn overrides(scope: &str) -> Vec<NodeOverride> {
+        [
+            ("publisher", Some("A Curated Publisher"), false),
+            ("year", Some("1999"), true),
+            ("isbn", None, false),
+            ("language", None, true),
+        ]
+        .into_iter()
+        .map(|(field, value, confirmed)| NodeOverride {
+            intake_id: 1,
+            scope: scope.to_string(),
+            field: field.to_string(),
+            value: value.map(str::to_string),
+            confirmed,
+            curated_at: "2026-01-01T00:00:00Z".to_string(),
+            curated_by: "human".to_string(),
+            notes: None,
+        })
+        .collect()
+    }
+
+    fn expected_origins() -> BTreeMap<String, String> {
+        [
+            ("title", "extracted"),
+            ("publisher", "override"),
+            ("year", "override_confirmed"),
+            ("isbn", "voided"),
+            ("language", "voided"),
+        ]
+        .into_iter()
+        .map(|(field, origin)| (field.to_string(), origin.to_string()))
+        .collect()
+    }
+
+    /// Both kinds' report builders label a field by its override row
+    /// alike: no row, a plain value, a confirmed value, a null, and a
+    /// confirmed null.
+    #[test]
+    fn both_report_builders_label_field_origins_alike() {
+        let book = MetadataReport {
+            fields: FIELDS
+                .iter()
+                .map(|field| FieldReport {
+                    field: (*field).to_string(),
+                    grade: FieldGrade::Strong,
+                    flags: Vec::new(),
+                    hint: String::new(),
+                })
+                .collect(),
+            verdict: Verdict::Clean,
+            confidence: Confidence::High,
+            copyright_blocks: Vec::new(),
+            shape_flags: Vec::new(),
+        };
+        let book =
+            MetadataAuditReport::build(1, "default", &book, &overrides("book"), None, None, None);
+        let book: BTreeMap<String, String> = book
+            .fields
+            .into_iter()
+            .map(|f| (f.field, f.origin))
+            .collect();
+        assert_eq!(book, expected_origins(), "book report origins");
+
+        let paper = PaperReport {
+            fields: FIELDS
+                .iter()
+                .map(|field| (*field, PaperFieldReport::new(PaperFieldGrade::Strong)))
+                .collect(),
+            verdict: PaperVerdict::Clean,
+            confidence: PaperConfidence::High,
+            cross_field_flags: Vec::new(),
+            csl_type: None,
+        };
+        let paper =
+            PaperMetadataAuditReport::build(1, "default", &paper, &overrides("paper"), None, None);
+        let paper: BTreeMap<String, String> = paper
+            .fields
+            .into_iter()
+            .map(|f| (f.field, f.origin))
+            .collect();
+        assert_eq!(paper, expected_origins(), "paper report origins");
     }
 }

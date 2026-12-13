@@ -14,11 +14,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use bookrack_catalog::{
-    ActorKind, Catalog, IntakeStatus, NewContributor, NewIntake, NewItemPipelineAudit,
-    NewItemState, NewPublicationAttrs, STATUS_PENDING,
+    Catalog, IntakeStatus, NewContributor, NewIntake, NewItemState, NewPublicationAttrs,
+    STATUS_PENDING,
 };
 use bookrack_config::EmbedConfig;
-use bookrack_core::{ItemKind, NodeId, NodeType, PartitionIdx};
+use bookrack_core::{ItemKind, NodeId, NodeType, PartitionIdx, error_chain};
 use bookrack_corpus::{Corpus, NewNode};
 use bookrack_embed::Embedder;
 use bookrack_extract::{
@@ -35,14 +35,10 @@ use crate::pipeline::common::embed::{
     EmbedRunReport, EmbedSource, EmbedStageError, OnEmbedBatch, embed_chunks_with_progress,
 };
 use crate::pipeline::common::on_file::{OnFile, OnFileError, on_file};
+use crate::pipeline::common::trail::{audit_as, set_state};
 
 pub mod audit;
-pub mod dryrun;
 pub mod identify;
-pub mod reaudit;
-pub mod rebuild;
-pub mod reembed;
-pub mod reset;
 
 pub use bookrack_text::ChunkParams;
 
@@ -219,7 +215,7 @@ pub enum GleanError {
     UnimplementedEmbedStrategy { label: &'static str },
     #[error("enrichment `{label}` is not implemented in this milestone")]
     UnimplementedEnrichment { label: &'static str },
-    #[error("unknown intake: {0}")]
+    #[error("{}", crate::input_error::unknown_intake_summary(.0))]
     UnknownIntake(i64),
     #[error("intake {0} is not in a rebuildable / re-embeddable state")]
     IntakeNotRebuildable(i64),
@@ -239,6 +235,9 @@ impl bookrack_core::Explain for GleanError {
             // The embed leaf writes its own wording; the wrapper's own
             // `Display` ("embed error") names a module, not a failure.
             GleanError::Embed(e) => e.explain(),
+            GleanError::UnknownIntake(intake_id) => {
+                crate::input_error::unknown_intake_problem(ItemKind::Paper, *intake_id)
+            }
             other => bookrack_core::Problem::from_error_chain(other),
         }
     }
@@ -547,49 +546,11 @@ pub async fn glean_paper_with_progress<E: Embedder>(
 
     // ── IDENTIFY ──────────────────────────────────────────────────────
     let started = Instant::now();
-    let metadata_text = if extraction.provenance.adapter == "pdf" {
-        bookrack_extract::extract_paper_metadata_text(file)
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-    let filename_stem = file.file_stem().map(|s| s.to_string_lossy().into_owned());
-    let mut biblio = extraction.biblio.clone();
-    // Title sniff overrides the PDF /Info /Title field unconditionally:
-    // template-rendered titles (`XMPL0101_100-105.indd`, rotated arXiv
-    // banners) are noisier than `None` for the downstream metadata
-    // audit.
-    biblio.title = identify::sniff_title(biblio.title.as_deref());
-    if biblio.doi.is_none() {
-        biblio.doi = identify::detect_doi(metadata_text.as_deref(), filename_stem.as_deref());
-    }
-    if biblio.arxiv_id.is_none() {
-        biblio.arxiv_id = identify::detect_arxiv_id(
-            extraction.biblio.title.as_deref(),
-            metadata_text.as_deref(),
-            filename_stem.as_deref(),
-        );
-    }
-    if biblio.container_title.is_none() {
-        biblio.container_title = identify::detect_venue(metadata_text.as_deref());
-    }
-    if biblio.issn.is_none() {
-        biblio.issn = identify::detect_issn(metadata_text.as_deref());
-    }
-    biblio.year = identify::detect_year_from_biblio(
-        biblio.arxiv_id.as_deref(),
-        biblio.doi.as_deref(),
-        &biblio,
-        metadata_text.as_deref(),
-    );
-    let abstract_pick = identify::extract_abstract(file, &extraction, params.abstract_strategy);
+    let identify::Identification {
+        biblio,
+        abstract_pick,
+    } = identify::identify(file, &extraction, params.abstract_strategy);
     let abstract_source = abstract_pick.as_ref().map(|(_, src)| (*src).to_string());
-    if let Some((text, _)) = &abstract_pick
-        && biblio.abstract_text.is_none()
-    {
-        biblio.abstract_text = Some(text.clone());
-    }
     audit(
         catalog,
         &run_id,
@@ -681,9 +642,35 @@ pub async fn glean_paper_with_progress<E: Embedder>(
             &params.embed,
             on_embed_batch,
         )
-        .await?
+        .await
+        .map_err(GleanError::from)
     } else {
-        EmbedRunReport::default()
+        Ok(EmbedRunReport::default())
+    };
+    let embed = match embed {
+        Ok(report) => report,
+        Err(e) => {
+            audit(
+                catalog,
+                &run_id,
+                &source_sha,
+                Some(structure.work_node_id.get()),
+                "embed",
+                "embed",
+                "fail",
+                started,
+                None,
+                Some(&error_chain(&e)),
+            );
+            set_state(
+                catalog,
+                NewItemState::new(structure.work_node_id.get(), intake_id, "embed")
+                    .parsed_at(&parsed_at)
+                    .embed_model(&params.embed.model)
+                    .last_error(error_chain(&e)),
+            );
+            return Err(e);
+        }
     };
     let (chunks_written, chunks_reused) = (embed.chunks_written, embed.chunks_reused);
     audit(
@@ -762,36 +749,6 @@ pub(crate) fn audit(
     );
 }
 
-/// Variant of [`audit`] that takes an explicit `actor_detail` label so
-/// maintenance modules (rebuild / reembed / reset) can distinguish
-/// their rows from the initial glean run in a mixed audit log.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn audit_as(
-    catalog: &Catalog,
-    actor_detail: &str,
-    run_id: &str,
-    source_sha: &str,
-    work_node_id: Option<i64>,
-    stage: &str,
-    sub_step: &str,
-    outcome: &str,
-    started: Instant,
-    metric_summary: Option<String>,
-    error_message: Option<&str>,
-) {
-    let duration_ms = started.elapsed().as_millis() as i64;
-    let mut row = NewItemPipelineAudit::new(stage, sub_step, outcome, run_id, ActorKind::Pipeline);
-    row.source_sha256 = Some(source_sha.to_string());
-    row.duration_ms = Some(duration_ms);
-    row.actor_detail = Some(actor_detail.to_string());
-    row.book_root_id = work_node_id;
-    row.metric_summary = metric_summary;
-    row.error_message = error_message.map(|s| s.to_string());
-    if let Err(e) = catalog.record_pipeline_audit(&row) {
-        tracing::warn!(error = %e, "failed to record pipeline audit row");
-    }
-}
-
 /// Outcome of the paper STRUCTURE step. `leaf_node_id` / `leaf_text`
 /// point at the abstract leaf — the Tier 1 vector anchor — and stay
 /// independent of the body leaf count so the downstream CHUNK + EMBED
@@ -813,6 +770,8 @@ pub(crate) struct StructureResult {
     /// Subsection plus any depth-3+ heading still folded in as a
     /// leaf). Independent of the organizer counts above.
     pub(crate) heading_leaves: usize,
+    /// FigureCaption leaves, one per non-empty Caption block.
+    pub(crate) caption_leaves: usize,
 }
 
 /// One planned node in the paper STRUCTURE pass. The flat plan vector
@@ -894,6 +853,14 @@ fn current_parent(subsection: Option<usize>, section: Option<usize>) -> (Option<
     }
 }
 
+/// The content namespace, and so the `stable_anchor`, of a paper's
+/// abstract leaf. [`build_structure`] writes it only on the abstract
+/// leaf, so a leaf carrying it is the abstract and a tree with no leaf
+/// carrying it has none.
+pub(crate) fn abstract_anchor(intake_id: i64) -> String {
+    format!("intake:{intake_id}:abstract")
+}
+
 /// Build the paper's tree. Walks the heading-colored block stream with
 /// a small state machine: a `Heading{1}` block opens a Section under
 /// the Work root, a `Heading{2}` block opens a Subsection under the
@@ -935,10 +902,7 @@ pub(crate) fn build_structure(
 
     if let Some(text) = abstract_trimmed {
         let plan_idx = plans.len();
-        plans.push(PendingNode::abstract_leaf(
-            text,
-            format!("intake:{intake_id}:abstract"),
-        ));
+        plans.push(PendingNode::abstract_leaf(text, abstract_anchor(intake_id)));
         abstract_plan_idx = Some(plan_idx);
     }
 
@@ -953,6 +917,7 @@ pub(crate) fn build_structure(
     let mut subsection_count = 0usize;
     let mut heading_leaves = 0usize;
     let mut body_leaves = 0usize;
+    let mut caption_leaves = 0usize;
 
     for block in body_blocks {
         let trimmed = block.text.trim();
@@ -1058,6 +1023,7 @@ pub(crate) fn build_structure(
                     block.source_unit,
                     format!("intake:{intake_id}:caption:{caption_seq}"),
                 ));
+                caption_leaves += 1;
             }
             BlockKind::Abstract => unreachable!("filtered above"),
         }
@@ -1213,6 +1179,7 @@ pub(crate) fn build_structure(
         section_count,
         subsection_count,
         heading_leaves,
+        caption_leaves,
     })
 }
 
@@ -1430,7 +1397,7 @@ fn run_paper_audit_substep(
 /// Concatenate text from the first few body blocks, bounded by a
 /// character cap, for the audit's language signal.
 // Parallel implementation: pipeline-body-sample.
-fn paper_body_sample(blocks: &[Block]) -> String {
+pub(crate) fn paper_body_sample(blocks: &[Block]) -> String {
     // setting: internal -- how much of a paper the metadata sample reads, alongside SAMPLE_CHARS
     const SAMPLE_BLOCKS: usize = 10;
     // setting: internal -- how much of a paper the metadata sample reads, alongside SAMPLE_BLOCKS

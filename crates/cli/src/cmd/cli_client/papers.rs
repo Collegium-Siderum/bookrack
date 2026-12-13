@@ -13,6 +13,7 @@ use bookrack_cli::daemon_call::DEFAULT_AWAIT_STALL_TIMEOUT;
 use bookrack_cli::error::BookrackCliError;
 use bookrack_cli::library_param::prepare;
 use bookrack_cli::render::confirm::ConfirmMode;
+use bookrack_cli::render::dryrun::RenderDryrun;
 use bookrack_cli::render::human::truncate_to;
 use bookrack_cli::render::progress::SurfaceKind;
 use bookrack_cli::render::table::{KvTable, RowTable};
@@ -22,6 +23,7 @@ use bookrack_cli_grammar::{
     PapersListArgs, PapersRemoveArgs, PapersStampsAction, PapersVectorsAction,
 };
 use bookrack_core::{ItemKind, TypedItemId};
+use bookrack_ops::pipeline::dryrun::{DryrunOutcome, DryrunPaperSummary};
 use eyre::Result;
 use serde_json::{Value, json};
 
@@ -309,10 +311,9 @@ async fn dryrun(args: PapersDryrunArgs, runtime_dir: Option<PathBuf>) -> Result<
         "no_chunk": args.no_chunk,
     });
     let value = helpers::send(runtime_dir.as_deref(), prepare("papers.dryrun", params)?).await?;
-    let outcome: bookrack_runtime::cmd::papers_dryrun::PapersDryrunRunOutcome =
-        serde_json::from_value(value)
-            .map_err(|e| eyre::eyre!("papers.dryrun response did not match: {e}"))?;
-    bookrack_runtime::cmd::papers_dryrun::render_outcome(&outcome, args.stdout)
+    let outcome: DryrunOutcome<DryrunPaperSummary> = serde_json::from_value(value)
+        .map_err(|e| eyre::eyre!("papers.dryrun response did not match: {e}"))?;
+    outcome.render(args.stdout)
 }
 
 async fn corpus(action: PapersCorpusAction, runtime_dir: Option<PathBuf>) -> Result<()> {

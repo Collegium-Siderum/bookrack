@@ -2,7 +2,7 @@
 
 //! Operator-initiated install of the pinned PDFium binary.
 //!
-//! Takes the archive named by [`bookrack_extract::pdfium_pin`] — from
+//! Takes the archive named by [`bookrack_ops::pdfium_pin`] — from
 //! the network, or from a file the operator already holds — verifies
 //! its SHA-256 against the pin, and unpacks the dynamic library into
 //! the pinned build's managed directory: the last stop in the library
@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use bookrack_config::{pdfium_library_filename, pdfium_managed_dir};
-use bookrack_extract::pdfium_pin::{
+use bookrack_ops::pdfium_pin::{
     PDFIUM_RELEASE_TAG, PdfiumBinaryPin, pdfium_download_url, pinned_pdfium_binary,
 };
 use eyre::{Context, ContextCompat, Result, bail};

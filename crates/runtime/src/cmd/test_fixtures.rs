@@ -4,14 +4,7 @@
 
 use std::path::Path;
 
-use bookrack_config::{Config, DaemonConfig, DaemonFlags, EnvSnapshot, OLLAMA_URL_ENV};
-
-/// A `Config` over a fresh, empty data root.
-pub(crate) fn temp_cfg() -> (tempfile::TempDir, Config) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = Config::new(dir.path().to_path_buf());
-    (dir, cfg)
-}
+use bookrack_config::{DaemonConfig, DaemonFlags, EnvSnapshot, OLLAMA_URL_ENV};
 
 /// A process-level configuration whose embed endpoint is `ollama_url`
 /// and that serves no MCP listener, resolved from nothing else.

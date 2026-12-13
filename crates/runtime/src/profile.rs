@@ -27,18 +27,16 @@ use bookrack_config::{
 // resolution chain; re-exported so `crate::profile::ProfileRefOrigin`
 // keeps naming them for this crate's callers.
 pub use bookrack_config::{ProfileRefDrift, ProfileRefOrigin};
-use bookrack_corpus::{
-    CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, IndexStamps, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
-};
+use bookrack_core::ItemKind;
 use bookrack_index_profile::{
     Advice, AnnKind, AnnSpec, IndexProfile, ProfileOrigin, USER_PROFILE_DIR_NAME, advise,
     has_errors, list_profiles, resolve, validate,
 };
-use bookrack_ops::reads::info::RootFacts;
-use bookrack_vectors::AnnConfig;
+use bookrack_ops::reads::info::{RootFacts, StoreHealth, probe_corpus_stamps, probe_vectors_meta};
+use bookrack_ops::{AnnConfig, IndexStamps, KindStores};
 use eyre::{Result, eyre};
 
-use crate::cmd::input_error::CmdInputError;
+use bookrack_ops::input_error::CmdInputError;
 
 /// The profile a library effectively runs under, with the reference that
 /// selected it.
@@ -465,7 +463,6 @@ pub fn refuse_bad_profile_reference(name: &str) -> Option<String> {
 /// One of the two indexed pipelines a library can carry. The same
 /// profile governs both; each pipeline keeps its own corpus database,
 /// LanceDB directory, and stamp record, so plans derive per pipeline.
-// Parallel implementation: kind-to-paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pipeline {
     /// The book pipeline: `corpus.db` and `lancedb/`.
@@ -486,25 +483,28 @@ impl Pipeline {
         }
     }
 
-    /// The pipeline's corpus database under `data_dir`. Mirrors
-    /// [`bookrack_config::Config::corpus_db`] and
-    /// [`bookrack_config::Config::papers_corpus_db`], which take a full
-    /// resolved `Config` this registry-driven path does not have.
-    pub fn corpus_db(self, data_dir: &Path) -> PathBuf {
+    /// The item kind the pipeline indexes.
+    pub fn kind(self) -> ItemKind {
         match self {
-            Pipeline::Books => data_dir.join("corpus.db"),
-            Pipeline::Papers => data_dir.join("papers_corpus.db"),
+            Pipeline::Books => ItemKind::Book,
+            Pipeline::Papers => ItemKind::Paper,
         }
     }
 
-    /// The pipeline's LanceDB directory under `data_dir`. Mirrors
-    /// [`bookrack_config::Config::lancedb_dir`] and
-    /// [`bookrack_config::Config::papers_lancedb_dir`].
+    /// The pipeline's stores under the data root `data_dir`.
+    pub fn stores(self, data_dir: &Path) -> KindStores {
+        KindStores::from_config(&Config::new(data_dir.to_path_buf()), self.kind())
+            .expect("an indexed pipeline's kind has stores of its own")
+    }
+
+    /// The pipeline's corpus database under `data_dir`.
+    pub fn corpus_db(self, data_dir: &Path) -> PathBuf {
+        self.stores(data_dir).corpus_db
+    }
+
+    /// The pipeline's LanceDB directory under `data_dir`.
     pub fn lancedb_dir(self, data_dir: &Path) -> PathBuf {
-        match self {
-            Pipeline::Books => data_dir.join("lancedb"),
-            Pipeline::Papers => data_dir.join("lancedb_papers"),
-        }
+        self.stores(data_dir).lancedb_dir
     }
 
     /// The stamps this binary would record for the pipeline after a
@@ -557,24 +557,23 @@ impl BuiltStamps {
 
 /// The index stamps recorded in the corpus database at `corpus_db`.
 /// `Ok(None)` means the database file does not exist (no index has
-/// been built); `Err` carries a human-readable reason when the file
-/// exists but cannot be opened — corruption, a newer schema, or a
-/// lock — so callers can tell "unbuilt" from "unreadable" instead of
-/// collapsing both into a skipped check. A database that opens but
-/// carries no stamps returns an unstamped record, not `Ok(None)`.
-// Parallel implementation: corpus-stamp-read.
+/// been built); `Err` carries the open failure's cause chain,
+/// flattened, when the file exists but cannot be opened — corruption,
+/// a newer schema, or a lock — so callers can tell "unbuilt" from
+/// "unreadable" instead of collapsing both into a skipped check. A
+/// database that opens but carries no stamps returns an unstamped
+/// record, not `Ok(None)`.
 pub fn built_stamps(corpus_db: &Path) -> Result<Option<BuiltStamps>, String> {
-    if !corpus_db.exists() {
-        return Ok(None);
+    match probe_corpus_stamps(corpus_db) {
+        StoreHealth::Absent => Ok(None),
+        StoreHealth::Healthy(stamps) => Ok(Some(BuiltStamps {
+            embed_model: stamps.embed_model,
+            vector_dim: stamps.vector_dim.and_then(|v| v.parse().ok()),
+            chunk_version: stamps.chunk_version.and_then(|v| v.parse().ok()),
+            normalize_version: stamps.normalize_version.and_then(|v| v.parse().ok()),
+        })),
+        StoreHealth::Unreadable(e) => Err(bookrack_core::error_chain(&e)),
     }
-    let corpus = Corpus::open_read_only(corpus_db).map_err(|e| e.to_string())?;
-    let get = |key: &str| corpus.meta_get(key).ok().flatten();
-    Ok(Some(BuiltStamps {
-        embed_model: get(EMBED_MODEL_KEY),
-        vector_dim: get(VECTOR_DIM_KEY).and_then(|v| v.parse().ok()),
-        chunk_version: get(CHUNK_VERSION_KEY).and_then(|v| v.parse().ok()),
-        normalize_version: get(NORMALIZE_VERSION_KEY).and_then(|v| v.parse().ok()),
-    }))
 }
 
 /// Field-level differences between the stamps a clean build would
@@ -646,15 +645,15 @@ pub struct PipelineState {
 /// reason, rather than a silent "unbuilt".
 pub fn read_pipeline_state(data_dir: &Path, pipeline: Pipeline) -> Result<PipelineState> {
     let lancedb_dir = pipeline.lancedb_dir(data_dir);
-    let ann = match bookrack_vectors::meta::load(&lancedb_dir) {
-        Ok(None) => None,
-        Ok(Some(meta)) => Some(AnnConfig::from_meta(&meta).map_err(|e| {
+    let ann = match probe_vectors_meta(&lancedb_dir) {
+        StoreHealth::Absent | StoreHealth::Healthy(None) => None,
+        StoreHealth::Healthy(Some(meta)) => Some(AnnConfig::from_meta(&meta).map_err(|e| {
             eyre!(
                 "{} vectors_meta.json is not readable by this binary: {e}",
                 pipeline.as_str()
             )
         })?),
-        Err(e) => {
+        StoreHealth::Unreadable(e) => {
             return Err(eyre!(
                 "{} vectors_meta.json failed to load: {e}",
                 pipeline.as_str()
@@ -976,11 +975,17 @@ mod tests {
         // error with a reason, not a silent "unbuilt".
         let garbage = dir.path().join("garbage.db");
         std::fs::write(&garbage, b"not a database").expect("write garbage");
-        assert!(built_stamps(&garbage).is_err());
+        let reason = built_stamps(&garbage).expect_err("a garbage file is unreadable");
+        // The corpus error is a wrapper variant; SQLite's own message is
+        // its source and only survives if the chain was flattened.
+        assert!(
+            reason.contains("file is not a database"),
+            "the reason did not carry SQLite's reason: {reason}"
+        );
 
         // Freshly created corpus: opens, carries an unstamped record.
         let real = dir.path().join("real.db");
-        drop(Corpus::open_for_write(&real).expect("create corpus"));
+        drop(bookrack_corpus::Corpus::open_for_write(&real).expect("create corpus"));
         let stamps = built_stamps(&real)
             .expect("readable corpus")
             .expect("stamp record");

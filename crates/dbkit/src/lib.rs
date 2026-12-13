@@ -4,10 +4,11 @@
 //!
 //! This crate holds the parts of the database access layer that carry no
 //! knowledge of any particular table: the [`TableSpec`] descriptor types,
-//! the DDL renderer, the schema-conformance check, and the key/value
-//! meta-table helpers, and the one sequence a store is opened through.
-//! Each database-owning crate declares its own table specs and keeps all
-//! of its SQL; `dbkit` only provides the machinery they share.
+//! the DDL renderer, the schema-conformance check, the key/value
+//! meta-table helpers, the one sequence a store is opened through, and
+//! the states a probe of a store on disk can find it in. Each
+//! database-owning crate declares its own table specs and keeps all of
+//! its SQL; `dbkit` only provides the machinery they share.
 //!
 //! The design it serves: a table's structure is declared once, as a
 //! [`TableSpec`]; its `CREATE TABLE` text is rendered from that spec, so
@@ -16,6 +17,7 @@
 mod backup;
 mod connection;
 mod ddl;
+mod health;
 mod meta;
 mod open;
 mod row;
@@ -27,6 +29,7 @@ mod verify;
 pub use backup::{backup_database, now_iso};
 pub use connection::{open_production, open_production_strict_read_only};
 pub use ddl::render_ddl;
+pub use health::StoreHealth;
 pub use meta::{apply_schema, meta_get, meta_set};
 pub use open::{OpenDecision, READER_VERSION, reader_version_decision};
 pub use row::decode;

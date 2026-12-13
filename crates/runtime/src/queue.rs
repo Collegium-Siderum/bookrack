@@ -216,10 +216,10 @@ fn write_atomic(state: &QueueState, path: &Path) -> Result<()> {
 }
 
 /// File-extension allowlist for the `queue add <dir>` walk and the
-/// pre-enqueue check on explicit paths. Re-exported from
-/// `bookrack_extract`, the owner of the adapter surface, so the queue
-/// cannot accept a format the extractor has no adapter for.
-pub use bookrack_extract::SUPPORTED_EXTENSIONS;
+/// pre-enqueue check on explicit paths. The extractor's own list,
+/// reached through ops, so the queue cannot accept a format the
+/// extractor has no adapter for.
+pub use bookrack_ops::SUPPORTED_EXTENSIONS;
 
 /// Check an explicitly submitted path against [`SUPPORTED_EXTENSIONS`]
 /// before it is enqueued, so a file the extractor cannot handle is

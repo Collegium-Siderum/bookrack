@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use bookrack_config::Config;
+use bookrack_dbkit::StoreHealth;
 use bookrack_refs::{Refs, RefsError};
 use serde::Serialize;
 
@@ -29,12 +30,10 @@ pub fn collect(cfg: &Config, bundle_dir: &Path, scrubber: &Scrubber) -> Result<(
     std::fs::create_dir_all(&dst)?;
 
     let reference_db = cfg.reference_db();
-    if !reference_db.exists() {
-        return super::write_open_error(&dst, &reference_db, None);
-    }
-    let refs = match Refs::open_read_only(&reference_db) {
-        Ok(r) => r,
-        Err(e) => {
+    let refs = match StoreHealth::probe(&reference_db, Refs::open_read_only) {
+        StoreHealth::Absent => return super::write_open_error(&dst, &reference_db, None),
+        StoreHealth::Healthy(refs) => refs,
+        StoreHealth::Unreadable(e) => {
             tracing::warn!(error = %e, "diagnose: could not open reference.db read-only");
             return super::write_open_error(
                 &dst,

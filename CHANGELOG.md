@@ -166,6 +166,14 @@ release workflow extracts the matching section verbatim from this file.
   the translation store's canonical location beside the other
   per-library databases; no new environment knob.
 
+- **The control plane's `metadata.reopen` returns a book's review row
+  to `pending`.** The paper side's `papers.metadata.reopen` had no book
+  counterpart: a book once acknowledged, approved, or rejected could
+  not be put back on the review queue. `metadata.reopen` takes
+  `{ book, reason?, library }`, the params of `metadata.approve`, and
+  answers as the other review writes do; the reason, when given, lands
+  on the audit row. It is reached with `bookrack rpc call`; MCP does not
+  carry it. See [control-plane.md](docs/control-plane.md).
 - **`daemon.methods` lists the host paths each method takes.** Every
   row gains `locations`, an array of `{ key, access }`: the params keys
   through which the caller names a path on the daemon's host, and
@@ -350,6 +358,19 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **An id that names no item is refused in one wording, with a hint
+  that lists the side's items.** A control-plane method or MCP tool
+  that refuses a book or paper id the catalog does not hold answers
+  `no intake registered for id <n>`, where the book pipelines said
+  `no intake with id <n>`, the paper pipelines `unknown intake: <n>`,
+  and `remove` and `papers.remove` `no intake registered for book <n>`.
+  The hint is `bookrack list --scope book --library <name>` or
+  `--scope paper`, by the side the call addressed; only the removals
+  had a hint before, and it listed both sides. An unknown `sha` on a
+  removal takes the same hint. A paper removal whose target moved
+  since its dry run answers `plan target for paper <n> …`, and a
+  contributor row a paper does not own
+  `no contributor row <m> on paper <n>`; both said `book`.
 - **A registry names no default library — breaking.** A registry's
   `default = "<name>"` selects nothing any more: a command that acts on
   one library and names none is refused, whatever the key says. The
@@ -804,6 +825,62 @@ release workflow extracts the matching section verbatim from this file.
   pipeline alone.
   `bookrack config fixed` reports `ops` as the owner of
   `ingest.ann_rebuild_floor`; the key and its value are unchanged.
+- **`dryrun.reports_kept` and `dryrun.paper_reports_kept` have a new
+  owner.** The book and paper dry runs share one command body in the
+  `bookrack-ops` crate: `bookrack config fixed` reports `ops` as the
+  owner of both keys, where it reported `runtime`; the keys and their
+  values are unchanged.
+- **`dryrun` and `papers.dryrun` are reads, and register no pipeline
+  run.** Neither takes the daemon's write mutex any more: a dry run
+  answers while another write is in flight, where it was refused with
+  `-32001 busy`, pauses no MCP write tool, and is served on a host
+  without a queue worker, where it was refused with `-32002`.
+  `daemon.methods` reports both as `read` and not queue-bound. A dry
+  run no longer registers a `pipeline_runs` row, so `bookrack runs
+  list` lists only runs that wrote; the rows an older build registered
+  under `dryrun` and `papers_dryrun` remain, and `--command` still
+  selects them. The reply no longer carries `library`, which the write
+  methods and the dry-run legs that plan one add, and a failure no
+  error type explains, such as a report directory that cannot be
+  created, reads as its cause chain, without the `dryrun failed:` or
+  `papers.dryrun failed:` prefix. See
+  [control-plane.md](docs/control-plane.md).
+- **The dry-run legs of the two-step writes take no write mutex.**
+  `remove`, `corpus.rebuild`, `vectors.reembed`, and their `papers.*`
+  peers called with `dry_run = true` answer while another write is in
+  flight, where they were refused with `-32001 busy`, and pause no MCP
+  write tool: a subscriber sees no `mcp.availability` pair around them.
+  Each still registers its plan, answers as before, and names the
+  library it planned against. The window between the two legs was never
+  locked; what keeps an execute leg off a target that moved is the check
+  it makes before it writes, now documented: a removal whose target
+  changed is refused with `-32016`, and a rebuild or re-embed whose
+  pinned intake left the states it acts on with `-32602`. See
+  [control-plane.md](docs/control-plane.md).
+- **The paper-side curation writes are served from the method table.**
+  The ten `papers.metadata.*` methods run through the same body as the
+  book-side `metadata.*` writes. A call whose params do not parse — a
+  missing `reason` on `ack` or `reject`, an unknown parameter, a value
+  of the wrong type — is still refused with `-32602` and the same
+  message, and now carries `data` with `retryable: false`, as every
+  other refusal does. `daemon.methods` and `bookrack rpc list` list the
+  ten methods after the host's own rows, following `metadata.reject`;
+  each row reads as before. See
+  [control-plane.md](docs/control-plane.md).
+- **A dry-run report's `error` carries its cause.** For a file that
+  could not be extracted, the `error` of a `dryrun` or `papers dryrun`
+  report held only the top-level message, such as `I/O error` for a
+  file that could not be read; a book whose later stages failed held
+  only `corpus error` or `catalog error`. It now holds the whole cause
+  chain, such as `I/O error: No such file or directory (os error 2)`,
+  as a paper's failed structure step already did.
+- **A dry run's progress is logged.** The line naming how many files a
+  `dryrun` or `papers dryrun` walk found, a line per file, and a count
+  every twentieth of the walk were written to the standard error of the
+  daemon serving the call, where no client saw them. They are now log
+  events under the `bookrack_ops::pipeline::dryrun` target: the walk
+  and the count at `info`, each file at `debug` with its stem, format,
+  and outcome.
 - **Papers go through the embedding stage books use.** After a paper
   is embedded its vector table is compacted, and the papers store gets
   an ANN index declared in its own `vectors_meta.json`, built under the
@@ -953,6 +1030,111 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **A paper's failures leave the trace a book's do.** Three paper paths
+  recorded less than their book counterparts. A `papers vectors
+  reembed` or `papers vectors reset` that failed on a paper wrote an
+  audit row whose error held only the outermost wrapper, `embed error`;
+  it now holds the whole cause chain, down to the embedding backend's
+  own message. A `glean` that failed in its embed stage wrote no row for
+  that stage and left the paper's state at `structure` with no error;
+  it now writes an `embed` row with outcome `fail` and records the
+  stage as `embed` with the error, as `ingest` does. A `papers vectors
+  reset` that could not read a paper's tree to re-chunk it stopped
+  without a row; it now writes a `chunk` row with outcome `fail` first,
+  as `vectors reset` does.
+- **A re-embed is recorded on each item it rewrites.** `vectors
+  reembed` and `papers vectors reembed`, and `corpus rebuild
+  --include-vectors` and `papers corpus rebuild --include-vectors` after
+  their rebuild, rewrote an item's vectors but left the item recording
+  the model and time of its last ingest or reset. They now record the
+  model and the time of the re-embed, as `vectors reset` does. An item
+  that a `vectors reset` in 0.14.0 or earlier left recording the model
+  it was first embedded with records the library's model once
+  re-embedded.
+- **The hint for a missing vector table names the library.** On a
+  library whose corpus records a vector width but whose vector table is
+  gone, `vectors rebuild` and `vectors drop`, and their `papers vectors`
+  counterparts, answer `-32018` with a hint to run `bookrack vectors
+  reset` or `bookrack papers vectors reset`. The client refuses either
+  command without `--library`; the hint now reads `bookrack vectors
+  reset --library <name>` or `bookrack papers vectors reset --library
+  <name>`, as the other reset hints do.
+- **A re-embed with nothing to do changes nothing.** The execute leg of
+  `vectors reembed` and `papers vectors reembed` opened the library's
+  catalog and corpus for writing and registered a run even when its
+  plan selected no item — an empty library, or `--stale-only` with
+  nothing stale. On a library holding no stores of that kind it
+  created `catalog.db` and `corpus.db` (`papers_catalog.db` and
+  `papers_corpus.db` on the paper side), and each such call added a
+  `reembed` or `papers_reembed` row to `runs list`. An empty plan now
+  returns zero counts without opening a store, reading the embedding
+  configuration, or registering a run.
+- **`papers dryrun` extracts with the library's overlays, as `glean`
+  does.** A paper dry run extracted every file with the shipped audit
+  profile and heading patterns, while a glean of the same file reads
+  the library's `audit_profile.local.toml` and `headings.toml` under
+  `<data_root>/audit-rules/`. On a library carrying either overlay the
+  report's block, heading, and node counts could differ from what the
+  glean then wrote. A paper dry run now reads both overlays; the book
+  dry run already did.
+- **`papers vectors reset` no longer embeds body text as the abstract
+  of a paper that has none.** The reset took the first leaf of each
+  paper's tree for its abstract. In a paper with no abstract that leaf
+  is body text: when it was a paragraph, the reset embedded it and a
+  search cited it as the paper's abstract; when it was a heading or a
+  caption, the paper was left at `Extracted`, and `--resume` never
+  brought it back. Such a paper now ends the reset as `glean` left it,
+  `Embedded` with no vector rows, and the reply's `skipped_empty` lists
+  only papers with no corpus tree at all. Rows already written this way
+  are removed by running `bookrack papers vectors reset` again.
+- **A source submitted again after a vector reset is recognised as up
+  to date.** `vectors reset` and `papers vectors reset` re-embedded every
+  item under the library's model but left each item recording the model
+  it was first embedded with. After a reset that changed the model, an
+  `ingest` or `glean` of a file already in the library, without
+  `--force`, ran the whole pipeline again instead of reporting
+  `skipped_duplicate`. The reset now records the model on each item it
+  brings back.
+- **A stamp mismatch names a step that repairs it.** The `-32018` a
+  library answers when its index stamps differ from this build's told
+  the operator to run `bookrack stamps reconcile`, which checks a
+  stamped corpus first and answers the same mismatch. The hint now
+  names the refresh: for `embed_model` or `vector_dim`, `bookrack
+  index-profile apply <profile>` with the profile the library is to
+  use; for `chunk_version` or `normalize_version`, `bookrack vectors
+  reset` or `bookrack papers vectors reset`. A failure met in an
+  `ingest` or `glean` job names that pipeline's command; elsewhere the
+  hint names both and points at `bookrack index-profile current` to
+  tell them apart. The hints for a vector store built at another
+  dimension, a sidecar naming an unknown ANN kind, a corpus at another
+  schema or without stamps, and a store too small for its index name the
+  paper commands too, and the ANN one now passes `--library`.
+- **A vector reset that stopped while clearing the library asks for
+  the whole reset again.** Any failure of `vectors reset` or `papers
+  vectors reset` after it began told the operator to rerun it with
+  `--resume`. A reset that stopped while it was still clearing the
+  library — clearing the stamps, dropping the vector table, putting the
+  items back to `Extracted` — leaves no item waiting, so the resume did
+  nothing and reported success while the library stayed without stamps.
+  Such a failure's hint now asks for the whole reset again; one that
+  stopped while re-embedding still offers `--resume`. An interrupted
+  `index-profile apply` whose reset stopped names that pipeline's reset
+  command, with `--resume` only when the error offers it.
+- **`library.info`, `index-profile current`, and `doctor` say why a
+  catalog or corpus could not be opened.** The `catalog_error` and
+  `corpus_error` fields in the book and paper sections of
+  `library.info`, the `built_stamps_error` of `bookrack index-profile
+  current`, and the `doctor` row for a corpus it cannot open carried
+  only the outer message — `catalog database error`, `corpus error`,
+  `corpus database error` — while SQLite's own reason was the error's
+  source and was dropped. They now carry the flattened chain, the way `vectors_error`
+  and `bookrack verify` already did.
+- **Reading a vector directory that holds nothing leaves it empty.** A
+  read-only look at a `lancedb/` or `lancedb_papers/` directory that
+  existed but was empty — `library.info`, a search, a vector
+  maintenance plan — had LanceDB lay out a `__manifest/` inside it.
+  Such a directory now reads as holding no vector table and is left as
+  it was.
 - **A library the daemon stopped serving is named as not mounted, with
   why.** A library taken out with `bookrack libraries unmount`, or one
   a runtime `libraries mount` refused, was answered as an unknown name
@@ -1201,6 +1383,31 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Security
 
+- **The MCP listener serves only requests addressed to this machine.**
+  Every route it mounts, `/mcp` and the `/session/logs` log stream,
+  checks two headers first. `Host` must be `localhost` or a loopback
+  address literal at the port the listener holds; any other `Host` is
+  answered `403`, and a missing one `400`. An `Origin`, which only a
+  browser sends, must be the listener itself (`http://127.0.0.1:<port>`,
+  `http://localhost:<port>`, or `http://[::1]:<port>`), or the request
+  is answered `403`. Before, `/session/logs` checked neither header: a
+  web page whose host name was re-pointed at `127.0.0.1` (DNS
+  rebinding) could read the log stream and the titles and paths it
+  carries, and `/mcp` accepted any browser origin. MCP clients send no
+  `Origin` and connect at `http://127.0.0.1:<port>/mcp` or
+  `http://localhost:<port>/mcp` as before; a client that reaches the
+  listener under another host name, or through a forwarded port, is
+  refused.
+- **A non-loopback MCP address refuses the start.** `BOOKRACK_MCP_ADDR`
+  and `bookrack run --mcp-addr` are resolved before anything is bound,
+  and unless every address they resolve to is in `127.0.0.0/8` or is
+  `::1`, `bookrack run` exits `2` with `cannot serve MCP on "<addr>":
+  the address is not a loopback address`, the addresses it resolved to,
+  and a loopback address to use instead. Before, `0.0.0.0:8765` or a
+  LAN address was bound as given, and `/session/logs` answered every
+  machine that could reach it, although `.env.example` already said
+  "Loopback only". `BOOKRACK_MCP_ADDR` may still name a host that
+  resolves to loopback, such as `localhost:8765`.
 - **deps: `zstd` moves from 0.13.3 to 0.13.5 and `zstd-safe` from 7.2.4
   to 7.4.1, clearing RUSTSEC-2026-0391, -0398, and -0403.** The two
   releases carry the fixes back to the 0.13 and 7 series that LanceDB's
@@ -1231,6 +1438,15 @@ release workflow extracts the matching section verbatim from this file.
   `rusqlite_migration` moves to 2.7.0, the release that takes
   `rusqlite` 0.41. The database file format is unchanged and no
   migration runs.
+- **deps: `serde_json` moves from 1.0.154 to 1.0.157, clearing
+  RUSTSEC-2026-0649, -0650, and -0659.** Two concern `RawValue`: one
+  deserialized from a map skipped validation, and the token key it
+  answers to let a crafted document overflow the stack while parsing a
+  `Value`. Both live behind the `raw_value` feature, which nothing in
+  the dependency graph enables. The third is an error message that
+  could carry invalid UTF-8 when a map with `bool` keys is
+  deserialized; bookrack deserializes no such map. This clears lockfile
+  advisories rather than fixing anything that reaches a binary.
 
 ## [0.14.0] - 2026-11-07
 

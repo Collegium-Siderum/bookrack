@@ -4,14 +4,15 @@
 //! report is built here and serialised by the `verify.run` control-plane
 //! method; nothing in this module prints.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bookrack_catalog::{Catalog, IntakeFilter};
 use bookrack_config::Config;
 use bookrack_core::ItemKind;
-use bookrack_corpus::Corpus;
-use bookrack_refs::Refs;
 use eyre::{Context, Result};
+
+use crate::reads::info::{KindStoreHealth, StoreHealth, probe_library_stores};
+use crate::reads::view::KindStores;
 
 /// Per-store findings the `verify.run` control-plane method returns:
 /// the book pipeline's fields at the top level, the paper pipeline's
@@ -75,11 +76,11 @@ pub struct PipelineFindings {
 }
 
 impl PipelineFindings {
-    /// Presence of the two stores, before either is opened.
-    fn probe(paths: &PipelinePaths) -> Self {
+    /// Presence of the two stores, as the probe found them.
+    fn probe(health: &KindStoreHealth) -> Self {
         Self {
-            catalog_missing: !paths.catalog_db.exists(),
-            corpus_missing: !paths.corpus_db.exists(),
+            catalog_missing: health.catalog.is_absent(),
+            corpus_missing: health.corpus.is_absent(),
             ..Self::default()
         }
     }
@@ -91,16 +92,6 @@ impl PipelineFindings {
     }
 }
 
-/// Where one pipeline keeps its stores and intake files.
-// Parallel implementation: kind-to-paths.
-struct PipelinePaths {
-    kind: ItemKind,
-    catalog_db: PathBuf,
-    corpus_db: PathBuf,
-    lancedb_dir: PathBuf,
-    intake_root: PathBuf,
-}
-
 /// Collect verifiable findings for every store under `cfg`. Each
 /// database is probed by file presence first and opened through its
 /// read-only door only when present, so verify neither materialises a
@@ -109,24 +100,11 @@ struct PipelinePaths {
 /// `not_initialised`; one store of a pipeline present without the
 /// other reports the absent one as missing instead of inventing it.
 pub fn build_verify_report(cfg: &Config) -> VerifyReport {
-    let books = PipelinePaths {
-        kind: ItemKind::Book,
-        catalog_db: cfg.catalog_db(),
-        corpus_db: cfg.corpus_db(),
-        lancedb_dir: cfg.lancedb_dir(),
-        intake_root: cfg.books_dir(),
-    };
-    let papers = PipelinePaths {
-        kind: ItemKind::Paper,
-        catalog_db: cfg.papers_catalog_db(),
-        corpus_db: cfg.papers_corpus_db(),
-        lancedb_dir: cfg.papers_lancedb_dir(),
-        intake_root: cfg.papers_dir(),
-    };
+    let stores = probe_library_stores(cfg);
     let mut report = VerifyReport {
-        books: PipelineFindings::probe(&books),
-        papers: PipelineFindings::probe(&papers),
-        reference_missing: !cfg.reference_db().exists(),
+        books: PipelineFindings::probe(&stores.books),
+        papers: PipelineFindings::probe(&stores.papers),
+        reference_missing: stores.reference.is_absent(),
         ..Default::default()
     };
     if report.books.absent() && report.papers.absent() && report.reference_missing {
@@ -134,78 +112,91 @@ pub fn build_verify_report(cfg: &Config) -> VerifyReport {
         return report;
     }
 
-    verify_pipeline(&mut report.books, &books);
-    verify_pipeline(&mut report.papers, &papers);
-    if !report.reference_missing {
-        // The door checks the version stamp in both directions; the
-        // error variants carry the found and supported versions.
-        match Refs::open_read_only(&cfg.reference_db()) {
-            Ok(_) => report.reference_schema_ok = true,
-            Err(e) => report.reference_schema_error = Some(bookrack_core::error_chain(&e)),
+    let [books, papers] = [ItemKind::Book, ItemKind::Paper].map(|kind| {
+        KindStores::from_config(cfg, kind).expect("books and papers have stores of their own")
+    });
+    verify_pipeline(
+        &mut report.books,
+        ItemKind::Book,
+        stores.books,
+        &books.intake_dir,
+    );
+    verify_pipeline(
+        &mut report.papers,
+        ItemKind::Paper,
+        stores.papers,
+        &papers.intake_dir,
+    );
+    // The door checks the version stamp in both directions; the error
+    // variants carry the found and supported versions.
+    match stores.reference {
+        StoreHealth::Absent => {}
+        StoreHealth::Healthy(()) => report.reference_schema_ok = true,
+        StoreHealth::Unreadable(e) => {
+            report.reference_schema_error = Some(bookrack_core::error_chain(&e));
         }
     }
     report
 }
 
-/// Fill `findings` for one pipeline whose store presence is already
-/// probed: open each present store through its read-only door, scan
-/// the intake files its catalog names, and read its vector sidecar.
-// Parallel implementation: store-health.
-fn verify_pipeline(findings: &mut PipelineFindings, paths: &PipelinePaths) {
+/// Fill `findings` for one pipeline from what the probe found: scan the
+/// intake files under `intake_dir` that a catalog which opened names,
+/// and read the counts of its vector sidecar.
+fn verify_pipeline(
+    findings: &mut PipelineFindings,
+    kind: ItemKind,
+    health: KindStoreHealth,
+    intake_dir: &Path,
+) {
     // Schema verification happens inside the open paths; surface success
     // as a one-liner per database, and any failure as a multi-line block.
-    if !findings.catalog_missing {
-        match Catalog::open_read_only(&paths.catalog_db) {
-            Ok(catalog) => {
-                findings.catalog_schema_ok = true;
-                // A store whose schema verifies can still fail to be
-                // read. Both probes go through the same connection, so
-                // the first reason is kept and the second is dropped
-                // rather than overwriting it.
-                match catalog.count_intakes(paths.kind) {
-                    Ok(count) => findings.intake_count = Some(count),
-                    // The variants are wrappers, so the chain is
-                    // flattened before it crosses the RPC boundary.
-                    Err(e) => findings.intake_scan_error = Some(bookrack_core::error_chain(&e)),
-                }
-                match scan_intake_files(&catalog, paths.kind, &paths.intake_root) {
-                    Ok(missing) => findings.missing_intake_files = Some(missing),
-                    Err(e) => {
-                        findings.intake_scan_error.get_or_insert(format!("{e:#}"));
-                    }
-                }
+    match health.catalog {
+        StoreHealth::Absent => {}
+        StoreHealth::Healthy(catalog) => {
+            findings.catalog_schema_ok = true;
+            // A store whose schema verifies can still fail to be read.
+            // Both probes go through the same connection, so the first
+            // reason is kept and the second is dropped rather than
+            // overwriting it.
+            match catalog.count_intakes(kind) {
+                Ok(count) => findings.intake_count = Some(count),
+                // The variants are wrappers, so the chain is flattened
+                // before it crosses the RPC boundary.
+                Err(e) => findings.intake_scan_error = Some(bookrack_core::error_chain(&e)),
             }
-            // `Verify` is a wrapper variant whose Display names the
-            // store alone; the per-table differences are its source.
-            Err(e) => {
-                findings.catalog_schema_error = Some(bookrack_core::error_chain(&e));
+            match scan_intake_files(&catalog, kind, intake_dir) {
+                Ok(missing) => findings.missing_intake_files = Some(missing),
+                Err(e) => {
+                    findings.intake_scan_error.get_or_insert(format!("{e:#}"));
+                }
             }
         }
-    }
-    if !findings.corpus_missing {
-        match Corpus::open_read_only(&paths.corpus_db) {
-            Ok(_) => {
-                findings.corpus_schema_ok = true;
-            }
-            Err(e) => {
-                findings.corpus_schema_error = Some(bookrack_core::error_chain(&e));
-            }
+        // `Verify` is a wrapper variant whose Display names the store
+        // alone; the per-table differences are its source.
+        StoreHealth::Unreadable(e) => {
+            findings.catalog_schema_error = Some(bookrack_core::error_chain(&e));
         }
     }
-    // `load` already separates an absent sidecar (`Ok(None)`, a
-    // pipeline that never built an index) from an unreadable one. Keep
-    // the two apart in the report: the error variants are wrappers, so
-    // the chain is flattened before it crosses the RPC boundary.
-    let vectors_meta = match bookrack_vectors::meta::load(&paths.lancedb_dir) {
-        Ok(meta) => meta,
-        Err(e) => {
+    match health.corpus {
+        StoreHealth::Absent => {}
+        StoreHealth::Healthy(_) => findings.corpus_schema_ok = true,
+        StoreHealth::Unreadable(e) => {
+            findings.corpus_schema_error = Some(bookrack_core::error_chain(&e));
+        }
+    }
+    // An absent sidecar (a pipeline that never built an index) and an
+    // unreadable one stay apart in the report: the error variants are
+    // wrappers, so the chain is flattened before it crosses the RPC
+    // boundary.
+    match health.vectors_meta {
+        StoreHealth::Absent | StoreHealth::Healthy(None) => {}
+        StoreHealth::Healthy(Some(meta)) => {
+            findings.vectors_built_at_chunk_count = Some(meta.built_at_chunk_count);
+            findings.vectors_churn = Some(meta.churn_since_rebuild);
+        }
+        StoreHealth::Unreadable(e) => {
             findings.vectors_meta_error = Some(bookrack_core::error_chain(&e));
-            None
         }
-    };
-    if let Some(meta) = &vectors_meta {
-        findings.vectors_built_at_chunk_count = Some(meta.built_at_chunk_count);
-        findings.vectors_churn = Some(meta.churn_since_rebuild);
     }
 }
 
@@ -239,6 +230,7 @@ mod tests {
     use super::*;
     use bookrack_catalog::NewIntake;
     use bookrack_core::ItemKind;
+    use bookrack_corpus::Corpus;
     use bookrack_extract::envelope::envelope_filename;
     use bookrack_refs::Refs;
     use serde_json::{Value, json};

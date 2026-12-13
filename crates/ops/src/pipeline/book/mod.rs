@@ -14,22 +14,13 @@
 //! re-ingest of the same file reproduces identical ids; STRUCTURE first
 //! drops any prior tree for the intake, making the operation idempotent.
 
-mod dryrun;
-pub mod reaudit;
-pub mod rebuild;
-pub mod reembed;
-pub mod reset;
 mod rule;
 mod structure;
 
-pub use crate::pipeline::common::embed::{EmbedRunReport, OnEmbedBatch, now_rfc3339};
+pub(crate) use structure::toc_stats;
+
 pub use bookrack_corpus::IndexStamps;
 pub use bookrack_text::{ChunkParams, ChunkPlan};
-pub use dryrun::{
-    BiblioOut, ChunkStatsOut, DryrunBookReport, DryrunParams, DryrunSummary, FieldOut,
-    RuleCompletenessOut, RuleDryrunReport, RuleFallbackOut, StructureOut, TocStatsOut,
-    collect_files, dryrun_book, dryrun_extraction, dryrun_path, dryrun_rule, summarize,
-};
 pub use rule::{
     RuleIngestParams, RuleSourceAnchor, check_rule_source, check_rule_submission, ingest_rule,
     ingest_rule_with_progress,
@@ -38,8 +29,7 @@ pub use rule::{
 use std::path::{Path, PathBuf};
 
 use bookrack_catalog::{
-    ActorKind, Catalog, IntakeStatus, NewContributor, NewIntake, NewItemPipelineAudit,
-    NewItemState, NewPublicationAttrs,
+    Catalog, IntakeStatus, NewContributor, NewIntake, NewItemState, NewPublicationAttrs,
 };
 use bookrack_config::EmbedConfig;
 use bookrack_core::{ItemKind, NodeId, NodeType, PartitionIdx, error_chain};
@@ -49,10 +39,14 @@ use bookrack_extract::{ExtractOutcome, Extraction};
 use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
-use crate::pipeline::common::embed::{EmbedSource, EmbedStageError, embed_chunks_with_progress};
+use crate::pipeline::common::embed::{
+    EmbedRunReport, EmbedSource, EmbedStageError, OnEmbedBatch, embed_chunks_with_progress,
+};
 use crate::pipeline::common::on_file::{
     Current, OnFile, OnFileError, on_file, stored_audit_outcome,
 };
+use crate::pipeline::common::overrides::OverrideOrigin;
+use crate::pipeline::common::trail::{audit_as, set_state};
 
 /// Tuning parameters for STRUCTURE.
 #[derive(Debug, Clone)]
@@ -146,7 +140,7 @@ pub enum IngestError {
     EmptyEmbedding,
 
     /// A driver was asked to operate on an intake id no row exists for.
-    #[error("no intake with id {0}")]
+    #[error("{}", crate::input_error::unknown_intake_summary(.0))]
     UnknownIntake(i64),
 
     /// The intake has no readable intake-store envelope, so its cached
@@ -260,6 +254,9 @@ impl bookrack_core::Explain for IngestError {
             // `Display` ("embed error") names a module, not a failure.
             IngestError::Embed(e) => e.explain(),
             IngestError::Rule(e) => e.explain(),
+            IngestError::UnknownIntake(intake_id) => {
+                crate::input_error::unknown_intake_problem(ItemKind::Book, *intake_id)
+            }
             IngestError::RuleKindNotBook { rule } => bookrack_core::Problem::new(format!(
                 "rule \"{}\" does not describe a book",
                 rule.display()
@@ -1448,39 +1445,6 @@ fn audit(
     );
 }
 
-/// Append one pipeline-audit row, best-effort: the audit trail is
-/// observability, so a failure to record it is logged and swallowed rather
-/// than failing the operation it describes.
-///
-/// `actor_detail` names the entry point that drove the stage ("ingest",
-/// "reset", "reembed"), so a trail reader can tell a first ingest from a
-/// later maintenance pass without decoding the run-id prefix.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn audit_as(
-    catalog: &Catalog,
-    actor_detail: &str,
-    run_id: &str,
-    source_sha: &str,
-    book_root_id: Option<i64>,
-    stage: &str,
-    sub_step: &str,
-    outcome: &str,
-    started: std::time::Instant,
-    metric_summary: Option<String>,
-    error_message: Option<&str>,
-) {
-    let mut row = NewItemPipelineAudit::new(stage, sub_step, outcome, run_id, ActorKind::Pipeline);
-    row.book_root_id = book_root_id;
-    row.source_sha256 = Some(source_sha.to_string());
-    row.metric_summary = metric_summary;
-    row.error_message = error_message.map(str::to_string);
-    row.duration_ms = Some(started.elapsed().as_millis() as i64);
-    row.actor_detail = Some(actor_detail.to_string());
-    if let Err(e) = catalog.record_pipeline_audit(&row) {
-        tracing::warn!(error = %e, stage, "failed to record pipeline audit row");
-    }
-}
-
 /// Build a run id for a maintenance pass that spans many books: the
 /// entry-point prefix plus a nanosecond timestamp. All books touched by
 /// one invocation share the id, so `pipeline_audit_for_run` groups the
@@ -1785,7 +1749,7 @@ fn write_contributors(
 /// re-upsert it after the audit, this time carrying the confidence
 /// rollup — `upsert_publication_attrs` overwrites every column, so
 /// the biblio fields must be re-stated to be preserved.
-fn build_base_attrs(
+pub(crate) fn build_base_attrs(
     intake_id: i64,
     extraction: &Extraction,
     filename_biblio: Option<&bookrack_metadata::FilenameBiblio>,
@@ -2106,7 +2070,7 @@ fn merge_from_filename(
 /// Concatenate text from the first few blocks of the extraction,
 /// bounded by a character cap, for the audit's language signal.
 // Parallel implementation: pipeline-body-sample.
-fn body_sample(extraction: &Extraction) -> String {
+pub(crate) fn body_sample(extraction: &Extraction) -> String {
     let mut out = String::new();
     for block in extraction.blocks.iter().take(METADATA_BODY_SAMPLE_BLOCKS) {
         for ch in block.text.chars() {
@@ -2121,18 +2085,19 @@ fn body_sample(extraction: &Extraction) -> String {
 }
 
 /// Per-field origin view of one book's overrides, shaped for
-/// [`bookrack_metadata::AuditInput`]: a value-bearing row marks the
-/// field overridden (and confirmed when the curator signed it off
-/// against the source), a NULL row marks it voided.
+/// [`bookrack_metadata::AuditInput`], each row classified by
+/// [`OverrideOrigin::of`] — the classification the metadata report's
+/// origin labels read too.
 pub(crate) fn field_origins(
     catalog: &Catalog,
     intake_id: i64,
 ) -> Result<bookrack_metadata::FieldOrigins> {
     let mut origins = bookrack_metadata::FieldOrigins::empty();
     for over in catalog.overrides_for_address(intake_id, ItemKind::Book)? {
-        match over.value {
-            Some(_) => origins.add_override(&over.field, over.confirmed),
-            None => origins.add_voided(&over.field),
+        match OverrideOrigin::of(&over) {
+            OverrideOrigin::Override => origins.add_override(&over.field, false),
+            OverrideOrigin::OverrideConfirmed => origins.add_override(&over.field, true),
+            OverrideOrigin::Voided => origins.add_voided(&over.field),
         }
     }
     Ok(origins)
@@ -2140,7 +2105,7 @@ pub(crate) fn field_origins(
 
 /// A short, structured summary of the audit, written into
 /// `book_pipeline_audit.metric_summary` for diagnostics.
-fn audit_metric_summary(report: &bookrack_metadata::MetadataReport) -> String {
+pub(crate) fn audit_metric_summary(report: &bookrack_metadata::MetadataReport) -> String {
     let flagged = report.fields.iter().filter(|f| !f.flags.is_empty()).count();
     format!(
         r#"{{"verdict":"{}","confidence":"{}","fields":{},"flagged":{}}}"#,
@@ -2180,14 +2145,6 @@ fn write_review(catalog: &Catalog, intake_id: i64, reviewer: &str, notes: &str) 
         }
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "metadata: failed to write node_reviews row"),
-    }
-}
-
-/// Upsert a book's pipeline state, best-effort for the same reason as
-/// [`audit`].
-pub(crate) fn set_state(catalog: &Catalog, state: NewItemState) {
-    if let Err(e) = catalog.upsert_book_state(&state) {
-        tracing::warn!(error = %e, "failed to update book state");
     }
 }
 
@@ -3662,10 +3619,11 @@ pub(crate) mod book_pipeline_tests {
         );
 
         std::fs::remove_dir(&canonical).expect("unblock the canonical path");
-        let rebuilt = crate::pipeline::book::rebuild::rebuild_from_intakes(
+        let rebuilt = crate::pipeline::rebuild::rebuild_from_intakes(
+            ItemKind::Book,
             &mut corpus,
             &catalog,
-            &crate::pipeline::book::rebuild::RebuildParams::default(),
+            &crate::pipeline::rebuild::RebuildParams::default(),
         )
         .expect("rebuild");
         assert_eq!(rebuilt.missing_envelope, [first.intake_id]);
@@ -3825,10 +3783,11 @@ pub(crate) mod book_pipeline_tests {
                 .exists(),
             "no envelope may describe a tree that was never built"
         );
-        let rebuilt = crate::pipeline::book::rebuild::rebuild_from_intakes(
+        let rebuilt = crate::pipeline::rebuild::rebuild_from_intakes(
+            ItemKind::Book,
             &mut corpus,
             &catalog,
-            &crate::pipeline::book::rebuild::RebuildParams {
+            &crate::pipeline::rebuild::RebuildParams {
                 dry_run: true,
                 ..Default::default()
             },
@@ -4174,17 +4133,19 @@ pub(crate) mod book_pipeline_tests {
         let (first, stale) =
             ingest_then_mark_stale(&file, dir.path(), &mut corpus, &mut catalog).await;
 
-        let rebuilt = crate::pipeline::book::rebuild::rebuild_from_intakes(
+        let rebuilt = crate::pipeline::rebuild::rebuild_from_intakes(
+            ItemKind::Book,
             &mut corpus,
             &catalog,
-            &crate::pipeline::book::rebuild::RebuildParams {
+            &crate::pipeline::rebuild::RebuildParams {
                 stale_only: true,
                 ..Default::default()
             },
         )
         .expect("rebuild");
         assert_eq!(rebuilt.rebuilt, [first.intake_id]);
-        let reembedded = crate::pipeline::book::reembed::reembed_all(
+        let reembedded = crate::pipeline::reembed::reembed_all(
+            ItemKind::Book,
             &catalog,
             &corpus,
             dir.path(),

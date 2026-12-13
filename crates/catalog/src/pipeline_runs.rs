@@ -5,25 +5,25 @@
 //!
 //! Every command that drives a pipeline over a set of items opens one
 //! `pipeline_runs` row at entry and closes it at exit with a terminal
-//! `status`. The registered commands are `ingest`, `dryrun`,
-//! `papers_dryrun`, `distill_build`, `distill_dryrun`, `glean`, and the
-//! whole-library maintenance passes `reembed` / `reset` /
-//! `papers_reembed` / `papers_reset`. Each pipeline's preview carries
-//! its own name, so the registry tells a rehearsal from the run that
-//! wrote. Per-item maintenance verbs — `metadata reaudit` and
-//! its paper-side peer — are deliberately outside the registry: they
-//! recompute one rollup for one intake, and registering each would
-//! turn `bookrack runs list` into a log of single-row edits. Their
-//! trail is the `<op>-<nanos>` run id on `item_pipeline_audit`, a
-//! namespace separate from this one.
+//! `status`. The registered commands are `ingest`, `distill_build`,
+//! `distill_dryrun`, `glean`, and the whole-library maintenance passes
+//! `reembed` / `reset` / `papers_reembed` / `papers_reset`. The one
+//! preview that registers, `distill_dryrun`, carries its own name, so
+//! the registry tells the rehearsal from the build that wrote; the book
+//! and paper dry runs write nothing to the library and register
+//! nothing. Rows an older build registered under `dryrun` and
+//! `papers_dryrun` stay as they were. Per-item maintenance verbs —
+//! `metadata reaudit` and its paper-side peer — are deliberately
+//! outside the registry: they recompute one rollup for one intake, and
+//! registering each would turn `bookrack runs list` into a log of
+//! single-row edits. Their trail is the `<op>-<nanos>` run id on
+//! `item_pipeline_audit`, a namespace separate from this one.
 //!
 //! A run that writes audit rows also copies the assigned
 //! `pipeline_run_id` onto them, and downstream rollups address one run
 //! by that id. The maintenance passes write neither `book_distill_audit`
 //! nor `node_paper_audit`, so they register without a rollup and
-//! `bookrack runs show` renders them header-only. Of the three
-//! previews only `distill_dryrun` writes audit rows: `dryrun` and
-//! `papers_dryrun` leave their report on disk and register header-only.
+//! `bookrack runs show` renders them header-only.
 //!
 //! The id is a short, human-readable composite — the command name, the
 //! start instant as ISO-8601 UTC, and an 8-hex SHA-256 prefix over
@@ -67,7 +67,7 @@ pub(crate) const SPEC: TableSpec = TableSpec {
             .primary_key()
             .comment("composite id: '<command>-<ISO8601 UTC>-<sha8>'"),
         ColumnSpec::text("command").not_null().comment(
-            "top-level action: ingest / dryrun / papers_dryrun / distill_build / distill_dryrun / glean / reembed / reset / papers_reembed / papers_reset",
+            "top-level action: ingest / distill_build / distill_dryrun / glean / reembed / reset / papers_reembed / papers_reset",
         ),
         ColumnSpec::text("command_args").comment("JSON invocation snapshot; no stdout or stderr"),
         ColumnSpec::text("library_root").comment("short name when known; absolute path otherwise"),
@@ -357,7 +357,7 @@ mod tests {
         open_late.started_at = "2026-06-28T12:00:00Z".to_string();
         open_late.finished_at = None;
         open_late.status = Some("running".to_string());
-        let mut failed = fixture("dryrun-2026-06-28T13:00:00Z-d");
+        let mut failed = fixture("reembed-2026-06-28T13:00:00Z-d");
         failed.started_at = "2026-06-28T13:00:00Z".to_string();
         failed.status = Some("error".to_string());
         for row in [&closed, &open_early, &open_late, &failed] {
@@ -436,8 +436,8 @@ mod tests {
     fn pipeline_runs_with_nullable_columns_left_unset_persist_as_none() {
         let catalog = Catalog::open_in_memory().expect("open");
         let row = NewPipelineRun {
-            pipeline_run_id: "dryrun-2026-06-28T10:00:00Z-cafef00d".to_string(),
-            command: "dryrun".to_string(),
+            pipeline_run_id: "reset-2026-06-28T10:00:00Z-cafef00d".to_string(),
+            command: "reset".to_string(),
             command_args: None,
             library_root: None,
             started_at: "2026-06-28T10:00:00Z".to_string(),

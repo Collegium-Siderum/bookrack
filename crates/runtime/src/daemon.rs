@@ -42,15 +42,12 @@ use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
 use bookrack_obs::WorkerGuard;
 use bookrack_obs::stream::LogStreamHandle;
-use bookrack_ops::audit_overlay::{
-    load_audit_data, load_audit_profile, load_heading_patterns, load_paper_audit_data,
-    load_paper_audit_profile,
-};
+use bookrack_ops::audit_overlay::{load_audit_profile, load_table};
 use bookrack_ops::pipeline::book::IngestParams;
 use bookrack_ops::pipeline::paper::GleanParams;
 use bookrack_ops::reads::info::LibraryInfoContext;
 use bookrack_ops::registry::{JobTemplates, LibraryHandle, LibraryRegistry, MountGuard, Mounted};
-use bookrack_ops::{Ops, PapersPaths};
+use bookrack_ops::{KindStores, Ops};
 use bookrack_query::Library;
 use bookrack_session::{
     RootLock, TtyLock, is_root_lock_conflict, resolve_runtime_dir, root_lock_path, tty_lock_name,
@@ -59,7 +56,6 @@ use eyre::{Context, Result};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::cmd::state_error::CmdStateError;
 use crate::control::events::{
     DEFAULT_EVENT_CHANNEL_CAPACITY, DaemonState, DaemonStateFlag, DegradedCause, Event,
     EventStreamHandle, Stage,
@@ -74,6 +70,7 @@ use crate::control::socket::{
 };
 use crate::queue;
 use crate::unmounted::{self, Repair, Skips, StartRefusal};
+use bookrack_ops::state_error::CmdStateError;
 
 /// Caller-facing bring-up options. Public fields keep construction
 /// declarative; helper constructors capture the two stable entry-point
@@ -1378,12 +1375,8 @@ pub(crate) async fn build_library_handle(
                 .wrap_err("open papers query library"));
         }
     };
-    let papers_paths = PapersPaths {
-        corpus_db: cfg.papers_corpus_db(),
-        catalog_db: cfg.papers_catalog_db(),
-        lancedb_dir: cfg.papers_lancedb_dir(),
-        papers_dir: cfg.papers_dir(),
-    };
+    let papers_stores = KindStores::from_config(cfg, bookrack_core::ItemKind::Paper)
+        .expect("the paper kind has stores of its own");
 
     let ops = Ops::with_library(
         library,
@@ -1393,7 +1386,7 @@ pub(crate) async fn build_library_handle(
         cfg.books_dir(),
         cfg.backup_dir(),
     )
-    .with_papers(papers_library, papers_paths);
+    .with_papers(papers_library, papers_stores);
     let ops = match reranker_stage {
         Some(stage) => ops.with_reranker(stage.clone()),
         None => ops,
@@ -1425,9 +1418,9 @@ fn build_queue_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> IngestP
     IngestParams {
         embed: embed_cfg.clone(),
         force: false,
-        audit_data: load_audit_data(cfg),
+        audit_data: load_table(cfg),
         audit_profile: load_audit_profile(cfg, None),
-        heading_patterns: load_heading_patterns(cfg),
+        heading_patterns: load_table(cfg),
         ..Default::default()
     }
 }
@@ -1461,9 +1454,9 @@ fn build_glean_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> GleanPa
     GleanParams {
         embed: embed_cfg.clone(),
         extract_profile: load_audit_profile(cfg, None),
-        heading_patterns: load_heading_patterns(cfg),
-        paper_audit_profile: load_paper_audit_profile(cfg, None),
-        paper_audit_data: load_paper_audit_data(cfg),
+        heading_patterns: load_table(cfg),
+        paper_audit_profile: load_audit_profile(cfg, None),
+        paper_audit_data: load_table(cfg),
         ..Default::default()
     }
 }
@@ -1597,7 +1590,7 @@ mod tests {
         // The override resolves through `load_audit_profile`, so the
         // result must be the named built-in -- not the template's
         // baseline profile.
-        let expected = load_audit_profile(&cfg, Some("strict"));
+        let expected: bookrack_ops::AuditProfile = load_audit_profile(&cfg, Some("strict"));
         assert_eq!(params.audit_profile.name, expected.name);
         assert_ne!(params.audit_profile.name, template.audit_profile.name);
     }

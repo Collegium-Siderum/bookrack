@@ -358,6 +358,17 @@ nothing, and no health surface reports an address it does not own.
 `--no-mcp` starts a session with no MCP surface at all; the control
 plane still works.
 
+The address must be loopback. `--mcp-addr` takes a socket address;
+`BOOKRACK_MCP_ADDR` may also be a `host:port` name. Either is resolved
+first: unless every address it resolves to is in `127.0.0.0/8` or is
+`::1`, the start is refused the same way, at exit 2, before anything is
+bound. `0.0.0.0`, `[::]`, and a LAN or public address are all refused;
+`BOOKRACK_MCP_ADDR=localhost:8765` is accepted.
+Once bound, the listener also answers only requests addressed to
+loopback: a `Host` header other than `localhost` or a loopback address
+literal at the bound port is answered `403`, as is an `Origin` header
+other than the listener's own `http://` origin.
+
 Port `0` asks the operating system for any free port. The daemon then
 reports what it was given: `bookrack run` prints it, `bookrack status`
 shows it under `daemon.mcp`, and the session lock records it. The port
@@ -673,8 +684,9 @@ defaults when an overlay is absent or omits a field.
 
 The directory is per data root, and so per library: a daemon serving
 several libraries reads each one's overlays from that library's own
-root, for the queue jobs it runs, the `metadata.*` /
-`papers.metadata.*` re-audits it serves, and the MCP
+root, for the queue jobs it runs, the `dryrun` / `papers.dryrun`
+previews and `metadata.*` / `papers.metadata.*` re-audits it serves,
+and the MCP
 `library.metadata.reaudit` tool. A library with no
 `audit-rules/` of its own gets the shipped defaults — never another
 library's overlay.

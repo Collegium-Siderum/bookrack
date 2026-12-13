@@ -352,19 +352,21 @@ async fn glean_paper_walks_the_five_stage_pipeline_and_is_idempotent() {
         .expect("stale extractor_version stamp");
     // The stale-only sweeps re-derive from what is already stored, so
     // neither of them refreshes the stamp.
-    let rebuilt = bookrack_ops::pipeline::paper::rebuild::rebuild_from_intakes(
+    let rebuilt = bookrack_ops::pipeline::rebuild::rebuild_from_intakes(
+        bookrack_core::ItemKind::Paper,
         &mut corpus,
         &catalog,
-        &bookrack_ops::pipeline::paper::rebuild::RebuildParams {
+        &bookrack_ops::pipeline::rebuild::RebuildParams {
             stale_only: true,
             ..Default::default()
         },
     )
     .expect("stale-only rebuild");
     assert_eq!(rebuilt.rebuilt, [report.intake_id]);
-    let reembedded = bookrack_ops::pipeline::paper::reembed::reembed_all(
+    let reembedded = bookrack_ops::pipeline::reembed::reembed_all(
+        bookrack_core::ItemKind::Paper,
         &catalog,
-        &mut corpus,
+        &corpus,
         &lancedb_dir,
         &GleanParams::default().embed,
         &embedder,

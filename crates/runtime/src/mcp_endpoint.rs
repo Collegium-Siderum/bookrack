@@ -22,6 +22,7 @@
 //! the way out, not a single function: a bind and an `initialize`
 //! round trip cannot answer for each other.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use bookrack_config::MCP_SERVER_NAME;
@@ -49,13 +50,47 @@ pub struct McpBindRefusal {
 
 /// Take the MCP listening socket, or refuse.
 ///
-/// `addr` is the configured address verbatim; `port 0` binds a
-/// kernel-assigned port, which the caller reads back with
-/// [`TcpListener::local_addr`].
+/// `addr` is the configured address verbatim, a socket address or a
+/// `host:port` name. It is resolved first, and refused unless every
+/// address it resolves to is loopback (`127.0.0.0/8`, `::1`, or the
+/// IPv4-mapped form of either), so no socket other machines can reach
+/// is ever opened. `port 0` binds a kernel-assigned port, which the
+/// caller reads back with [`TcpListener::local_addr`].
 pub async fn bind_listener(addr: &str) -> Result<TcpListener, McpBindRefusal> {
-    TcpListener::bind(addr).await.map_err(|err| McpBindRefusal {
-        problem: explain_bind_failure(addr, &err),
-    })
+    let refuse = |problem| McpBindRefusal { problem };
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|err| refuse(explain_bind_failure(addr, &err)))?
+        .collect();
+    if resolved
+        .iter()
+        .any(|resolved| !resolved.ip().to_canonical().is_loopback())
+    {
+        return Err(refuse(explain_not_loopback(addr, &resolved)));
+    }
+    TcpListener::bind(resolved.as_slice())
+        .await
+        .map_err(|err| refuse(explain_bind_failure(addr, &err)))
+}
+
+/// Word the refusal of an address that resolves beyond loopback.
+fn explain_not_loopback(addr: &str, resolved: &[SocketAddr]) -> Problem {
+    let resolved = resolved
+        .iter()
+        .map(SocketAddr::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Problem::new(format!(
+        "cannot serve MCP on {addr:?}: the address is not a loopback address"
+    ))
+    .detail(format!(
+        "The address resolves to {resolved}. The MCP listener binds only loopback addresses \
+         (127.0.0.0/8 and ::1), which other machines cannot reach."
+    ))
+    .hint(
+        "Choose a loopback address with BOOKRACK_MCP_ADDR (or --mcp-addr on `bookrack run`), \
+         such as 127.0.0.1:8765; 127.0.0.1:0 lets the operating system pick any free port.",
+    )
 }
 
 /// Word a bind failure. Split from [`bind_listener`] so the wording
@@ -420,13 +455,53 @@ mod tests {
         );
     }
 
+    /// Only loopback is bound. Every form of an address another
+    /// machine could reach — the wildcards, a routable literal, one
+    /// mapped into IPv6 — is refused, and the refusal names the address
+    /// and a loopback way out.
+    #[tokio::test]
+    async fn a_non_loopback_address_is_refused() {
+        for addr in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[::ffff:192.0.2.1]:0"] {
+            let Err(refusal) = bind_listener(addr).await else {
+                panic!("{addr} was bound; only a loopback address may be");
+            };
+            assert_eq!(
+                refusal.problem.summary,
+                format!("cannot serve MCP on {addr:?}: the address is not a loopback address"),
+            );
+            let detail = refusal.problem.data.detail.clone().expect("detail");
+            assert!(
+                detail.contains("resolves to"),
+                "detail does not carry what {addr} resolved to: {detail}"
+            );
+            let hint = refusal.problem.data.hint.clone().expect("hint");
+            assert!(
+                hint.contains("BOOKRACK_MCP_ADDR") && hint.contains("127.0.0.1:"),
+                "hint offers no loopback way out: {hint}"
+            );
+            assert!(
+                !refusal.problem.data.retryable,
+                "a non-loopback address does not clear on its own"
+            );
+        }
+    }
+
+    /// A name is judged by what it resolves to: `localhost` is
+    /// loopback, and binds.
+    #[tokio::test]
+    async fn a_name_resolving_to_loopback_binds() {
+        let listener = bind_listener("localhost:0").await.expect("bind localhost");
+        let bound = listener.local_addr().expect("addr");
+        assert!(bound.ip().is_loopback(), "bound {bound}, not loopback");
+    }
+
     /// The summary states the failure without giving advice, and the
     /// address the operator configured is quoted in it either way.
     #[tokio::test]
     async fn an_unbindable_address_still_names_itself() {
-        let refusal = bind_listener("203.0.113.1:9").await.expect_err("refused");
+        let refusal = bind_listener("127.0.0.1:99999").await.expect_err("refused");
         assert!(
-            refusal.problem.summary.contains("203.0.113.1:9"),
+            refusal.problem.summary.contains("127.0.0.1:99999"),
             "summary does not name the address: {}",
             refusal.problem.summary
         );

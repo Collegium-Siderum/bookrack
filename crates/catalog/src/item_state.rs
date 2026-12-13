@@ -172,6 +172,28 @@ impl Catalog {
         Ok(())
     }
 
+    /// Record that an item's vectors were rewritten under `embed_model`
+    /// at `embedded_at`, leaving every other column as the row holds it.
+    /// Returns whether a row was recorded for `book_root_id`; with none,
+    /// nothing is written.
+    pub fn record_reembedded(
+        &self,
+        book_root_id: i64,
+        embed_model: &str,
+        embedded_at: &str,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE item_state SET embed_model = :embed_model, embedded_at = :embedded_at \
+             WHERE book_root_id = :book_root_id",
+            named_params! {
+                ":book_root_id": book_root_id,
+                ":embed_model": embed_model,
+                ":embedded_at": embedded_at,
+            },
+        )?;
+        Ok(updated > 0)
+    }
+
     /// Number of book-state rows currently at `stage`. Uses
     /// `idx_item_state_stage`.
     pub fn count_book_states_by_stage(&self, stage: &str) -> Result<u64> {
@@ -225,6 +247,62 @@ mod tests {
         assert_eq!(read.embedded_at.as_deref(), Some("2026-01-02T00:00:00Z"));
         assert_eq!(read.ocr_marker_finished_at, None);
         assert_eq!(read.last_error.as_deref(), Some("none"));
+    }
+
+    /// The re-embed record moves the model and the embed time and keeps
+    /// every other column, `ocr_marker_finished_at` among them.
+    #[test]
+    fn record_reembedded_moves_the_model_and_keeps_the_rest_of_the_row() {
+        let catalog = Catalog::open_in_memory().expect("open");
+        catalog
+            .upsert_book_state(
+                &NewItemState::new(100_000_001, 1, "embed")
+                    .embed_model("old-model")
+                    .parsed_at("2026-01-01T00:00:00Z")
+                    .embedded_at("2026-01-02T00:00:00Z")
+                    .last_error("none"),
+            )
+            .expect("write");
+        catalog
+            .conn
+            .execute(
+                "UPDATE item_state SET ocr_marker_finished_at = '2026-01-03T00:00:00Z'",
+                [],
+            )
+            .expect("mark ocr");
+        let before = catalog
+            .book_state(100_000_001)
+            .expect("read")
+            .expect("present");
+
+        let recorded = catalog
+            .record_reembedded(100_000_001, "new-model", "2026-02-01T00:00:00Z")
+            .expect("record");
+
+        assert!(recorded);
+        let after = catalog
+            .book_state(100_000_001)
+            .expect("read")
+            .expect("present");
+        assert_eq!(
+            after,
+            ItemState {
+                embed_model: Some("new-model".to_string()),
+                embedded_at: Some("2026-02-01T00:00:00Z".to_string()),
+                ..before
+            }
+        );
+    }
+
+    /// With no row for the item, the record writes nothing and says so.
+    #[test]
+    fn record_reembedded_without_a_row_writes_nothing() {
+        let catalog = Catalog::open_in_memory().expect("open");
+        let recorded = catalog
+            .record_reembedded(404, "new-model", "2026-02-01T00:00:00Z")
+            .expect("record");
+        assert!(!recorded);
+        assert!(catalog.book_state(404).expect("read").is_none());
     }
 
     #[test]

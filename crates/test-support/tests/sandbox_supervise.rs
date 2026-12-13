@@ -1076,6 +1076,181 @@ fn a_started_stub_answers_at_its_width() {
     );
 }
 
+// Holding the stub's embed requests
+
+/// A stand-in that answers `--version` at once and otherwise behaves
+/// like [`DAEMON_BODY`], so one sandbox runs a daemon and a cell.
+const VERSION_ARM: &str = r#"
+case " $* " in
+  *" --version "*) echo "bookrack 0.0.0-sandbox"; exit 0 ;;
+esac
+"#;
+
+/// The running stub's `embed_hold`, as `stub status` reports it.
+fn embed_hold(world: &World) -> Value {
+    status(world, "stub")["unfinished"][0]["embed_hold"].clone()
+}
+
+/// `stub release`'s answer, read from its stdout.
+fn stub_release(world: &World) -> Value {
+    let out = world.tool(&["stub", "release", &world.dir_s()]);
+    assert_eq!(code(&out), 0, "stub release: {}", stderr(&out));
+    serde_json::from_str(stdout(&out).trim()).expect("stub release prints JSON")
+}
+
+/// With a hold open on the stub while a daemon runs, an embed request
+/// waits unanswered, and a cell still reaches the stub and runs; `stub
+/// status` counts the parked request and `stub release` answers it.
+#[test]
+fn a_cell_runs_beside_a_held_embed_request() {
+    let world = World::new(&format!("{VERSION_ARM}{DAEMON_BODY}"));
+    let _accepted = serve_version(&world.host().join("runtime/control.sock"));
+    let url = stub_start(&world, &[]);
+    daemon_start(&world);
+    let out = world.tool(&["stub", "hold", &world.dir_s()]);
+    assert_eq!(code(&out), 0, "stub hold: {}", stderr(&out));
+
+    let held = std::thread::spawn(move || {
+        let embed = json!({ "model": "any", "input": ["unmarked"] }).to_string();
+        http(&url, "POST", "/api/embed", embed.as_bytes()).0
+    });
+    wait_until(
+        "the unmarked embed request parking",
+        Duration::from_secs(10),
+        || embed_hold(&world)["parked"] == 1,
+    );
+    assert_eq!(embed_hold(&world), json!({ "scope": "all", "parked": 1 }));
+
+    let out = world.exec(&["--cell", "v"], &["--version"]);
+    assert_eq!(code(&out), 0, "a cell beside a held stub: {}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(world.dir.join("cells/v/stdout")).expect("stdout"),
+        "bookrack 0.0.0-sandbox\n"
+    );
+    assert!(
+        !held.is_finished(),
+        "the embed request was answered while the hold was open"
+    );
+
+    assert_eq!(
+        stub_release(&world),
+        json!({ "released": { "scope": "all", "parked": 1 } })
+    );
+    assert_eq!(held.join().expect("the embed request"), 200);
+    assert_eq!(embed_hold(&world), Value::Null);
+}
+
+/// A hold needs a running stub and is one at a time, the refusal
+/// naming the release; a release with no hold open answers null.
+#[test]
+fn a_stub_hold_needs_a_stub_and_keeps_one_hold_at_a_time() {
+    let world = World::new("");
+    for command in ["hold", "release"] {
+        let out = world.tool(&["stub", command, &world.dir_s()]);
+        assert_eq!(code(&out), 125, "{command}: {}", stderr(&out));
+        assert_eq!(world.last_record()["stage"], "stub", "{command}");
+    }
+
+    stub_start(&world, &[]);
+    let out = world.tool(&["stub", "hold", &world.dir_s(), "--marked"]);
+    assert_eq!(code(&out), 0, "stub hold --marked: {}", stderr(&out));
+    let out = world.tool(&["stub", "hold", &world.dir_s()]);
+    assert_eq!(code(&out), 125, "a second hold: {}", stderr(&out));
+    assert_eq!(world.last_record()["stage"], "stub");
+    assert!(
+        stderr(&out).contains("bookrack-sandbox stub release"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        embed_hold(&world),
+        json!({ "scope": "marked", "parked": 0 })
+    );
+    assert_eq!(
+        stub_release(&world),
+        json!({ "released": { "scope": "marked", "parked": 0 } })
+    );
+    assert_eq!(stub_release(&world), json!({ "released": null }));
+}
+
+/// A loopback server that answers its identity as `nonce` and every
+/// other request with a model list, as a stub without the hold paths
+/// does; its URL.
+fn holdless_stub(nonce: &'static str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                    break;
+                }
+                let header = header.trim().to_ascii_lowercase();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some(v) = header.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let payload = if line.starts_with("GET /__stub/identity ") {
+                json!({ "identity": nonce })
+            } else {
+                json!({ "models": [{ "name": "any" }] })
+            };
+            let payload = payload.to_string();
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+        }
+    });
+    url
+}
+
+/// A stub that answers as itself but not on the hold paths is not taken
+/// at its word: the hold and the release are refused, and `stub status`
+/// reports the unreadable hold rather than none.
+#[test]
+fn a_stub_that_does_not_confirm_a_hold_is_refused() {
+    let world = World::new("");
+    let url = holdless_stub("forged");
+    let mut other = Command::new("sleep").arg("30").spawn().expect("sleep");
+    let instance = instance(&world, "stub", 1);
+    std::fs::create_dir_all(&instance).expect("instance");
+    std::fs::write(
+        instance.join("start.json"),
+        json!({ "dimension": 8, "vectors": "spread", "identity": "forged", "started": 0.0,
+                "parent_pid": other.id() })
+        .to_string(),
+    )
+    .expect("start.json");
+    std::fs::write(
+        instance.join("serve.json"),
+        json!({ "pid": other.id(), "pgid": other.id(), "nonce": "forged" }).to_string(),
+    )
+    .expect("serve.json");
+    std::fs::write(instance.join("url"), format!("{url}\n")).expect("url");
+
+    for command in ["hold", "release"] {
+        let out = world.tool(&["stub", command, &world.dir_s()]);
+        assert_eq!(code(&out), 125, "{command}: {}", stderr(&out));
+        assert_eq!(world.last_record()["stage"], "stub", "{command}");
+    }
+    let hold = embed_hold(&world);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(hold["error"].is_string(), "{hold}");
+}
+
 // Stopping through quit
 
 /// A daemon-shaped stand-in whose `quit` runs `arm`, with the control

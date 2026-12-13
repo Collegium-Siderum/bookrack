@@ -9,53 +9,6 @@ use bookrack_audit_profile::AuditProfile;
 use bookrack_config::LibraryEntry;
 
 use crate::cmd::libraries::DaemonLibraries;
-use bookrack_ops::pipeline::book::IngestReport;
-
-/// Print the outcome of one `ingest` run.
-pub fn ingest(report: &IngestReport) {
-    if report.no_op {
-        println!(
-            "Already ingested as intake {}; source and stamps unchanged, nothing to do.",
-            report.intake_id,
-        );
-        println!("  (Pass --force to re-extract, re-chunk, and re-embed anyway.)");
-        print_audit_warning(report);
-        return;
-    }
-    if report.forced {
-        println!(
-            "Re-ingested intake {} with --force: re-extracted and re-embedded.",
-            report.intake_id,
-        );
-    } else if report.already_registered {
-        println!(
-            "Refreshed intake {}: a stamp had drifted, so the pipeline re-ran.",
-            report.intake_id,
-        );
-    } else {
-        println!("Ingested as intake {}.", report.intake_id);
-    }
-    println!(
-        "  nodes: {} ({} prose leaves)\n  chunks embedded: {}",
-        report.nodes_written, report.prose_leaves, report.chunks_written,
-    );
-    print_audit_warning(report);
-}
-
-/// Surface a `needs_work` audit verdict on stdout so the operator
-/// notices it without having to scan stderr. `clean` and the
-/// audit-skipped state stay silent — the warning is reserved for the
-/// case that actually wants follow-up.
-fn print_audit_warning(report: &IngestReport) {
-    if report.audit_verdict.as_deref() == Some("needs_work") {
-        let confidence = report.audit_confidence.as_deref().unwrap_or("unknown");
-        println!(
-            "  \u{26a0} metadata audit: needs_work (confidence {confidence}). \
-             Run `bookrack rpc call library.show_metadata_audit '{{\"intake_id\":{}}}'` to inspect.",
-            report.intake_id,
-        );
-    }
-}
 
 fn write_string_field(out: &mut String, key: &str, value: &str) {
     out.push('"');

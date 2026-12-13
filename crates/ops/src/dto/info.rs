@@ -110,6 +110,18 @@ pub struct CorpusStamps {
     pub schema_version_on_disk: Option<String>,
 }
 
+impl From<bookrack_corpus::RawCorpusStamps> for CorpusStamps {
+    fn from(stamps: bookrack_corpus::RawCorpusStamps) -> Self {
+        CorpusStamps {
+            embed_model: stamps.embed_model,
+            vector_dim: stamps.vector_dim,
+            chunk_version: stamps.chunk_version,
+            normalize_version: stamps.normalize_version,
+            schema_version_on_disk: stamps.schema_version,
+        }
+    }
+}
+
 /// Rough disk usage of the library's three stores.
 #[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 pub struct DiskUsage {

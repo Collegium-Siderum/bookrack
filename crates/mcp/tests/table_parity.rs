@@ -46,7 +46,7 @@ use bookrack_ops::methods::{
     AccessKind, LIBRARY_METHODS, Output, Selection, host_path_keys_in_schema,
 };
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
-use bookrack_ops::{Ops, PapersPaths};
+use bookrack_ops::{KindStores, Ops};
 use bookrack_refs::{NewBook, NewEntry, Refs};
 use bookrack_runtime::control::methods::method_signatures;
 use bookrack_runtime::control::methods::session::SESSION_TOOLS;
@@ -149,11 +149,11 @@ impl Fixture {
         )
         .with_papers(
             papers,
-            PapersPaths {
+            KindStores {
                 corpus_db: cfg.papers_corpus_db(),
                 catalog_db: cfg.papers_catalog_db(),
                 lancedb_dir: cfg.papers_lancedb_dir(),
-                papers_dir: cfg.papers_dir(),
+                intake_dir: cfg.papers_dir(),
             },
         );
         let registry =

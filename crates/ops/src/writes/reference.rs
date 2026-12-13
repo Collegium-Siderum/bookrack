@@ -128,7 +128,6 @@ fn error_kind(err: &ReferenceError) -> &'static str {
         ReferenceError::UnknownOverlayProperty { .. } => "unknown_overlay_property",
         ReferenceError::Store(_) => "reference_store",
         ReferenceError::Open { .. } => "reference_open",
-        ReferenceError::Io { .. } => "reference_io",
         ReferenceError::Catalog(_) => "reference_catalog",
     }
 }

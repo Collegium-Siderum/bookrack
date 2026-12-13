@@ -21,7 +21,7 @@ use crate::{CorpusError, Result};
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// `index_meta` key under which [`SCHEMA_VERSION`] is recorded.
-const SCHEMA_VERSION_KEY: &str = "schema_version";
+pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// The `min_reader_version` value this binary stamps when writing
 /// `corpus.db`.

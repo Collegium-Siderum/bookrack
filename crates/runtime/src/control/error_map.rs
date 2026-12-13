@@ -13,18 +13,18 @@
 //! so the same condition takes the same code whichever side raised it.
 //!
 //! The judgement is [`bookrack_ops::error_class`]'s: it reads the
-//! pipeline wrappers and the store and backend leaves, and returns an
+//! pipeline wrappers, the refusals a write command raises on its own
+//! (`CmdInputError`, `CmdStateError`; a bare `bail!` is not
+//! classified), and the store and backend leaves, and returns an
 //! [`ErrorKind`] with the failure's three-part [`Problem`]. This module
-//! maps each kind onto its code, and adds what only the host knows: the
-//! refusals a write command raises on its own, before it reaches the
-//! layers below ([`CmdInputError`], [`CmdStateError`]; a bare `bail!`
-//! is not classified), a refused change to the mounted set, a plan
-//! lookup that failed, and the residual channel.
+//! maps each kind onto its code, and adds what only the host knows: a
+//! refused library creation or change to the mounted set, a plan lookup
+//! that failed, and the residual channel.
 //!
 //! [`handler_err`] walks the `eyre` cause chain outermost first and
-//! asks of each cause the ops tier, the host's command types, and the
-//! leaf tier; the first cause one of them reads decides. Anything that
-//! matches no known type falls through to [`INTERNAL_ERROR`].
+//! asks of each cause the ops tier, the host's own refusal types, and
+//! the leaf tier; the first cause one of them reads decides. Anything
+//! that matches no known type falls through to [`INTERNAL_ERROR`].
 //!
 //! Two of those fall-throughs are exits nothing has judged: the chain
 //! that matched no known type at all, and an `OpsError::Other` whose
@@ -60,8 +60,6 @@ use super::jsonrpc::{
 };
 use super::methods::session::SessionError;
 use super::plan_registry::PlanLookupError;
-use crate::cmd::input_error::CmdInputError;
-use crate::cmd::state_error::CmdStateError;
 use crate::library_create::CreateRefusal;
 use crate::mount::MountRefusal;
 use crate::unmounted::{Repair, close_with_mount};
@@ -168,20 +166,14 @@ fn problem_of(rpc: RpcError) -> Problem {
 /// knows, or `None` when it does not and the caller falls back to the
 /// residual `INTERNAL_ERROR`.
 ///
-/// Each cause is asked of the ops tier, the host's command types, and
-/// the leaf tier in turn; the first cause one of them reads decides. A
+/// Each cause is asked of the ops tier, the host's own refusal types,
+/// and the leaf tier in turn; the first cause one of them reads decides. A
 /// leaf that reads its cause and holds no judgement ends the walk
 /// unclassified.
 fn classify(err: &Report) -> Option<RpcError> {
     for cause in err.chain() {
         if let Some(classified) = error_class::classify_ops_cause(cause) {
             return Some(rpc_from_classified(classified));
-        }
-        if let Some(e) = cause.downcast_ref::<CmdInputError>() {
-            return Some(from_cmd_input(e));
-        }
-        if let Some(e) = cause.downcast_ref::<CmdStateError>() {
-            return Some(from_cmd_state(e));
         }
         if let Some(e) = cause.downcast_ref::<CreateRefusal>() {
             return Some(rpc_from_problem(INVALID_PARAMS, e.explain()));
@@ -445,6 +437,7 @@ fn rpc_from_classified(classified: ClassifiedError) -> RpcError {
 fn code_of(kind: ErrorKind) -> i32 {
     match kind {
         ErrorKind::InvalidParams => INVALID_PARAMS,
+        ErrorKind::PlanTargetDrifted => PLAN_TARGET_DRIFTED,
         ErrorKind::Internal => INTERNAL_ERROR,
         ErrorKind::Busy => BUSY,
         ErrorKind::InvalidLibrary => INVALID_LIBRARY,
@@ -453,42 +446,12 @@ fn code_of(kind: ErrorKind) -> i32 {
     }
 }
 
-/// Map a refusal a write command raised on its own input.
-///
-/// The `match` is exhaustive rather than defaulted: every variant is
-/// caller input, so the only decision a new one carries is which
-/// caller-input code it takes, and that decision should not have a
-/// silent default.
-fn from_cmd_input(e: &CmdInputError) -> RpcError {
-    let code = match e {
-        CmdInputError::UnknownIntake { .. }
-        | CmdInputError::UnknownSha { .. }
-        | CmdInputError::NotIngested { .. }
-        | CmdInputError::BadArgument { .. }
-        | CmdInputError::NothingToDo { .. }
-        | CmdInputError::Refused { .. } => INVALID_PARAMS,
-        CmdInputError::TargetDrifted { .. } => PLAN_TARGET_DRIFTED,
-    };
-    rpc_from_problem(code, e.explain())
-}
-
-/// Map a library state a write command refused to act on. Every
-/// variant is the operator's to resolve, so each takes
-/// [`STATE_UNUSABLE`]; the `match` is exhaustive so a new variant is
-/// read against that claim before it ships.
-fn from_cmd_state(e: &CmdStateError) -> RpcError {
-    let code = match e {
-        CmdStateError::VectorTableMissing { .. } | CmdStateError::ProfileReferenceLost { .. } => {
-            STATE_UNUSABLE
-        }
-    };
-    rpc_from_problem(code, e.explain())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bookrack_ops::input_error::CmdInputError;
     use bookrack_ops::pipeline::book::IngestError;
+    use bookrack_ops::state_error::CmdStateError;
     use bookrack_refs::RefsError;
     use eyre::WrapErr;
 
@@ -499,6 +462,7 @@ mod tests {
     fn every_error_kind_takes_its_documented_code() {
         for (kind, code) in [
             (ErrorKind::InvalidParams, -32602),
+            (ErrorKind::PlanTargetDrifted, -32016),
             (ErrorKind::Internal, -32603),
             (ErrorKind::Busy, -32001),
             (ErrorKind::InvalidLibrary, -32010),
@@ -586,7 +550,11 @@ mod tests {
     #[test]
     fn the_outermost_recognised_cause_decides_across_tiers() {
         let over_command: Report = OpsError::Other(
-            Report::from(CmdInputError::UnknownIntake { intake_id: 7 }).wrap_err("remove step"),
+            Report::from(CmdInputError::UnknownIntake {
+                intake_id: 7,
+                kind: bookrack_core::ItemKind::Book,
+            })
+            .wrap_err("remove step"),
         )
         .into();
         assert!(
@@ -731,12 +699,16 @@ mod tests {
     fn cmd_input_cases() -> Vec<(CmdInputError, i32)> {
         vec![
             (
-                CmdInputError::UnknownIntake { intake_id: 999_999 },
+                CmdInputError::UnknownIntake {
+                    intake_id: 999_999,
+                    kind: bookrack_core::ItemKind::Book,
+                },
                 INVALID_PARAMS,
             ),
             (
                 CmdInputError::UnknownSha {
                     sha: "deadbeef".into(),
+                    kind: bookrack_core::ItemKind::Paper,
                 },
                 INVALID_PARAMS,
             ),
@@ -772,6 +744,7 @@ mod tests {
             (
                 CmdInputError::TargetDrifted {
                     intake_id: 7,
+                    kind: bookrack_core::ItemKind::Paper,
                     detail: "The intake was removed after the plan was minted.".into(),
                 },
                 PLAN_TARGET_DRIFTED,
@@ -794,12 +767,20 @@ mod tests {
     /// letting the residual channel flatten the chain.
     #[test]
     fn cmd_input_hint_survives_onto_the_wire() {
-        let err: Report = CmdInputError::UnknownIntake { intake_id: 999_999 }.into();
+        let err: Report = CmdInputError::UnknownIntake {
+            intake_id: 999_999,
+            kind: bookrack_core::ItemKind::Paper,
+        }
+        .into();
         let rpc = handler_err("remove", err);
         assert!(rpc.message.contains("999999"), "{}", rpc.message);
         let data: bookrack_core::ProblemData =
             serde_json::from_value(rpc.data.expect("data slot filled")).expect("ProblemData");
-        assert!(data.hint.expect("hint").contains("bookrack list"));
+        assert!(
+            data.hint
+                .expect("hint")
+                .contains("bookrack list --scope paper")
+        );
         assert!(!data.retryable);
     }
 
@@ -811,6 +792,7 @@ mod tests {
     fn cmd_input_error_walks_context_chain() {
         let inner: Result<(), CmdInputError> = Err(CmdInputError::TargetDrifted {
             intake_id: 7,
+            kind: bookrack_core::ItemKind::Book,
             detail: "The intake was removed after the plan was minted.".into(),
         });
         let err: Report = inner
@@ -829,7 +811,7 @@ mod tests {
     fn a_command_state_refusal_takes_the_state_code_with_a_next_step() {
         let err: Report = CmdStateError::VectorTableMissing {
             dim: 1024,
-            reset_command: "bookrack vectors reset",
+            reset_command: "bookrack vectors reset --library <name>",
         }
         .into();
         let rpc = handler_err("vectors.rebuild", err);
@@ -950,11 +932,12 @@ mod tests {
         );
         assert!(problem.data.hint.is_some());
 
-        let caller_input: Report = OpsError::IntakeNotFound { intake_id: 7 }.into();
-        assert!(
-            handler_err("m", OpsError::IntakeNotFound { intake_id: 7 }.into()).code
-                != STATE_UNUSABLE
-        );
+        let not_found = || OpsError::IntakeNotFound {
+            intake_id: 7,
+            kind: bookrack_core::ItemKind::Book,
+        };
+        let caller_input: Report = not_found().into();
+        assert!(handler_err("m", not_found().into()).code != STATE_UNUSABLE);
         assert!(state_refusal(&caller_input).is_none());
 
         let unclassified = eyre::eyre!("disk on fire");
@@ -1081,7 +1064,11 @@ mod tests {
             ),
             (
                 "caller input",
-                OpsError::IntakeNotFound { intake_id: 42 }.into(),
+                OpsError::IntakeNotFound {
+                    intake_id: 42,
+                    kind: bookrack_core::ItemKind::Book,
+                }
+                .into(),
             ),
             (
                 "a wrapped fault",

@@ -222,7 +222,8 @@ enum Command {
     Run {
         /// Override the MCP listener address. Defaults to the value
         /// from `BOOKRACK_MCP_ADDR` (and falls back to the built-in
-        /// loopback address from there).
+        /// loopback address from there). Must be a loopback address;
+        /// any other refuses the start.
         #[arg(long, value_name = "ADDR")]
         mcp_addr: Option<std::net::SocketAddr>,
         /// Skip binding the MCP listener. The session lock is still
@@ -2433,7 +2434,7 @@ mod tests {
         // verify is supposed to only read).
         let tmp = tempfile::tempdir().expect("tempdir");
         let cfg = Config::new(tmp.path().to_path_buf());
-        let report = bookrack_runtime::cmd::verify::build_verify_report(&cfg);
+        let report = bookrack_ops::reads::verify::build_verify_report(&cfg);
         assert!(report.not_initialised);
         assert!(!report.books.catalog_schema_ok);
         assert!(report.books.catalog_schema_error.is_none());

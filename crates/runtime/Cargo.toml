@@ -19,10 +19,6 @@ bookrack-diagnose = { path = "../diagnose" }
 bookrack-embed = { path = "../embed" }
 bookrack-rerank = { path = "../rerank" }
 bookrack-index-profile = { path = "../index-profile" }
-# `pdfium_install` reads the pinned-binary constants published next to
-# the PDF adapter that consumes the library.
-bookrack-extract = { path = "../extract" }
-bookrack-metadata = { path = "../metadata" }
 # `schema`: `session.logs_tail` returns log events in a typed result.
 bookrack-obs = { path = "../obs", features = ["schema"] }
 bookrack-ops = { path = "../ops" }
@@ -51,8 +47,8 @@ reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# `cmd::dryrun` hashes file contents to name per-book JSONL outputs;
-# `pdfium_install` verifies the downloaded archive against its pin.
+# `pdfium_install` and `reranker_install` verify a download against
+# its pin.
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
@@ -81,6 +77,8 @@ bookrack-corpus = { path = "../corpus" }
 # Write an extraction envelope beside a fixture paper, in the shape the
 # pipeline stores.
 bookrack-extract = { path = "../extract" }
+# Audit a fixture paper the way glean does, to seed a reviewable row.
+bookrack-metadata = { path = "../metadata" }
 bookrack-test-support.workspace = true
 tempfile.workspace = true
 # Install a capturing subscriber around the error classifier, to assert

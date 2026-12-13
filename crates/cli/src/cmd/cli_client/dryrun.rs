@@ -7,6 +7,8 @@ use eyre::{Context, Result};
 use serde_json::json;
 
 use bookrack_cli::library_param::prepare;
+use bookrack_cli::render::dryrun::RenderDryrun;
+use bookrack_ops::pipeline::dryrun::{DryrunOutcome, DryrunSummary};
 
 use super::helpers;
 
@@ -26,7 +28,7 @@ pub async fn run(
     let call = prepare("dryrun", params)?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
     let value = helpers::call_with_progress_value(client, call).await?;
-    let outcome: bookrack_runtime::cmd::dryrun::DryrunRunOutcome = serde_json::from_value(value)
+    let outcome: DryrunOutcome<DryrunSummary> = serde_json::from_value(value)
         .context("dryrun response did not match the expected shape")?;
-    bookrack_runtime::cmd::dryrun::render_outcome(&outcome, args.stdout)
+    outcome.render(args.stdout)
 }

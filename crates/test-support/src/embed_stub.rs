@@ -243,23 +243,31 @@ impl Default for StubSpec {
 /// test `cargo nextest` runs it in, exactly as the process environment
 /// it was installed into does.
 ///
-/// Three control paths reach a stub from outside the process, each
+/// Six control paths reach a stub from outside the process, each
 /// answered with `connection: close`: `POST /__stub/failure` takes a
 /// mode's [`token`](EmbedFailure::token) and flips the switch;
-/// `GET /__stub/identity` reports the spec's identity; and
+/// `GET /__stub/identity` reports the spec's identity;
 /// `POST /__stub/shutdown`, given the identity as its nonce, tells the
-/// holder through [`EmbedStub::wait_shutdown`]. The stub itself keeps
-/// serving: what a shutdown means is the holder's call.
+/// holder through [`EmbedStub::wait_shutdown`]; and the three hold paths
+/// below. The stub itself keeps serving: what a shutdown means is the
+/// holder's call.
 ///
-/// A hold switch parks embed requests in flight:
-/// [`EmbedStub::hold_marked`] opens it, and until the returned
-/// [`HeldEmbeds`] is dropped every `POST /api/embed` request with
-/// [`EmbedStub::HOLD_MARKER`] in any input waits on its service thread
-/// unanswered. Unmarked requests, the tags arm and the control paths are
-/// never held. Holding the shared stub relies on one process per test,
-/// as flipping its failure switch does. The embed client gives up on a
-/// request after its `request_timeout`, 120 seconds by default, so a
-/// holder releases well before that.
+/// A hold switch parks embed requests in flight: while a hold is open,
+/// every `POST /api/embed` request its [`HoldScope`] covers waits on its
+/// service thread unanswered. [`EmbedStub::hold`] opens one in process
+/// and closes it when the returned [`HeldEmbeds`] is dropped.
+/// `POST /__stub/hold` opens one from outside, taking the scope's
+/// [`token`](HoldScope::token) and answering 409 while a hold is open;
+/// `POST /__stub/release` closes whichever hold is open and reports its
+/// scope and parked count, or null when none is; `GET /__stub/hold`
+/// reports the same without closing it. A request counts as parked from
+/// the moment it waits until the hold closes, also when its client has
+/// given up on it. The tags arm and the control paths are never held.
+/// Holding the shared stub relies on one process per test, as flipping
+/// its failure switch does. The embed client gives up on a request after
+/// its `request_timeout`, 120 seconds by default, and sends it again, so
+/// a holder that wants the request to fail rather than wait releases
+/// before then.
 ///
 /// A listener runs on detached threads for the process's lifetime; a
 /// dropped stub stops answering only when the process ends.
@@ -294,9 +302,9 @@ impl EmbedStub {
     /// [`EmbedFailure::UnusableVector`].
     pub const UNUSABLE_MARKER: &'static str = "zero-vector-marker";
 
-    /// The text that marks an input for the hold switch: while a
-    /// [`HeldEmbeds`] is alive, an embed request carrying it in any input
-    /// is held unanswered. See [`EmbedStub::hold_marked`].
+    /// The text that marks an input for a [`HoldScope::Marked`] hold:
+    /// while one is open, an embed request carrying it in any input is
+    /// held unanswered.
     pub const HOLD_MARKER: &'static str = "hold-embed-marker";
 
     /// Start a stub of its own on a kernel-assigned port, answering
@@ -367,25 +375,27 @@ impl EmbedStub {
         EmbedFailure::from_u8(self.failure.load(Ordering::SeqCst))
     }
 
-    /// Hold every embed request that carries [`EmbedStub::HOLD_MARKER`]
-    /// from now until the returned guard is dropped; see the type
-    /// documentation for what is held and for how long it may be.
+    /// Hold every embed request `scope` covers from now until the
+    /// returned guard is dropped; see the type documentation for what is
+    /// held and for how long it may be.
     ///
     /// # Panics
     ///
-    /// When a hold on this stub is already open: one hold at a time.
-    pub fn hold_marked(&self) -> HeldEmbeds {
-        let gate = Arc::new(HoldGate::default());
-        let mut slot = self.hold.lock();
-        assert!(
-            slot.is_none(),
-            "the embed stub keeps one hold at a time; drop the open hold first"
-        );
-        *slot = Some(Arc::clone(&gate));
+    /// When a hold on this stub is already open, in process or over the
+    /// socket: one hold at a time.
+    pub fn hold(&self, scope: HoldScope) -> HeldEmbeds {
+        let Ok(gate) = self.hold.open(scope) else {
+            panic!("the embed stub keeps one hold at a time; close the open hold first");
+        };
         HeldEmbeds {
             slot: self.hold.clone(),
             gate,
         }
+    }
+
+    /// [`hold`](EmbedStub::hold) with [`HoldScope::Marked`].
+    pub fn hold_marked(&self) -> HeldEmbeds {
+        self.hold(HoldScope::Marked)
     }
 
     /// Whether a shutdown was accepted, waiting up to `within` for one;
@@ -409,6 +419,48 @@ impl EmbedStub {
     }
 }
 
+/// Which embed requests a hold parks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldScope {
+    /// Requests with [`EmbedStub::HOLD_MARKER`] in any input.
+    Marked,
+    /// Every embed request.
+    All,
+}
+
+impl HoldScope {
+    /// The scope's word, as `POST /__stub/hold` takes it.
+    pub fn token(self) -> &'static str {
+        match self {
+            HoldScope::Marked => "marked",
+            HoldScope::All => "all",
+        }
+    }
+
+    /// Whether the scope covers the embed request whose body is `body`.
+    fn covers(self, body: &[u8]) -> bool {
+        match self {
+            HoldScope::All => true,
+            HoldScope::Marked => embed_inputs(body)
+                .iter()
+                .any(|input| input.contains(EmbedStub::HOLD_MARKER)),
+        }
+    }
+}
+
+/// Parses a scope's [`token`](HoldScope::token). The error names the
+/// word it did not know.
+impl FromStr for HoldScope {
+    type Err = String;
+
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
+        [HoldScope::Marked, HoldScope::All]
+            .into_iter()
+            .find(|scope| scope.token() == token)
+            .ok_or_else(|| format!("unknown hold scope {token:?}"))
+    }
+}
+
 /// The slot holding the gate of a stub's open hold, shared between the
 /// stub and its service threads.
 #[derive(Clone, Default)]
@@ -423,11 +475,51 @@ impl HoldSlot {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Wait at the open hold's gate, if there is one. The slot is locked
-    /// only long enough to clone the gate out.
-    fn park(&self) {
+    /// Open a hold of `scope` and hand back its gate, or the open hold's
+    /// scope when there is one.
+    fn open(&self, scope: HoldScope) -> Result<Arc<HoldGate>, HoldScope> {
+        let mut slot = self.lock();
+        if let Some(open) = slot.as_ref() {
+            return Err(open.scope);
+        }
+        let gate = Arc::new(HoldGate::new(scope));
+        *slot = Some(Arc::clone(&gate));
+        Ok(gate)
+    }
+
+    /// Close the open hold, if any, answering every request parked under
+    /// it; its scope and parked count.
+    fn release(&self) -> Option<(HoldScope, usize)> {
+        let gate = self.lock().take()?;
+        Some((gate.scope, gate.release()))
+    }
+
+    /// The open hold's scope and parked count, if one is open.
+    fn report(&self) -> Option<(HoldScope, usize)> {
+        let gate = self.lock().clone()?;
+        let parked = gate.lock().parked;
+        Some((gate.scope, parked))
+    }
+
+    /// Close `gate`'s hold: the slot is emptied only while it still holds
+    /// that gate, so a hold opened after it closed elsewhere stays open.
+    fn close(&self, gate: &Arc<HoldGate>) {
+        let mut slot = self.lock();
+        if slot.as_ref().is_some_and(|open| Arc::ptr_eq(open, gate)) {
+            *slot = None;
+        }
+        drop(slot);
+        gate.release();
+    }
+
+    /// Wait at the open hold's gate when its scope covers the embed
+    /// request whose body is `body`. The slot is locked only long enough
+    /// to clone the gate out.
+    fn park(&self, body: &[u8]) {
         let gate = self.lock().clone();
-        if let Some(gate) = gate {
+        if let Some(gate) = gate
+            && gate.scope.covers(body)
+        {
             gate.park();
         }
     }
@@ -435,8 +527,8 @@ impl HoldSlot {
 
 /// One hold's gate. Each hold gets a gate of its own, so a request
 /// parked under an earlier hold is never counted by a later one.
-#[derive(Default)]
 struct HoldGate {
+    scope: HoldScope,
     state: Mutex<GateState>,
     changed: Condvar,
 }
@@ -448,6 +540,14 @@ struct GateState {
 }
 
 impl HoldGate {
+    fn new(scope: HoldScope) -> HoldGate {
+        HoldGate {
+            scope,
+            state: Mutex::new(GateState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, GateState> {
         self.state
             .lock()
@@ -470,11 +570,20 @@ impl HoldGate {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
+
+    /// Release every request parked here, and any that arrives later;
+    /// the parked count, read under the same lock.
+    fn release(&self) -> usize {
+        let mut state = self.lock();
+        state.released = true;
+        self.changed.notify_all();
+        state.parked
+    }
 }
 
-/// An open hold on a stub's marked embed requests, from
-/// [`EmbedStub::hold_marked`]. Dropping it releases every request it
-/// holds and closes the hold.
+/// An open hold on a stub's embed requests, from [`EmbedStub::hold`].
+/// Dropping it releases every request it holds and closes the hold,
+/// unless a release over the socket closed it first.
 pub struct HeldEmbeds {
     slot: HoldSlot,
     gate: Arc<HoldGate>,
@@ -506,9 +615,7 @@ impl HeldEmbeds {
 
 impl Drop for HeldEmbeds {
     fn drop(&mut self) {
-        *self.slot.lock() = None;
-        self.gate.lock().released = true;
-        self.gate.changed.notify_all();
+        self.slot.close(&self.gate);
     }
 }
 
@@ -549,19 +656,17 @@ fn serve<RW: Read + Write>(
         }
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body)?;
-        if let Some((status, response, shutdown)) = control(&request_line, &body, switch, spec) {
+        if let Some((status, response, shutdown)) =
+            control(&request_line, &body, switch, spec, hold)
+        {
             send(reader.get_mut(), status, &response, true)?;
             if shutdown {
                 announce();
             }
             return Ok(());
         }
-        if is_embed(&request_line)
-            && embed_inputs(&body)
-                .iter()
-                .any(|input| input.contains(EmbedStub::HOLD_MARKER))
-        {
-            hold.park();
+        if is_embed(&request_line) {
+            hold.park(&body);
         }
         let failure = EmbedFailure::from_u8(switch.load(Ordering::SeqCst));
         let (status, response) = respond(&request_line, &body, failure, spec);
@@ -596,6 +701,7 @@ fn control(
     body: &[u8],
     switch: &AtomicU8,
     spec: &StubSpec,
+    hold: &HoldSlot,
 ) -> Option<(u16, serde_json::Value, bool)> {
     let mut parts = request_line.split_whitespace();
     let (method, path) = (parts.next()?, parts.next()?);
@@ -614,6 +720,32 @@ fn control(
                 Err(err) => (400, serde_json::json!({ "error": err }), false),
             })
         }
+        ("POST", "/__stub/hold") => {
+            let token = String::from_utf8_lossy(body);
+            Some(match token.trim().parse::<HoldScope>() {
+                Ok(scope) => match hold.open(scope) {
+                    Ok(_) => (200, serde_json::json!({ "hold": scope.token() }), false),
+                    Err(open) => (
+                        409,
+                        serde_json::json!({
+                            "error": format!("the open hold's scope is {}", open.token()),
+                        }),
+                        false,
+                    ),
+                },
+                Err(err) => (400, serde_json::json!({ "error": err }), false),
+            })
+        }
+        ("POST", "/__stub/release") => Some((
+            200,
+            serde_json::json!({ "released": hold.release().map(hold_report) }),
+            false,
+        )),
+        ("GET", "/__stub/hold") => Some((
+            200,
+            serde_json::json!({ "hold": hold.report().map(hold_report) }),
+            false,
+        )),
         ("GET", "/__stub/identity") => Some((
             200,
             serde_json::json!({ "identity": spec.identity() }),
@@ -633,6 +765,11 @@ fn control(
     }
 }
 
+/// A hold's scope and parked count, as the hold paths report them.
+fn hold_report((scope, parked): (HoldScope, usize)) -> serde_json::Value {
+    serde_json::json!({ "scope": scope.token(), "parked": parked })
+}
+
 /// Reason phrase for every status the stub produces.
 fn status_line(status: u16) -> &'static str {
     match status {
@@ -640,6 +777,7 @@ fn status_line(status: u16) -> &'static str {
         400 => "400 Bad Request",
         403 => "403 Forbidden",
         404 => "404 Not Found",
+        409 => "409 Conflict",
         503 => "503 Service Unavailable",
         other => panic!("the stub has no status line for HTTP {other}"),
     }
@@ -1411,6 +1549,10 @@ mod tests {
         for (method, path, body) in [
             ("POST", "/__stub/failure", &b"none"[..]),
             ("GET", "/__stub/identity", &b""[..]),
+            ("POST", "/__stub/hold", &b"all"[..]),
+            ("POST", "/__stub/hold", &b"all"[..]),
+            ("GET", "/__stub/hold", &b""[..]),
+            ("POST", "/__stub/release", &b""[..]),
             ("POST", "/__stub/shutdown", &b"wrong"[..]),
             ("POST", "/__stub/shutdown", &b"n1"[..]),
         ] {
@@ -1620,5 +1762,164 @@ mod tests {
         let stub = EmbedStub::start();
         let _first = stub.hold_marked();
         let _second = stub.hold_marked();
+    }
+
+    /// Whether `GET /__stub/hold` reports at least `n` parked requests
+    /// within `within`.
+    fn parked_over_http(url: &str, n: u64, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            let answer = http(url, "GET", "/__stub/hold", b"");
+            if answer.body["hold"]["parked"]
+                .as_u64()
+                .is_some_and(|parked| parked >= n)
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// An `all` hold opened over the socket parks an unmarked embed
+    /// request; the tags arm and the control paths answer while it is
+    /// open; a release over the socket reports the parked request and
+    /// answers it.
+    #[test]
+    fn an_all_hold_over_http_parks_every_embed_request_until_released() {
+        let stub = EmbedStub::start_with(spec(8, Vectors::Constant, Some("n1")));
+        let opened = http(stub.url(), "POST", "/__stub/hold", b"all");
+        assert_eq!(opened.status, 200, "{}", opened.body);
+        assert_eq!(opened.body, serde_json::json!({ "hold": "all" }));
+        let answered = embed_in_background(stub.url(), &["plain"]);
+        assert!(
+            parked_over_http(stub.url(), 1, Duration::from_secs(5)),
+            "the unmarked request never parked under an all hold"
+        );
+        assert!(
+            answered.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a held request was answered while the hold was open"
+        );
+        assert_eq!(http(stub.url(), "GET", "/api/tags", b"").status, 200);
+        assert_eq!(
+            http(stub.url(), "GET", "/__stub/identity", b"").body,
+            serde_json::json!({ "identity": "n1" })
+        );
+        assert_eq!(
+            http(stub.url(), "GET", "/__stub/hold", b"").body,
+            serde_json::json!({ "hold": { "scope": "all", "parked": 1 } })
+        );
+        let released = http(stub.url(), "POST", "/__stub/release", b"");
+        assert_eq!(released.status, 200, "{}", released.body);
+        assert_eq!(
+            released.body,
+            serde_json::json!({ "released": { "scope": "all", "parked": 1 } })
+        );
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(5)),
+            Ok(200),
+            "the release did not answer the held request"
+        );
+        assert_eq!(
+            http(stub.url(), "GET", "/__stub/hold", b"").body,
+            serde_json::json!({ "hold": null })
+        );
+        assert_eq!(embed_status(stub.url()), 200);
+    }
+
+    /// A `marked` hold opened over the socket parks only marked embed
+    /// requests.
+    #[test]
+    fn a_marked_hold_over_http_leaves_unmarked_requests_alone() {
+        let stub = EmbedStub::start();
+        let opened = http(stub.url(), "POST", "/__stub/hold", b"marked");
+        assert_eq!(opened.body, serde_json::json!({ "hold": "marked" }));
+        assert_eq!(
+            embed_in_background(stub.url(), &["plain"]).recv_timeout(Duration::from_secs(5)),
+            Ok(200),
+            "a marked hold held an unmarked request"
+        );
+        let held = embed_in_background(stub.url(), &["plain", MARKED]);
+        assert!(parked_over_http(stub.url(), 1, Duration::from_secs(5)));
+        assert!(held.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(
+            http(stub.url(), "POST", "/__stub/release", b"").body,
+            serde_json::json!({ "released": { "scope": "marked", "parked": 1 } })
+        );
+        assert_eq!(held.recv_timeout(Duration::from_secs(5)), Ok(200));
+    }
+
+    /// One hold at a time over the socket as in process: a second hold
+    /// is refused with 409 and leaves the open one as it was, and so is
+    /// an in-process hold; an unknown scope is refused with 400 and
+    /// opens nothing; a release with no hold open answers null.
+    #[test]
+    fn a_hold_over_http_refuses_a_second_hold_and_an_unknown_scope() {
+        let stub = EmbedStub::start();
+        let released = http(stub.url(), "POST", "/__stub/release", b"");
+        assert_eq!(released.status, 200, "{}", released.body);
+        assert_eq!(released.body, serde_json::json!({ "released": null }));
+        let unknown = http(stub.url(), "POST", "/__stub/hold", b"bogus");
+        assert_eq!(unknown.status, 400, "{}", unknown.body);
+        assert_eq!(
+            http(stub.url(), "GET", "/__stub/hold", b"").body,
+            serde_json::json!({ "hold": null })
+        );
+
+        assert_eq!(http(stub.url(), "POST", "/__stub/hold", b"all").status, 200);
+        let second = http(stub.url(), "POST", "/__stub/hold", b"marked");
+        assert_eq!(second.status, 409, "{}", second.body);
+        assert_eq!(
+            second.body,
+            serde_json::json!({ "error": "the open hold's scope is all" })
+        );
+        let in_process = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stub.hold_marked();
+        }));
+        assert!(
+            in_process.is_err(),
+            "an in-process hold opened over a hold opened over the socket"
+        );
+        assert_eq!(
+            http(stub.url(), "GET", "/__stub/hold", b"").body,
+            serde_json::json!({ "hold": { "scope": "all", "parked": 0 } })
+        );
+        assert_eq!(
+            http(stub.url(), "POST", "/__stub/release", b"").body,
+            serde_json::json!({ "released": { "scope": "all", "parked": 0 } })
+        );
+    }
+
+    /// A release over the socket ends an in-process hold, and that
+    /// hold's guard, dropped later, leaves a hold opened since open.
+    #[test]
+    fn a_guard_dropped_after_a_release_leaves_a_later_hold_open() {
+        let stub = EmbedStub::start();
+        let guard = stub.hold_marked();
+        let first = embed_in_background(stub.url(), &[MARKED]);
+        assert!(guard.wait_parked(1, Duration::from_secs(5)));
+        assert_eq!(
+            http(stub.url(), "POST", "/__stub/release", b"").body,
+            serde_json::json!({ "released": { "scope": "marked", "parked": 1 } })
+        );
+        assert_eq!(first.recv_timeout(Duration::from_secs(5)), Ok(200));
+
+        assert_eq!(http(stub.url(), "POST", "/__stub/hold", b"all").status, 200);
+        drop(guard);
+        assert_eq!(
+            http(stub.url(), "GET", "/__stub/hold", b"").body,
+            serde_json::json!({ "hold": { "scope": "all", "parked": 0 } }),
+            "dropping an earlier hold's guard closed the later hold"
+        );
+        let later = embed_in_background(stub.url(), &["plain"]);
+        assert!(parked_over_http(stub.url(), 1, Duration::from_secs(5)));
+        assert!(later.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(
+            http(stub.url(), "POST", "/__stub/release", b"").body,
+            serde_json::json!({ "released": { "scope": "all", "parked": 1 } })
+        );
+        assert_eq!(later.recv_timeout(Duration::from_secs(5)), Ok(200));
     }
 }

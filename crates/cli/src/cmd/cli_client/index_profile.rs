@@ -375,33 +375,56 @@ fn print_interruption(
     library: &str,
 ) {
     println!();
-    println!(
+    for line in interruption_lines(actions, failed, name, library) {
+        println!("{line}");
+    }
+}
+
+/// The lines [`print_interruption`] prints.
+fn interruption_lines(
+    actions: &[(Pipeline, PlannedAction)],
+    failed: usize,
+    name: &str,
+    library: &str,
+) -> Vec<String> {
+    let mut lines = vec![format!(
         "apply interrupted at {}",
         action_label(actions[failed].0, actions[failed].1)
-    );
+    )];
     if failed == 0 {
-        println!("completed: none");
+        lines.push("completed: none".to_string());
     } else {
         for (pipeline, action) in &actions[..failed] {
-            println!("completed: {}", action_label(*pipeline, *action));
+            lines.push(format!("completed: {}", action_label(*pipeline, *action)));
         }
     }
     for (pipeline, action) in &actions[failed + 1..] {
-        println!("not started: {}", action_label(*pipeline, *action));
+        lines.push(format!("not started: {}", action_label(*pipeline, *action)));
     }
-    println!(
+    lines.push(format!(
         "the declaration is already written, so `bookrack index-profile current --library \
          {library}` reports the remaining divergence"
-    );
-    println!(
+    ));
+    lines.push(
         "check `bookrack queue list` before retrying — the daemon-side job may still be running"
+            .to_string(),
     );
-    println!(
-        "rerun `bookrack index-profile apply {name} --library {library}` to re-derive the \
-         remaining actions; when the error offers --resume, an interrupted reset can also be \
-         finished with `bookrack vectors reset --resume --library {library}` (books) or \
-         `bookrack papers vectors reset --resume --library {library}` (papers)"
-    );
+    let rerun = format!("`bookrack index-profile apply {name} --library {library}`");
+    let (pipeline, action) = actions[failed];
+    if action == PlannedAction::Reset {
+        let reset = match pipeline {
+            Pipeline::Books => "vectors reset",
+            Pipeline::Papers => "papers vectors reset",
+        };
+        lines.push(format!(
+            "finish the reset first with the step its error's hint names: `bookrack {reset} \
+             --library {library}`, with --resume only when the hint offers it; then rerun \
+             {rerun} to re-derive the remaining actions"
+        ));
+    } else {
+        lines.push(format!("rerun {rerun} to re-derive the remaining actions"));
+    }
+    lines
 }
 
 /// The control-plane method one action maps to for one pipeline.
@@ -548,6 +571,42 @@ async fn execute_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reset that stopped while clearing leaves nothing for a resumed
+    /// reset to pick up, so the pointer for a stopped reset names that
+    /// pipeline's whole reset, with `--resume` only as the error offers
+    /// it; an action that is not a reset points at no reset at all.
+    #[test]
+    fn a_stopped_reset_points_at_its_pipelines_whole_reset() {
+        for (pipeline, command) in [
+            (Pipeline::Books, "`bookrack vectors reset --library alpha`"),
+            (
+                Pipeline::Papers,
+                "`bookrack papers vectors reset --library alpha`",
+            ),
+        ] {
+            let actions = [
+                (pipeline, PlannedAction::Reset),
+                (pipeline, PlannedAction::Rebuild),
+            ];
+            let text = interruption_lines(&actions, 0, "next", "alpha").join("\n");
+            assert!(
+                text.contains(command),
+                "a stopped reset is finished by {command}: {text}"
+            );
+        }
+
+        let actions = [
+            (Pipeline::Books, PlannedAction::Reembed),
+            (Pipeline::Papers, PlannedAction::Rebuild),
+        ];
+        let text = interruption_lines(&actions, 0, "next", "alpha").join("\n");
+        assert!(!text.contains("vectors reset"), "{text}");
+        assert!(
+            text.contains("`bookrack index-profile apply next --library alpha`"),
+            "{text}"
+        );
+    }
 
     /// Every action an apply drives names the plan's own target, and
     /// that name outranks the one the client would inject from the

@@ -4,11 +4,12 @@
 
 use std::path::Path;
 
-use crate::pipeline::book::{AuditData, AuditProfile, DryrunParams};
+use crate::pipeline::book::{AuditData, AuditProfile};
+use crate::pipeline::dryrun::DryrunParams;
 
 use bookrack_audit_profile::HeadingPatterns;
 
-pub use crate::pipeline::book::{RuleCompletenessOut, RuleDryrunReport, RuleFallbackOut};
+pub use crate::pipeline::dryrun::{RuleCompletenessOut, RuleDryrunReport, RuleFallbackOut};
 
 /// Dryrun the book the rule file at `rule` describes, auditing it under
 /// `audit_profile` with `audit_data` and reading headings by
@@ -28,5 +29,5 @@ pub fn dryrun(
         heading_patterns,
         ..DryrunParams::default()
     };
-    Ok(crate::pipeline::book::dryrun_rule(rule, &params)?)
+    Ok(crate::pipeline::dryrun::dryrun_rule(rule, &params)?)
 }

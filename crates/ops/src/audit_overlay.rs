@@ -7,13 +7,13 @@
 //! loader falls back to the shipped default on a missing or malformed
 //! overlay so a partial install does not refuse to start.
 
-use bookrack_config::Config;
-use bookrack_metadata::AuditData;
+use std::path::Path;
 
-use crate::{
-    OpsError, PAPER_PROFILE_DEFAULT, PAPER_PROFILE_STRICT, PAPER_PROFILE_TRUST_SOURCE,
-    PaperAuditData, PaperAuditProfile,
-};
+use bookrack_audit_profile::HeadingPatterns;
+use bookrack_config::Config;
+use bookrack_metadata::{AuditData, AuditProfile};
+
+use crate::{OpsError, PaperAuditData, PaperAuditProfile};
 
 /// Refuse an audit-profile name that matches no built-in in `names`.
 ///
@@ -42,122 +42,135 @@ pub fn require_known_profile(name: Option<&str>, names: &[&str]) -> crate::Resul
     }
 }
 
-/// Load the metadata audit's runtime data set from
-/// `cfg.audit_rules_dir()`. A missing directory or malformed file is
-/// logged and the shipped default is returned, so the audit still
-/// runs against the in-repo URL / abbreviation / placeholder / extension
-/// defaults; only the operator-curated token lists fall back to empty.
-// Parallel implementation: runtime-audit-helpers.
-pub fn load_audit_data(cfg: &Config) -> AuditData {
-    match AuditData::load_from(&cfg.audit_rules_dir()) {
-        Ok(data) => data,
+/// A table the audit reads from a library's `audit-rules/` directory:
+/// the shipped table with the library's local overlay merged on top.
+///
+/// Implemented for each kind's audit profile and audit data set, and
+/// for the heading patterns, so one loader serves every table.
+pub trait AuditTable: Sized {
+    /// What the fallback warning calls the table.
+    const NAME: &'static str;
+    /// Why an overlay could not be read or merged.
+    type LoadError: std::fmt::Display;
+    /// The shipped table, with no overlay applied.
+    fn shipped() -> Self;
+    /// The shipped table with the overlay under `dir` merged on top. A
+    /// missing directory or overlay file yields the shipped table.
+    fn overlaid(dir: &Path) -> Result<Self, Self::LoadError>;
+}
+
+/// An audit profile: an [`AuditTable`] that also answers to the names
+/// of its built-in variants.
+pub trait AuditProfileTable: AuditTable {
+    /// The built-in profile called `name`, or `None` for any other
+    /// string.
+    fn built_in(name: &str) -> Option<Self>;
+}
+
+impl AuditTable for AuditProfile {
+    const NAME: &'static str = "audit profile";
+    type LoadError = bookrack_audit_profile::LoadError;
+    fn shipped() -> Self {
+        AuditProfile::default_profile()
+    }
+    fn overlaid(dir: &Path) -> Result<Self, Self::LoadError> {
+        AuditProfile::load_from(dir)
+    }
+}
+
+impl AuditProfileTable for AuditProfile {
+    fn built_in(name: &str) -> Option<Self> {
+        AuditProfile::from_named(name)
+    }
+}
+
+impl AuditTable for PaperAuditProfile {
+    const NAME: &'static str = "paper audit profile";
+    type LoadError = bookrack_metadata::paper::ProfileLoadError;
+    fn shipped() -> Self {
+        PaperAuditProfile::default_profile()
+    }
+    fn overlaid(dir: &Path) -> Result<Self, Self::LoadError> {
+        PaperAuditProfile::load_from(dir)
+    }
+}
+
+impl AuditProfileTable for PaperAuditProfile {
+    fn built_in(name: &str) -> Option<Self> {
+        PaperAuditProfile::from_named(name)
+    }
+}
+
+impl AuditTable for AuditData {
+    const NAME: &'static str = "audit data";
+    type LoadError = bookrack_audit_profile::DataLoadError;
+    fn shipped() -> Self {
+        AuditData::default_data()
+    }
+    fn overlaid(dir: &Path) -> Result<Self, Self::LoadError> {
+        AuditData::load_from(dir)
+    }
+}
+
+impl AuditTable for PaperAuditData {
+    const NAME: &'static str = "paper audit data";
+    type LoadError = bookrack_metadata::paper::DataLoadError;
+    fn shipped() -> Self {
+        PaperAuditData::default_data()
+    }
+    fn overlaid(dir: &Path) -> Result<Self, Self::LoadError> {
+        PaperAuditData::load_from(dir)
+    }
+}
+
+impl AuditTable for HeadingPatterns {
+    const NAME: &'static str = "heading patterns";
+    type LoadError = bookrack_audit_profile::HeadingsLoadError;
+    fn shipped() -> Self {
+        HeadingPatterns::default_patterns()
+    }
+    fn overlaid(dir: &Path) -> Result<Self, Self::LoadError> {
+        HeadingPatterns::load_from(dir)
+    }
+}
+
+/// Load one audit table from `cfg.audit_rules_dir()`. A malformed
+/// overlay is logged and the shipped table is returned, so the audit
+/// still runs against the in-repo defaults; only the operator-curated
+/// parts fall back. A profile that may be named goes through
+/// [`load_audit_profile`] instead.
+pub fn load_table<T: AuditTable>(cfg: &Config) -> T {
+    match T::overlaid(&cfg.audit_rules_dir()) {
+        Ok(table) => table,
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "failed to load audit data overlay; using shipped default",
+                "failed to load {} overlay; using shipped default",
+                T::NAME,
             );
-            AuditData::default_data()
+            T::shipped()
         }
     }
 }
 
-/// Load the multi-language heading patterns from
-/// `cfg.audit_rules_dir()`. A missing directory or malformed file is
-/// logged and the shipped default is returned.
-pub fn load_heading_patterns(cfg: &Config) -> bookrack_audit_profile::HeadingPatterns {
-    match bookrack_audit_profile::HeadingPatterns::load_from(&cfg.audit_rules_dir()) {
-        Ok(patterns) => patterns,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "failed to load heading patterns overlay; using shipped default",
-            );
-            bookrack_audit_profile::HeadingPatterns::default_patterns()
-        }
-    }
-}
-
-/// Resolve the active audit profile.
+/// Resolve the active audit profile of either kind.
 ///
 /// When `name` is `Some`, the named built-in (`default` /
 /// `trust-source` / `strict`) is returned; an unknown name falls
 /// through to the overlay path. When `name` is `None`, the shipped
-/// default is loaded and merged with any
-/// `<data_root>/audit-rules/audit_profile.local.toml` overlay. A
-/// malformed overlay is logged and the in-repo default is used as-is.
+/// default is loaded and merged with the kind's overlay under
+/// `<data_root>/audit-rules/` (`audit_profile.local.toml` or
+/// `paper_audit_profile.local.toml`). A malformed overlay is logged and
+/// the in-repo default is used as-is.
 ///
 /// The unknown-name fallback is reachable only in-process: every
-/// control-plane entry point runs [`require_known_profile`] before
-/// calling this, so a name that came off the wire is either a built-in
-/// or already refused.
-// Parallel implementation: runtime-audit-helpers.
-pub fn load_audit_profile(cfg: &Config, name: Option<&str>) -> bookrack_metadata::AuditProfile {
-    if let Some(label) = name
-        && let Some(named) = bookrack_metadata::AuditProfile::from_named(label)
-    {
-        return named;
-    }
-    match bookrack_metadata::AuditProfile::load_from(&cfg.audit_rules_dir()) {
-        Ok(profile) => profile,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "failed to load audit profile overlay; using shipped default",
-            );
-            bookrack_metadata::AuditProfile::default_profile()
-        }
-    }
-}
-
-/// Resolve the paper-side audit profile.
-///
-/// When `name` is `Some`, the named built-in (`default` /
-/// `trust-source` / `strict`) is returned; an unknown name falls
-/// through to the overlay path. When `name` is `None`, the shipped
-/// default is loaded and merged with any
-/// `<data_root>/audit-rules/paper_audit_profile.local.toml` overlay.
-/// A malformed overlay is logged and the in-repo default is used as-is.
-///
-/// As on the book side, the unknown-name fallback is reachable only
-/// in-process: the control-plane entry point runs
-/// [`require_known_profile`] against the paper-side built-in set
-/// first.
-// Parallel implementation: runtime-audit-helpers.
-pub fn load_paper_audit_profile(cfg: &Config, name: Option<&str>) -> PaperAuditProfile {
-    if let Some(label) = name {
-        match label {
-            PAPER_PROFILE_DEFAULT => return PaperAuditProfile::default_profile(),
-            PAPER_PROFILE_TRUST_SOURCE => return PaperAuditProfile::trust_source(),
-            PAPER_PROFILE_STRICT => return PaperAuditProfile::strict(),
-            _ => {}
-        }
-    }
-    match PaperAuditProfile::load_from(&cfg.audit_rules_dir()) {
-        Ok(profile) => profile,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "failed to load paper audit profile overlay; using shipped default",
-            );
-            PaperAuditProfile::default_profile()
-        }
-    }
-}
-
-/// Load the paper-side audit data set from `cfg.audit_rules_dir()`.
-/// A missing directory or malformed file is logged and the shipped
-/// default is returned.
-// Parallel implementation: runtime-audit-helpers.
-pub fn load_paper_audit_data(cfg: &Config) -> PaperAuditData {
-    match PaperAuditData::load_from(&cfg.audit_rules_dir()) {
-        Ok(data) => data,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "failed to load paper audit data overlay; using shipped default",
-            );
-            PaperAuditData::default_data()
-        }
+/// control-plane entry point runs [`require_known_profile`] against the
+/// kind's built-in set before calling this, so a name that came off
+/// the wire is either a built-in or already refused.
+pub fn load_audit_profile<P: AuditProfileTable>(cfg: &Config, name: Option<&str>) -> P {
+    match name.and_then(P::built_in) {
+        Some(named) => named,
+        None => load_table(cfg),
     }
 }
 
@@ -235,7 +248,7 @@ mod tests {
             "audit_profile.local.toml",
             "schema_version = 1\n\n[year]\nmin = 1100\nmax = 2200\n",
         )]);
-        let loaded = load_audit_profile(&cfg, None);
+        let loaded: AuditProfile = load_audit_profile(&cfg, None);
         assert_eq!((loaded.year.min, loaded.year.max), (1100, 2200));
         assert_ne!(
             loaded,
@@ -249,7 +262,7 @@ mod tests {
         let (_tmp, cfg) =
             library_with_rules(&[("audit_profile.local.toml", "schema_version = [not toml")]);
         assert_eq!(
-            load_audit_profile(&cfg, None),
+            load_audit_profile::<AuditProfile>(&cfg, None),
             bookrack_metadata::AuditProfile::default_profile()
         );
     }
@@ -262,7 +275,7 @@ mod tests {
             "schema_version = 1\n\n[year]\nmin = 1100\nmax = 2200\n",
         )]);
         assert_eq!(
-            load_audit_profile(&cfg, Some("strict")),
+            load_audit_profile::<AuditProfile>(&cfg, Some("strict")),
             bookrack_metadata::AuditProfile::from_named("strict").expect("built-in")
         );
     }
@@ -274,7 +287,7 @@ mod tests {
             "schema_version = 1\n[publishers]\nwhitelist = [\"Acme University Press\"]\n",
         )]);
         assert_eq!(
-            load_audit_data(&cfg).publisher_whitelist,
+            load_table::<AuditData>(&cfg).publisher_whitelist,
             ["Acme University Press"]
         );
     }
@@ -282,7 +295,53 @@ mod tests {
     #[test]
     fn a_malformed_data_overlay_falls_back_to_the_shipped_default() {
         let (_tmp, cfg) = library_with_rules(&[("audit_data.toml", "[[[ not toml")]);
-        assert_eq!(load_audit_data(&cfg), AuditData::default_data());
+        assert_eq!(load_table::<AuditData>(&cfg), AuditData::default_data());
+    }
+
+    /// Every table reads its own overlay file: a paper data overlay
+    /// moves the paper data set and leaves the book's alone.
+    #[test]
+    fn a_paper_data_overlay_is_what_the_paper_table_loads() {
+        let (_tmp, cfg) = library_with_rules(&[(
+            "paper_audit_data.local.toml",
+            "schema_version = 1\nvenue_whitelist = [\"Acme Proceedings\"]\n",
+        )]);
+        assert_eq!(
+            load_table::<PaperAuditData>(&cfg).venue_whitelist,
+            ["Acme Proceedings"]
+        );
+        assert_eq!(load_table::<AuditData>(&cfg), AuditData::default_data());
+    }
+
+    /// A malformed overlay under every table's file name leaves each
+    /// table at its own shipped default.
+    #[test]
+    fn every_table_falls_back_to_its_own_default_on_a_malformed_overlay() {
+        let broken = "[[[ not toml";
+        let (_tmp, cfg) = library_with_rules(&[
+            ("audit_profile.local.toml", broken),
+            ("paper_audit_profile.local.toml", broken),
+            ("audit_data.toml", broken),
+            ("paper_audit_data.local.toml", broken),
+            ("headings.toml", broken),
+        ]);
+        assert_eq!(
+            load_audit_profile::<AuditProfile>(&cfg, None),
+            AuditProfile::default_profile()
+        );
+        assert_eq!(
+            load_audit_profile::<PaperAuditProfile>(&cfg, None),
+            PaperAuditProfile::default_profile()
+        );
+        assert_eq!(load_table::<AuditData>(&cfg), AuditData::default_data());
+        assert_eq!(
+            load_table::<PaperAuditData>(&cfg),
+            PaperAuditData::default_data()
+        );
+        assert_eq!(
+            load_table::<HeadingPatterns>(&cfg),
+            HeadingPatterns::default_patterns()
+        );
     }
 
     /// A named paper built-in wins over the library's overlay: each of
@@ -294,18 +353,18 @@ mod tests {
             "paper_audit_profile.local.toml",
             "schema_version = 1\n\n[title]\nplaceholder_check = false\n",
         )]);
-        let overlaid = load_paper_audit_profile(&cfg, None);
+        let overlaid: PaperAuditProfile = load_audit_profile(&cfg, None);
         assert!(
             !overlaid.title.placeholder_check,
             "the overlay must take effect on the unnamed profile"
         );
         assert_eq!(
-            load_paper_audit_profile(&cfg, Some("default")),
+            load_audit_profile::<PaperAuditProfile>(&cfg, Some("default")),
             PaperAuditProfile::default_profile()
         );
         assert_ne!(PaperAuditProfile::default_profile(), overlaid);
         assert_eq!(
-            load_paper_audit_profile(&cfg, Some("trust-source")),
+            load_audit_profile::<PaperAuditProfile>(&cfg, Some("trust-source")),
             PaperAuditProfile::trust_source()
         );
         assert_ne!(PaperAuditProfile::trust_source(), overlaid);

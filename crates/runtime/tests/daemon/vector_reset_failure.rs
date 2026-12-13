@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A vector reset that fails tells the caller whether resuming is the
-//! next step.
+//! A vector reset that fails tells the caller which rerun is the next
+//! step.
 //!
-//! A failure inside the reset pass leaves finished items at `Embedded`
-//! and the rest at `Extracted`, so the error's hint gains the resumed
-//! rerun after whatever step the cause itself calls for. A failure
-//! while the reset is being set up changed nothing — a resume there
-//! would skip a reset that never ran — so its hint is left alone and
-//! no run is registered.
+//! A failure while the reset re-embeds leaves finished items at
+//! `Embedded` and the rest at `Extracted`, so the error's hint gains the
+//! resumed rerun after whatever step the cause itself calls for. A
+//! failure while the reset clears the side leaves no item waiting at
+//! `Extracted`, so the hint gains the whole reset again instead. A
+//! failure while the reset is being set up changed nothing — a resume
+//! there would skip a reset that never ran — so its hint is left alone
+//! and no run is registered.
 //!
 //! A library whose index profile declares a dimension the backend does
 //! not produce is refused before the reset touches anything: the store,
 //! the stamps, and the catalog are left exactly as they were, and the
 //! refusal is caller input with no resume step.
+//!
+//! A job, a re-embed, a corpus rebuild, or a resumed reset that meets a
+//! corpus chunked under another version is repaired by its own
+//! pipeline's reset, and its failure's hint names that one. A stamps
+//! reconcile refused on the same corpus names that reset too.
 //!
 //! The daemon reads its embedder URL from the process environment, so
 //! the switch this file flips is the shared stub's and it relies on the
@@ -47,6 +54,8 @@ struct Side {
     submit: &'static str,
     reset: &'static str,
     reembed: &'static str,
+    rebuild: &'static str,
+    reconcile: &'static str,
     catalog: &'static str,
     /// The corpus database the side's stamps live in.
     corpus: &'static str,
@@ -61,6 +70,8 @@ const BOOKS: Side = Side {
     submit: "ingest.submit",
     reset: "vectors.reset",
     reembed: "vectors.reembed",
+    rebuild: "corpus.rebuild",
+    reconcile: "stamps.reconcile",
     catalog: "catalog.db",
     kind: bookrack_core::ItemKind::Book,
     corpus: "corpus.db",
@@ -72,6 +83,8 @@ const PAPERS: Side = Side {
     submit: "glean.submit",
     reset: "papers.vectors_reset",
     reembed: "papers.vectors_reembed",
+    rebuild: "papers.corpus_rebuild",
+    reconcile: "papers.stamps_reconcile",
     catalog: "papers_catalog.db",
     kind: bookrack_core::ItemKind::Paper,
     corpus: "papers_corpus.db",
@@ -409,6 +422,487 @@ async fn a_reset_that_never_started_offers_no_resume(
     );
     assert_eq!(reset_runs(&root, side)?, 0, "{}", side.reset);
     Ok(())
+}
+
+/// Submit `path` through `side` and wait for its job to end; the row.
+async fn submit_and_wait(
+    reader: &mut Reader,
+    w: &mut Writer,
+    side: Side,
+    path: &Path,
+) -> Result<Value> {
+    let resp = call(
+        reader,
+        w,
+        5,
+        side.submit,
+        json!({ "library": LIBRARY, "paths": [path] }),
+    )
+    .await?;
+    let job = resp["result"]["job_ids"][0]
+        .as_str()
+        .with_context(|| format!("no job id: {resp}"))?
+        .to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let listed = call(reader, w, 6, "queue.list", Value::Null).await?;
+        let row = listed["result"]["jobs"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(&job)))
+            .cloned()
+            .with_context(|| format!("job {job} is not listed: {listed}"))?;
+        match row["state"].as_str() {
+            Some("done" | "failed" | "cancelled" | "skipped_duplicate") => return Ok(row),
+            _ if std::time::Instant::now() > deadline => {
+                return Err(eyre!("job {job} has not ended: {row}"));
+            }
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// The side's corpus is stamped under another chunk version than this
+/// build's, so the resubmitted source fails at the embed stage. Its
+/// failure's hint names the reset of the pipeline the job ran in, the
+/// one that re-chunks that corpus, and not the other pipeline's.
+async fn a_job_meeting_another_chunk_stamp_names_its_pipelines_reset(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    let source = write_source(sources.path())?;
+    fill_one(&mut r, &mut w, side, &source).await?;
+    Corpus::open_for_write(&root.join(side.corpus))?.meta_set(CHUNK_VERSION_KEY, "9999")?;
+
+    let row = submit_and_wait(&mut r, &mut w, side, &source).await?;
+
+    assert_eq!(row["state"], "failed", "{}: {row}", side.submit);
+    let hint = row["problem"]["hint"].as_str().unwrap_or_default();
+    let (own, other) = match side.kind {
+        bookrack_core::ItemKind::Paper => (
+            "`bookrack papers vectors reset --library <name>`",
+            "`bookrack vectors reset",
+        ),
+        _ => (
+            "`bookrack vectors reset --library <name>`",
+            "`bookrack papers vectors reset",
+        ),
+    };
+    assert!(
+        hint.contains(own) && !hint.contains(other),
+        "{}: the hint names another pipeline's repair: {row}",
+        side.submit
+    );
+    assert!(!hint.contains("stamps reconcile"), "{}: {row}", side.submit);
+    Ok(())
+}
+
+/// The re-embed execute leg finds the side's corpus stamped under
+/// another chunk version and refuses before it embeds anything. The
+/// refusal's hint names the reset of the pipeline the call wrote to,
+/// and not the other pipeline's.
+async fn a_reembed_meeting_another_chunk_stamp_names_its_pipelines_reset(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
+    Corpus::open_for_write(&root.join(side.corpus))?.meta_set(CHUNK_VERSION_KEY, "9999")?;
+
+    let plan = call(
+        &mut r,
+        &mut w,
+        3,
+        side.reembed,
+        json!({ "library": LIBRARY, "dry_run": true }),
+    )
+    .await?;
+    let plan_id = plan["result"]["plan_id"]
+        .as_str()
+        .with_context(|| format!("no plan id: {plan}"))?
+        .to_string();
+    let err = error_of(
+        &mut r,
+        &mut w,
+        4,
+        side.reembed,
+        json!({ "library": LIBRARY, "yes": true, "plan_id": plan_id }),
+    )
+    .await?;
+
+    let hint = err["data"]["hint"].as_str().unwrap_or_default();
+    let (own, other) = match side.kind {
+        bookrack_core::ItemKind::Paper => (
+            "`bookrack papers vectors reset --library <name>`",
+            "`bookrack vectors reset",
+        ),
+        _ => (
+            "`bookrack vectors reset --library <name>`",
+            "`bookrack papers vectors reset",
+        ),
+    };
+    assert!(
+        hint.contains(own) && !hint.contains(other),
+        "{}: the hint names another pipeline's repair: {err}",
+        side.reembed
+    );
+    Ok(())
+}
+
+/// The corpus rebuild's execute leg finds the side's corpus stamped
+/// under another chunk version once the trees are rebuilt: stamping it
+/// from the vectors on disk refuses, and so does re-embedding with
+/// `include_vectors`. Either refusal's hint names the reset of the
+/// pipeline the call wrote to, and not the other pipeline's.
+async fn a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
+    Corpus::open_for_write(&root.join(side.corpus))?.meta_set(CHUNK_VERSION_KEY, "9999")?;
+
+    for include_vectors in [false, true] {
+        let plan = call(
+            &mut r,
+            &mut w,
+            3,
+            side.rebuild,
+            json!({ "library": LIBRARY, "dry_run": true, "include_vectors": include_vectors }),
+        )
+        .await?;
+        let plan_id = plan["result"]["plan_id"]
+            .as_str()
+            .with_context(|| format!("no plan id: {plan}"))?
+            .to_string();
+        let err = error_of(
+            &mut r,
+            &mut w,
+            4,
+            side.rebuild,
+            json!({ "library": LIBRARY, "yes": true, "plan_id": plan_id }),
+        )
+        .await?;
+
+        let hint = err["data"]["hint"].as_str().unwrap_or_default();
+        let (own, other) = match side.kind {
+            bookrack_core::ItemKind::Paper => (
+                "`bookrack papers vectors reset --library <name>`",
+                "`bookrack vectors reset",
+            ),
+            _ => (
+                "`bookrack vectors reset --library <name>`",
+                "`bookrack papers vectors reset",
+            ),
+        };
+        assert!(
+            hint.contains(own) && !hint.contains(other),
+            "{} (include_vectors {include_vectors}): the hint names another pipeline's repair: \
+             {err}",
+            side.rebuild
+        );
+    }
+    Ok(())
+}
+
+/// A stamps reconcile finds the side's corpus stamped under another
+/// chunk version and refuses before it writes. The refusal reaches the
+/// classifier without a pipeline's wrapper, so its hint names the book
+/// reset with the paper one beside it; the reset of the corpus the call
+/// wrote to is among them, and the hint does not send the caller back
+/// to the reconcile that refused.
+async fn a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
+    Corpus::open_for_write(&root.join(side.corpus))?.meta_set(CHUNK_VERSION_KEY, "9999")?;
+
+    let err = error_of(
+        &mut r,
+        &mut w,
+        3,
+        side.reconcile,
+        json!({ "library": LIBRARY }),
+    )
+    .await?;
+
+    let hint = err["data"]["hint"].as_str().unwrap_or_default();
+    let own = match side.kind {
+        bookrack_core::ItemKind::Paper => "`bookrack papers vectors reset --library <name>`",
+        _ => "`bookrack vectors reset --library <name>`",
+    };
+    assert!(
+        hint.contains(own),
+        "{}: the hint does not name this pipeline's reset: {err}",
+        side.reconcile
+    );
+    assert!(
+        !hint.contains("stamps reconcile"),
+        "{}: {err}",
+        side.reconcile
+    );
+    assert_eq!(
+        Corpus::open_read_only(&root.join(side.corpus))?.meta_get(CHUNK_VERSION_KEY)?,
+        Some("9999".to_string()),
+        "{}: the refused reconcile moved the stamp",
+        side.reconcile
+    );
+    Ok(())
+}
+
+/// A resumed reset finds an item waiting at `Extracted` in a corpus
+/// stamped under another chunk version, and stops before it embeds
+/// anything. The failure's hint names the reset of the pipeline the
+/// call wrote to, and not the other pipeline's, ahead of the resumed
+/// rerun.
+async fn a_resumed_reset_meeting_another_chunk_stamp_names_its_pipelines_reset(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
+    {
+        let catalog = Catalog::open_for_write_unbacked(&root.join(side.catalog))?;
+        let waiting = catalog
+            .intakes_with_status(side.kind, IntakeStatus::Embedded)?
+            .first()
+            .map(|intake| intake.intake_id)
+            .with_context(|| format!("{}: nothing was filled", side.reset))?;
+        catalog.set_intake_status(side.kind, waiting, IntakeStatus::Extracted)?;
+    }
+    Corpus::open_for_write(&root.join(side.corpus))?.meta_set(CHUNK_VERSION_KEY, "9999")?;
+
+    let err = error_of(
+        &mut r,
+        &mut w,
+        4,
+        side.reset,
+        json!({ "library": LIBRARY, "resume": true }),
+    )
+    .await?;
+
+    let hint = err["data"]["hint"].as_str().unwrap_or_default();
+    let (own, other) = match side.kind {
+        bookrack_core::ItemKind::Paper => (
+            "`bookrack papers vectors reset --library <name>`",
+            "`bookrack vectors reset",
+        ),
+        _ => (
+            "`bookrack vectors reset --library <name>`",
+            "`bookrack papers vectors reset",
+        ),
+    };
+    assert!(
+        hint.contains(own) && !hint.contains(other),
+        "{}: the hint names another pipeline's repair: {err}",
+        side.reset
+    );
+    assert!(hint.contains("--resume"), "{}: {err}", side.reset);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_book_reset_meeting_another_chunk_stamp_names_the_book_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_resumed_reset_meeting_another_chunk_stamp_names_its_pipelines_reset(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_paper_reset_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_resumed_reset_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_reembed_meeting_another_chunk_stamp_names_the_book_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_reembed_meeting_another_chunk_stamp_names_its_pipelines_reset(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paper_reembed_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_reembed_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_rebuild_meeting_another_chunk_stamp_names_the_book_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paper_rebuild_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_reconcile_meeting_another_chunk_stamp_names_the_book_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paper_reconcile_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ingest_meeting_another_chunk_stamp_names_the_book_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_job_meeting_another_chunk_stamp_names_its_pipelines_reset(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_glean_meeting_another_chunk_stamp_names_the_paper_reset() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_job_meeting_another_chunk_stamp_names_its_pipelines_reset(PAPERS, sock, root)
+    })
+    .await
+}
+
+/// Takes write permission off a directory, so nothing in it can be
+/// removed, and gives it back when dropped.
+struct ReadOnlyDir(PathBuf);
+
+impl ReadOnlyDir {
+    fn new(dir: &Path) -> Result<ReadOnlyDir> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))?;
+        let guard = ReadOnlyDir(dir.to_path_buf());
+        let probe = dir.join(".write-probe");
+        if std::fs::File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return Err(eyre!(
+                "{} stayed writable: the fixture needs a user that directory permissions bind",
+                dir.display()
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for ReadOnlyDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn intakes_at(root: &Path, side: Side, status: IntakeStatus) -> Result<usize> {
+    Ok(Catalog::open_read_only(&root.join(side.catalog))?
+        .intakes_with_status(side.kind, status)?
+        .len())
+}
+
+/// The vector table cannot be removed, so the reset stops while it
+/// clears the side, before any item is put back to `Extracted`: a
+/// resume would find nothing to continue. The hint asks for the whole
+/// reset again instead, and the whole reset then restores the side.
+async fn a_reset_stopped_while_clearing_asks_for_the_whole_reset_again(
+    side: Side,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let sources = tempfile::tempdir()?;
+    fill_one(&mut r, &mut w, side, &write_source(sources.path())?).await?;
+    let table = root.join(side.lancedb).join("chunks.lance");
+    let locked = ReadOnlyDir::new(&table)?;
+    let err = error_of(
+        &mut r,
+        &mut w,
+        3,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await;
+    drop(locked);
+    let err = err?;
+
+    assert_eq!(
+        intakes_at(&root, side, IntakeStatus::Extracted)?,
+        0,
+        "{}: the reset stopped before it put an item back: {err}",
+        side.reset
+    );
+    let hint = err["data"]["hint"].as_str().unwrap_or_default();
+    assert!(
+        !hint.contains("--resume"),
+        "{}: the hint offers a resume that would find nothing to continue: {err}",
+        side.reset
+    );
+    assert!(
+        hint.contains("run the whole reset again"),
+        "{}: {err}",
+        side.reset
+    );
+
+    let resp = call(
+        &mut r,
+        &mut w,
+        4,
+        side.reset,
+        json!({ "library": LIBRARY, "yes": true }),
+    )
+    .await?;
+    assert!(resp["error"].is_null(), "{}: {resp}", side.reset);
+    let after = side_state(&root, side).await?;
+    assert!(
+        after.stamps.iter().all(Option::is_some) && after.chunks > 0 && after.embedded == 1,
+        "{}: the whole reset restores the side: {after:?}",
+        side.reset
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vectors_reset_stopped_while_clearing_asks_for_the_whole_reset_again() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_reset_stopped_while_clearing_asks_for_the_whole_reset_again(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn papers_vectors_reset_stopped_while_clearing_asks_for_the_whole_reset_again() -> Result<()>
+{
+    with_daemon(|sock, root| {
+        a_reset_stopped_while_clearing_asks_for_the_whole_reset_again(PAPERS, sock, root)
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

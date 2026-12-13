@@ -18,7 +18,7 @@ use bookrack_embed::{Embedder, OllamaEmbedClient, Result as EmbedResult};
 use bookrack_ops::dto::{MAX_TOC_NODES, ShowTocArgs, Toc, TocNodes};
 use bookrack_ops::reads::books::{show_book, show_toc};
 use bookrack_ops::reads::papers::{show_paper, show_paper_toc};
-use bookrack_ops::{Caller, Ops, OpsError, PapersPaths};
+use bookrack_ops::{Caller, KindStores, Ops, OpsError};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -410,7 +410,10 @@ fn an_unknown_intake_is_intake_not_found() {
     let fx = Fixture::build();
     assert!(matches!(
         show_toc(&fx.ops, &Caller::cli(), 404, &ShowTocArgs::default()),
-        Err(OpsError::IntakeNotFound { intake_id: 404 })
+        Err(OpsError::IntakeNotFound {
+            intake_id: 404,
+            kind: ItemKind::Book
+        })
     ));
 }
 
@@ -472,11 +475,11 @@ async fn paper_toc_pages_with_the_same_contract() {
     )
     .with_papers(
         papers_library,
-        PapersPaths {
+        KindStores {
             corpus_db: papers_corpus_db,
             catalog_db: papers_catalog_db,
             lancedb_dir: papers_lancedb,
-            papers_dir: tmp.path().join("papers"),
+            intake_dir: tmp.path().join("papers"),
         },
     );
 

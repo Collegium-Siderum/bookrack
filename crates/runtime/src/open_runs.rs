@@ -363,7 +363,7 @@ mod tests {
         let _held = RunLock::acquire(&locks, &live).expect("hold the live run's record");
         let dead = open_row(&catalog_db, "distill_build");
         seed_abandoned_record(&locks, &dead);
-        let unjudged = open_row(&catalog_db, "dryrun");
+        let unjudged = open_row(&catalog_db, "reset");
 
         let survey = survey(&cfg_at(dir.path()));
         assert_eq!(survey.runs.len(), 3);
@@ -406,7 +406,7 @@ mod tests {
         let _held = RunLock::acquire(&locks, &live).expect("hold the live run's record");
         let dead = open_row(&catalog_db, "distill_build");
         seed_abandoned_record(&locks, &dead);
-        let unjudged = open_row(&catalog_db, "dryrun");
+        let unjudged = open_row(&catalog_db, "reset");
 
         let report = close_abandoned_runs(&cfg_at(dir.path()), false);
         assert!(!report.has_failures(), "failures: {:?}", report.failures);
@@ -467,7 +467,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let catalog_db = dir.path().join("catalog.db");
         let locks = run_locks_dir(&catalog_db).expect("lock dir");
-        let dead = open_row(&catalog_db, "papers_dryrun");
+        let dead = open_row(&catalog_db, "papers_reembed");
         seed_abandoned_record(&locks, &dead);
 
         let report = close_abandoned_runs(&cfg_at(dir.path()), true);
