@@ -735,6 +735,30 @@ mod tests {
             "{kind:?}: the trail row's run id is {}",
             last.pipeline_run_id
         );
+        // A clean judgement is an `ok` row; any other a `partial` one.
+        let expected_outcome = if outcome.verdict == "clean" {
+            "ok"
+        } else {
+            "partial"
+        };
+        assert_eq!(last.outcome, expected_outcome, "{kind:?}: {last:?}");
+        // The metrics name the judgement the re-audit stored.
+        let metrics: serde_json::Value = serde_json::from_str(
+            last.metric_summary
+                .as_deref()
+                .unwrap_or_else(|| panic!("{kind:?}: the trail row has no metrics")),
+        )
+        .unwrap_or_else(|e| panic!("{kind:?}: the metrics are not JSON: {e}: {last:?}"));
+        assert_eq!(metrics["verdict"], outcome.verdict.as_str(), "{kind:?}");
+        assert_eq!(
+            metrics["confidence"],
+            outcome.confidence.as_str(),
+            "{kind:?}"
+        );
+        assert!(
+            metrics["fields"].as_u64().is_some_and(|n| n > 0),
+            "{kind:?}: {metrics}"
+        );
     }
 
     #[test]

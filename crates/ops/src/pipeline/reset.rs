@@ -1121,6 +1121,20 @@ mod tests {
             "expected embed error, got {err:?}"
         );
         assert_eq!(err.stage, ResetStage::Rebuilding, "{err:?}");
+        // Reported up, the failure names the stage it stopped in above
+        // its cause.
+        let report = interrupted::<K>(err);
+        assert_eq!(
+            report.downcast_ref::<ResetInterrupted>(),
+            Some(&ResetInterrupted::WhileRebuilding),
+            "{report:?}"
+        );
+        let chain = error_chain(report.as_ref());
+        assert!(
+            chain.starts_with("reset did not finish: "),
+            "{:?}: {chain}",
+            K::KIND
+        );
 
         // After failure: stamps cleared, table dropped, every intake
         // back to Extracted (the first intake's embed didn't even probe

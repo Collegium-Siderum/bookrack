@@ -668,6 +668,63 @@ mod tests {
 
     /// A count that reaches the dry-run output but not the fingerprint
     /// is a table the drift check cannot see between two RPCs.
+    /// A plan counts the vector rows the item's partition holds, and
+    /// reports an envelope, or a paper's source PDF, that is not on disk
+    /// as absent.
+    #[tokio::test]
+    async fn a_plan_counts_the_vector_rows_and_reports_absent_files() {
+        for kind in KINDS {
+            let (_tmp, cfg) = empty_root();
+            let (intake_id, envelope) = seed(&cfg, kind, "sha-counted");
+            let stores = stores(&cfg, kind);
+            let missing_pdf = stores.intake_dir.join("never-archived.pdf");
+            Catalog::open_for_write_unbacked(&stores.catalog_db)
+                .expect("catalog")
+                .set_source_pdf_path(kind, intake_id, &missing_pdf.to_string_lossy())
+                .expect("source pdf path");
+            let partition = PartitionIdx::new(intake_id);
+            let rows: Vec<bookrack_vectors::ChunkRow> = (1..=3)
+                .map(|offset| {
+                    let node = partition.node_id(offset).expect("offset in range");
+                    bookrack_vectors::ChunkRow {
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        text: format!("chunk {offset}"),
+                        start_node_id: node,
+                        start_char_offset: 0,
+                        end_node_id: node,
+                        end_char_offset: 7,
+                        norm_chunk_sha256: format!("sha-o{offset}"),
+                    }
+                })
+                .collect();
+            ChunkStore::open_for_write(&stores.lancedb_dir, 4)
+                .await
+                .expect("vector store")
+                .append(&rows)
+                .await
+                .expect("seed rows");
+
+            let present = plan_remove(&cfg, kind, &by_id(intake_id))
+                .await
+                .expect("plan");
+            std::fs::remove_file(&envelope).expect("remove envelope");
+            let absent = plan_remove(&cfg, kind, &by_id(intake_id))
+                .await
+                .expect("plan");
+
+            assert_eq!(present.vector_rows, Some(3), "{kind:?}");
+            assert!(present.envelope_exists, "{kind:?}");
+            assert!(!absent.envelope_exists, "{kind:?}");
+            match kind {
+                ItemKind::Paper => {
+                    let pdf = absent.source_pdf.as_ref().expect("a paper plans its PDF");
+                    assert!(!pdf.exists, "{kind:?}: {pdf:?}");
+                }
+                _ => assert!(absent.source_pdf.is_none(), "{kind:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_plan_fingerprint_covers_the_paper_audit_projection() {
         for kind in KINDS {

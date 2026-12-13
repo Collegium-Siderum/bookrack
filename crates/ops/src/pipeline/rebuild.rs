@@ -1045,6 +1045,48 @@ mod tests {
         assert_eq!(report.rebuilt, vec![stale], "{:?}", K::KIND);
     }
 
+    /// A plan asked for stale intakes only keeps those whose extraction
+    /// is at another extractor version; asked for all, it keeps both.
+    #[test]
+    fn a_stale_only_plan_keeps_the_stale_intakes_alone() {
+        stale_only_plan_keeps_the_stale_intakes::<IngestError>();
+        stale_only_plan_keeps_the_stale_intakes::<GleanError>();
+    }
+
+    fn stale_only_plan_keeps_the_stale_intakes<K: Fixture>() {
+        let (tmp, cfg) = empty_root();
+        let stores = KindStores::from_config(&cfg, K::KIND).expect("a kind with stores");
+        let (fresh, stale) = {
+            let mut catalog =
+                Catalog::open_for_write_unbacked(&stores.catalog_db).expect("catalog");
+            let fresh = seed_rebuildable::<K>(
+                &mut catalog,
+                tmp.path(),
+                "sha-fresh",
+                IntakeStatus::Embedded,
+            );
+            catalog
+                .set_extraction(K::KIND, fresh, "txt", EXTRACTOR_VERSION)
+                .expect("stamp fresh");
+            let stale = seed_rebuildable::<K>(
+                &mut catalog,
+                tmp.path(),
+                "sha-stale",
+                IntakeStatus::Embedded,
+            );
+            catalog
+                .set_extraction(K::KIND, stale, "txt", EXTRACTOR_VERSION + 99)
+                .expect("stamp stale");
+            (fresh, stale)
+        };
+
+        let all = plan_rebuild(&cfg, K::KIND, None, false).expect("plan");
+        let stale_only = plan_rebuild(&cfg, K::KIND, None, true).expect("plan");
+
+        assert_eq!(all.rebuilt, vec![fresh, stale], "{:?}", K::KIND);
+        assert_eq!(stale_only.rebuilt, vec![stale], "{:?}", K::KIND);
+    }
+
     #[test]
     fn missing_and_mismatched_envelopes_land_in_their_buckets() {
         missing_and_mismatched_land_in_their_buckets::<IngestError>();

@@ -2016,6 +2016,10 @@ mod tests {
         // The chunk planner runs unless explicitly skipped.
         let chunks = rec.chunks.expect("chunks ran");
         assert!(chunks.count >= 1, "{chunks:?}");
+        assert!(
+            chunks.max_chars > 0 && chunks.total_chars >= chunks.max_chars,
+            "the total counts every chunk's characters: {chunks:?}"
+        );
         // The metadata audit produces some field rows even on a minimal file.
         assert!(!rec.audit_fields.as_deref().unwrap_or_default().is_empty());
         assert!(rec.verdict.is_some());
@@ -2536,6 +2540,7 @@ mod tests {
                 doi: Some("10.1/abc".to_string()),
                 arxiv_id: Some("2304.00001".to_string()),
                 venue: Some("Synthetic Conference".to_string()),
+                issn: Some("0000-0000".to_string()),
                 abstract_source: Some("heading".to_string()),
                 title: Some("Synthetic Findings in Test Spaces".to_string()),
                 year: Some(2017),
@@ -2564,6 +2569,7 @@ mod tests {
         assert_eq!(s.doi_hits, 1);
         assert_eq!(s.arxiv_hits, 1);
         assert_eq!(s.venue_hits, 1);
+        assert_eq!(s.issn_hits, 1);
         assert_eq!(s.abstract_hits, 2);
         assert_eq!(s.abstract_sources.get("heading"), Some(&1));
         assert_eq!(s.abstract_sources.get("first_page_long_para"), Some(&1));
@@ -2815,5 +2821,275 @@ mod tests {
                 "{kind:?}: {events:#?}"
             );
         }
+    }
+
+    /// A walk logs a progress count at info every twentieth of its
+    /// files, short of the last: forty files count at every second one,
+    /// from 2 to 38.
+    #[test]
+    fn a_dry_run_logs_its_progress_every_twentieth_of_the_walk() {
+        const FILES: usize = 40;
+        for kind in KINDS {
+            let tmp = tempdir().expect("tempdir");
+            let cfg = Config::new(tmp.path().to_path_buf());
+            let items = tmp.path().join("items");
+            fs::create_dir_all(&items).expect("create input dir");
+            for i in 0..FILES {
+                fs::write(items.join(format!("item-{i:02}.txt")), b"A paragraph.\n")
+                    .expect("write input");
+            }
+
+            let target = module_path!()
+                .strip_suffix("::tests")
+                .expect("the module's tests");
+            let events = crate::log_capture::logged(target, || {
+                run(&cfg, kind, &items, None, false, None).expect("dry run");
+            });
+
+            let progress: Vec<_> = events
+                .iter()
+                .filter(|e| e["level"] == "INFO")
+                .filter(|e| e["fields"]["message"] == "dry run progress")
+                .collect();
+            let done: Vec<u64> = progress
+                .iter()
+                .map(|e| e["fields"]["done"].as_u64().expect("a done count"))
+                .collect();
+            assert_eq!(
+                done,
+                (1..20).map(|k| 2 * k).collect::<Vec<u64>>(),
+                "{kind:?}: {events:#?}"
+            );
+            assert!(
+                progress.iter().all(|e| e["fields"]["files"] == FILES as u64
+                    && e["fields"]["kind"] == kind.as_scope_str()),
+                "{kind:?}: {progress:#?}"
+            );
+        }
+    }
+
+    /// The broken-down time turns the year at its first second and
+    /// keeps the century rule: 2100 has no 29 February, 2000 has one.
+    #[test]
+    fn the_calendar_turns_each_year_at_its_first_second_and_keeps_the_century_rule() {
+        assert_eq!(unix_to_ymdhms(31_535_999), (1970, 12, 31, 23, 59, 59));
+        assert_eq!(unix_to_ymdhms(31_536_000), (1971, 1, 1, 0, 0, 0));
+        assert_eq!(unix_to_ymdhms(951_782_400), (2000, 2, 29, 0, 0, 0));
+        assert_eq!(unix_to_ymdhms(4_107_542_400), (2100, 3, 1, 0, 0, 0));
+    }
+
+    /// The summary counts each book's confidence and, per field, each
+    /// flag the audit raised.
+    #[test]
+    fn summarize_counts_confidence_and_flags_per_field() {
+        let dir = tempdir().expect("tempdir");
+        let path = write_html(dir.path(), "a.html", "A paragraph of prose.");
+        let report = DryrunBookReport::simulate(&path, &DryrunParams::default());
+        let confidence = report
+            .confidence
+            .clone()
+            .expect("the audit graded the book");
+        let (field, flag) = report
+            .audit_fields
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find_map(|f| f.flags.first().map(|flag| (f.field.clone(), flag.clone())))
+            .expect("the audit flagged a field");
+
+        let summary = DryrunBookReport::summarize(&[report.clone(), report]);
+
+        assert_eq!(summary.confidence.get(&confidence), Some(&2), "{summary:?}");
+        assert_eq!(
+            summary
+                .flag_counts
+                .get(&field)
+                .and_then(|flags| flags.get(&flag)),
+            Some(&2),
+            "{field} {flag}: {summary:?}"
+        );
+    }
+
+    /// Any one field the filename parser read marks the template; none
+    /// read marks nothing.
+    #[test]
+    fn any_one_filename_field_marks_the_template() {
+        assert_eq!(filename_template_label(&FilenameBiblio::default()), None);
+        let one = |set: fn(&mut FilenameBiblio)| {
+            let mut fb = FilenameBiblio::default();
+            set(&mut fb);
+            filename_template_label(&fb)
+        };
+        for (field, set) in [
+            (
+                "title",
+                (|fb| fb.title = Some("t".into())) as fn(&mut FilenameBiblio),
+            ),
+            ("author", |fb| fb.author = Some("a".into())),
+            ("year", |fb| fb.year = Some("2020".into())),
+            ("publisher", |fb| fb.publisher = Some("p".into())),
+            ("isbn", |fb| fb.isbn = Some("9780000000000".into())),
+        ] {
+            assert_eq!(one(set).as_deref(), Some("calibre"), "{field}");
+        }
+    }
+
+    /// The one report a book dry run of `input`, a directory holding one
+    /// book, writes, as JSON.
+    fn book_report_under(
+        cfg: &Config,
+        input: &Path,
+        no_chunk: bool,
+        profile: Option<&str>,
+    ) -> serde_json::Value {
+        let outcome =
+            run(cfg, ItemKind::Book, input, None, no_chunk, profile).expect("book dry run");
+        let KindDryrunOutcome::Book(outcome) = outcome else {
+            panic!("a book dry run answers with a book outcome");
+        };
+        let jsonl = fs::read_to_string(&outcome.jsonl_path).expect("read report");
+        let mut reports: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a report line"))
+            .collect();
+        assert_eq!(reports.len(), 1, "{jsonl}");
+        reports.remove(0)
+    }
+
+    /// The report's audit row for `title`.
+    fn title_row(report: &serde_json::Value) -> serde_json::Value {
+        report["audit_fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["field"] == "title")
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A book dry run grades with the library's audit data and the
+    /// profile it is named, and skips chunking when asked: each reaches
+    /// the report of the book it walks. An overlay that lists the book's
+    /// title as a placeholder word drops the extracted title before the
+    /// audit, which then finds none.
+    #[test]
+    fn a_book_dry_run_carries_the_library_data_the_named_profile_and_the_chunk_switch() {
+        const TITLED: &str = "<!doctype html><html><head><title>Zymurgy</title></head>\
+            <body><h1>Heading</h1><p>A paragraph of a book titled with a rare word.</p>\
+            </body></html>";
+        let (_plain, shipped) = library_with_rules(&[]);
+        let (_ruled, overlaid) = library_with_rules(&[(
+            "audit_data.toml",
+            "schema_version = 1\n\n[title]\nplaceholder_words = [\"zymurgy\"]\n",
+        )]);
+        for cfg in [&shipped, &overlaid] {
+            let input = cfg.data_dir().join("items");
+            fs::create_dir_all(&input).expect("create input dir");
+            fs::write(input.join("book.html"), TITLED).expect("write book");
+        }
+        let items = |cfg: &Config| cfg.data_dir().join("items");
+
+        let plain = book_report_under(&shipped, &items(&shipped), false, None);
+        let ruled = book_report_under(&overlaid, &items(&overlaid), false, None);
+        let named = book_report_under(&overlaid, &items(&overlaid), true, Some("strict"));
+
+        assert_eq!(plain["base_attrs"]["title"], "Zymurgy", "{plain:#}");
+        assert_eq!(title_row(&plain)["grade"], "medium", "{plain:#}");
+        assert!(ruled["base_attrs"]["title"].is_null(), "{ruled:#}");
+        assert_eq!(
+            title_row(&ruled),
+            serde_json::json!({ "field": "title", "grade": "missing", "flags": ["empty"] }),
+            "{ruled:#}"
+        );
+        assert_eq!(ruled["audit_profile"], "default", "{ruled:#}");
+        assert!(ruled["chunks"].is_object(), "{ruled:#}");
+        assert_eq!(named["audit_profile"], "strict", "{named:#}");
+        assert!(named["chunks"].is_null(), "{named:#}");
+    }
+
+    /// A paper dry run skips chunking when asked: the report predicts no
+    /// chunk count at all.
+    #[test]
+    fn a_paper_dry_run_skips_chunking_when_asked() {
+        let (_tmp, cfg) = library_with_rules(&[]);
+        let input = cfg.data_dir().join("items");
+        fs::create_dir_all(&input).expect("create input dir");
+        fs::write(input.join("paper.txt"), CHAPTER_MARKED).expect("write paper");
+        let report = |no_chunk: bool| {
+            let KindDryrunOutcome::Paper(outcome) =
+                run(&cfg, ItemKind::Paper, &input, None, no_chunk, None).expect("paper dry run")
+            else {
+                panic!("a paper dry run answers with a paper outcome");
+            };
+            let jsonl = fs::read_to_string(&outcome.jsonl_path).expect("read report");
+            serde_json::from_str::<DryrunPaperReport>(jsonl.lines().next().expect("one report"))
+                .expect("a report line")
+        };
+
+        assert!(report(false).predicted_chunks.is_some());
+        assert_eq!(report(true).predicted_chunks, None);
+    }
+
+    /// The paper structuring pass runs on PDFs only: in a text paper a
+    /// paragraph shaped like a figure caption stays body text. The
+    /// report gives the file's size, counts the abstract, and plans it
+    /// as one chunk.
+    #[test]
+    fn a_text_paper_skips_the_structuring_pass_and_counts_its_abstract() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("paper.txt");
+        fs::write(
+            &path,
+            "A Synthetic Paper\n\n\
+             Abstract: This synthetic abstract describes a fictional study in \
+             enough words to be picked as the abstract of the paper.\n\n\
+             Figure 1. A synthetic figure caption.\n\n\
+             The body of the paper follows the abstract in one paragraph.\n",
+        )
+        .expect("write paper");
+
+        let rec = DryrunPaperReport::simulate(&path, &DryrunPaperParams::default());
+
+        assert_eq!(rec.extract_outcome, "extracted", "{:?}", rec.error);
+        assert_eq!(rec.bytes, fs::metadata(&path).expect("paper").len());
+        assert_eq!(rec.predicted_caption_leaves, Some(0), "{rec:?}");
+        assert_eq!(rec.abstract_source.as_deref(), Some("heading"), "{rec:?}");
+        assert!(rec.abstract_chars.is_some_and(|n| n > 0), "{rec:?}");
+        assert_eq!(rec.predicted_chunks, Some(1), "{rec:?}");
+    }
+
+    /// A paper whose only body text is blank picks that blank text as
+    /// its abstract: it counts no characters and plans no chunk.
+    #[test]
+    fn a_blank_abstract_counts_no_characters_and_plans_no_chunk() {
+        let extraction = Extraction {
+            blocks: vec![body("   ")],
+            toc: bookrack_extract::Toc::default(),
+            biblio: Biblio::default(),
+            provenance: bookrack_extract::Provenance {
+                adapter: "txt".into(),
+                extractor_version: 1,
+                text_layer_quality: bookrack_extract::TextLayerQuality::BornDigital,
+                skipped_units: vec![],
+                derived_from_sha256: None,
+                partial_pages: None,
+                source_of_structure: None,
+                fallbacks: Vec::new(),
+                rule: None,
+            },
+        };
+        let mut record = DryrunPaperReport::default();
+
+        identify_and_structure(
+            Path::new("blank.txt"),
+            &extraction,
+            &DryrunPaperParams::default(),
+            &mut record,
+        )
+        .expect("structure");
+
+        assert_eq!(record.abstract_source.as_deref(), Some("first_long_para"));
+        assert_eq!(record.abstract_chars, None, "{record:?}");
+        assert_eq!(record.predicted_chunks, Some(0), "{record:?}");
     }
 }
