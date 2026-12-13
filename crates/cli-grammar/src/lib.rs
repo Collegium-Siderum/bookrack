@@ -932,7 +932,7 @@ pub enum PapersAction {
     /// Find papers by title substring, contributor, year, venue, or
     /// DOI.
     #[command(after_long_help = crate::examples![
-        "papers find --title \"Sample Title\" --library demo",
+        "papers find \"Sample Title\" --library demo",
         "papers find --contributor \"Doe, Jane\" --library demo",
     ])]
     Find(PapersFindArgs),
@@ -1509,10 +1509,34 @@ pub struct SearchArgs {
     pub top_k: Option<usize>,
 }
 
+/// The title filter of `bookrack find` and `papers find`, written as
+/// the one positional argument or as `--title`.
+///
+/// The two spellings are one filter: passing both is a conflict, and
+/// [`TitleFilter::substring`] reads whichever was given.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct TitleFilter {
+    /// Substring match against the title: the same filter as
+    /// `--title`, written without the flag.
+    #[arg(id = "title_word", value_name = "TITLE", conflicts_with = "title")]
+    pub word: Option<String>,
+    /// Substring match against the title.
+    #[arg(long)]
+    pub title: Option<String>,
+}
+
+impl TitleFilter {
+    /// The title substring the invocation passed, in either spelling.
+    pub fn substring(&self) -> Option<&str> {
+        self.word.as_deref().or(self.title.as_deref())
+    }
+}
+
 /// Filters and pagination for `bookrack find`.
 ///
 /// The flags divide in two. The shared ones name a column both
-/// catalogs carry and are sent to whichever sides the scope reaches.
+/// catalogs carry and are sent to whichever sides the scope reaches;
+/// the title, the one filter also taken positionally, is among them.
 /// The side-specific ones — `--format` on the book side, `--year` /
 /// `--venue` / `--doi` on the paper side — name a column only one
 /// catalog has, so each requires `--scope`, and the verb refuses a
@@ -1526,9 +1550,8 @@ pub struct FindArgs {
     /// Which catalogs to search. Defaults to both.
     #[arg(long, value_enum, default_value_t = Scope::All)]
     pub scope: Scope,
-    /// Substring match against the title.
-    #[arg(long)]
-    pub title: Option<String>,
+    #[command(flatten)]
+    pub title: TitleFilter,
     /// Exact-equality match against a contributor name.
     #[arg(long)]
     pub contributor: Option<String>,
@@ -1585,12 +1608,12 @@ pub struct PapersListArgs {
 }
 
 /// Filter bundle for `papers find`. Each flag maps to one filter
-/// column on the paper catalog; pass any combination.
+/// column on the paper catalog; pass any combination. The title filter
+/// is also taken positionally.
 #[derive(clap::Args, Debug, Clone)]
 pub struct PapersFindArgs {
-    /// Substring match against the paper title.
-    #[arg(long)]
-    pub title: Option<String>,
+    #[command(flatten)]
+    pub title: TitleFilter,
     /// Exact-equality match against a contributor name.
     #[arg(long)]
     pub contributor: Option<String>,
@@ -2206,7 +2229,7 @@ mod tests {
         ]);
         match cmd {
             PapersAction::Find(args) => {
-                assert_eq!(args.title.as_deref(), Some("attention"));
+                assert_eq!(args.title.substring(), Some("attention"));
                 assert_eq!(args.year.as_deref(), Some("2017"));
                 assert_eq!(args.venue.as_deref(), Some("NeurIPS"));
                 assert!(args.doi.is_none());

@@ -482,7 +482,7 @@ Three verbs read across the pipelines rather than within one:
 
 ```sh
 bookrack --library <name> list
-bookrack --library <name> find --title "Sample Title"
+bookrack --library <name> find "Sample Title"
 bookrack --library <name> search "a sample phrase"
 ```
 
@@ -499,10 +499,13 @@ whole result set.
 
 Filters on `find` divide in two. The shared ones — `--title`,
 `--contributor`, `--contributor-role`, `--language`, `--status` — name
-a column both catalogs carry. The side-specific ones name a column only
-one has: `--format` on the book side, `--year` / `--venue` / `--doi` on
-the paper side. Each of those requires `--scope`, and a scope that
-reaches the other side is refused before anything is sent:
+a column both catalogs carry; the title is also taken as the one
+positional argument, so `find "Sample Title"` is
+`find --title "Sample Title"`, and passing both is refused. The
+side-specific ones name a column only one has: `--format` on the book
+side, `--year` / `--venue` / `--doi` on the paper side. Each of those
+requires `--scope`, and a scope that reaches the other side is refused
+before anything is sent:
 
 ```console
 $ bookrack find --year 2020 --scope all

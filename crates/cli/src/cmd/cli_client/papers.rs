@@ -561,8 +561,18 @@ async fn list(args: PapersListArgs, runtime_dir: Option<PathBuf>) -> Result<()> 
 }
 
 async fn find(args: PapersFindArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare("library.find_papers", find_params(&args))?;
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let response = helpers::dispatch(&client, call).await?;
+    emit_paper_list(&response);
+    Ok(())
+}
+
+/// The `library.find_papers` parameters one invocation of `papers
+/// find` sends.
+fn find_params(args: &PapersFindArgs) -> Value {
     let mut params = json!({
-        "title_substring": args.title,
+        "title_substring": args.title.substring(),
         "contributor_name": args.contributor,
         "contributor_role": args.contributor_role,
         "year": args.year,
@@ -580,11 +590,7 @@ async fn find(args: PapersFindArgs, runtime_dir: Option<PathBuf>) -> Result<()> 
     if !args.status.is_empty() {
         params["statuses"] = Value::from(args.status.clone());
     }
-    let call = prepare("library.find_papers", params)?;
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let response = helpers::dispatch(&client, call).await?;
-    emit_paper_list(&response);
-    Ok(())
+    params
 }
 
 async fn show(intake_id: i64, runtime_dir: Option<PathBuf>) -> Result<()> {
@@ -804,6 +810,46 @@ mod tests {
             "page_count": 14,
             "byte_size": 402_137,
         })
+    }
+
+    /// The `papers find` arguments one command line parses to, through
+    /// the binary's own grammar.
+    fn parse_find(argv: &[&str]) -> Result<PapersFindArgs, clap::Error> {
+        use clap::Parser;
+        let cli =
+            crate::Cli::try_parse_from(std::iter::once("bookrack").chain(argv.iter().copied()))?;
+        match cli.command {
+            crate::Command::Papers {
+                action: PapersAction::Find(args),
+            } => Ok(args),
+            _ => panic!("{argv:?} parsed as another command"),
+        }
+    }
+
+    /// A bare word after `papers find` is the title filter: the method
+    /// is sent exactly what `--title` with the same word sends it.
+    #[test]
+    fn a_bare_word_is_the_title_filter() {
+        let bare = parse_find(&["papers", "find", "attention"])
+            .expect("papers find takes the title as its positional argument");
+        let flagged =
+            parse_find(&["papers", "find", "--title", "attention"]).expect("--title parses");
+        let params = find_params(&bare);
+        assert_eq!(params["title_substring"], json!("attention"), "{params}");
+        assert_eq!(params, find_params(&flagged));
+    }
+
+    /// The bare word and `--title` together are refused as a conflict
+    /// rather than one silently winning over the other.
+    #[test]
+    fn a_bare_word_and_the_title_flag_conflict() {
+        let refused = parse_find(&["papers", "find", "attention", "--title", "sampler"])
+            .expect_err("two titles in one invocation");
+        assert_eq!(
+            refused.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{refused}"
+        );
     }
 
     #[test]

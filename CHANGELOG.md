@@ -10,6 +10,10 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Added
 
+- **`bookrack find` and `bookrack papers find` take the title as a
+  positional argument.** `bookrack find "Sample Title"` is `bookrack
+  find --title "Sample Title"`: the two spellings are one filter, and an
+  invocation passing both is refused.
 - **The control plane's `metadata.reopen` returns a book's review row
   to `pending`.** The paper side's `papers.metadata.reopen` had no book
   counterpart: a book once acknowledged, approved, or rejected could

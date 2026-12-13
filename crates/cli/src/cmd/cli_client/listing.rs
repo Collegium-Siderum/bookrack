@@ -325,20 +325,20 @@ fn refuse_filters_off_their_side(scope: Scope, args: &FindArgs) -> Result<(), Bo
 /// an error.
 fn find_params(kind: ItemKind, args: &FindArgs) -> Value {
     let mut params = Map::new();
-    let mut put = |key: &str, value: Option<&String>| {
+    let mut put = |key: &str, value: Option<&str>| {
         if let Some(value) = value {
-            params.insert(key.to_string(), Value::from(value.as_str()));
+            params.insert(key.to_string(), Value::from(value));
         }
     };
-    put("title_substring", args.title.as_ref());
-    put("contributor_name", args.contributor.as_ref());
-    put("contributor_role", args.contributor_role.as_ref());
+    put("title_substring", args.title.substring());
+    put("contributor_name", args.contributor.as_deref());
+    put("contributor_role", args.contributor_role.as_deref());
     match kind {
-        ItemKind::Book => put("format", args.format.as_ref()),
+        ItemKind::Book => put("format", args.format.as_deref()),
         ItemKind::Paper => {
-            put("year", args.year.as_ref());
-            put("venue_substring", args.venue.as_ref());
-            put("doi", args.doi.as_ref());
+            put("year", args.year.as_deref());
+            put("venue_substring", args.venue.as_deref());
+            put("doi", args.doi.as_deref());
         }
         // No method filters reference rows; `sides` never yields it.
         ItemKind::Reference => {}
@@ -601,6 +601,7 @@ mod tests {
     use std::str::FromStr;
 
     use bookrack_cli::render::OutputMode;
+    use bookrack_cli_grammar::TitleFilter;
     use bookrack_runtime::control::methods::method_signatures;
 
     use super::super::papers::paper_list_output;
@@ -981,7 +982,10 @@ mod tests {
     fn every_filter() -> FindArgs {
         FindArgs {
             scope: Scope::All,
-            title: Some("t".into()),
+            title: TitleFilter {
+                word: None,
+                title: Some("t".into()),
+            },
             contributor: Some("c".into()),
             contributor_role: Some("editor".into()),
             language: vec!["en".into()],
@@ -1038,6 +1042,49 @@ mod tests {
         assert_eq!(paper.get("statuses"), Some(&json!(["ready"])));
     }
 
+    /// The `find` arguments one command line parses to, through the
+    /// binary's own grammar.
+    fn parse_find(argv: &[&str]) -> Result<FindArgs, clap::Error> {
+        use clap::Parser;
+        let cli =
+            crate::Cli::try_parse_from(std::iter::once("bookrack").chain(argv.iter().copied()))?;
+        match cli.command {
+            crate::Command::Find(args) => Ok(args),
+            _ => panic!("{argv:?} parsed as another command"),
+        }
+    }
+
+    /// A bare word after `find` is the title filter: each side is sent
+    /// exactly what `--title` with the same word sends it.
+    #[test]
+    fn a_bare_word_is_the_title_filter() {
+        let bare = parse_find(&["find", "Kafka"])
+            .expect("find takes the title as its positional argument");
+        let flagged = parse_find(&["find", "--title", "Kafka"]).expect("find --title parses");
+        for kind in [ItemKind::Book, ItemKind::Paper] {
+            let params = find_params(kind, &bare);
+            assert_eq!(
+                params.get("title_substring"),
+                Some(&json!("Kafka")),
+                "{kind:?} side: {params}"
+            );
+            assert_eq!(params, find_params(kind, &flagged), "{kind:?} side");
+        }
+    }
+
+    /// The bare word and `--title` together are refused as a conflict
+    /// rather than one silently winning over the other.
+    #[test]
+    fn a_bare_word_and_the_title_flag_conflict() {
+        let refused = parse_find(&["find", "Kafka", "--title", "Trial"])
+            .expect_err("two titles in one invocation");
+        assert_eq!(
+            refused.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{refused}"
+        );
+    }
+
     /// A filter nobody passed is absent from the parameters rather
     /// than sent as null or as an empty list. An empty `statuses`
     /// array is a filter matching nothing, which is not what "no
@@ -1046,7 +1093,7 @@ mod tests {
     fn an_unused_filter_is_not_sent_at_all() {
         let args = FindArgs {
             scope: Scope::All,
-            title: None,
+            title: TitleFilter::default(),
             contributor: None,
             contributor_role: None,
             language: Vec::new(),

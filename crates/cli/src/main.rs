@@ -393,7 +393,7 @@ enum Command {
     /// side and `--year` / `--venue` / `--doi` the paper side, so each
     /// of those requires `--scope` naming the side that has it.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "find --title \"Sample Title\" --library demo",
+        "find \"Sample Title\" --library demo",
         "find --year 2020 --scope paper --library demo",
         "find --scope book --awaiting-text --library demo",
     ])]
