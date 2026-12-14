@@ -656,11 +656,20 @@ entry.
   `params.limit` optionally caps the jobs slice. Each `jobs` entry is
   the persisted row: `{ id, library, kind, priority, op,
   state, queued_at, started_at, finished_at, error, problem,
-  merged_into }`. The persistent queue schema is `v9`.
+  merged_into, result? }`. The persistent queue schema is `v10`.
   `op` says what the job does and holds everything only that operation
   reads — `{ type: "ingest", path, force, audit_profile, input }` for
   an ingest — so a client reads the source
-  path at `op.path`. `input` says what that path is: `{ type: "file" }`
+  path at `op.path`. Every other `type` is a maintenance job on the
+  derived layers of the row's `kind`, and reads no file:
+  `vectors_rebuild` (`{ index_kind, num_partitions, num_sub_vectors,
+  num_bits, nprobes, refine_factor }`, each `null` for the configured
+  value), `vectors_drop`, `vectors_reembed` (`{ pinned_ids }`),
+  `vectors_reset` (`{ resume }`), `corpus_rebuild` (`{ pinned_ids,
+  include_vectors }`), `stamps_reconcile`, and `remove` (`{ intake_id,
+  expected_fingerprint }`). A `done` maintenance job carries `result`,
+  the reply the same operation gives outside the queue; the key is
+  absent on every other row. `input` says what that path is: `{ type: "file" }`
   for a source the pipeline extracts directly, or `{ type: "rule",
   source_pdf, allow_partial }` for a rule file describing how plain-text
   members make up one book, where `source_pdf` is the scan the text
@@ -672,7 +681,16 @@ entry.
   diagnostic the error envelope's `message` and `data` make for the same
   error on a write RPC — when the daemon recognised the failure's type;
   `problem` is `null` otherwise, and on every row a document before
-  schema 7 wrote. `schema_version` is what
+  schema 7 wrote. A row the daemon left `running` when it stopped is
+  settled when the queue worker starts: an ingest goes back to
+  `pending` and runs again, while a maintenance job is marked `failed`
+  and is not run again on its own, since it may have stopped halfway
+  through dropping or rewriting a store. Its `problem` names the
+  library and the operation, and its hint the step that finishes the
+  work: a fresh `vectors reset` on that side for a reset, a fresh
+  `remove` of the same item for a removal, whose confirmed fingerprint
+  the interrupted run has already changed, and `queue retry --job` for
+  the rest. `schema_version` is what
   the document on disk records; `binary_schema_version` is what the
   serving daemon reads. The first is at or below the second — a document
   above it is refused at start-up, so a daemon serving this call never
@@ -691,7 +709,11 @@ entry.
   `failed`, `needs_ocr`, `cancelled` and selects every row in that
   state; `job_id` is an id or a part of one, matched anywhere in the
   id as `ingest.cancel` matches it, that must resolve to one row, which
-  must be in one of those three states. Each selected row whose library
+  must be in one of those three states. A `state` selection leaves a
+  maintenance job as it was and holds it, since retrying one reruns a
+  confirmed and often destructive operation; a `job_id` retries one
+  like any other row, without the confirmation the operation took when
+  it was queued. Each other selected row whose library
   is mounted is flipped back
   to `pending` in place — same id, same position, same submit-time
   flags — with `started_at`, `finished_at`, `error`, `problem`, and
@@ -699,8 +721,10 @@ entry.
   submission. A selected row whose library is not mounted — skipped at
   bring-up or unmounted since — is held: left exactly as it was, error
   and problem included, since a rerun could only fail on the library.
-  `retried` lists the full ids flipped and `held` one `{ id, library }`
-  per row held, each in queue order; a `state` that matches no row
+  `retried` lists the full ids flipped and `held` one `{ id, library,
+  reason }` per row held, each in queue order, where `reason` is
+  `maintenance` or `library_not_mounted`; a maintenance job is held as
+  `maintenance` whatever its library. A `state` that matches no row
   returns two empty lists. `paused` mirrors
   the queue flag: a paused queue holds the rows until `queue.resume`.
   The queue spans libraries, so the reply carries no top-level `library`.
@@ -926,7 +950,10 @@ entry.
   carries the one job's id in `job_ids`.
 - `ingest.cancel` — `{ job_id }` → `{ ok: true, job_id }`. Marks the
   one pending or running job whose id contains `job_id` as cancelled:
-  the full id or any part of it, matched anywhere. A UUIDv7 leads with
+  the full id or any part of it, matched anywhere. A pending job then
+  never runs. A running job, ingest or maintenance, is not
+  interrupted: it runs to its end, and the row then records how it
+  ended, overwriting `cancelled`. A UUIDv7 leads with
   its millisecond timestamp, so jobs queued within the same minute
   share their leading characters and a part of the random tail is what
   tells them apart. A `job_id` that matches no pending or running job,
@@ -1576,7 +1603,10 @@ It also carries the six identity fields of `daemon.version` —
 control-plane client can tell they are talking to the same daemon.
 `session.queue_status` counts the whole queue by state, as `queue.list`
 does in its `summary`, and lists the ten most recently enqueued jobs,
-optionally only those in one `state`; the control plane does not serve
+optionally only those in one `state`. Each listed job names its
+operation in `op` — `ingest`, or a maintenance operation such as
+`vectors_reset`, the `op.type` of its `queue.list` row — and carries
+`path` only for an ingest; the control plane does not serve
 the name, and a call to it there is answered `-32601` naming
 `queue.list`.
 

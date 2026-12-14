@@ -249,10 +249,19 @@ it.
 Some version dimensions move without invalidating anything on disk, so
 they carry no runbook step:
 
-- **Queue document schema** (`QUEUE_SCHEMA_VERSION`, now `9`) — the
-  persistent ingest queue is versioned on its own track. An older
+- **Queue document schema** (`QUEUE_SCHEMA_VERSION`, now `10`) — the
+  persistent job queue is versioned on its own track. An older
   document loads in a newer binary, and the first write (with a queue
   worker, the worker's start-up save) rewrites it at the newer version.
+  Version 10 lets `op` name a maintenance operation on a library's
+  derived layers — `vectors_rebuild`, `vectors_drop`,
+  `vectors_reembed`, `vectors_reset`, `corpus_rebuild`,
+  `stamps_reconcile`, `remove` — beside `ingest`, and gives a finished
+  maintenance job a `result`; a version 9 document loads unchanged. A
+  maintenance job the daemon was running when it stopped is marked
+  `failed` at the next start instead of being run again, with a hint
+  naming the command that finishes the work, and `bookrack queue
+  retry` without `--job` leaves maintenance jobs where they are.
   Version 9 drops `hold_for_metadata` from `op`. A version 8 or earlier
   document loads with one change for the hold: a job queued with it
   that the worker would run on its own — pending, or running when the
@@ -760,6 +769,19 @@ by `source` or `actor_detail` matches both `cli` and `control_plane`.
 
 Nothing on disk goes stale and there is no refresh command.
 
+## Diagnose bundle schema 8
+
+`manifest.json` moved from 7 to 8 because the shape of one file
+changed: `queue/queue.json` now holds each job in the version 10 shape
+of the queue document, whose `op` may name a maintenance operation
+instead of `ingest`, with no `path`, and whose finished maintenance
+jobs carry `result`. An ingest row is written as before. As with 7, the
+rows are written in this build's shape whatever version wrote the
+document on disk, and `schema_version` inside the file stays the one
+found on disk. The scrubbing contract is unchanged.
+
+Nothing on disk goes stale and there is no refresh command.
+
 ## Diagnose bundle schema 7
 
 `manifest.json` moved from 6 to 7 because the shape of one file
@@ -935,7 +957,27 @@ destructive A-D steps. A reset that stopped while it was still clearing
 the library — clearing the stamps, dropping the table, putting the
 intakes back to `Extracted` — leaves no intake waiting, so `--resume`
 finds nothing to do; run `bookrack vectors reset` again, whole. The
-error's hint names whichever of the two applies.
+error's hint names whichever of the two applies. When the daemon
+itself stopped during a reset, the reset's queue job reads `failed`
+and its hint names the whole reset, since the daemon cannot tell
+which of the two stages it stopped in.
+
+One instant of a reset leaves the library unable to mount: after the
+build stamps are cleared and before the old table is dropped. A
+daemon stopped then finds vectors without stamps at its next start,
+and reports the library not mounted because its index carries no
+build stamps; the reset's queue job reads `failed` with that reason.
+Those vectors are the ones the reset was dropping. Move
+the side's vector store aside — `lancedb/` for books, `lancedb_papers/`
+for papers, under the library's data root — then mount the library
+and run the reset again:
+
+```sh
+bookrack libraries mount <name>
+bookrack vectors reset --library <name>
+```
+
+Delete the moved directory once the reset has completed.
 
 ### What bookrack does not do
 

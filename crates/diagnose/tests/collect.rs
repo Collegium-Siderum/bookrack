@@ -416,7 +416,7 @@ fn shared_logs_fold_every_mounted_root_and_the_state_dir() {
 
     let manifest: serde_json::Value =
         serde_json::from_slice(&read_archive_file(&report.out_path, "manifest.json")).unwrap();
-    assert_eq!(manifest["schema_version"], 7, "{manifest}");
+    assert_eq!(manifest["schema_version"], 8, "{manifest}");
     assert_eq!(manifest["library"], "beta", "{manifest}");
     let env = String::from_utf8(read_archive_file(&report.out_path, "env.txt")).unwrap();
     assert!(
@@ -866,6 +866,7 @@ fn queue_document_with_one_job(data_dir: &Path) -> String {
             error: None,
             problem: None,
             merged_into: None,
+            result: None,
         }],
         ..QueueState::default()
     };
@@ -1031,6 +1032,40 @@ fn collect_snapshots_the_queue_document_and_reports_a_refused_one() {
             bookrack_diagnose::DATA_DIR_PLACEHOLDER
         )) && !path.contains("held"),
         "{path}"
+    );
+
+    // A finished maintenance job is snapshotted with its operation and
+    // the report it recorded.
+    let maintenance = serde_json::json!({
+        "schema_version": bookrack_core::queue::QUEUE_SCHEMA_VERSION,
+        "paused": false,
+        "jobs": [{
+            "id": "0190f9b0-0000-7000-8000-000000000005",
+            "library": "fixture-library",
+            "kind": "paper",
+            "priority": "normal",
+            "op": { "type": "remove", "intake_id": 7, "expected_fingerprint": "ab12" },
+            "state": "done",
+            "queued_at": "2026-01-02T03:04:05Z",
+            "started_at": "2026-01-02T03:04:06Z",
+            "finished_at": "2026-01-02T03:04:07Z",
+            "error": null,
+            "problem": null,
+            "merged_into": null,
+            "result": { "intake_id": 7, "chunks_deleted": 12 }
+        }]
+    });
+    std::fs::write(&queue_path, maintenance.to_string()).unwrap();
+    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let bytes = read_archive_file(&report.out_path, "queue/queue.json");
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let job = &snapshot["jobs"][0];
+    assert_eq!(job["op"]["type"], "remove", "{snapshot}");
+    assert_eq!(job["op"]["intake_id"], 7, "{snapshot}");
+    assert_eq!(
+        job["result"],
+        serde_json::json!({ "intake_id": 7, "chunks_deleted": 12 }),
+        "{snapshot}"
     );
 
     // A document a newer binary wrote is left alone by the daemon and

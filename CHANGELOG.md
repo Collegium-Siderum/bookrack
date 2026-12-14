@@ -582,19 +582,39 @@ release workflow extracts the matching section verbatim from this file.
   `bookrack libraries remove <name> --purge`, since nothing repairs
   the catalog in place. [UPGRADE.md](docs/UPGRADE.md) gives the two
   ways forward.
-- **The queue document moves to schema 9, and a job row holds its
+- **The queue document moves to schema 10, and a job row holds its
   operation under `op`.** `path`, `force` and `audit_profile` moved
   from the row into `op`, beside an `input` that says whether the path
   is a source file or a rule file; `hold_for_metadata` is not part of
-  it. `queue.list` and `bookrack queue list --json` report the row in
-  that shape. An earlier document is converted as it loads. A job
+  it. Beside `ingest`, `op` can name a maintenance operation on a
+  library's derived layers, which reads no file, and a finished
+  maintenance job carries `result`. `queue.list` and `bookrack queue
+  list --json` report the row in that shape. An earlier document is
+  converted as it loads. A job
   queued by `bookrack intake ocr` that had not finished loads as
   `failed`, with a hint naming `bookrack ingest --rule`, and so does a
   pending or running job queued with the metadata hold, with a hint
-  naming `bookrack queue retry`. An earlier release refuses a schema 9
+  naming `bookrack queue retry`. An earlier release refuses a schema 10
   document.
-- **The diagnose bundle manifest moves to schema 7**, because
-  `queue/queue.json` inside it carries the schema 9 rows.
+- **The diagnose bundle manifest moves to schema 8**, because
+  `queue/queue.json` inside it carries the schema 10 rows.
+- **A maintenance job the daemon was running when it stopped is not
+  run again on its own.** At the next start the queue worker marks it
+  `failed`, where a running ingest goes back to `pending`: a
+  maintenance job may have stopped halfway through dropping or
+  rewriting a store. The hint names the step that finishes the work —
+  a fresh `vectors reset` on that side, a fresh `remove` of the same
+  item, or `bookrack queue retry --job <id>` for the rest.
+- **`bookrack queue retry` without `--job` leaves maintenance jobs as
+  they are.** They are listed as held, apart from the rows held for a
+  library that is not mounted, with the retry by id that runs each;
+  `queue.retry` gives each held row a `reason`, `maintenance` or
+  `library_not_mounted`. A maintenance job failed at bring-up because
+  its library was not mounted names that retry in its hint.
+- **A queue row names what its job works on.** `bookrack queue list`
+  heads its last column `target`, the source file name of an ingest
+  or the method a maintenance job runs, and the rows of MCP
+  `session.queue_status` carry `op`, the operation's name.
 - **A dependency's source location is shown as the dependency printed
   it.** A LanceDB error names the source file it was raised in by its
   absolute path on the machine that built the binary. Since 0.13.0

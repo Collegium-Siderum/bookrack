@@ -242,6 +242,14 @@ the error it ended on: it lists such jobs under their library with the
 mount to run, and `--job` naming one is refused the same way. Mount the
 library, then retry again.
 
+Without `--job`, `queue retry` also leaves maintenance jobs — a vector
+reset, a removal, and the other operations on a library's derived
+layers — as they are, and lists them apart. Retry one by its id; it
+runs again without asking for the confirmation it took when it was
+queued. A maintenance job the daemon was running when it stopped is
+failed at the next start rather than run again, and its hint names the
+command that finishes the work.
+
 `queue wait` reads the queue once, when it attaches, and refuses up
 front when a selected job is pending on a paused queue or the daemon has
 no queue worker; `ingest` and `glean` make the same

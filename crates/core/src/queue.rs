@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Persistent ingest queue value types.
+//! Persistent job queue value types.
 //!
 //! The queue document is owned by the daemon runtime and its readers —
 //! the file format, version gate, atomic write, walker, and worker
@@ -20,7 +20,7 @@ use crate::{ItemKind, Problem};
 /// Schema version embedded in the persisted document. Bumped whenever
 /// any field shape, enum variant, or invariant changes.
 // setting: internal -- a version stamp; docs/UPGRADE.md's runbook governs a bump
-pub const QUEUE_SCHEMA_VERSION: u32 = 9;
+pub const QUEUE_SCHEMA_VERSION: u32 = 10;
 
 /// What a reader does with a persisted document, given the
 /// `schema_version` it carries.
@@ -118,12 +118,180 @@ impl JobState {
 /// What a queued job does. The row around it — id, library, kind,
 /// priority, lifecycle — is the same for every operation; everything
 /// only one operation reads sits inside its variant.
+///
+/// Every variant but [`JobOp::Ingest`] is a maintenance job: it works
+/// on the derived layers of the side the row's `kind` names — the
+/// corpus, the vector store, their build stamps — rather than taking a
+/// source in.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JobOp {
     /// Take one source into the library through the pipeline the row's
     /// `kind` names.
     Ingest(IngestJob),
+    /// Build the vector store's ANN index.
+    VectorsRebuild(VectorsRebuildJob),
+    /// Drop the vector store's ANN index.
+    VectorsDrop,
+    /// Re-embed a pinned set of items into the vector store.
+    VectorsReembed(VectorsReembedJob),
+    /// Drop the vector store and re-chunk and re-embed every item.
+    VectorsReset(VectorsResetJob),
+    /// Rebuild the corpus node tree of a pinned set of items.
+    CorpusRebuild(CorpusRebuildJob),
+    /// Probe the embedder and write the corpus build stamps.
+    StampsReconcile,
+    /// Remove one item and everything derived from it.
+    Remove(RemoveJob),
+}
+
+/// The payload of [`JobOp::VectorsRebuild`]: the index shape. Each
+/// field left `None` takes the value the library's configuration gives.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VectorsRebuildJob {
+    /// The ANN index kind.
+    pub index_kind: Option<String>,
+    /// IVF partition count.
+    pub num_partitions: Option<u32>,
+    /// PQ sub-vector count.
+    pub num_sub_vectors: Option<u32>,
+    /// PQ bits per code.
+    pub num_bits: Option<u32>,
+    /// Partitions probed per query.
+    pub nprobes: Option<u32>,
+    /// Re-ranking factor applied to the probed candidates.
+    pub refine_factor: Option<u32>,
+}
+
+/// The payload of [`JobOp::VectorsReembed`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VectorsReembedJob {
+    /// The intake ids the confirmed plan pinned.
+    pub pinned_ids: Vec<i64>,
+}
+
+/// The payload of [`JobOp::VectorsReset`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VectorsResetJob {
+    /// Keep the vectors already written and embed only the items still
+    /// waiting, instead of dropping the store first.
+    pub resume: bool,
+}
+
+/// The payload of [`JobOp::CorpusRebuild`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CorpusRebuildJob {
+    /// The intake ids the confirmed plan pinned.
+    pub pinned_ids: Vec<i64>,
+    /// Re-embed the rebuilt items as well.
+    pub include_vectors: bool,
+}
+
+/// The payload of [`JobOp::Remove`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RemoveJob {
+    /// The item to remove.
+    pub intake_id: i64,
+    /// The fingerprint of the item's derived state the confirmed plan
+    /// observed; a different one at run time refuses the removal.
+    pub expected_fingerprint: String,
+}
+
+/// Which of a library side's stores a job writes, and whether it calls
+/// the embedder. Derived from the operation alone, so a reader can judge
+/// what a job will touch before it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobFootprint {
+    /// The side's catalog: intake rows, item state, run records.
+    pub catalog: bool,
+    /// The side's corpus: the node tree and the build stamps.
+    pub corpus: bool,
+    /// The side's vector store.
+    pub vectors: bool,
+    /// Whether the job calls the embedder.
+    pub needs_embedder: bool,
+}
+
+impl JobOp {
+    /// The stable `snake_case` name of the operation: the `type` tag the
+    /// row's `op` serializes with.
+    pub fn op_name(&self) -> &'static str {
+        match self {
+            JobOp::Ingest(_) => "ingest",
+            JobOp::VectorsRebuild(_) => "vectors_rebuild",
+            JobOp::VectorsDrop => "vectors_drop",
+            JobOp::VectorsReembed(_) => "vectors_reembed",
+            JobOp::VectorsReset(_) => "vectors_reset",
+            JobOp::CorpusRebuild(_) => "corpus_rebuild",
+            JobOp::StampsReconcile => "stamps_reconcile",
+            JobOp::Remove(_) => "remove",
+        }
+    }
+
+    /// Whether the job is a maintenance job rather than an ingest.
+    pub fn is_maintenance(&self) -> bool {
+        !matches!(self, JobOp::Ingest(_))
+    }
+
+    /// The stores the operation writes and whether it embeds.
+    pub fn touches(&self) -> JobFootprint {
+        let all = JobFootprint {
+            catalog: true,
+            corpus: true,
+            vectors: true,
+            needs_embedder: true,
+        };
+        match self {
+            JobOp::Ingest(_) | JobOp::VectorsReembed(_) | JobOp::VectorsReset(_) => all,
+            JobOp::VectorsRebuild(_) | JobOp::VectorsDrop => JobFootprint {
+                vectors: true,
+                ..JobFootprint::default()
+            },
+            JobOp::CorpusRebuild(job) => JobFootprint {
+                catalog: true,
+                corpus: true,
+                vectors: job.include_vectors,
+                needs_embedder: job.include_vectors,
+            },
+            JobOp::StampsReconcile => JobFootprint {
+                corpus: true,
+                needs_embedder: true,
+                ..JobFootprint::default()
+            },
+            JobOp::Remove(_) => JobFootprint {
+                needs_embedder: false,
+                ..all
+            },
+        }
+    }
+
+    /// A short name for what a job of `kind` running this operation
+    /// works on: an ingest's source file name, or the control-plane
+    /// method of a maintenance job, with the item a removal removes. A
+    /// paper job is named by its `papers.` method, a job of any other
+    /// kind by the book method.
+    pub fn display_target(&self, kind: ItemKind) -> String {
+        let paper = kind == ItemKind::Paper;
+        let side = |book: &'static str, papers: &'static str| if paper { papers } else { book };
+        let method = match self {
+            JobOp::Ingest(ingest) => {
+                return ingest.path.file_name().map_or_else(
+                    || ingest.path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+            }
+            JobOp::VectorsRebuild(_) => side("vectors.rebuild", "papers.vectors_rebuild"),
+            JobOp::VectorsDrop => side("vectors.drop", "papers.vectors_drop"),
+            JobOp::VectorsReembed(_) => side("vectors.reembed", "papers.vectors_reembed"),
+            JobOp::VectorsReset(_) => side("vectors.reset", "papers.vectors_reset"),
+            JobOp::CorpusRebuild(_) => side("corpus.rebuild", "papers.corpus_rebuild"),
+            JobOp::StampsReconcile => side("stamps.reconcile", "papers.stamps_reconcile"),
+            JobOp::Remove(remove) => {
+                return format!("{} #{}", side("remove", "papers.remove"), remove.intake_id);
+            }
+        };
+        method.to_string()
+    }
 }
 
 /// The payload of [`JobOp::Ingest`].
@@ -224,6 +392,11 @@ pub struct QueueJob {
     /// can point the operator at the intake without a sha256 lookup.
     #[serde(default)]
     pub merged_into: Option<i64>,
+    /// What a maintenance job reported when it finished: the reply the
+    /// same operation gives when run outside the queue. Set with `Done`;
+    /// absent for every other state and for every ingest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }
 
 impl QueueJob {
@@ -231,7 +404,14 @@ impl QueueJob {
     pub fn source_path(&self) -> Option<&Path> {
         match &self.op {
             JobOp::Ingest(ingest) => Some(&ingest.path),
+            _ => None,
         }
+    }
+
+    /// A short name for what the job works on
+    /// ([`JobOp::display_target`] for the row's `kind`).
+    pub fn display_target(&self) -> String {
+        self.op.display_target(self.kind)
     }
 }
 
@@ -342,6 +522,7 @@ impl FlatQueueJob {
             error: self.error,
             problem: self.problem,
             merged_into: self.merged_into,
+            result: None,
         };
         let Some(ocr) = self.intake_ocr else {
             return retire_hold(job, hold);
@@ -352,11 +533,13 @@ impl FlatQueueJob {
         ) {
             return job;
         }
-        let JobOp::Ingest(ingest) = &job.op;
+        let ocr_output = job
+            .source_path()
+            .expect("a flat row converts to an ingest")
+            .display();
         let problem = Problem::new(OCR_PATH_REMOVED)
             .detail(format!(
-                "The job paired the OCR output {} with the scan {}.",
-                ingest.path.display(),
+                "The job paired the OCR output {ocr_output} with the scan {}.",
                 ocr.from_pdf.display()
             ))
             .hint(
@@ -434,6 +617,7 @@ impl V8QueueJob {
             error: self.error,
             problem: self.problem,
             merged_into: self.merged_into,
+            result: None,
         };
         retire_hold(job, ingest.hold_for_metadata)
     }
@@ -483,10 +667,12 @@ pub enum QueueReadError<E> {
 /// Read a persisted document that records schema version `found`,
 /// in the shape that version wrote.
 ///
-/// A document above [`QUEUE_SCHEMA_VERSION`] is refused. A version 8
-/// one holds the current rows with the metadata hold inside `op`, and
-/// one below version 8 holds flat rows; each row of either is converted
-/// to a current row. The returned state keeps `found` as its
+/// A document above [`QUEUE_SCHEMA_VERSION`] is refused. A version 9
+/// one holds current rows: rows that name no maintenance operation and
+/// carry no `result`, both of which a current row may leave out. A
+/// version 8 one holds the current rows with the metadata hold inside
+/// `op`, and one below version 8 holds flat rows; each row of either is
+/// converted to a current row. The returned state keeps `found` as its
 /// `schema_version`: reading does not relabel a document, the next
 /// write does.
 pub fn read_document<'de, D>(
@@ -705,6 +891,7 @@ mod tests {
             error: None,
             problem: None,
             merged_into: None,
+            result: None,
         }
     }
 
@@ -817,6 +1004,7 @@ mod tests {
                     error: None,
                     problem: None,
                     merged_into: Some(42),
+                    result: None,
                 }
             );
         }
@@ -1198,8 +1386,8 @@ mod tests {
         }
 
         assert_eq!(
-            QUEUE_SCHEMA_VERSION, 9,
-            "the key sets below describe version 9 of the document"
+            QUEUE_SCHEMA_VERSION, 10,
+            "the key sets below describe version 10 of the document"
         );
 
         let job = job_with("0", JobState::Pending);
@@ -1242,6 +1430,198 @@ mod tests {
         .expect("serialize");
         assert_eq!(rule["type"], "rule");
         assert_eq!(keys_of(&rule), ["allow_partial", "source_pdf", "type"]);
+
+        let finished = serde_json::to_value(QueueJob {
+            result: Some(serde_json::json!({ "intakes": 1 })),
+            ..job_with("0", JobState::Done)
+        })
+        .expect("serialize");
+        assert_eq!(finished["result"], serde_json::json!({ "intakes": 1 }));
+
+        let op_keys: Vec<(&str, Vec<String>)> = every_maintenance_op()
+            .iter()
+            .map(|op| {
+                let value = serde_json::to_value(op).expect("serialize");
+                let keys = keys_of(&value).into_iter().map(str::to_string).collect();
+                (op.op_name(), keys)
+            })
+            .collect();
+        let expected: [(&str, &[&str]); 7] = [
+            (
+                "vectors_rebuild",
+                &[
+                    "index_kind",
+                    "nprobes",
+                    "num_bits",
+                    "num_partitions",
+                    "num_sub_vectors",
+                    "refine_factor",
+                    "type",
+                ],
+            ),
+            ("vectors_drop", &["type"]),
+            ("vectors_reembed", &["pinned_ids", "type"]),
+            ("vectors_reset", &["resume", "type"]),
+            ("corpus_rebuild", &["include_vectors", "pinned_ids", "type"]),
+            ("stamps_reconcile", &["type"]),
+            ("remove", &["expected_fingerprint", "intake_id", "type"]),
+        ];
+        assert_eq!(op_keys.len(), expected.len());
+        for ((name, keys), (want_name, want_keys)) in op_keys.iter().zip(expected) {
+            assert_eq!(*name, want_name);
+            assert_eq!(keys, want_keys, "the keys of {name}");
+        }
+    }
+
+    /// One job of each maintenance operation, every payload field set to
+    /// something other than its default.
+    fn every_maintenance_op() -> [JobOp; 7] {
+        [
+            JobOp::VectorsRebuild(VectorsRebuildJob {
+                index_kind: Some("ivf_pq".to_string()),
+                num_partitions: Some(64),
+                num_sub_vectors: Some(16),
+                num_bits: Some(8),
+                nprobes: Some(20),
+                refine_factor: Some(5),
+            }),
+            JobOp::VectorsDrop,
+            JobOp::VectorsReembed(VectorsReembedJob {
+                pinned_ids: vec![3, 7],
+            }),
+            JobOp::VectorsReset(VectorsResetJob { resume: true }),
+            JobOp::CorpusRebuild(CorpusRebuildJob {
+                pinned_ids: vec![4],
+                include_vectors: true,
+            }),
+            JobOp::StampsReconcile,
+            JobOp::Remove(RemoveJob {
+                intake_id: 9,
+                expected_fingerprint: "ab12".to_string(),
+            }),
+        ]
+    }
+
+    /// A row of each maintenance operation survives a write and a read
+    /// with its payload, and so does a finished job's `result`. The
+    /// name each reports is the tag its `op` is written with, and the
+    /// ANN index kind travels as `index_kind`, apart from the row's own
+    /// `kind`.
+    #[test]
+    fn maintenance_job_ops_round_trip_with_their_payload_and_result() {
+        for (index, op) in every_maintenance_op().into_iter().enumerate() {
+            let job = QueueJob {
+                kind: ItemKind::Paper,
+                op,
+                result: Some(serde_json::json!({ "job": index })),
+                ..job_with("0", JobState::Done)
+            };
+            let json = serde_json::to_value(&job).expect("serialize");
+            assert_eq!(json["op"]["type"], job.op.op_name());
+            assert_eq!(json["kind"], "paper");
+            assert!(job.op.is_maintenance(), "{json}");
+            assert_eq!(read_row(QUEUE_SCHEMA_VERSION, json), job);
+        }
+        let rebuild = serde_json::to_value(&every_maintenance_op()[0]).expect("serialize");
+        assert_eq!(rebuild["index_kind"], "ivf_pq");
+        assert!(rebuild.get("kind").is_none(), "{rebuild}");
+
+        let ingest = JobOp::Ingest(IngestJob::file("/tmp/example.epub"));
+        assert_eq!(
+            serde_json::to_value(&ingest).expect("serialize")["type"],
+            ingest.op_name()
+        );
+        assert!(!ingest.is_maintenance());
+    }
+
+    /// A version 9 document holds current rows without a `result`; it
+    /// loads as written and keeps its version until the next write, and
+    /// a version 11 one is refused before its rows are looked at.
+    #[test]
+    fn a_version_9_document_loads_unchanged_and_version_11_is_refused() {
+        let mut row = serde_json::to_value(job_with("0", JobState::Failed)).expect("serialize");
+        row.as_object_mut().expect("an object").remove("result");
+        let document = serde_json::json!({ "schema_version": 9, "paused": false, "jobs": [row] });
+        let state = read(&document).expect("a version 9 document loads");
+        assert_eq!(state.schema_version, 9);
+        assert_eq!(state.jobs, vec![job_with("0", JobState::Failed)]);
+
+        let later = serde_json::json!({
+            "schema_version": 11, "paused": false,
+            "jobs": [{ "op": { "type": "a_later_operation" } }]
+        });
+        assert!(matches!(read(&later), Err(QueueReadError::TooNew)));
+    }
+
+    /// What each operation writes. An ingest, a re-embed, and a reset
+    /// write every store and embed; the ANN index operations touch the
+    /// vector store alone; a corpus rebuild reaches the vectors and the
+    /// embedder only when it re-embeds; a stamp reconcile probes the
+    /// embedder to write the corpus stamps; a removal deletes from every
+    /// store without embedding.
+    #[test]
+    fn each_operation_reports_the_stores_it_touches() {
+        let footprint = |catalog, corpus, vectors, needs_embedder| JobFootprint {
+            catalog,
+            corpus,
+            vectors,
+            needs_embedder,
+        };
+        let [rebuild, drop, reembed, reset, corpus, stamps, remove] = every_maintenance_op();
+        let ingest = JobOp::Ingest(IngestJob::file("/tmp/example.epub"));
+        let corpus_only = JobOp::CorpusRebuild(CorpusRebuildJob {
+            pinned_ids: vec![4],
+            include_vectors: false,
+        });
+        for (op, expected) in [
+            (ingest, footprint(true, true, true, true)),
+            (rebuild, footprint(false, false, true, false)),
+            (drop, footprint(false, false, true, false)),
+            (reembed, footprint(true, true, true, true)),
+            (reset, footprint(true, true, true, true)),
+            (corpus, footprint(true, true, true, true)),
+            (corpus_only, footprint(true, true, false, false)),
+            (stamps, footprint(false, true, false, true)),
+            (remove, footprint(true, true, true, false)),
+        ] {
+            assert_eq!(op.touches(), expected, "{}", op.op_name());
+        }
+    }
+
+    /// An ingest is shown by its source's file name; a maintenance job
+    /// by the method that runs it on its side, with the item a removal
+    /// removes.
+    #[test]
+    fn a_job_is_shown_by_its_source_or_its_method() {
+        let job = |kind, op| QueueJob {
+            kind,
+            op,
+            ..job_with("0", JobState::Pending)
+        };
+        let [_, _, reembed, reset, _, _, remove] = every_maintenance_op();
+        let ingest = JobOp::Ingest(IngestJob::file("/srv/books/example.epub"));
+        assert_eq!(job(ItemKind::Book, ingest).display_target(), "example.epub");
+        assert_eq!(
+            job(ItemKind::Book, reembed.clone()).display_target(),
+            "vectors.reembed"
+        );
+        assert_eq!(
+            job(ItemKind::Paper, reembed).display_target(),
+            "papers.vectors_reembed"
+        );
+        assert_eq!(
+            job(ItemKind::Paper, reset).display_target(),
+            "papers.vectors_reset"
+        );
+        assert_eq!(
+            job(ItemKind::Book, remove.clone()).display_target(),
+            "remove #9"
+        );
+        assert_eq!(
+            job(ItemKind::Paper, remove).display_target(),
+            "papers.remove #9"
+        );
+        assert_eq!(job(ItemKind::Paper, JobOp::VectorsDrop).source_path(), None);
     }
 
     /// A row in the current shape written while the row still carried an

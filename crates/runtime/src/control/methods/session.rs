@@ -190,6 +190,10 @@ pub struct QueueJobSummary {
     pub state: String,
     /// Library name the job runs against.
     pub library: String,
+    /// What the job does: `ingest`, or the maintenance operation it
+    /// runs, such as `vectors_reset` or `remove`; the `type` of the
+    /// row's `op` in `queue.list`.
+    pub op: String,
     /// The file the job reads; absent for a job that reads none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -512,6 +516,7 @@ pub fn queue_status(
             // `needsocr`.
             state: String::from(j.state.as_wire_str()),
             library: j.library.clone(),
+            op: String::from(j.op.op_name()),
             path: j.source_path().map(|path| format!("{}", path.display())),
             finished_at: j.finished_at,
             error: j.error.clone(),
@@ -586,6 +591,7 @@ mod tests {
             error: None,
             problem: None,
             merged_into: None,
+            result: None,
         }
     }
 
@@ -659,6 +665,44 @@ mod tests {
         let ids: Vec<&str> = failed.recent.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["job-01"]);
         assert_eq!(failed.done, 2, "the counts cover the whole queue");
+    }
+
+    /// Each recent row names its operation as `queue.list` tags the
+    /// row's `op`; a maintenance job, which reads no file, carries no
+    /// `path`.
+    #[test]
+    fn a_recent_row_names_the_operation_the_job_runs() {
+        use bookrack_core::queue::VectorsResetJob;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_method_context(dir.path(), Some("alpha"));
+        ctx.queue_state.lock().unwrap().jobs = vec![
+            job(1, JobState::Done),
+            QueueJob {
+                kind: ItemKind::Paper,
+                op: JobOp::VectorsReset(VectorsResetJob { resume: false }),
+                ..job(2, JobState::Running)
+            },
+        ];
+
+        let status = queue_status(&ctx.queue_state, &SessionQueueStatusParams::default())
+            .expect("the snapshot");
+        let list = reads::queue_list(&None, &ctx).expect("queue.list");
+        let rows = serde_json::to_value(&status.recent).expect("serialize");
+        assert_eq!(rows[0]["id"], "job-02");
+        assert_eq!(rows[0]["op"], "vectors_reset");
+        assert!(rows[0].get("path").is_none(), "{rows}");
+        assert_eq!(rows[1]["op"], "ingest");
+        assert_eq!(rows[1]["path"], "/srv/books/01.epub");
+        for row in rows.as_array().expect("an array") {
+            let listed = list["jobs"]
+                .as_array()
+                .expect("listed jobs")
+                .iter()
+                .find(|listed| listed["id"] == row["id"])
+                .expect("the row is listed");
+            assert_eq!(row["op"], listed["op"]["type"], "{row}");
+        }
     }
 
     /// A state no job can be in is refused as caller input, naming the

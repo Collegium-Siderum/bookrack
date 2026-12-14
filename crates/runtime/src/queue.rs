@@ -294,18 +294,88 @@ pub fn collect_supported_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Reset every `Running` job to `Pending` so a single-puller worker
-/// re-picks it after a crash or `kill -9`. There is no concurrency
-/// ambiguity to worry about: only one worker pulls per session, so a
-/// row left in `Running` always belongs to a session that did not
-/// complete. The book pipeline's noop-if-up-to-date check makes a
-/// resumed job cheap when the previous attempt finished its writes.
+/// Settle every job a stopped session left `Running`. There is no
+/// concurrency ambiguity to worry about: only one worker pulls per
+/// session, so a row left in `Running` always belongs to a session that
+/// did not complete.
+///
+/// An ingest goes back to `Pending`, so the worker picks it up again;
+/// the pipeline's noop-if-up-to-date check makes the rerun cheap when
+/// the previous attempt finished its writes. A maintenance job is
+/// failed through [`apply_outcome`] with [`interrupted_maintenance`]:
+/// it may have stopped halfway through dropping or rewriting a store,
+/// and running it again unattended could repeat a destructive step
+/// against what is left, so the recovery is left to an operator.
 pub fn crash_recovery_reset(state: &mut QueueState) {
+    let mut interrupted = Vec::new();
     for job in state.jobs.iter_mut() {
-        if matches!(job.state, JobState::Running) {
+        if job.state != JobState::Running {
+            continue;
+        }
+        if job.op.is_maintenance() {
+            interrupted.push((job.id.clone(), interrupted_maintenance(job)));
+        } else {
             job.state = JobState::Pending;
             job.started_at = None;
         }
+    }
+    for (id, failure) in interrupted {
+        apply_outcome(state, &id, JobOutcome::Failed(failure));
+    }
+}
+
+/// The summary and flattened text recorded on a maintenance job the
+/// daemon stopped while running.
+pub const MAINTENANCE_INTERRUPTED: &str =
+    "could not finish the maintenance job: the daemon stopped while it ran";
+
+/// The failure recorded on a maintenance job `job` that the daemon
+/// stopped while running, with the step that finishes the work.
+///
+/// A reset is finished by a fresh reset, which clears and rebuilds the
+/// whole store whatever the interrupted one left; a library the
+/// interrupted reset left unable to mount never reaches this, since
+/// bring-up fails its jobs with the reason it was not mounted before
+/// the worker starts. A removal is finished by a fresh removal: the
+/// confirmed plan pinned a fingerprint of the item's derived state,
+/// which the interrupted run has already changed, so the job itself
+/// would only be refused. Every other maintenance operation writes the
+/// same result however often it runs, so the job is retried as it
+/// stands.
+pub fn interrupted_maintenance(job: &QueueJob) -> JobFailure {
+    let command = |verb: &str| {
+        let side = if job.kind == ItemKind::Paper {
+            "papers "
+        } else {
+            ""
+        };
+        format!("`bookrack {side}{verb} --library {}`", job.library)
+    };
+    let hint = match &job.op {
+        JobOp::VectorsReset(_) => format!(
+            "Run {} to rebuild the vector store from scratch.",
+            command("vectors reset")
+        ),
+        JobOp::Remove(remove) => format!(
+            "Run {} to remove what is left of the item.",
+            command(&format!("remove {}", remove.intake_id))
+        ),
+        _ => format!(
+            "Run `bookrack queue retry --job {}` to run the job again.",
+            job.id
+        ),
+    };
+    let problem = Problem::new(MAINTENANCE_INTERRUPTED)
+        .detail(format!(
+            "The daemon stopped while job {} was running {} on library \"{}\".",
+            job.id,
+            job.display_target(),
+            job.library
+        ))
+        .hint(hint);
+    JobFailure {
+        message: MAINTENANCE_INTERRUPTED.to_string(),
+        problem: Some(problem),
     }
 }
 
@@ -319,32 +389,39 @@ pub const UNNAMED_JOB_FAILURE: &str =
 /// an empty `library` predates the field; bring-up fails it rather than
 /// guessing a library, and a finished row keeps its history.
 pub fn fail_unnamed_jobs(state: &mut QueueState) -> usize {
-    fail_jobs_against(state, "", &JobFailure::text(UNNAMED_JOB_FAILURE))
+    fail_jobs_against(state, "", |_| JobFailure::text(UNNAMED_JOB_FAILURE))
 }
 
-/// Fail every pending or running job against `library` with `failure`,
-/// through [`apply_outcome`], and return how many were failed. Bring-up
-/// calls this for a library it did not mount, so the rows read as
-/// failed with the reason instead of burning on the worker's next pull.
-pub fn fail_jobs_against(state: &mut QueueState, library: &str, failure: &JobFailure) -> usize {
-    let ids: Vec<String> = state
+/// Fail every pending or running job against `library` with what
+/// `failure` gives for it, through [`apply_outcome`], and return how
+/// many were failed. Bring-up calls this for a library it did not
+/// mount, so the rows read as failed with the reason instead of burning
+/// on the worker's next pull.
+pub fn fail_jobs_against(
+    state: &mut QueueState,
+    library: &str,
+    failure: impl Fn(&QueueJob) -> JobFailure,
+) -> usize {
+    let failed: Vec<(String, JobFailure)> = state
         .jobs
         .iter()
         .filter(|job| {
             job.library == library && matches!(job.state, JobState::Pending | JobState::Running)
         })
-        .map(|job| job.id.clone())
+        .map(|job| (job.id.clone(), failure(job)))
         .collect();
-    for id in &ids {
-        apply_outcome(state, id, JobOutcome::Failed(failure.clone()));
+    let count = failed.len();
+    for (id, failure) in failed {
+        apply_outcome(state, &id, JobOutcome::Failed(failure));
     }
-    ids.len()
+    count
 }
 
 /// Return a terminal row to `Pending` as a fresh submission: the state
-/// flips and the five fields a run writes — `started_at`,
-/// `finished_at`, `error`, `problem`, `merged_into` — are cleared. The id,
-/// position, `queued_at`, and every submit-time flag stay.
+/// flips and the six fields a run writes — `started_at`,
+/// `finished_at`, `error`, `problem`, `merged_into`, `result` — are
+/// cleared. The id, position, `queued_at`, and every submit-time flag
+/// stay.
 fn reset_for_retry(job: &mut QueueJob) {
     job.state = JobState::Pending;
     job.started_at = None;
@@ -352,6 +429,7 @@ fn reset_for_retry(job: &mut QueueJob) {
     job.error = None;
     job.problem = None;
     job.merged_into = None;
+    job.result = None;
 }
 
 /// Pick the next runnable job. Highest priority first; within the same
@@ -376,12 +454,13 @@ pub fn pull_pending(state: &mut QueueState) -> Option<QueueJob> {
     None
 }
 
-/// Success payload the runner returns to the worker loop.
+/// Success payload an ingest run returns.
 ///
-/// The worker collapses this into a [`JobOutcome`]. `needs_ocr == true`
-/// means the source has no usable text layer and was registered as a
-/// `needs_ocr` intake anchor; it maps to [`JobOutcome::NeedsOcr`].
-/// Otherwise `no_op == true` means the ingest short-circuited on an
+/// [`JobSuccess::into_outcome`] collapses this into a [`JobOutcome`].
+/// `needs_ocr == true` means the source has no usable text layer and
+/// was registered as a `needs_ocr` intake anchor; it maps to
+/// [`JobOutcome::NeedsOcr`]. Otherwise `no_op == true` means the ingest
+/// short-circuited on an
 /// already-registered source with up-to-date stamps «catalog unchanged»
 /// and maps to [`JobOutcome::SkippedDuplicate`]; a plain success maps to
 /// [`JobOutcome::Done`]. `intake_id` is the catalog row the source
@@ -405,13 +484,34 @@ impl JobSuccess {
             intake_id: None,
         }
     }
+
+    /// The outcome an ingest run that returned `self` records. A
+    /// needs-OCR or no-op success that carries no intake id records a
+    /// plain `Done`, so no terminal points at an intake it does not name.
+    pub fn into_outcome(self) -> JobOutcome {
+        match self {
+            JobSuccess {
+                needs_ocr: true,
+                intake_id: Some(intake_id),
+                ..
+            } => JobOutcome::NeedsOcr { intake_id },
+            JobSuccess {
+                needs_ocr: false,
+                no_op: true,
+                intake_id: Some(intake_id),
+            } => JobOutcome::SkippedDuplicate { intake_id },
+            JobSuccess { .. } => JobOutcome::Done { result: None },
+        }
+    }
 }
 
 /// Outcome of one job run, applied by [`apply_outcome`].
 #[derive(Debug, Clone)]
 pub enum JobOutcome {
-    /// The ingest call returned `Ok` and actually wrote to the catalog.
-    Done,
+    /// The run returned `Ok` and wrote what it was asked to: an ingest
+    /// that wrote to the catalog, or a maintenance job, whose report
+    /// rides in `result` onto [`QueueJob::result`].
+    Done { result: Option<serde_json::Value> },
     /// The ingest call returned `Ok` from the noop-if-up-to-date fast
     /// path: the source was already on file and every stamp matched,
     /// so no catalog write happened. The wrapped intake id points at
@@ -544,12 +644,14 @@ pub fn apply_outcome(state: &mut QueueState, id: &str, outcome: JobOutcome) {
         return;
     };
     job.finished_at = Some(Utc::now());
+    job.result = None;
     match outcome {
-        JobOutcome::Done => {
+        JobOutcome::Done { result } => {
             job.state = JobState::Done;
             job.error = None;
             job.problem = None;
             job.merged_into = None;
+            job.result = result;
         }
         JobOutcome::SkippedDuplicate { intake_id } => {
             job.state = JobState::SkippedDuplicate;
@@ -612,6 +714,7 @@ pub fn enqueue_files(
             error: None,
             problem: None,
             merged_into: None,
+            result: None,
         });
         ids.push(id);
     }
@@ -657,6 +760,7 @@ pub fn enqueue_rule(
         error: None,
         problem: None,
         merged_into: None,
+        result: None,
     });
     id
 }
@@ -743,12 +847,24 @@ pub enum RetryRefusal {
     LibraryNotMounted { id: String, library: String },
 }
 
-/// A row a retry selected and left as it was, because the library it
-/// is against is not mounted.
+/// A row a retry selected and left as it was, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldJob {
     pub id: String,
     pub library: String,
+    pub reason: HoldReason,
+}
+
+/// Why a state retry left a row it selected as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    /// The row is a maintenance job. A maintenance job reruns a
+    /// confirmed, often destructive, operation, so it is retried only
+    /// when named by its id.
+    Maintenance,
+    /// The library the row is against is not mounted.
+    LibraryNotMounted,
 }
 
 /// What a retry did: the full ids flipped back to `Pending`, and the
@@ -765,10 +881,12 @@ pub struct RetryOutcome {
 /// so the row reads exactly as a fresh submission. A state selection
 /// that matches no row returns an empty outcome, not an error.
 ///
-/// `mounted` says whether a row's library is served. A state selection
-/// leaves a row whose library is not served exactly as it was and
-/// reports it in [`RetryOutcome::held`]; a fragment that lands on such
-/// a row is refused as `LibraryNotMounted`, after the state check.
+/// A state selection leaves a maintenance job exactly as it was and
+/// reports it in [`RetryOutcome::held`]; a fragment retries one like any
+/// other row. `mounted` says whether a row's library is served. A state
+/// selection holds a row whose library is not served the same way; a
+/// fragment that lands on such a row is refused as `LibraryNotMounted`,
+/// after the state check.
 ///
 /// A fragment is matched against every row, whatever its state, before
 /// the state check: a fragment that lands on one `done` row is refused
@@ -786,14 +904,23 @@ pub fn retry_terminal(
             }
             let mut outcome = RetryOutcome::default();
             for job in state.jobs.iter_mut().filter(|job| job.state == *wanted) {
-                if mounted(&job.library) {
-                    reset_for_retry(job);
-                    outcome.retried.push(job.id.clone());
+                let hold = if job.op.is_maintenance() {
+                    Some(HoldReason::Maintenance)
+                } else if !mounted(&job.library) {
+                    Some(HoldReason::LibraryNotMounted)
                 } else {
-                    outcome.held.push(HeldJob {
+                    None
+                };
+                match hold {
+                    None => {
+                        reset_for_retry(job);
+                        outcome.retried.push(job.id.clone());
+                    }
+                    Some(reason) => outcome.held.push(HeldJob {
                         id: job.id.clone(),
                         library: job.library.clone(),
-                    });
+                        reason,
+                    }),
                 }
             }
             Ok(outcome)
@@ -843,7 +970,7 @@ pub async fn worker_loop<R, Fut>(
 ) -> Result<()>
 where
     R: Fn(QueueJob) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = std::result::Result<JobSuccess, JobError>> + Send,
+    Fut: Future<Output = std::result::Result<JobOutcome, JobError>> + Send,
 {
     // Crash recovery once at startup. A tick promises values
     // derivable from the on-disk document, so a failed persist
@@ -900,38 +1027,7 @@ where
         let run_result = runner(job.clone()).await;
         drop(working);
         let (outcome, pause_queue) = match run_result {
-            Ok(JobSuccess {
-                needs_ocr: true,
-                intake_id: Some(intake_id),
-                ..
-            }) => (JobOutcome::NeedsOcr { intake_id }, false),
-            Ok(JobSuccess {
-                needs_ocr: true, ..
-            }) => {
-                // A needs-OCR success without an anchor id. The book
-                // path always registers the anchor before surfacing
-                // this, so the arm only guards a future runner that
-                // omits the id; fall back to Done rather than a
-                // needs_ocr terminal with a dangling `merged_into`.
-                (JobOutcome::Done, false)
-            }
-            Ok(JobSuccess {
-                no_op: true,
-                intake_id: Some(intake_id),
-                ..
-            }) => (JobOutcome::SkippedDuplicate { intake_id }, false),
-            Ok(JobSuccess { no_op: true, .. }) => {
-                // A pipeline claimed the noop-if-up-to-date fast path
-                // without surfacing an intake id — record it as a
-                // regular Done so operators do not see a skip terminal
-                // with a dangling `merged_into = null`. The
-                // book-ingest path always produces an id on this
-                // branch; this arm is a defensive fallback for the
-                // paper/reference pipelines and any future runner
-                // that omits the id.
-                (JobOutcome::Done, false)
-            }
-            Ok(JobSuccess { no_op: false, .. }) => (JobOutcome::Done, false),
+            Ok(outcome) => (outcome, false),
             Err(err) => {
                 let pause = matches!(err, JobError::Process(_));
                 let failure = err.into_failure();
@@ -1045,15 +1141,9 @@ fn summarize_outcome(job: &QueueJob) -> JobOutcomeSummary {
 /// inferring them from `queue.tick` summaries.
 fn announce_outcome(job: &QueueJob, outcome: &JobOutcome) {
     let short: String = job.id.chars().take(8).collect();
-    let name = match job.source_path() {
-        Some(path) => path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string()),
-        None => String::new(),
-    };
+    let name = job.display_target();
     match outcome {
-        JobOutcome::Done => tracing::info!(job = %job.id, "queue: {short} {name} done"),
+        JobOutcome::Done { .. } => tracing::info!(job = %job.id, "queue: {short} {name} done"),
         JobOutcome::SkippedDuplicate { intake_id } => {
             tracing::info!(
                 job = %job.id,
@@ -1095,6 +1185,7 @@ mod tests {
             error: None,
             problem: None,
             merged_into: None,
+            result: None,
         }
     }
 
@@ -1151,7 +1242,10 @@ mod tests {
             ..QueueState::default()
         };
         let failure = JobFailure::text("library \"beta\" was not mounted at bring-up");
-        assert_eq!(fail_jobs_against(&mut queue, "beta", &failure), 2);
+        assert_eq!(
+            fail_jobs_against(&mut queue, "beta", |_| failure.clone()),
+            2
+        );
         let by_id = |id: &str| queue.jobs.iter().find(|j| j.id == id).unwrap();
         for id in ["b1", "b2"] {
             let job = by_id(id);
@@ -1478,6 +1572,7 @@ mod tests {
             error: None,
             problem: None,
             merged_into: None,
+            result: None,
         }
     }
 
@@ -1502,6 +1597,83 @@ mod tests {
         assert_eq!(state.jobs[1].state, JobState::Pending);
         assert_eq!(state.jobs[2].state, JobState::Done);
         assert_eq!(state.jobs[3].state, JobState::Failed);
+    }
+
+    /// A job of `kind` running `op` against library `alpha`.
+    fn maintenance(id: &str, kind: ItemKind, op: JobOp, state: JobState) -> QueueJob {
+        QueueJob {
+            library: "alpha".to_string(),
+            kind,
+            op,
+            ..job(id, Priority::Normal, state)
+        }
+    }
+
+    /// A running maintenance job is failed at start-up, not requeued: a
+    /// reset is finished by a fresh reset on its side, a removal by a
+    /// fresh removal of the same item, and every other operation by
+    /// retrying the job. The running ingest beside them still goes back
+    /// to pending, and rows in other states are not touched.
+    #[test]
+    fn crash_recovery_fails_running_maintenance_jobs_and_requeues_ingests() {
+        use bookrack_core::queue::{RemoveJob, VectorsReembedJob, VectorsResetJob};
+
+        let reset = JobOp::VectorsReset(VectorsResetJob { resume: false });
+        let remove = JobOp::Remove(RemoveJob {
+            intake_id: 7,
+            expected_fingerprint: "ab12".to_string(),
+        });
+        let reembed = JobOp::VectorsReembed(VectorsReembedJob {
+            pinned_ids: vec![3],
+        });
+        let mut state = QueueState {
+            schema_version: QUEUE_SCHEMA_VERSION,
+            paused: false,
+            jobs: vec![
+                job("ingest01", Priority::Normal, JobState::Running),
+                maintenance("bookrset", ItemKind::Book, reset.clone(), JobState::Running),
+                maintenance("papreset", ItemKind::Paper, reset, JobState::Running),
+                maintenance("papremov", ItemKind::Paper, remove, JobState::Running),
+                maintenance("reembed1", ItemKind::Book, reembed, JobState::Running),
+                maintenance(
+                    "pending1",
+                    ItemKind::Book,
+                    JobOp::VectorsDrop,
+                    JobState::Pending,
+                ),
+            ],
+        };
+        for job in &mut state.jobs {
+            job.started_at = Some(Utc::now());
+        }
+        crash_recovery_reset(&mut state);
+
+        assert_eq!(state.jobs[0].state, JobState::Pending);
+        assert!(state.jobs[0].started_at.is_none());
+        assert_eq!(state.jobs[5].state, JobState::Pending);
+        assert!(state.jobs[5].problem.is_none());
+
+        let hints = [
+            (1, "`bookrack vectors reset --library alpha`"),
+            (2, "`bookrack papers vectors reset --library alpha`"),
+            (3, "`bookrack papers remove 7 --library alpha`"),
+            (4, "`bookrack queue retry --job reembed1`"),
+        ];
+        for (index, command) in hints {
+            let row = &state.jobs[index];
+            assert_eq!(row.state, JobState::Failed, "{}", row.id);
+            assert!(row.finished_at.is_some(), "{}", row.id);
+            assert_eq!(row.error.as_deref(), Some(MAINTENANCE_INTERRUPTED));
+            let problem = row.problem.as_ref().expect("a recorded problem");
+            assert_eq!(problem.summary, MAINTENANCE_INTERRUPTED);
+            let detail = problem.data.detail.as_deref().expect("a detail");
+            assert!(
+                detail.contains(&row.display_target()) && detail.contains("\"alpha\""),
+                "{detail}"
+            );
+            let hint = problem.data.hint.as_deref().expect("a hint");
+            assert!(hint.contains(command), "{}: {hint}", row.id);
+        }
     }
 
     #[test]
@@ -1715,12 +1887,85 @@ mod tests {
             outcome.held,
             vec![HeldJob {
                 id: "absent01".into(),
-                library: "absent".into()
+                library: "absent".into(),
+                reason: HoldReason::LibraryNotMounted,
             }]
         );
         assert_eq!(state.jobs[1], before[1], "a held row is left as it was");
         assert_eq!(state.jobs[0].state, JobState::Pending);
         assert_eq!(state.jobs[2].state, JobState::Pending);
+    }
+
+    /// A state retry leaves a maintenance job as it was and reports it
+    /// held, ahead of the library check, while the ingest beside it is
+    /// retried; naming the job by its id retries it.
+    #[test]
+    fn a_state_retry_holds_maintenance_jobs_until_one_is_named() {
+        let mut state = QueueState {
+            schema_version: QUEUE_SCHEMA_VERSION,
+            paused: false,
+            jobs: vec![
+                job("ingest01", Priority::Normal, JobState::Failed),
+                maintenance(
+                    "stamps01",
+                    ItemKind::Book,
+                    JobOp::StampsReconcile,
+                    JobState::Failed,
+                ),
+                QueueJob {
+                    library: "absent".to_string(),
+                    ..maintenance(
+                        "drop0001",
+                        ItemKind::Paper,
+                        JobOp::VectorsDrop,
+                        JobState::Failed,
+                    )
+                },
+            ],
+        };
+        for job in &mut state.jobs {
+            job.error = Some("boom".to_string());
+            job.finished_at = Some(Utc::now());
+        }
+        let before = state.clone();
+
+        let outcome = retry_terminal(
+            &mut state,
+            &RetrySelector::State(JobState::Failed),
+            |library| library != "absent",
+        )
+        .unwrap();
+        assert_eq!(outcome.retried, vec!["ingest01"]);
+        assert_eq!(
+            outcome.held,
+            vec![
+                HeldJob {
+                    id: "stamps01".into(),
+                    library: "alpha".into(),
+                    reason: HoldReason::Maintenance,
+                },
+                HeldJob {
+                    id: "drop0001".into(),
+                    library: "absent".into(),
+                    reason: HoldReason::Maintenance,
+                },
+            ]
+        );
+        assert_eq!(
+            state.jobs[1..],
+            before.jobs[1..],
+            "held rows are left as they were"
+        );
+
+        let named = retry_terminal(
+            &mut state,
+            &RetrySelector::IdFragment("stamps01".to_string()),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(named.retried, vec!["stamps01"]);
+        assert_eq!(state.jobs[1].state, JobState::Pending);
+        assert!(state.jobs[1].error.is_none());
     }
 
     #[test]
@@ -2045,10 +2290,72 @@ mod tests {
             jobs: vec![job("xx", Priority::Normal, JobState::Running)],
         };
         state.jobs[0].error = Some("stale".to_string());
-        apply_outcome(&mut state, "xx", JobOutcome::Done);
+        apply_outcome(&mut state, "xx", JobOutcome::Done { result: None });
         assert_eq!(state.jobs[0].state, JobState::Done);
         assert!(state.jobs[0].error.is_none());
         assert!(state.jobs[0].finished_at.is_some());
+    }
+
+    /// A finished job records the report it ran to, and any later
+    /// outcome on the same row replaces it: a failure clears it, as a
+    /// retry does.
+    #[test]
+    fn apply_outcome_records_a_done_jobs_result_and_later_outcomes_clear_it() {
+        let report = serde_json::json!({ "intakes": 2, "chunks_written": 40 });
+        let mut state = QueueState {
+            schema_version: QUEUE_SCHEMA_VERSION,
+            paused: false,
+            jobs: vec![job("xx", Priority::Normal, JobState::Running)],
+        };
+        apply_outcome(
+            &mut state,
+            "xx",
+            JobOutcome::Done {
+                result: Some(report.clone()),
+            },
+        );
+        assert_eq!(state.jobs[0].result, Some(report.clone()));
+
+        apply_outcome(
+            &mut state,
+            "xx",
+            JobOutcome::Failed(JobFailure::text("boom")),
+        );
+        assert_eq!(state.jobs[0].result, None);
+
+        state.jobs[0].result = Some(report);
+        reset_for_retry(&mut state.jobs[0]);
+        assert_eq!(state.jobs[0].result, None);
+    }
+
+    /// Every shape an ingest run returns collapses to the terminal it
+    /// names, and a success that names no intake to a plain `Done`.
+    #[test]
+    fn an_ingest_success_collapses_to_the_terminal_it_names() {
+        let success = |no_op, needs_ocr, intake_id| JobSuccess {
+            no_op,
+            needs_ocr,
+            intake_id,
+        };
+        let terminal = |outcome: JobOutcome| match outcome {
+            JobOutcome::Done { result } => {
+                assert_eq!(result, None);
+                "done".to_string()
+            }
+            JobOutcome::SkippedDuplicate { intake_id } => format!("skipped {intake_id}"),
+            JobOutcome::NeedsOcr { intake_id } => format!("needs_ocr {intake_id}"),
+            JobOutcome::Failed(_) => "failed".to_string(),
+        };
+        for (given, expected) in [
+            (success(false, false, Some(1)), "done"),
+            (success(true, false, Some(2)), "skipped 2"),
+            (success(true, false, None), "done"),
+            (success(false, true, Some(3)), "needs_ocr 3"),
+            (success(true, true, Some(4)), "needs_ocr 4"),
+            (success(false, true, None), "done"),
+        ] {
+            assert_eq!(terminal(given.into_outcome()), expected, "{given:?}");
+        }
     }
 
     #[test]
@@ -2078,7 +2385,7 @@ mod tests {
     #[test]
     fn apply_outcome_success_arms_clear_problem() {
         for outcome in [
-            JobOutcome::Done,
+            JobOutcome::Done { result: None },
             JobOutcome::SkippedDuplicate { intake_id: 1 },
             JobOutcome::NeedsOcr { intake_id: 1 },
         ] {
@@ -2182,7 +2489,7 @@ mod tests {
             path,
             Arc::clone(&state),
             rx,
-            |_| async { Ok::<JobSuccess, JobError>(JobSuccess::done()) },
+            |_| async { Ok::<JobOutcome, JobError>(JobSuccess::done().into_outcome()) },
             EventStreamHandle::default(),
             Arc::new(AtomicBool::new(false)),
         ));
@@ -2215,7 +2522,7 @@ mod tests {
                 path.clone(),
                 state,
                 rx,
-                |_job| async { Ok::<JobSuccess, JobError>(JobSuccess::done()) },
+                |_job| async { Ok::<JobOutcome, JobError>(JobSuccess::done().into_outcome()) },
                 EventStreamHandle::default(),
                 Arc::new(AtomicBool::new(false)),
             ))
@@ -2279,7 +2586,7 @@ mod tests {
                 path,
                 state,
                 rx,
-                |_job| async { Ok::<JobSuccess, JobError>(JobSuccess::done()) },
+                |_job| async { Ok::<JobOutcome, JobError>(JobSuccess::done().into_outcome()) },
                 events,
                 Arc::new(AtomicBool::new(false)),
             ))
@@ -2331,7 +2638,7 @@ mod tests {
     ) -> Vec<Event>
     where
         R: Fn(QueueJob) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = std::result::Result<JobSuccess, JobError>> + Send + 'static,
+        Fut: Future<Output = std::result::Result<JobOutcome, JobError>> + Send + 'static,
     {
         use crate::control::events::{DaemonState, DaemonStateFlag};
 
@@ -2411,17 +2718,19 @@ mod tests {
         let ids = ["done", "skip", "ocr", "fail"];
         let events = drive_worker(state, &ids, |job| async move {
             match job.id.as_str() {
-                "done" => Ok(JobSuccess::done()),
+                "done" => Ok(JobSuccess::done().into_outcome()),
                 "skip" => Ok(JobSuccess {
                     no_op: true,
                     needs_ocr: false,
                     intake_id: Some(1),
-                }),
+                }
+                .into_outcome()),
                 "ocr" => Ok(JobSuccess {
                     no_op: false,
                     needs_ocr: true,
                     intake_id: Some(2),
-                }),
+                }
+                .into_outcome()),
                 _ => Err(JobError::Book(JobFailure::text("boom"))),
             }
         })
@@ -2446,7 +2755,8 @@ mod tests {
     }
 
     /// A job marked cancelled while it runs still wrote what it wrote
-    /// by the time the runner returns, and announces its library.
+    /// by the time the runner returns, announces its library, and
+    /// records how it ended.
     #[tokio::test]
     async fn worker_loop_announces_a_job_cancelled_while_it_ran() {
         let state = queue_of(vec![pending_on("ran", "lib-ran")]);
@@ -2459,7 +2769,7 @@ mod tests {
                 async move {
                     started.notify_one();
                     release.notified().await;
-                    Ok(JobSuccess::done())
+                    Ok(JobSuccess::done().into_outcome())
                 }
             }
         };
@@ -2473,6 +2783,11 @@ mod tests {
         release.notify_one();
         let events = driver.await.expect("driver task");
         assert_eq!(announcements(&events, "lib-ran").len(), 1, "{events:?}");
+        assert_eq!(
+            state.lock().unwrap().jobs[0].state,
+            JobState::Done,
+            "the row records how the run ended, not the cancellation"
+        );
     }
 
     /// A job naming no library cannot be routed and touched nothing, so
@@ -2519,7 +2834,7 @@ mod tests {
                 path,
                 state,
                 rx,
-                |_job| async { Ok::<JobSuccess, JobError>(JobSuccess::done()) },
+                |_job| async { Ok::<JobOutcome, JobError>(JobSuccess::done().into_outcome()) },
                 events,
                 Arc::new(AtomicBool::new(false)),
             ))
@@ -2599,7 +2914,7 @@ mod tests {
                     let release = Arc::clone(&release_for_runner);
                     async move {
                         release.notified().await;
-                        Ok::<JobSuccess, JobError>(JobSuccess::done())
+                        Ok::<JobOutcome, JobError>(JobSuccess::done().into_outcome())
                     }
                 },
                 events,
@@ -2667,11 +2982,14 @@ mod tests {
                 state,
                 rx,
                 |_job| async {
-                    Ok::<JobSuccess, JobError>(JobSuccess {
-                        no_op: false,
-                        needs_ocr: true,
-                        intake_id: Some(42),
-                    })
+                    Ok::<JobOutcome, JobError>(
+                        JobSuccess {
+                            no_op: false,
+                            needs_ocr: true,
+                            intake_id: Some(42),
+                        }
+                        .into_outcome(),
+                    )
                 },
                 EventStreamHandle::default(),
                 Arc::new(AtomicBool::new(false)),

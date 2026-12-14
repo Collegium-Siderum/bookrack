@@ -729,13 +729,12 @@ impl DaemonRuntime {
         //    fails is logged and the daemon comes up on the adjusted
         //    in-memory state.
         let mut adjusted = queue::fail_unnamed_jobs(&mut initial_queue_state);
-        for (library, problem) in skips.queue_failures() {
-            let failure = queue::JobFailure {
-                message: unmounted::queue_failure_message(library),
-                problem: Some(problem),
-            };
-            adjusted +=
-                queue::fail_jobs_against(&mut initial_queue_state, library.name(), &failure);
+        for failure in skips.queue_failures() {
+            adjusted += queue::fail_jobs_against(
+                &mut initial_queue_state,
+                failure.library().name(),
+                |job| failure.on(job),
+            );
         }
         if adjusted > 0
             && let Err(err) = queue::save_atomic(&mut initial_queue_state, &queue_state_path)
@@ -791,7 +790,15 @@ impl DaemonRuntime {
                                 force,
                                 audit_profile,
                                 input,
-                            }) = job.op.clone();
+                            }) = job.op.clone()
+                            else {
+                                return Err(queue::JobError::Book(queue::JobFailure::text(
+                                    format!(
+                                        "the queue worker does not run {} jobs",
+                                        job.op.op_name()
+                                    ),
+                                )));
+                            };
                             runtime.block_on(async move {
                                 if library.is_empty() {
                                     return Err(queue::JobError::Book(queue::JobFailure::text(
@@ -939,6 +946,7 @@ impl DaemonRuntime {
                                 "queue worker join: {e}"
                             )))
                         })?
+                        .map(queue::JobSuccess::into_outcome)
                     }
                 },
                 events_for_loop,

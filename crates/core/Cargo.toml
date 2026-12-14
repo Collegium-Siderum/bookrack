@@ -11,11 +11,11 @@ serde.workspace = true
 # `started_at`, `finished_at`). Round-tripped through serde as RFC 3339
 # strings.
 chrono.workspace = true
+# The report a finished maintenance job records on its queue row
+# (`QueueJob::result`), held as the JSON its operation replies with.
+serde_json.workspace = true
 # JSON Schema derives behind the `schema` feature.
 schemars = { workspace = true, optional = true }
-
-[dev-dependencies]
-serde_json.workspace = true
 
 [features]
 # Derive `schemars::JsonSchema` on the types this crate hands the

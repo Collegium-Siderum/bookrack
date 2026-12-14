@@ -557,16 +557,12 @@ mod tests {
             let mut state = ctx.queue_state.lock().expect("queue lock");
             let ids = ["alpha", "beta", "gamma"].map(|library| queue_one(&mut state, library));
             let earlier = JobFailure::text("earlier failure");
-            fail_jobs_against(&mut state, "alpha", &earlier);
-            fail_jobs_against(
-                &mut state,
-                "beta",
-                &JobFailure {
-                    message: crate::unmounted::queue_failure_message(&beta),
-                    problem: Some(beta.reason().clone()),
-                },
-            );
-            fail_jobs_against(&mut state, "gamma", &earlier);
+            fail_jobs_against(&mut state, "alpha", |_| earlier.clone());
+            fail_jobs_against(&mut state, "beta", |_| JobFailure {
+                message: crate::unmounted::queue_failure_message(&beta),
+                problem: Some(beta.reason().clone()),
+            });
+            fail_jobs_against(&mut state, "gamma", |_| earlier.clone());
             ids
         };
         (ctx, ids, dirs)
@@ -589,8 +585,8 @@ mod tests {
         assert_eq!(
             reply["held"],
             serde_json::json!([
-                { "id": beta, "library": "beta" },
-                { "id": gamma, "library": "gamma" },
+                { "id": beta, "library": "beta", "reason": "library_not_mounted" },
+                { "id": gamma, "library": "gamma", "reason": "library_not_mounted" },
             ]),
             "{reply}"
         );

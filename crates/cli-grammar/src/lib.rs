@@ -90,7 +90,9 @@ pub enum QueueAction {
     /// The id `queue list` prints, the full id, or any other part of it
     /// that no second pending or running job shares will do. An empty
     /// fragment is rejected; one that matches several jobs returns an
-    /// error without cancelling anything.
+    /// error without cancelling anything. A pending job does not run. A
+    /// running job is not interrupted: it runs to its end, and its row
+    /// then records how it ended instead of `cancelled`.
     #[command(after_long_help = crate::examples![
         "queue cancel a1b2c3d4",
         "queue cancel a1b2c3d4 --json",
@@ -108,6 +110,12 @@ pub enum QueueAction {
     /// The row keeps its id and place in the queue; `done` and
     /// `skipped-duplicate` rows are not retryable — re-ingest those
     /// with `ingest --force`.
+    ///
+    /// A state retry leaves maintenance jobs — a vector reset, a
+    /// removal, and the other operations on a library's derived
+    /// layers — as they are, and lists them as held. `--job` retries
+    /// one, without asking again for the confirmation the operation
+    /// took when it was queued.
     #[command(after_long_help = crate::examples![
         "queue retry",
         "queue retry --state needs-ocr",

@@ -13,7 +13,8 @@
 //! - `queue wait`            → `queue.list` and the event stream
 //!
 //! `queue list` renders a table in human mode (id, kind, state,
-//! queued (relative), priority, path basename) and the daemon payload
+//! queued (relative), priority, and the target: an ingest's source
+//! file name, or the method a maintenance job runs) and the daemon payload
 //! under `--json`. `--state` keeps the rows in one state and `--limit`
 //! caps the rows, both applied to the `jobs` array in either mode;
 //! the summary counts stay those of the whole queue. A `failed`
@@ -32,11 +33,12 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use bookrack_cli::render::ctx;
-use bookrack_cli::render::human::{basename_or_dash, short_id};
+use bookrack_cli::render::human::short_id;
 use bookrack_cli::render::table::RowTable;
 use bookrack_cli::render::time::relative_from_iso;
 use bookrack_cli_grammar::{QueueAction, QueueStateFilter, RetryStateFilter};
-use bookrack_core::queue::JobState;
+use bookrack_core::ItemKind;
+use bookrack_core::queue::{JobOp, JobState};
 use eyre::Result;
 use serde_json::{Value, json};
 
@@ -103,8 +105,10 @@ pub async fn run(action: QueueAction, runtime_dir: Option<PathBuf>) -> Result<()
 /// The human rendering of a `queue.retry` reply. A prefix retry names
 /// the one id it flipped; a state retry counts the rows and lists
 /// their ids beneath, or says there were none. The rows the daemon held
-/// follow, one block per library with the mount and the retry to run;
-/// a retry that held rows does not say there were none. A paused queue
+/// follow: those against an unmounted library one block per library
+/// with the mount and the retry to run, then the maintenance jobs in
+/// one block with the retry by id; a retry that held rows does not say
+/// there were none. A paused queue
 /// gets a closing line, since the rows will not move until
 /// `queue resume`.
 fn render_retry(response: &Value, state: RetryStateFilter, job: Option<&str>) -> String {
@@ -115,6 +119,7 @@ fn render_retry(response: &Value, state: RetryStateFilter, job: Option<&str>) ->
         .map(|ids| ids.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let mut held: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut maintenance: Vec<&str> = Vec::new();
     for row in response
         .get("held")
         .and_then(Value::as_array)
@@ -127,6 +132,10 @@ fn render_retry(response: &Value, state: RetryStateFilter, job: Option<&str>) ->
         ) else {
             continue;
         };
+        if row.get("reason").and_then(Value::as_str) == Some("maintenance") {
+            maintenance.push(id);
+            continue;
+        }
         match held.iter_mut().find(|(name, _)| *name == library) {
             Some((_, ids)) => ids.push(id),
             None => held.push((library, vec![id])),
@@ -136,7 +145,7 @@ fn render_retry(response: &Value, state: RetryStateFilter, job: Option<&str>) ->
         (Some(_), [id]) => {
             let _ = writeln!(out, "retried {id}");
         }
-        (_, []) if held.is_empty() => {
+        (_, []) if held.is_empty() && maintenance.is_empty() => {
             let _ = writeln!(out, "no {state} jobs to retry");
         }
         (_, []) => {}
@@ -157,6 +166,22 @@ fn render_retry(response: &Value, state: RetryStateFilter, job: Option<&str>) ->
             ids.len()
         );
         for id in ids {
+            let _ = writeln!(out, "  {id}");
+        }
+    }
+    if !maintenance.is_empty() {
+        let noun = if maintenance.len() == 1 {
+            "job"
+        } else {
+            "jobs"
+        };
+        let _ = writeln!(
+            out,
+            "held {} {state} maintenance {noun}: a state retry does not run them again; \
+             run queue retry --job <id> for each",
+            maintenance.len()
+        );
+        for id in &maintenance {
             let _ = writeln!(out, "  {id}");
         }
     }
@@ -262,7 +287,7 @@ impl Listing {
                     for hint in &group.hints {
                         let _ = writeln!(out, "  hint: {hint}");
                     }
-                    let mut table = RowTable::new(["id", "kind", "queued", "priority", "path"]);
+                    let mut table = RowTable::new(["id", "kind", "queued", "priority", "target"]);
                     for job in group.rows {
                         table.push_row(row_cells(job, long, false));
                     }
@@ -270,7 +295,7 @@ impl Listing {
                 }
             }
             Some(_) => {
-                let mut table = RowTable::new(["id", "kind", "queued", "priority", "path"]);
+                let mut table = RowTable::new(["id", "kind", "queued", "priority", "target"]);
                 for job in jobs {
                     table.push_row(row_cells(job, long, false));
                 }
@@ -278,7 +303,7 @@ impl Listing {
             }
             None => {
                 let mut table =
-                    RowTable::new(["id", "kind", "state", "queued", "priority", "path"]);
+                    RowTable::new(["id", "kind", "state", "queued", "priority", "target"]);
                 for job in jobs {
                     table.push_row(row_cells(job, long, true));
                 }
@@ -323,17 +348,25 @@ fn row_cells(job: &Value, long: bool, with_state: bool) -> Vec<String> {
         .and_then(Value::as_str)
         .map(relative_from_iso)
         .unwrap_or_else(|| "-".to_string());
-    let path = job
-        .pointer("/op/path")
-        .and_then(Value::as_str)
-        .map(|p| basename_or_dash(Some(p)).to_string())
-        .unwrap_or_else(|| "-".to_string());
     let mut cells = vec![id_cell, field("kind")];
     if with_state {
         cells.push(field("state"));
     }
-    cells.extend([queued, field("priority"), path]);
+    cells.extend([queued, field("priority"), target(job)]);
     cells
+}
+
+/// What `job` works on, as [`JobOp::display_target`] names it, or `-`
+/// for a row whose operation or kind this build does not read.
+fn target(job: &Value) -> String {
+    let parse = |key: &str| job.get(key).cloned().unwrap_or(Value::Null);
+    match (
+        serde_json::from_value::<JobOp>(parse("op")),
+        serde_json::from_value::<ItemKind>(parse("kind")),
+    ) {
+        (Ok(op), Ok(kind)) => op.display_target(kind),
+        _ => "-".to_string(),
+    }
 }
 
 /// Failed rows that share a cause, in queue order, with the distinct
@@ -446,7 +479,10 @@ mod tests {
             "state": state,
             "queued_at": "2026-01-01T00:00:00Z",
             "priority": "normal",
-            "op": { "type": "ingest", "path": format!("/synthetic/{id}.epub") },
+            "op": serde_json::to_value(bookrack_core::queue::JobOp::Ingest(
+                bookrack_core::queue::IngestJob::file(format!("/synthetic/{id}.epub")),
+            ))
+            .unwrap(),
             "error": error,
         })
     }
@@ -777,9 +813,9 @@ mod tests {
             "ok": true,
             "retried": ["x"],
             "held": [
-                { "id": "b1", "library": "beta" },
-                { "id": "g1", "library": "gamma" },
-                { "id": "b2", "library": "beta" },
+                { "id": "b1", "library": "beta", "reason": "library_not_mounted" },
+                { "id": "g1", "library": "gamma", "reason": "library_not_mounted" },
+                { "id": "b2", "library": "beta", "reason": "library_not_mounted" },
             ],
             "paused": false,
         });
@@ -809,6 +845,80 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("no failed jobs"), "{out}");
+    }
+
+    /// A maintenance job reads no file; its row names the method it runs
+    /// on its side, and a removal the item it removes, where an ingest
+    /// row names its source file.
+    #[test]
+    fn queue_list_names_a_maintenance_job_by_its_method_instead_of_a_dash() {
+        use bookrack_core::queue::{IngestJob, JobOp};
+
+        let row = |id: &str, kind: &str, op: Value| {
+            json!({
+                "id": id,
+                "kind": kind,
+                "state": "pending",
+                "queued_at": "2026-01-01T00:00:00Z",
+                "priority": "normal",
+                "op": op,
+            })
+        };
+        let ingest = JobOp::Ingest(IngestJob::file("/synthetic/one.epub"));
+        let reply = json!({
+            "schema_version": 10,
+            "binary_schema_version": 10,
+            "paused": false,
+            "summary": { "pending": 3, "total": 3 },
+            "jobs": [
+                row("ingest01", "book", serde_json::to_value(ingest).unwrap()),
+                row("resetbk1", "book", json!({ "type": "vectors_reset", "resume": false })),
+                row(
+                    "removpp1",
+                    "paper",
+                    json!({ "type": "remove", "intake_id": 7, "expected_fingerprint": "ab12" }),
+                ),
+            ],
+        });
+        let out = Listing::select(reply, None, None).render(false);
+        for (id, target) in [
+            ("ingest01", "one.epub"),
+            ("resetbk1", "vectors.reset"),
+            ("removpp1", "papers.remove #7"),
+        ] {
+            let line = out
+                .lines()
+                .find(|line| line.contains(id))
+                .unwrap_or_else(|| panic!("no row for {id}: {out}"));
+            let cells = line.trim_matches(|c: char| c == '\u{2502}' || c.is_whitespace());
+            assert!(
+                cells.ends_with(target),
+                "{id} must end with {target}: {out}"
+            );
+        }
+    }
+
+    /// Held maintenance jobs are listed apart from the rows held for an
+    /// unmounted library, with the retry by id that runs each.
+    #[test]
+    fn held_maintenance_jobs_name_the_retry_by_id() {
+        let reply = json!({
+            "ok": true,
+            "retried": [],
+            "held": [
+                { "id": "s1", "library": "alpha", "reason": "maintenance" },
+                { "id": "b1", "library": "beta", "reason": "library_not_mounted" },
+                { "id": "d1", "library": "beta", "reason": "maintenance" },
+            ],
+            "paused": false,
+        });
+        assert_eq!(
+            render_retry(&reply, RetryStateFilter::Failed, None),
+            "held 1 failed job: library \"beta\" is not mounted; \
+             run libraries mount beta, then queue retry --state failed\n  b1\n\
+             held 2 failed maintenance jobs: a state retry does not run them again; \
+             run queue retry --job <id> for each\n  s1\n  d1\n"
+        );
     }
 
     #[test]

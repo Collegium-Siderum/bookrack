@@ -519,11 +519,9 @@ mod tests {
         let id = {
             let mut state = ctx.queue_state.lock().expect("queue lock");
             let id = enqueue_one(&mut state, "beta").remove(0);
-            crate::queue::fail_jobs_against(
-                &mut state,
-                "beta",
-                &crate::queue::JobFailure::text("earlier failure"),
-            );
+            crate::queue::fail_jobs_against(&mut state, "beta", |_| {
+                crate::queue::JobFailure::text("earlier failure")
+            });
             id
         };
 
@@ -556,7 +554,7 @@ mod tests {
         );
         assert_eq!(
             retried["held"],
-            serde_json::json!([{ "id": id, "library": "beta" }]),
+            serde_json::json!([{ "id": id, "library": "beta", "reason": "library_not_mounted" }]),
             "{retried}"
         );
     }

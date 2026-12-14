@@ -33,8 +33,9 @@
 //! * `session.info` lists each mounted library with its own root, and
 //!   names no default;
 //! * `session.queue_status` filters `recent` on a state before capping
-//!   it, counts the whole queue, refuses a state no job can be in, and
-//!   carries a failure's cause as the job recorded it;
+//!   it, counts the whole queue, refuses a state no job can be in,
+//!   carries a failure's cause as the job recorded it, and names the
+//!   operation of each row, a maintenance job's without a path;
 //! * a client on protocol version 2026-07-28, served one request at a
 //!   time, receives a tool's `invalid_params` in band under HTTP 200,
 //!   and a request that neither initializes nor names a session is
@@ -396,6 +397,7 @@ fn finished_job_with(
         error: error.map(str::to_string),
         problem,
         merged_into: None,
+        result: None,
     }
 }
 
@@ -1604,6 +1606,40 @@ async fn queue_status_reports_a_failure_as_recorded() {
         body["recent"][0]["error"], "ingest: train failed: out of memory",
         "the newest job failed, and its cause must arrive as recorded: {body}"
     );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// Each recent row names the operation its job runs; a maintenance
+/// job reads no file, so its row carries no `path`.
+#[tokio::test]
+async fn queue_status_names_each_jobs_operation() {
+    let fx = Fixture::start().await;
+    fx.seed_queue([
+        finished_job(0, JobState::Done, None),
+        QueueJob {
+            kind: ItemKind::Paper,
+            op: JobOp::Remove(bookrack_core::queue::RemoveJob {
+                intake_id: 7,
+                expected_fingerprint: "ab12".to_string(),
+            }),
+            ..finished_job(1, JobState::Failed, Some("remove: drifted"))
+        },
+    ]);
+    let client = fx.connect().await;
+
+    let body = body_json(
+        &client
+            .call_tool(call("session.queue_status", serde_json::json!({})))
+            .await
+            .expect("session.queue_status"),
+    );
+    let recent = &body["recent"];
+    assert_eq!(recent[0]["op"], "remove", "{body}");
+    assert!(recent[0].get("path").is_none(), "{body}");
+    assert_eq!(recent[1]["op"], "ingest", "{body}");
+    assert_eq!(recent[1]["path"], "/srv/books/00.epub", "{body}");
 
     let _ = client.cancel().await;
     fx.stop().await;
