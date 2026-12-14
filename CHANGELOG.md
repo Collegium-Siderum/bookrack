@@ -495,7 +495,9 @@ release workflow extracts the matching section verbatim from this file.
   are read back as written. See [UPGRADE.md](docs/UPGRADE.md).
 - **A busy refusal says it is retryable.** The `-32001` a write gets
   while another holds the write mutex carries `retryable: true` in
-  `data`, with a detail and a hint, instead of a bare message.
+  `data`, with a detail and a hint, instead of a bare message. The CLI
+  stacks the detail and the hint under the summary on stderr, and its
+  `--json` error object carries them with `retryable: true`.
 - **`library.fork` announces the clone it mounted.** Beside the source
   library, the fork now publishes `library.changed` for the clone when
   it is served on the same call, so a subscriber sees the library set

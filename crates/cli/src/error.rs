@@ -100,13 +100,19 @@ pub enum BookrackCliError {
     /// Daemon is busy or not yet ready to handle the call. A scripted
     /// caller can retry after a backoff.
     #[error("rpc error {code}: {message}")]
-    RpcBusy { code: i32, message: String },
+    RpcBusy {
+        code: i32,
+        message: String,
+        /// See [`BookrackCliError::RpcUserError`].
+        data: Option<Value>,
+    },
 
     /// An external backend the daemon depends on is unusable — Ollama
     /// did not answer, or reported itself overloaded. Retryable, so it
     /// shares exit 4 with [`BookrackCliError::RpcBusy`], but stays its
-    /// own variant: `RpcBusy` says the *daemon* is busy, carries no
-    /// `data`, and would drop the hint that names the repair.
+    /// own variant: `RpcBusy` says the *daemon* is occupied and frees
+    /// itself, while here the cause sits outside the daemon and may need
+    /// the operator to repair it.
     #[error("rpc error {code}: {message}")]
     RpcBackendUnavailable {
         code: i32,
@@ -379,9 +385,13 @@ impl BookrackCliError {
                 message,
                 data,
             },
-            BUSY | NOT_READY => Self::RpcBusy { code, message },
-            // Kept out of the `BUSY` arm: that one has no `data` slot,
-            // and the hint naming the repair is the whole point here.
+            BUSY | NOT_READY => Self::RpcBusy {
+                code,
+                message,
+                data,
+            },
+            // Kept out of the `BUSY` arm: a busy daemon frees itself, and
+            // an unusable backend is a cause outside the daemon.
             BACKEND_UNAVAILABLE => Self::RpcBackendUnavailable {
                 code,
                 message,
@@ -415,6 +425,7 @@ impl BookrackCliError {
     pub fn problem_data(&self) -> Option<ProblemData> {
         let data = match self {
             Self::RpcUserError { data, .. }
+            | Self::RpcBusy { data, .. }
             | Self::RpcInternal { data, .. }
             | Self::RpcBackendUnavailable { data, .. }
             | Self::RpcStateUnusable { data, .. } => data.as_ref()?,
@@ -934,13 +945,45 @@ mod tests {
         }
     }
 
+    /// A busy or not-ready daemon exits 4. The `data` slot survives
+    /// classification: a busy refusal's detail and hint say what holds
+    /// the lock and how to wait for it, and its `retryable` is what a
+    /// `--json` caller reads.
     #[test]
     fn from_rpc_classifies_busy_codes_as_exit_four() {
         for &code in &[BUSY, NOT_READY] {
             let err = BookrackCliError::from_rpc(code, "later".into(), None);
             assert!(matches!(err, BookrackCliError::RpcBusy { .. }));
             assert_eq!(err.exit_code(), 4, "code {code}");
+            assert!(
+                err.problem_data().is_none(),
+                "code {code}: nothing attached"
+            );
         }
+
+        let err = BookrackCliError::from_rpc(
+            BUSY,
+            "the paper side is busy".into(),
+            Some(serde_json::json!({
+                "detail": "A paper job on this library holds the paper side's pipeline lock.",
+                "hint": "Run `bookrack queue wait`, then try again.",
+                "retryable": true,
+            })),
+        );
+        assert!(matches!(err, BookrackCliError::RpcBusy { .. }), "{err:?}");
+        assert_eq!(err.exit_code(), 4);
+        let data = err
+            .problem_data()
+            .expect("a busy refusal's detail and hint must survive classification");
+        assert!(
+            data.detail.is_some_and(|d| d.contains("pipeline lock")),
+            "the detail must reach the operator"
+        );
+        assert!(
+            data.hint.is_some_and(|h| h.contains("bookrack queue wait")),
+            "the hint must reach the operator"
+        );
+        assert!(data.retryable, "the wire says the call may succeed resent");
     }
 
     /// An unusable store exits 2 like caller input — the operator has a
@@ -973,9 +1016,8 @@ mod tests {
     }
 
     /// An unusable external backend exits 4 like a busy daemon, but
-    /// through its own variant, because the `data` slot has to survive:
-    /// the hint that names the repair is what separates this from an
-    /// unexplained "try later".
+    /// through its own variant: the cause sits outside the daemon. The
+    /// `data` slot has to survive, since the hint names the repair.
     #[test]
     fn from_rpc_classifies_an_unavailable_backend_as_exit_four_and_keeps_its_data() {
         let err = BookrackCliError::from_rpc(
