@@ -33,8 +33,8 @@ use bookrack_core::knob::KnobOrigin;
 use bookrack_core::{Explain, ItemKind, Problem};
 
 use crate::write_session::{
-    ChangeSet, ChangeSink, HostWrite, NoopChangeSink, Region, SessionRunError, WriteBusy,
-    WriteIntent, WriteSession,
+    ChangeSet, ChangeSink, HostWrite, NoopChangeSink, PaperIntakeBusy, Region, SessionRunError,
+    WriteBusy, WriteIntent, WriteSession,
 };
 use crate::{Caller, Ops, OpsError, pipeline_runs};
 
@@ -174,9 +174,12 @@ impl<E: Embedder> Mounted<E> {
 /// papers — that its intake sessions wait on. Read ops keep going
 /// through the shared `Arc<Ops>` without contention; only
 /// [`LibraryHandle::ingest_book`], [`LibraryHandle::ingest_rule`], and
-/// [`LibraryHandle::glean_paper`] take them, so two queue workers —
+/// [`LibraryHandle::glean_paper`] wait for them, so two queue workers —
 /// current and hypothetical — never run one side's catalog/corpus write
-/// path in parallel against the same library.
+/// path in parallel against the same library. A paper re-audit takes
+/// the paper lock without waiting
+/// ([`LibraryRegistry::begin_paper_reaudit`]), and is refused while a
+/// paper job holds it.
 ///
 /// The handle also carries an opaque [`MountGuard`]. The runtime puts
 /// the data root's exclusive lock there, so the lock outlives every
@@ -329,6 +332,15 @@ impl<E: Embedder> LibraryHandle<E> {
     /// underlying ops is never moved or reopened.
     pub fn ops_arc(&self) -> Arc<Ops<E>> {
         Arc::clone(&self.ops)
+    }
+
+    /// The intake lock for `kind`: the book side's for a book or a
+    /// reference book, the paper side's for a paper.
+    pub(crate) fn intake_lock(&self, kind: ItemKind) -> &Arc<AsyncMutex<()>> {
+        match kind {
+            ItemKind::Book | ItemKind::Reference => &self.ingest_lock,
+            ItemKind::Paper => &self.glean_lock,
+        }
     }
 }
 
@@ -557,13 +569,6 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
         WriteSession::intake(Arc::clone(self), kind, pipeline_caller(), guard)
     }
 
-    fn intake_lock(&self, kind: ItemKind) -> &Arc<AsyncMutex<()>> {
-        match kind {
-            ItemKind::Book | ItemKind::Reference => &self.ingest_lock,
-            ItemKind::Paper => &self.glean_lock,
-        }
-    }
-
     /// Whether an intake session for `kind` holds this handle's lock.
     #[cfg(test)]
     pub(crate) fn intake_session_is_held(&self, kind: ItemKind) -> bool {
@@ -576,17 +581,24 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
     /// confidence pair.
     ///
     /// The audit itself is [`crate::writes::metadata::reaudit_metadata`],
-    /// run in `session`; what this wrapper adds is the glean lock of the
-    /// session's library, which serializes the re-audit against an
-    /// ingest writing the same catalog.
-    pub async fn reaudit_paper(
+    /// run in `session`; what this wrapper adds is the paper intake
+    /// lock of the session's library, which serializes the re-audit
+    /// against a glean writing the same catalog. A session from
+    /// [`LibraryRegistry::begin_paper_reaudit`] already holds it; any
+    /// other session takes it here without waiting, and a paper job
+    /// holding it is [`OpsError::PaperIntakeBusy`].
+    pub fn reaudit_paper(
         session: &mut WriteSession<E>,
         intake_id: i64,
         profile: &bookrack_metadata::paper::PaperAuditProfile,
         data: &bookrack_metadata::paper::PaperAuditData,
     ) -> std::result::Result<crate::dto::writes::ReauditOutcome, OpsError> {
-        let glean_lock = Arc::clone(&session.handle().glean_lock);
-        let _guard = glean_lock.lock().await;
+        let _taken_here = if session.holds_intake_lock(ItemKind::Paper) {
+            None
+        } else {
+            let lock = Arc::clone(session.handle().intake_lock(ItemKind::Paper));
+            Some(lock.try_lock_owned().map_err(|_| PaperIntakeBusy)?)
+        };
         crate::writes::metadata::reaudit_metadata(
             session,
             crate::dto::writes::ReauditMetadataRequest { intake_id },
@@ -803,6 +815,51 @@ impl<E: Embedder> LibraryRegistry<E> {
             Arc::clone(handle),
             intent,
             Arc::clone(&self.sink),
+            guard,
+        ))
+    }
+
+    /// Open the exclusive session a paper re-audit of `intake_id` on
+    /// `handle`'s library runs in, over [`Region::Curation`] on that
+    /// paper, attributed to `caller`.
+    ///
+    /// The session holds the registry's write mutex and the handle's
+    /// paper intake lock, taken in that order and neither waited for:
+    /// while another exclusive session holds the mutex the answer is
+    /// [`OpsError::WriteBusy`], and while a paper job holds the intake
+    /// lock it is [`OpsError::PaperIntakeBusy`]. Both are taken before
+    /// the sink hears anything, so a refused re-audit pauses no one;
+    /// the mutex it took is released on the way out.
+    pub fn begin_paper_reaudit(
+        &self,
+        handle: &Arc<LibraryHandle<E>>,
+        intake_id: i64,
+        caller: Caller,
+    ) -> std::result::Result<WriteSession<E>, OpsError> {
+        let guard = self
+            .write_guard
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| WriteBusy)?;
+        let intake_guard = handle
+            .intake_lock(ItemKind::Paper)
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| PaperIntakeBusy)?;
+        let intent = WriteIntent {
+            library: handle.name().to_string(),
+            region: Region::Curation {
+                kind: ItemKind::Paper,
+                intake_id,
+            },
+            caller,
+            reason: None,
+        };
+        Ok(WriteSession::exclusive_with_intake(
+            Arc::clone(handle),
+            intent,
+            Arc::clone(&self.sink),
+            intake_guard,
             guard,
         ))
     }

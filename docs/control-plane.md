@@ -114,7 +114,8 @@ systems. bookrack is a local-first system and does not probe for it.
 - `-32601` method not found
 - `-32602` invalid params
 - `-32603` internal error
-- `-32001` busy (bookrack-specific; a write command is already in flight;
+- `-32001` busy (bookrack-specific; a write command is already in flight,
+  or a paper job holds the lock `papers.metadata.reaudit` needs;
   `data.retryable` is `true`)
 - `-32002` not ready (bookrack-specific; the runtime has not finished
   initialising the resource the method needs)
@@ -1116,8 +1117,13 @@ entry.
   wrote. The queue worker does not take that mutex, so a curation write
   runs alongside a queue job on the same library; the two are
   serialized only by SQLite's write lock on the catalog they share.
-  `papers.metadata.reaudit` is the exception: it also takes the
-  library's glean lock, so it waits for a running glean job to end.
+  `papers.metadata.reaudit` is the exception: it also needs the
+  library's paper intake lock, which a glean job holds while it runs.
+  It takes that lock after the write mutex without waiting for either,
+  so while a glean runs on the library the re-audit answers `-32001`
+  with `retryable: true` at once: it holds no mutex, pauses no MCP
+  write tool, and writes nothing. It runs once the job has ended
+  (`bookrack queue wait`).
   None of them enqueue work, so all of them serve on a daemon without a
   queue worker.
 
@@ -1616,10 +1622,8 @@ tools also append a `retrieval_calls` row and its hits.
 Every write tool — the `library.metadata.*` tools and
 `reference.overlay_set` — takes the runtime write mutex the
 control-plane writes take. While another write holds the mutex the tool
-answers `-32001` with `retryable: true` and writes nothing. A
-control-plane `papers.metadata.reaudit` holds the mutex while it waits
-for a glean job on the same library, so a write tool issued meanwhile
-is refused the same way. `reference.overlay_set` judges its arguments
+answers `-32001` with `retryable: true` and writes nothing.
+`reference.overlay_set` judges its arguments
 before it asks for the mutex, so a malformed overlay is `-32602` either
 way; a metadata write tool judges them once it holds the mutex, as the
 control-plane methods do. A write that lands pauses MCP for its

@@ -206,6 +206,13 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **`papers.metadata.reaudit` answers busy while a glean runs on the
+  library.** It used to take the daemon's write mutex and then wait for
+  the running glean to end, which paused MCP and refused every other
+  write for as long as the glean took. It now answers `-32001` with
+  `retryable: true` at once, holding nothing and pausing nothing, and
+  runs once the glean has ended; `bookrack papers metadata reaudit`
+  exits `4`. See [control-plane.md](docs/control-plane.md).
 - **An id that names no item is refused in one wording, with a hint
   that lists the side's items.** A control-plane method or MCP tool
   that refuses a book or paper id the catalog does not hold answers
@@ -475,10 +482,9 @@ release workflow extracts the matching section verbatim from this file.
   overlay is on disk. Each call now leaves a row in the tool-call log,
   as the other write tools do, attributed to `mcp`.
 - **The MCP `library.metadata.*` write tools take the daemon's write
-  mutex.** While another write holds it — a control-plane write, a
-  `papers.metadata.reaudit` waiting for a glean job, or another write
-  tool — the tool answers `-32001` with `retryable: true` and writes
-  nothing, instead of writing alongside it. A write that lands pauses
+  mutex.** While another write holds it — a control-plane write or
+  another write tool — the tool answers `-32001` with `retryable: true`
+  and writes nothing, instead of writing alongside it. A write that lands pauses
   MCP for its duration and announces `library.changed` for its
   library, as a control-plane write does.
 - **Calls over the control socket are recorded as the control

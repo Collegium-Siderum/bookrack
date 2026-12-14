@@ -449,7 +449,7 @@ pub fn from_ops(e: &OpsError) -> ClassifiedError {
         | NoPassagesForKind { .. }
         | SourceNotArchived { .. }
         | UnknownAuditProfile { .. } => ErrorKind::InvalidParams,
-        WriteBusy(_) => ErrorKind::Busy,
+        WriteBusy(_) | PaperIntakeBusy(_) => ErrorKind::Busy,
         _ => ErrorKind::Internal,
     };
     ClassifiedError::new(kind, e.explain())
@@ -2024,6 +2024,28 @@ mod tests {
             "another write command is already in progress"
         );
         assert!(data(&c).retryable);
+    }
+
+    /// A paper re-audit refused because a paper job holds the paper
+    /// intake lock is busy and retryable, and says what to wait for.
+    #[test]
+    fn a_paper_reaudit_while_a_paper_job_runs_is_busy_and_retryable() {
+        let c = from_ops(&OpsError::PaperIntakeBusy(
+            crate::write_session::PaperIntakeBusy,
+        ));
+        assert_eq!(c.kind, ErrorKind::Busy);
+        assert_eq!(
+            c.problem.summary,
+            "could not re-audit paper metadata: a paper job is running on the library"
+        );
+        assert!(data(&c).retryable, "{c:?}");
+        assert!(
+            data(&c)
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("bookrack queue wait")),
+            "{c:?}"
+        );
     }
 
     /// A reranker that did not answer, or answered that it is overloaded

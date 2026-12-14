@@ -216,6 +216,11 @@ pub enum OpsError {
     #[error(transparent)]
     WriteBusy(#[from] crate::write_session::WriteBusy),
 
+    /// A paper re-audit was asked for while a paper job holds the
+    /// library's paper intake lock.
+    #[error(transparent)]
+    PaperIntakeBusy(#[from] crate::write_session::PaperIntakeBusy),
+
     /// Catch-all for ad-hoc errors that have no dedicated variant.
     #[error(transparent)]
     Other(eyre::Report),
@@ -229,6 +234,7 @@ impl bookrack_core::Explain for OpsError {
             OpsError::Query(e) => e.explain(),
             OpsError::Rerank(e) => e.explain(),
             OpsError::WriteBusy(e) => e.explain(),
+            OpsError::PaperIntakeBusy(e) => e.explain(),
             OpsError::IntakeNotFound { intake_id, kind } => {
                 crate::input_error::unknown_intake_problem(*kind, *intake_id)
             }

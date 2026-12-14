@@ -619,15 +619,23 @@ fn begin_declared_write<E: Embedder>(
     handle: &Arc<LibraryHandle<E>>,
     region: Region,
 ) -> Result<WriteSession<E>, DispatchError> {
-    let Access::Write { region: declared } = spec.access else {
-        return Err(fault(&AccessMismatch::DeclaredRead { method: spec.name }));
-    };
-    if !declared.matches_region(&region) {
-        return Err(fault(&AccessMismatch::OtherRegion { method: spec.name }));
-    }
+    check_declared_region(spec, &region)?;
     ctx.registry
         .begin_write(handle, region, ctx.caller.clone())
         .map_err(|busy| ops(OpsError::WriteBusy(busy)))
+}
+
+/// Refuse, as a fault, a write session over `region` that `spec` does
+/// not declare: a row declaring a read, or a write over another kind
+/// of region.
+fn check_declared_region(spec: &MethodSpec, region: &Region) -> Result<(), DispatchError> {
+    let Access::Write { region: declared } = spec.access else {
+        return Err(fault(&AccessMismatch::DeclaredRead { method: spec.name }));
+    };
+    if !declared.matches_region(region) {
+        return Err(fault(&AccessMismatch::OtherRegion { method: spec.name }));
+    }
+    Ok(())
 }
 
 /// A curation write as a surface asks for it: the library selector,
@@ -980,7 +988,10 @@ fn curation_call(
 /// answer in the shape the surface takes for the kind.
 ///
 /// The write runs on a blocking task, and the library is announced once
-/// it returns. A re-audit reads the overlays inside the session, from
+/// it returns. A paper re-audit's session also holds the library's
+/// paper intake lock, taken without waiting before the session starts,
+/// so a running paper job refuses it busy without pausing anything. A
+/// re-audit reads the overlays inside the session, from
 /// the library it writes, so an edited overlay applies to the next call
 /// without a remount; a named profile is checked against the kind's own
 /// built-in set before the session opens.
@@ -1006,7 +1017,15 @@ where
         kind,
         intake_id: call.intake_id,
     };
-    let session = begin_declared_write(ctx, spec, &handle, region)?;
+    let session = match (kind, &call.action) {
+        (ItemKind::Paper, CurationWrite::Reaudit(..)) => {
+            check_declared_region(spec, &region)?;
+            ctx.registry
+                .begin_paper_reaudit(&handle, call.intake_id, ctx.caller.clone())
+                .map_err(ops)?
+        }
+        _ => begin_declared_write(ctx, spec, &handle, region)?,
+    };
     let library = String::from(handle.name());
     let announced = library.clone();
     let echo = match kind {
@@ -1016,7 +1035,7 @@ where
     let action = call.action;
     let outcome = session
         .run_blocking(async move |s| {
-            let outcome = run_curation_write(s, kind, action).await?;
+            let outcome = run_curation_write(s, kind, action)?;
             Ok::<_, OpsError>((outcome, ChangeSet::announced(announced)))
         })
         .await
@@ -1033,7 +1052,7 @@ where
 }
 
 /// Run one curation write on an item of `kind` in `session`.
-async fn run_curation_write<E: Embedder + Send + Sync + 'static>(
+fn run_curation_write<E: Embedder + Send + Sync + 'static>(
     session: &mut WriteSession<E>,
     kind: ItemKind,
     action: CurationWrite,
@@ -1053,7 +1072,7 @@ async fn run_curation_write<E: Embedder + Send + Sync + 'static>(
             CurationOutcome::Edit(field, w::void_metadata_field(session, kind, request)?)
         }
         CurationWrite::Reaudit(request, profile) => {
-            CurationOutcome::Reaudited(reaudit(session, kind, request, profile).await?)
+            CurationOutcome::Reaudited(reaudit(session, kind, request, profile)?)
         }
         CurationWrite::ContributorAdd(request) => {
             CurationOutcome::ContributorAdded(w::add_contributor(session, kind, request)?)
@@ -1078,8 +1097,8 @@ async fn run_curation_write<E: Embedder + Send + Sync + 'static>(
 
 /// Re-audit one item of `kind` under the audit profile and audit data
 /// of the library `session` writes, overlays included. A paper's
-/// re-audit first waits for the library's glean lock.
-async fn reaudit<E: Embedder + Send + Sync + 'static>(
+/// re-audit runs under the library's paper intake lock.
+fn reaudit<E: Embedder + Send + Sync + 'static>(
     session: &mut WriteSession<E>,
     kind: ItemKind,
     request: ReauditMetadataRequest,
@@ -1092,7 +1111,6 @@ async fn reaudit<E: Embedder + Send + Sync + 'static>(
                 audit_overlay::load_audit_profile(&cfg, profile.as_deref());
             let audit_data = audit_overlay::load_table(&cfg);
             LibraryHandle::reaudit_paper(session, request.intake_id, &audit_profile, &audit_data)
-                .await
         }
         _ => {
             let audit_data: bookrack_metadata::AuditData = audit_overlay::load_table(&cfg);

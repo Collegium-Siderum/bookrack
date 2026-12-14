@@ -205,6 +205,7 @@ fn error_kind(err: &OpsError) -> &'static str {
         OpsError::SourceNotArchived { .. } => "source_not_archived",
         OpsError::UnknownAuditProfile { .. } => "unknown_audit_profile",
         OpsError::WriteBusy(_) => "write_busy",
+        OpsError::PaperIntakeBusy(_) => "paper_intake_busy",
         OpsError::Other(_) => "other",
     }
 }
