@@ -108,6 +108,7 @@ exit = "the distill build runs in the daemon's worker"
 
 [[file]]
 paths = [
+  "crates/cli/src/cmd/cli_client/diagnose.rs",
   "crates/cli/src/main.rs",
 ]
 reason = "transitional"
@@ -115,7 +116,6 @@ exit = "diagnose is called through ops"
 
 [[file]]
 paths = [
-  "crates/runtime/src/cmd/diagnose.rs",
   "crates/runtime/src/cmd/index_profile.rs",
   "crates/runtime/src/cmd/libraries.rs",
 ]

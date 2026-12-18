@@ -947,6 +947,13 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **`bookrack diagnose` warns about a partially redacted bundle.** The
+  stderr warning for a `home_dir` or `home_dir_unverified` gap, which
+  0.11.0 describes, sat in an in-process runner the command had stopped
+  calling once it went through the daemon: the command printed the
+  `diagnose.run` reply, `scrub_gaps` included, and nothing on stderr.
+  It now prints the warning after the reply whenever the reply names a
+  gap.
 - **A control-plane call with params it cannot read names the method
   called.** The `-32602` refusal read `invalid papers.stamps.reconcile
   params` for `papers.stamps_reconcile` and `invalid verify params` for

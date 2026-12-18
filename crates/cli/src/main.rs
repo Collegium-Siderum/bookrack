@@ -2513,17 +2513,6 @@ mod tests {
         assert!(!no_scrub);
     }
 
-    #[test]
-    fn diagnose_emits_a_bundle_at_the_explicit_out_path() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let data_dir = tmp.path().to_path_buf();
-        std::fs::create_dir_all(data_dir.join("logs")).unwrap();
-        let cfg = Config::new(data_dir);
-        let out = tmp.path().join("custom.tar.gz");
-        bookrack_runtime::cmd::diagnose::run(&cfg, Some(out.clone()), 7, false).expect("collect");
-        assert!(out.exists());
-    }
-
     /// The hand-written "Accepted keys" enumeration in the `libraries
     /// config` help must stay in lockstep with [`ROOT_CONFIG_KEYS`]:
     /// every key the runtime accepts appears in the help text.
