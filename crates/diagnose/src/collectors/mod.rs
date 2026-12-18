@@ -122,9 +122,9 @@ pub(crate) fn write_read_notes(
 /// the data root (written by earlier binaries; still collected so a
 /// bundle assembled right after an upgrade keeps its history). A file
 /// name present in both sources is taken from the first.
-pub(crate) fn log_source_dirs(cfg: &Config) -> Vec<PathBuf> {
+pub(crate) fn log_source_dirs(cfg: &Config, state_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(state) = bookrack_config::daemon_state_dir() {
+    if let Some(state) = state_dir {
         dirs.push(state.join("logs"));
     }
     let per_root = cfg.logs_dir();

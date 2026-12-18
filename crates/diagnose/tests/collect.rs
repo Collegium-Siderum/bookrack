@@ -30,12 +30,23 @@ use bookrack_test_support::{ProcessEnv, process_env};
 /// and the manifest's `generated_at` are reproducible.
 const FROZEN_UNIX_MS: u64 = 1_717_573_200_000;
 
-/// Isolate this binary's view of the host so the collectors' daemon-side
-/// log source is the sandbox rather than the user's real per-user
-/// directory. `isolated` rather than `daemon`: this crate never opens a
-/// library, so it needs no embedder.
-fn isolate_daemon_state_dir() -> PathBuf {
+/// Isolate this binary's view of the host, so the home directory the
+/// scrubber folds is the sandbox's rather than the user's, and return
+/// the daemon state directory the sandbox's environment names. The
+/// collectors never read that one: a bundle takes its state directory
+/// from the [`Scope`] alone. `isolated` rather than `daemon`: this crate
+/// never opens a library, so it needs no embedder.
+fn isolate_host() -> PathBuf {
     process_env(ProcessEnv::isolated()).daemon_state_dir()
+}
+
+/// A scope naming a daemon state directory of the test's own, apart
+/// from the one the environment names.
+fn scope_with_state_dir(state_dir: &Path) -> Scope {
+    Scope {
+        state_dir: Some(state_dir.to_path_buf()),
+        ..Scope::default()
+    }
 }
 
 /// The placeholder `root` folds to in a bundle. The OS-prefix rule
@@ -119,13 +130,14 @@ impl Fixture {
 
 #[test]
 fn collect_writes_a_bundle_with_every_collector_present() {
-    isolate_daemon_state_dir();
+    isolate_host();
+    let state = tempfile::tempdir().unwrap();
     let fx = Fixture::build();
     let opts = Options {
         now: Some(UNIX_EPOCH + Duration::from_millis(FROZEN_UNIX_MS)),
         ..Options::default()
     };
-    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let report = collect(&fx.cfg, &opts, &scope_with_state_dir(state.path())).expect("collect");
     assert!(report.scrubbed, "scrub on by default");
     // The sandbox exports a home directory, so every redaction has its
     // input and the coverage list stays empty.
@@ -211,7 +223,7 @@ fn collect_writes_a_bundle_with_every_collector_present() {
 
 #[test]
 fn collect_snapshots_the_vectors_sidecar_when_present() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     let lancedb_dir = fx.cfg.lancedb_dir();
     std::fs::create_dir_all(&lancedb_dir).unwrap();
@@ -244,7 +256,7 @@ fn collect_snapshots_the_vectors_sidecar_when_present() {
 
 #[test]
 fn collect_records_an_unreadable_vectors_sidecar_as_an_open_error() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     let lancedb_dir = fx.cfg.lancedb_dir();
     std::fs::create_dir_all(&lancedb_dir).unwrap();
@@ -272,7 +284,7 @@ fn collect_records_an_unreadable_vectors_sidecar_as_an_open_error() {
 
 #[test]
 fn logs_outside_the_days_window_are_excluded() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     let logs = fx.cfg.data_dir().join("logs");
     // `now` is frozen at 2024-06-05T07:40Z and the default window is
@@ -305,7 +317,7 @@ fn logs_outside_the_days_window_are_excluded() {
 
 #[test]
 fn scrub_replaces_private_paths_and_titles_inside_the_bundle() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     let data_dir = fx.cfg.data_dir().to_path_buf();
     // One JSON log line carrying the three private shapes the
@@ -362,7 +374,9 @@ fn scrub_replaces_private_paths_and_titles_inside_the_bundle() {
 /// manifest and `env.txt` say which library the bundle is about.
 #[test]
 fn shared_logs_fold_every_mounted_root_and_the_state_dir() {
-    let state_dir = isolate_daemon_state_dir();
+    isolate_host();
+    let state = tempfile::tempdir().unwrap();
+    let state_dir = state.path().to_path_buf();
     let state_logs = state_dir.join("logs");
     std::fs::create_dir_all(&state_logs).unwrap();
     let fx = Fixture::build();
@@ -389,6 +403,7 @@ fn shared_logs_fold_every_mounted_root_and_the_state_dir() {
     let scope = Scope {
         library: Some("beta".to_string()),
         other_roots: vec![alpha.clone()],
+        state_dir: Some(state_dir.clone()),
     };
     let report = collect(&fx.cfg, &opts, &scope).expect("collect");
 
@@ -457,7 +472,7 @@ fn read_note_state(bundle: &Path, section: &str, file: &str) -> Option<String> {
 
 #[test]
 fn a_non_utf8_log_file_does_not_destroy_the_bundle() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     let logs = fx.cfg.data_dir().join("logs");
     // Alongside the fixture's intact 2024-06-05 file, a second one
@@ -514,7 +529,7 @@ fn a_non_utf8_log_file_does_not_destroy_the_bundle() {
 
 #[test]
 fn a_non_utf8_crash_report_does_not_destroy_the_bundle() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     let logs = fx.cfg.data_dir().join("logs");
     // A crash report is exactly the artifact a kill signal truncates.
@@ -555,7 +570,7 @@ fn a_non_utf8_crash_report_does_not_destroy_the_bundle() {
 
 #[test]
 fn collect_honours_no_scrub_and_writes_to_an_explicit_out_path() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("custom.tar.gz");
@@ -585,7 +600,7 @@ fn collect_honours_no_scrub_and_writes_to_an_explicit_out_path() {
 
 #[test]
 fn collect_with_an_empty_logs_dir_still_succeeds() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().to_path_buf();
     // Note: no logs/ directory and no catalog.db.
@@ -613,9 +628,25 @@ fn collect_with_an_empty_logs_dir_still_succeeds() {
     );
 }
 
+/// Logs and crash reports come from the state directory the scope
+/// names and from the data root, never from the one the environment
+/// names: the daemon passes the directory it resolved at start.
 #[test]
-fn collect_picks_up_the_daemon_state_dir_log_source() {
-    let state_dir = isolate_daemon_state_dir();
+fn collect_picks_up_the_scoped_state_dir_log_source_and_not_the_environments() {
+    let env_logs = isolate_host().join("logs");
+    std::fs::create_dir_all(&env_logs).unwrap();
+    std::fs::write(
+        env_logs.join("bookrack.log.2024-06-03"),
+        "{\"level\":\"info\",\"msg\":\"from the environment\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        env_logs.join("crash-1717571000000.txt"),
+        "panic: from the environment\n",
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let state_dir = state.path().to_path_buf();
     let state_logs = state_dir.join("logs");
     std::fs::create_dir_all(&state_logs).unwrap();
     std::fs::write(
@@ -634,7 +665,7 @@ fn collect_picks_up_the_daemon_state_dir_log_source() {
         now: Some(UNIX_EPOCH + Duration::from_millis(FROZEN_UNIX_MS)),
         ..Options::default()
     };
-    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let report = collect(&fx.cfg, &opts, &scope_with_state_dir(&state_dir)).expect("collect");
     let names = list_archive_files(&report.out_path);
     for needle in [
         // Both sources land in the bundle: the daemon state dir...
@@ -647,6 +678,16 @@ fn collect_picks_up_the_daemon_state_dir_log_source() {
         assert!(
             names.iter().any(|n| n == needle),
             "expected {needle} in bundle; got: {names:?}"
+        );
+    }
+    for stray in [
+        "logs/bookrack.log.2024-06-03",
+        "crashes/crash-1717571000000.txt",
+    ] {
+        assert!(
+            !names.iter().any(|n| n == stray),
+            "{stray} comes from the environment's state dir, which the scope did not name; \
+             got: {names:?}"
         );
     }
 }
@@ -694,7 +735,7 @@ fn read_archive_file(path: &Path, name: &str) -> Vec<u8> {
 
 #[test]
 fn collect_snapshots_the_paper_stores_when_present() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     {
         let mut catalog = Catalog::open_for_write_unbacked(&fx.cfg.papers_catalog_db()).unwrap();
@@ -757,7 +798,7 @@ fn collect_snapshots_the_paper_stores_when_present() {
 
 #[test]
 fn collect_summarises_the_reference_store_without_its_titles() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     {
         let refs =
@@ -824,7 +865,7 @@ fn collect_summarises_the_reference_store_without_its_titles() {
 
 #[test]
 fn collect_records_an_unreadable_reference_store_as_an_open_error() {
-    isolate_daemon_state_dir();
+    isolate_host();
     let fx = Fixture::build();
     std::fs::write(fx.cfg.reference_db(), b"this is not a database").unwrap();
 
@@ -876,9 +917,10 @@ fn queue_document_with_one_job(data_dir: &Path) -> String {
 
 #[test]
 fn collect_snapshots_the_queue_document_and_reports_a_refused_one() {
-    let state_dir = isolate_daemon_state_dir();
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let queue_path = state_dir.join("queue.json");
+    isolate_host();
+    let state = tempfile::tempdir().unwrap();
+    let scope = scope_with_state_dir(state.path());
+    let queue_path = state.path().join("queue.json");
     let fx = Fixture::build();
     let opts = Options {
         now: Some(UNIX_EPOCH + Duration::from_millis(FROZEN_UNIX_MS)),
@@ -886,7 +928,7 @@ fn collect_snapshots_the_queue_document_and_reports_a_refused_one() {
     };
 
     std::fs::write(&queue_path, queue_document_with_one_job(fx.cfg.data_dir())).unwrap();
-    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let report = collect(&fx.cfg, &opts, &scope).expect("collect");
     let bytes = read_archive_file(&report.out_path, "queue/queue.json");
     let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
@@ -951,7 +993,7 @@ fn collect_snapshots_the_queue_document_and_reports_a_refused_one() {
         ]
     });
     std::fs::write(&queue_path, earlier.to_string()).unwrap();
-    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let report = collect(&fx.cfg, &opts, &scope).expect("collect");
     let bytes = read_archive_file(&report.out_path, "queue/queue.json");
     let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(snapshot["schema_version"], 7, "{snapshot}");
@@ -1014,7 +1056,7 @@ fn collect_snapshots_the_queue_document_and_reports_a_refused_one() {
         }]
     });
     std::fs::write(&queue_path, held.to_string()).unwrap();
-    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let report = collect(&fx.cfg, &opts, &scope).expect("collect");
     let bytes = read_archive_file(&report.out_path, "queue/queue.json");
     let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(snapshot["schema_version"], 8, "{snapshot}");
@@ -1057,7 +1099,7 @@ fn collect_snapshots_the_queue_document_and_reports_a_refused_one() {
         }]
     });
     std::fs::write(&queue_path, maintenance.to_string()).unwrap();
-    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let report = collect(&fx.cfg, &opts, &scope).expect("collect");
     let bytes = read_archive_file(&report.out_path, "queue/queue.json");
     let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let job = &snapshot["jobs"][0];
@@ -1077,7 +1119,7 @@ fn collect_snapshots_the_queue_document_and_reports_a_refused_one() {
         format!("{{\"schema_version\": {newer}, \"paused\": false, \"jobs\": []}}"),
     )
     .unwrap();
-    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let report = collect(&fx.cfg, &opts, &scope).expect("collect");
     let bytes = read_archive_file(&report.out_path, "queue/open-error.json");
     let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(payload["state"], "unreadable", "{payload}");
@@ -1093,4 +1135,41 @@ fn collect_snapshots_the_queue_document_and_reports_a_refused_one() {
         "a refused document must not also snapshot: {names:?}"
     );
     std::fs::remove_file(&queue_path).unwrap();
+}
+
+/// A caller with no state directory gets a queue section that says so,
+/// not a snapshot of whatever document the environment's state
+/// directory holds.
+#[test]
+fn a_scope_without_a_state_dir_records_why_the_queue_is_missing() {
+    let env_state_dir = isolate_host();
+    std::fs::create_dir_all(&env_state_dir).unwrap();
+    let fx = Fixture::build();
+    std::fs::write(
+        env_state_dir.join("queue.json"),
+        queue_document_with_one_job(fx.cfg.data_dir()),
+    )
+    .unwrap();
+    let opts = Options {
+        now: Some(UNIX_EPOCH + Duration::from_millis(FROZEN_UNIX_MS)),
+        ..Options::default()
+    };
+    let report = collect(&fx.cfg, &opts, &Scope::default()).expect("collect");
+    let names = list_archive_files(&report.out_path);
+    assert!(
+        !names.iter().any(|n| n == "queue/queue.json"),
+        "the environment's queue document must not be snapshotted: {names:?}"
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&read_archive_file(
+        &report.out_path,
+        "queue/open-error.json",
+    ))
+    .unwrap();
+    assert_eq!(payload["store"], "queue.json", "{payload}");
+    assert!(
+        payload["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no daemon state directory")),
+        "the section must say no state directory was given: {payload}"
+    );
 }

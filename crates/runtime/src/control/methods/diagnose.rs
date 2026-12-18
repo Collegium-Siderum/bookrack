@@ -50,7 +50,8 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
     // handle's own configuration. The process-level half — logs and
     // crash reports — is read from the daemon state directory whatever
     // library was named, and may mention every library the daemon
-    // serves, so their roots are handed to the scrubber.
+    // serves, so their roots are handed to the scrubber. The state
+    // directory is the one the daemon resolved at start.
     let handle = super::select_library(ctx, parsed.library.as_str())?;
     let cfg = handle.cfg_arc();
     let library = handle.name().to_string();
@@ -65,6 +66,10 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
     let scope = bookrack_ops::diagnose::Scope {
         library: Some(library.clone()),
         other_roots,
+        state_dir: ctx
+            .daemon_config
+            .daemon_state_dir()
+            .map(std::path::Path::to_path_buf),
     };
     let opts = bookrack_ops::diagnose::Options {
         days: parsed.days,

@@ -28,6 +28,7 @@ const LOG_PREFIX: &str = "bookrack.log.";
 /// already does.
 pub fn collect(
     cfg: &Config,
+    state_dir: Option<&Path>,
     opts: &Options,
     now: SystemTime,
     bundle_dir: &Path,
@@ -38,7 +39,7 @@ pub fn collect(
     let cutoff_date = cutoff_date_string(now, opts.days);
     let mut notes = Vec::new();
 
-    for logs_src in super::log_source_dirs(cfg) {
+    for logs_src in super::log_source_dirs(cfg, state_dir) {
         let read = match std::fs::read_dir(&logs_src) {
             Ok(r) => r,
             Err(_) => continue,

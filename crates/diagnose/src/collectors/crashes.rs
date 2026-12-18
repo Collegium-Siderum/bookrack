@@ -22,12 +22,17 @@ use super::{NOTE_LOSSY_UTF8, NOTE_UNREADABLE, NOTE_UNWRITABLE, ReadNote};
 /// Bytes that are not valid UTF-8 read back as U+FFFD and the report
 /// is listed in `crashes/read-notes.json`; one the collector cannot
 /// read or write at all is listed there too and costs only itself.
-pub fn collect(cfg: &Config, bundle_dir: &Path, scrubber: &Scrubber) -> Result<()> {
+pub fn collect(
+    cfg: &Config,
+    state_dir: Option<&Path>,
+    bundle_dir: &Path,
+    scrubber: &Scrubber,
+) -> Result<()> {
     let crashes_dir = bundle_dir.join("crashes");
     std::fs::create_dir_all(&crashes_dir)?;
     let mut notes = Vec::new();
 
-    for logs_dir in super::log_source_dirs(cfg) {
+    for logs_dir in super::log_source_dirs(cfg, state_dir) {
         let read = match std::fs::read_dir(&logs_dir) {
             Ok(r) => r,
             Err(_) => continue,
