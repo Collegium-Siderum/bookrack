@@ -16,7 +16,9 @@
 //!   from the lookup tool, with the same summary, and the overlay is not
 //!   written;
 //! * the overlay tool is answered busy and retryable while another
-//!   write session holds the write mutex, and writes nothing.
+//!   write session holds the write mutex, and writes nothing;
+//! * only an overlay call that held the write mutex is logged in
+//!   `mcp_tool_calls`: one refused before it leaves no row.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bookrack_catalog::Catalog;
 use bookrack_config::{Config, DaemonConfig, DaemonFlags, EnvSnapshot};
 use bookrack_core::queue::QueueState;
 use bookrack_embed::OllamaEmbedClient;
@@ -631,6 +634,107 @@ async fn an_overlay_on_a_file_that_is_no_store_reports_the_cause() {
         failed.data,
         Some(json!({ "retryable": false })),
         "{failed:?}"
+    );
+
+    client.cancel().await.expect("client shutdown");
+    fx.stop().await;
+}
+
+/// The `(status, source)` of each `reference.overlay_set` row in the
+/// tool-call log of the catalog at `catalog_db`, oldest first.
+fn overlay_log(catalog_db: &Path) -> Vec<(String, String)> {
+    Catalog::open_for_write_unbacked(catalog_db)
+        .expect("open the catalog")
+        .tool_calls_for_tool("reference.overlay_set")
+        .expect("read the tool-call log")
+        .into_iter()
+        .map(|row| (row.status, row.source))
+        .collect()
+}
+
+/// Only an overlay call that held the write mutex is logged. A call
+/// refused before it — params that do not fit the tool, an overlay the
+/// tool refuses, a busy mutex — leaves no row in `mcp_tool_calls`;
+/// one that failed in its session leaves an `error` row, and one that
+/// landed an `ok` row.
+#[tokio::test]
+async fn only_an_overlay_call_that_held_the_write_mutex_is_logged() {
+    let fx = Fixture::start().await;
+    let client = fx.connect().await;
+    let catalog_db = fx.without_root.join("catalog.db");
+    Catalog::open_for_write_unbacked(&catalog_db).expect("create the catalog");
+    let store = fx.without_root.join("reference.db");
+    let landing = || overlay_call("without", json!({ "country": "United Kingdom" }));
+
+    let no_reason = call(
+        "reference.overlay_set",
+        json!({
+            "library": "without",
+            "book_slug": "book_a",
+            "entry_key": "smith",
+            "overlay": { "country": "United Kingdom" },
+        }),
+    );
+    for (label, refused_call) in [
+        ("params without a reason", no_reason),
+        (
+            "an overlay that is not an object",
+            overlay_call("without", json!("United Kingdom")),
+        ),
+        (
+            "a key outside the property catalog",
+            overlay_call("without", json!({ "random_key": "value" })),
+        ),
+    ] {
+        let refused = rpc_error(
+            client
+                .call_tool(refused_call)
+                .await
+                .expect_err("the overlay must be refused"),
+        );
+        assert_eq!(
+            refused.code,
+            ErrorCode(INVALID_PARAMS),
+            "{label}: {refused:?}"
+        );
+    }
+    let held = fx
+        .registry
+        .begin_host_write(Caller::cli(), "without", None)
+        .expect("hold the write mutex");
+    let busy = rpc_error(
+        client
+            .call_tool(landing())
+            .await
+            .expect_err("the overlay must wait its turn"),
+    );
+    assert_eq!(busy.code, ErrorCode(BUSY), "{busy:?}");
+    drop(held);
+    assert_eq!(
+        overlay_log(&catalog_db),
+        [],
+        "a call refused before it held the write mutex was logged"
+    );
+
+    std::fs::write(&store, b"this is not a sqlite database").expect("write a foreign file");
+    let failed = rpc_error(
+        client
+            .call_tool(landing())
+            .await
+            .expect_err("a foreign file cannot be opened"),
+    );
+    assert_eq!(failed.code, ErrorCode::INTERNAL_ERROR, "{failed:?}");
+    std::fs::remove_file(&store).expect("remove the foreign file");
+    client
+        .call_tool(landing())
+        .await
+        .expect("the overlay is written");
+
+    let mcp = String::from("mcp");
+    assert_eq!(
+        overlay_log(&catalog_db),
+        [("error".to_string(), mcp.clone()), ("ok".to_string(), mcp)],
+        "the calls that held the write mutex are each logged once"
     );
 
     client.cancel().await.expect("client shutdown");

@@ -24,6 +24,8 @@
 //! * every recorded tool-call row carries `source = "mcp"`: the
 //!   shared `Ops` carries no caller, and the tool passes its own to
 //!   the read it runs;
+//! * a metadata write refused once it holds the write mutex is
+//!   logged as an `error` row, and one refused busy is not logged;
 //! * `library.info` for a selected library reports that library's
 //!   root and name, not the ones of the library the daemon came up
 //!   on;
@@ -964,6 +966,9 @@ async fn session_info_rows_carry_each_librarys_root_and_no_default() {
     fx.stop().await;
 }
 
+/// A field outside the editable set is `invalid_params`. The write
+/// judges it once it holds the mutex, so the refusal is logged as an
+/// `error` row.
 #[tokio::test]
 async fn metadata_set_with_an_unknown_field_is_invalid_params() {
     let fx = Fixture::start().await;
@@ -988,6 +993,19 @@ async fn metadata_set_with_an_unknown_field_is_invalid_params() {
         data.message.contains("not_a_field"),
         "the message must name the rejected field: {}",
         data.message
+    );
+    let calls = Catalog::open_for_write_unbacked(&fx.catalog_db)
+        .expect("reopen catalog")
+        .tool_calls_for_tool("library.metadata.set")
+        .expect("tool calls");
+    let logged: Vec<(&str, Option<&str>)> = calls
+        .iter()
+        .map(|c| (c.status.as_str(), c.error_type.as_deref()))
+        .collect();
+    assert_eq!(
+        logged,
+        [("error", Some("unknown_metadata_field"))],
+        "a field judged once the write holds the mutex is logged as an error"
     );
 
     let _ = client.cancel().await;

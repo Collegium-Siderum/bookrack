@@ -1719,6 +1719,13 @@ control-plane methods do. A write that lands pauses MCP for its
 duration and announces `library.changed`, as a control-plane write
 does.
 
+A write tool's call is logged in `mcp_tool_calls` only once it holds
+the mutex. A call refused before that — params that do not fit the
+tool, an overlay `reference.overlay_set` refuses, a busy mutex — leaves
+no row; one refused or failed once it holds the mutex leaves an `error`
+row. So an unknown field given to a metadata write tool is logged and
+an unknown overlay key is not.
+
 A client built on version 1 of the MCP TypeScript SDK sees `-32001` for
 two different things: the daemon's busy refusal, and the SDK's own
 request timeout (`ErrorCode.RequestTimeout`), which it raises locally
