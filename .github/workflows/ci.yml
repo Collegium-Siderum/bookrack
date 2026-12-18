@@ -106,7 +106,7 @@ jobs:
         # mutation; plain `cargo test` shares one process per binary
         # and lets `std::env::set_var` leak across threads.
         run: |
-          curl -LsSf https://get.nexte.st/0.9.140/linux | \
+          curl -LsSf https://get.nexte.st/0.9.154/linux | \
             tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
       - run: cargo nextest run --workspace
 
@@ -154,7 +154,7 @@ jobs:
           rm pdfium.tgz
       - name: Install cargo-nextest
         run: |
-          curl -LsSf https://get.nexte.st/0.9.140/linux | \
+          curl -LsSf https://get.nexte.st/0.9.154/linux | \
             tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
       - run: ./scripts/test-clean.sh
 
