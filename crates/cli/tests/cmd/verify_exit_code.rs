@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `bookrack verify` judges the report it prints. A finding that says a
-//! store is damaged, or that an intake row names a file that is gone,
-//! exits 1; a library whose stores read back and whose files are in
-//! place exits 0.
+//! store is damaged, that an intake row names a file that is gone, or
+//! that derived data has lost its intake row exits 1; a library whose
+//! stores read back and whose files are in place exits 0.
 //!
 //! Several libraries on one daemon make each test discriminate: the
 //! libraries differ in exactly one fact — a file present or gone, a
@@ -211,6 +211,101 @@ async fn verify_exits_one_on_a_missing_intake_file_and_zero_on_a_whole_library()
     assert_eq!(
         report["missing_intake_files"],
         serde_json::json!([]),
+        "{report}"
+    );
+
+    stop_daemon(daemon).await;
+}
+
+/// A corpus partition, under the corpus at `corpus_db`, for an intake
+/// the matching catalog holds no row for.
+fn orphan_partition(corpus_db: &Path, intake_id: i64) {
+    let mut corpus = Corpus::open_for_write(corpus_db).expect("open the corpus");
+    corpus
+        .allocate_partition(intake_id)
+        .expect("allocate the partition");
+}
+
+#[tokio::test]
+async fn verify_exits_one_on_derived_data_whose_intake_is_gone() {
+    let sandbox = Sandbox::new();
+    let whole = sandbox.data_root("whole-root");
+    let orphaned = sandbox.data_root("orphaned-root");
+    let orphaned_papers = sandbox.data_root("orphaned-papers-root");
+    for root in [&whole, &orphaned, &orphaned_papers] {
+        books_with_one_intake(root, true);
+        papers_with_one_intake(root, true);
+    }
+    orphan_partition(&orphaned.join("corpus.db"), 4);
+    orphan_partition(&orphaned_papers.join("papers_corpus.db"), 3);
+    sandbox.write_registry_entries(&[
+        ("whole", whole.as_path()),
+        ("orphaned", orphaned.as_path()),
+        ("orphaned-papers", orphaned_papers.as_path()),
+    ]);
+    let daemon = spawn_daemon(&sandbox).await;
+
+    // The control: the same rows, every partition owned by an intake.
+    let (code, stdout, stderr) = run_verify(&sandbox, &["--library", "whole", "verify"]).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "a library whose derived data all has an intake must exit 0: \
+         stdout={stdout} stderr={stderr}"
+    );
+
+    // The finding: one partition on the book side with no intake row.
+    let (code, stdout, stderr) = run_verify(&sandbox, &["--library", "orphaned", "verify"]).await;
+    assert_eq!(
+        code,
+        Some(1),
+        "a partition whose intake is gone must exit 1: stdout={stdout} stderr={stderr}"
+    );
+    let papers_at = stdout
+        .find("papers_catalog.db:")
+        .unwrap_or_else(|| panic!("the report has no paper section: {stdout}"));
+    let finding_at = stdout
+        .find("corpus partitions: 1 with no intake")
+        .unwrap_or_else(|| panic!("the report does not name the partition: {stdout}"));
+    assert!(
+        finding_at < papers_at && stdout[finding_at..papers_at].contains("intake 4"),
+        "the partition is not reported, by id, in the book section: {stdout}"
+    );
+    let (code, report) = json_report(&sandbox, "orphaned").await;
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(
+        report["orphan_corpus_partitions"],
+        serde_json::json!([4]),
+        "{report}"
+    );
+    assert_eq!(
+        report["papers"]["orphan_corpus_partitions"],
+        serde_json::json!([]),
+        "{report}"
+    );
+
+    // The paper side: the same finding under `papers`.
+    let (code, stdout, stderr) =
+        run_verify(&sandbox, &["--library", "orphaned-papers", "verify"]).await;
+    assert_eq!(
+        code,
+        Some(1),
+        "a paper partition whose intake is gone must exit 1: stdout={stdout} stderr={stderr}"
+    );
+    let papers_at = stdout
+        .find("papers_catalog.db:")
+        .unwrap_or_else(|| panic!("the report has no paper section: {stdout}"));
+    assert!(
+        stdout[papers_at..].contains("corpus partitions: 1 with no intake")
+            && stdout[papers_at..].contains("intake 3")
+            && !stdout[..papers_at].contains("with no intake"),
+        "the paper partition is not reported in the paper section alone: {stdout}"
+    );
+    let (code, report) = json_report(&sandbox, "orphaned-papers").await;
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(
+        report["papers"]["orphan_corpus_partitions"],
+        serde_json::json!([3]),
         "{report}"
     );
 

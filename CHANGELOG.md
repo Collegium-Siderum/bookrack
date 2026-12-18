@@ -10,6 +10,19 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Added
 
+- **`bookrack verify` and `bookrack doctor` report derived data whose
+  intake is gone.** A removal that ran alongside an ingest of the same
+  item could leave its corpus partition, its pipeline-state row, and its
+  envelope behind after the intake row was deleted: no listing showed
+  them, no removal reached them, and every store still opened, so
+  nothing reported them. `verify.run` gains `orphan_corpus_partitions`,
+  `orphan_item_states`, and `orphan_envelopes` on each pipeline — the
+  intake ids, ascending — with `orphan_scan_error` when a list could not
+  be built; `bookrack verify` draws them under an `orphans:` heading and
+  exits `1` when any is non-empty. `bookrack doctor` gains an
+  `orphaned data` row, a `WARN` naming each side, kind, and id. No
+  command removes such data yet. See
+  [control-plane.md](docs/control-plane.md).
 - **`bookrack find` and `bookrack papers find` take the title as a
   positional argument.** `bookrack find "Sample Title"` is `bookrack
   find --title "Sample Title"`: the two spellings are one filter, and an

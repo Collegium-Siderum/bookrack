@@ -22,11 +22,14 @@
 //! WAL database does create its `-shm`/`-wal` sidecars; what the rows
 //! must never do is bring a `.db` into being.
 //!
-//! Depth stops there. What a store *holds* — intake counts, missing
-//! files, stamp drift against a rebuild — is `bookrack verify`, and a
-//! running daemon reports it through `library.info`, which `bookrack
-//! status` renders. Both of those need a daemon; this command does not,
-//! which is why it stays the diagnosis of last resort.
+//! Depth stops there, with one exception. What a store *holds* —
+//! intake counts, missing files, stamp drift against a rebuild — is
+//! `bookrack verify`, and a running daemon reports it through
+//! `library.info`, which `bookrack status` renders. Both of those need
+//! a daemon; this command does not, which is why it stays the diagnosis
+//! of last resort. The exception is derived data no intake row accounts
+//! for: every store holding it opens, no listing shows it, and no
+//! removal reaches it, so its row reads verify's lists here too.
 //!
 //! The report is about at most one library, named or selected; see
 //! [`LibraryTarget`]. With none, it covers the process and the registry
@@ -48,6 +51,7 @@ use bookrack_embed::{DEFAULT_PROBE_TIMEOUT, pull_command};
 use bookrack_index_profile::{ProfileOrigin, has_errors, resolve, validate};
 use bookrack_ops::IndexStamps;
 use bookrack_ops::reads::info::{StoreHealth, probe_library_stores};
+use bookrack_ops::reads::verify::{VerifyReport, build_verify_report};
 use eyre::{Context, Result};
 use serde::Serialize;
 
@@ -282,6 +286,7 @@ pub async fn gather_with(
         push_identity_row(&mut rows, cfg, &registry);
         push_root_config_row(&mut rows, cfg.config_notices(), daemon);
         push_store_rows(&mut rows, cfg);
+        push_orphan_row(&mut rows, cfg);
         push_open_runs_row(&mut rows, cfg);
         push_disk_free_row(&mut rows, cfg);
     }
@@ -430,12 +435,9 @@ fn scan_envelopes(
             report.already_prefixed += 1;
             continue;
         }
-        let stem = basename
-            .strip_suffix(bookrack_ops::envelope::ENVELOPE_FILE_SUFFIX)
-            .unwrap_or(basename);
-        let intake_id: i64 = match stem.parse() {
-            Ok(n) => n,
-            Err(_) => continue,
+        let intake_id = match bookrack_ops::envelope::parse_envelope_filename(basename) {
+            Some(name) if name.kind.is_none() => name.intake_id,
+            _ => continue,
         };
         let to_name = bookrack_ops::envelope::envelope_filename(kind, intake_id);
         let to = from.with_file_name(&to_name);
@@ -1133,6 +1135,98 @@ fn push_store_rows(rows: &mut Vec<Row>, cfg: &Config) {
         &cfg.backup_dir(),
         !same_path(&cfg.backup_dir(), &cfg.data_dir().join("backup")),
     ));
+}
+
+/// Derived data neither catalog accounts for: the corpus partitions,
+/// pipeline-state rows, and envelopes whose intake row is gone, as
+/// `bookrack verify` lists them. A removal interleaved with a write to
+/// the same item leaves them behind; every store still opens, so no
+/// store row shows them.
+fn push_orphan_row(rows: &mut Vec<Row>, cfg: &Config) {
+    rows.push(orphan_row(&build_verify_report(cfg)));
+}
+
+/// Word the orphan lists of one verify report as a row. Pure, so each
+/// wording case is tested without a data root behind it.
+fn orphan_row(report: &VerifyReport) -> Row {
+    let mut items = 0;
+    let mut found: Vec<String> = Vec::new();
+    let mut unfinished: Vec<String> = Vec::new();
+    let mut partial: Vec<&str> = Vec::new();
+    for (side, findings) in [("books", &report.books), ("papers", &report.papers)] {
+        let lists = [
+            ("corpus partitions", &findings.orphan_corpus_partitions),
+            ("state rows", &findings.orphan_item_states),
+            ("envelopes", &findings.orphan_envelopes),
+        ];
+        let named: Vec<String> = lists
+            .iter()
+            .filter_map(|(what, ids)| match ids.as_deref() {
+                Some(ids) if !ids.is_empty() => Some(format!("{what} {}", id_list(ids))),
+                _ => None,
+            })
+            .collect();
+        let distinct: std::collections::BTreeSet<i64> = lists
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().flatten().copied())
+            .collect();
+        items += distinct.len();
+        if !named.is_empty() {
+            found.push(format!("{side}: {}", named.join("; ")));
+        }
+        if let Some(reason) = &findings.orphan_scan_error {
+            unfinished.push(format!("The {side} check did not finish: {reason}."));
+        } else if !report.not_initialised
+            && !findings.absent()
+            && lists.iter().any(|(_, ids)| ids.is_none())
+        {
+            partial.push(side);
+        }
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    if !found.is_empty() {
+        notes.push(format!(
+            "{}. No intake row names these, so `list` does not show them and `remove` \
+             cannot reach them; no command removes them.",
+            found.join(". ")
+        ));
+    }
+    notes.extend(unfinished.iter().cloned());
+    if !partial.is_empty() {
+        notes.push(format!(
+            "The {} check is partial: a store it compares is missing or did not open. \
+             See its own row above.",
+            partial.join(" and ")
+        ));
+    }
+    let note = notes.join(" ");
+    let value = if items > 0 {
+        format!("{items} item(s) with no intake")
+    } else if partial.is_empty() && unfinished.is_empty() {
+        "none".to_string()
+    } else {
+        "none found".to_string()
+    };
+    Row {
+        label: "orphaned data".to_string(),
+        value,
+        status: if items > 0 || !unfinished.is_empty() {
+            Status::Warn { note }
+        } else if note.is_empty() {
+            Status::Ok { note: None }
+        } else {
+            Status::Ok { note: Some(note) }
+        },
+    }
+}
+
+/// Intake ids for a note, comma-separated.
+fn id_list(ids: &[i64]) -> String {
+    ids.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Whether two paths name one location: equal as written, or equal
@@ -3006,6 +3100,170 @@ mod tests {
         );
     }
 
+    /// Derived data on both pipelines for intakes neither catalog
+    /// holds: on the book side partition, state row and envelope 4
+    /// beside a whole intake 1, on the paper side partition 3 alone.
+    fn root_with_orphans(cfg: &Config) {
+        use bookrack_catalog::{Catalog, NewIntake, NewItemState};
+        use bookrack_core::{ItemKind, PartitionIdx};
+        use bookrack_corpus::Corpus;
+
+        let mut catalog = Catalog::open_for_write_unbacked(&cfg.catalog_db()).expect("catalog");
+        let book = catalog
+            .register_intake(ItemKind::Book, &NewIntake::new("sha-book"))
+            .expect("register")
+            .into_intake()
+            .intake_id;
+        let mut corpus = Corpus::open_for_write(&cfg.corpus_db()).expect("corpus");
+        for id in [book, 4] {
+            corpus.allocate_partition(id).expect("partition");
+            catalog
+                .upsert_book_state(&NewItemState::new(
+                    PartitionIdx::new(id).root().get(),
+                    id,
+                    "embed",
+                ))
+                .expect("state row");
+        }
+        std::fs::create_dir_all(cfg.books_dir()).expect("books dir");
+        for id in [book, 4] {
+            std::fs::write(
+                cfg.books_dir()
+                    .join(bookrack_ops::envelope::envelope_filename(
+                        ItemKind::Book,
+                        id,
+                    )),
+                b"{}",
+            )
+            .expect("envelope");
+        }
+        drop(Catalog::open_for_write_unbacked(&cfg.papers_catalog_db()).expect("papers catalog"));
+        let mut corpus = Corpus::open_for_write(&cfg.papers_corpus_db()).expect("papers corpus");
+        corpus.allocate_partition(3).expect("paper partition");
+    }
+
+    #[test]
+    fn derived_data_without_an_intake_is_a_warning_naming_side_kind_and_id() {
+        // A removal that raced a write left a corpus partition, a state
+        // row and an envelope whose intake row is gone; every store
+        // opens and every row above read OK.
+        let root = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::new(root.path().to_path_buf());
+        root_with_orphans(&cfg);
+        let mut rows = Vec::new();
+        push_orphan_row(&mut rows, &cfg);
+
+        let row = rows
+            .iter()
+            .find(|r| r.label == "orphaned data")
+            .unwrap_or_else(|| panic!("no row reports orphaned data: {rows:?}"));
+        let Status::Warn { note } = &row.status else {
+            panic!("orphaned data is a warning: {row:?}");
+        };
+        assert_eq!(row.value, "2 item(s) with no intake", "{row:?}");
+        for part in [
+            "books: corpus partitions 4; state rows 4; envelopes 4",
+            "papers: corpus partitions 3",
+        ] {
+            assert!(
+                note.contains(part),
+                "the note does not say `{part}`: {note}"
+            );
+        }
+        assert!(
+            !note.contains("partitions 1") && !note.contains("rows 1"),
+            "the whole intake is listed as orphaned: {note}"
+        );
+
+        // A catalog with nothing derived from it reads clean.
+        let clean = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::new(clean.path().to_path_buf());
+        drop(
+            bookrack_catalog::Catalog::open_for_write_unbacked(&cfg.catalog_db()).expect("catalog"),
+        );
+        let mut rows = Vec::new();
+        push_orphan_row(&mut rows, &cfg);
+        let row = rows
+            .iter()
+            .find(|r| r.label == "orphaned data")
+            .unwrap_or_else(|| panic!("no row reports orphaned data: {rows:?}"));
+        assert!(matches!(row.status, Status::Ok { note: None }), "{row:?}");
+        assert_eq!(row.value, "none", "{row:?}");
+    }
+
+    #[test]
+    fn an_orphan_check_that_did_not_run_is_not_reported_clean() {
+        use bookrack_ops::reads::verify::PipelineFindings;
+
+        let in_use = |orphans: Option<Vec<i64>>| PipelineFindings {
+            catalog_schema_ok: true,
+            corpus_schema_ok: true,
+            orphan_corpus_partitions: orphans.clone(),
+            orphan_item_states: orphans.clone(),
+            orphan_envelopes: orphans,
+            ..PipelineFindings::default()
+        };
+        let unused = || PipelineFindings {
+            catalog_missing: true,
+            corpus_missing: true,
+            ..PipelineFindings::default()
+        };
+
+        // The scan itself failed: a warning carrying the reason, even
+        // with nothing found.
+        let row = orphan_row(&VerifyReport {
+            books: PipelineFindings {
+                orphan_envelopes: None,
+                orphan_scan_error: Some("list envelopes under /data/books: denied".to_string()),
+                ..in_use(Some(Vec::new()))
+            },
+            papers: unused(),
+            ..VerifyReport::default()
+        });
+        let Status::Warn { note } = &row.status else {
+            panic!("a check that failed is a warning: {row:?}");
+        };
+        assert!(note.contains("books check did not finish"), "{note}");
+        assert!(note.contains("denied"), "{note}");
+        assert_eq!(row.value, "none found", "{row:?}");
+
+        // A store did not open, so its lists are absent: the row says
+        // the check is partial instead of reading clean.
+        let row = orphan_row(&VerifyReport {
+            books: in_use(Some(Vec::new())),
+            papers: PipelineFindings {
+                catalog_schema_error: Some("catalog schema verification failed".to_string()),
+                ..in_use(None)
+            },
+            ..VerifyReport::default()
+        });
+        let Status::Ok { note: Some(note) } = &row.status else {
+            panic!("a partial check is noted: {row:?}");
+        };
+        assert!(note.contains("papers check is partial"), "{note}");
+        assert_eq!(row.value, "none found", "{row:?}");
+
+        // A pipeline never used and an uninitialised root have nothing
+        // to check and nothing to say.
+        for report in [
+            VerifyReport {
+                books: in_use(Some(Vec::new())),
+                papers: unused(),
+                ..VerifyReport::default()
+            },
+            VerifyReport {
+                not_initialised: true,
+                books: unused(),
+                papers: unused(),
+                ..VerifyReport::default()
+            },
+        ] {
+            let row = orphan_row(&report);
+            assert!(matches!(row.status, Status::Ok { note: None }), "{row:?}");
+            assert_eq!(row.value, "none", "{row:?}");
+        }
+    }
+
     /// Build a survey without a data root behind it, so each wording
     /// case is exercised on its own.
     fn survey_of(livenesses: &[bookrack_catalog::RunLiveness]) -> crate::open_runs::OpenRunSurvey {
@@ -4064,6 +4322,38 @@ mod tests {
             "second pass should find nothing to rename"
         );
         assert_eq!(second.already_prefixed, 1);
+    }
+
+    #[test]
+    fn rename_envelopes_moves_only_unprefixed_names() {
+        // A name carrying any kind's prefix already records its kind,
+        // the reference one included, which the book and paper check
+        // before the parse does not cover; only the unprefixed form is
+        // moved.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let books = tmp.path().join("books");
+        let papers = tmp.path().join("papers");
+        std::fs::create_dir_all(&books).unwrap();
+        std::fs::create_dir_all(&papers).unwrap();
+        let kinded = books.join(bookrack_extract::envelope_filename(
+            bookrack_core::ItemKind::Reference,
+            7,
+        ));
+        std::fs::write(&kinded, b"{}").expect("seed a kinded envelope");
+        write_legacy_envelope(&books, 8);
+
+        let report = rename_envelopes_in(&books, &papers, false);
+
+        let moved: Vec<&str> = report.renamed.iter().map(|a| a.from.as_str()).collect();
+        assert_eq!(
+            moved,
+            [books
+                .join(bookrack_extract::envelope_filename_legacy(8))
+                .display()
+                .to_string()],
+            "{report:?}"
+        );
+        assert!(kinded.exists(), "a kinded name was moved: {report:?}");
     }
 
     #[test]

@@ -567,8 +567,9 @@ entry.
 - `doctor.gather` — `{ library? }` → JSON serialisation of the same
   report the `bookrack doctor` subcommand prints, the one method whose
   library is optional. With `library`, the library-level rows — data
-  root, store files and their stamps, open pipeline runs, backup
-  directory, free disk — are about the library it names; a name the
+  root, store files and their stamps, derived data whose intake is
+  gone, open pipeline runs, backup directory, free disk — are about the
+  library it names; a name the
   registry does not hold, or holds and does not serve, is `-32010`.
   With `library` absent, `null`, or empty, the report covers the process
   alone: no library-level rows and no embed-model row. The daemon-level
@@ -882,13 +883,25 @@ entry.
   an absent `reference.db`, and an absent vector sidecar are how a fresh
   or single-pipeline library looks and are not errors —
   `vectors_meta_error` is populated only when the sidecar is there and
-  unreadable. The method returns findings, not a verdict; `bookrack
+  unreadable. Three lists on each pipeline name derived data whose
+  intake row is gone, by intake id, ascending:
+  `orphan_corpus_partitions` (corpus partitions),
+  `orphan_item_states` (pipeline-state rows in the catalog), and
+  `orphan_envelopes` (envelopes directly under the pipeline's intake
+  directory, named as that pipeline's or in the unprefixed legacy
+  form). Each is present once the catalog opens and the store or
+  directory it is compared with is read; an absent corpus or directory
+  holds nothing and gives an empty list. A list that could not be built
+  is absent, with the reason in `orphan_scan_error` (the first failure
+  is kept) unless its store did not open, whose own `*_error` field
+  says why. The method returns findings, not a verdict; `bookrack
   verify` judges them on the client side and exits `1` when any of
   these holds on either pipeline: `catalog_schema_error`,
-  `corpus_schema_error`, `intake_scan_error`, or `vectors_meta_error` is
-  set; exactly one of `catalog_missing` / `corpus_missing` is true (half
-  a pipeline is a damaged one, not an unused one); or
-  `missing_intake_files` is non-empty. It also exits `1` when
+  `corpus_schema_error`, `intake_scan_error`, `vectors_meta_error`, or
+  `orphan_scan_error` is set; exactly one of `catalog_missing` /
+  `corpus_missing` is true (half a pipeline is a damaged one, not an
+  unused one); or `missing_intake_files` or one of the three orphan
+  lists is non-empty. It also exits `1` when
   `reference_schema_error` is set, a version behind this build's
   included, since the read path refuses that store the same way.
   `not_initialised`, an unused pipeline, an absent `reference.db`, an

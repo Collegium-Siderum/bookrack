@@ -984,6 +984,18 @@ impl Catalog {
         count_as_u64(n)
     }
 
+    /// The id of every intake row, of any kind, ascending: what the
+    /// stores derived from this catalog may refer to.
+    pub fn intake_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT intake_id FROM intake ORDER BY intake_id")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    }
+
     /// The first `limit` intake rows by ascending `intake_id`. The
     /// forensic head the diagnose collector captures.
     pub fn intakes_head(&self, limit: u32) -> Result<Vec<Intake>> {
@@ -1265,6 +1277,28 @@ mod tests {
         assert_eq!(intake.status, IntakeStatus::Pending);
         assert_eq!(intake.stored_path, None);
         assert!(!intake.intake_at.is_empty());
+    }
+
+    #[test]
+    fn the_intake_id_list_covers_every_kind_and_drops_a_deleted_row() {
+        let mut cat = catalog();
+        assert!(cat.intake_ids().expect("list").is_empty());
+        let mut ids = Vec::new();
+        for (kind, sha) in [
+            (ItemKind::Book, "book"),
+            (ItemKind::Reference, "reference"),
+            (ItemKind::Book, "gone"),
+            (ItemKind::Paper, "paper"),
+        ] {
+            ids.push(
+                cat.register_intake(kind, &NewIntake::new(sha))
+                    .expect("register")
+                    .into_intake()
+                    .intake_id,
+            );
+        }
+        assert!(cat.delete_intake(ids[2]).expect("delete"));
+        assert_eq!(cat.intake_ids().expect("list"), [ids[0], ids[1], ids[3]]);
     }
 
     #[test]

@@ -659,15 +659,28 @@ counts, missing files, drift against a rebuild — is `bookrack verify`
 and, on a running daemon, `bookrack status`. `verify` covers the book
 and paper pipelines and `reference.db`, and judges what it finds: on
 either pipeline, a store that does not verify or cannot be read, one
-store missing beside the other, or an intake whose file is gone exits
-`1`, as does a `reference.db` that does not open at this build's schema
-version; an uninitialised root, a pipeline the library never used, or
-a library that never built its vector index exits `0` (the table is in
+store missing beside the other, an intake whose file is gone, or
+derived data whose intake is gone exits `1`, as does a `reference.db`
+that does not open at this build's schema version; an uninitialised
+root, a pipeline the library never used, or a library that never built
+its vector index exits `0` (the table is in
 `docs/control-plane.md`, under `verify.run`). One more row covers what
 those cannot:
 free space on the volume holding the data root, warned on below the floor
 `bookrack config fixed` reports, since a store that exists is not the same
 as a store that can grow.
+
+The `orphaned data` row is the one place the report looks at what a
+store holds: it reads `verify`'s lists of derived data whose intake row
+is gone — corpus
+partitions, pipeline-state rows, and envelopes, on either pipeline. A
+removal that ran alongside an ingest of the same item could leave
+them; every store holding them opens, no listing shows them, and no
+removal reaches them, so no other row reports them. Any of them is a
+`WARN` naming the side, the kind, and the intake ids; no command
+removes them yet. A check that could not run is a `WARN` with its
+reason, and one that ran only in part because a store did not open
+says so beside that store's own row.
 
 The `pipeline runs` row covers the registry's open rows — the ones
 still reading `running`. A command that dies between registering a run

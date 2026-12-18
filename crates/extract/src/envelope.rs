@@ -54,6 +54,39 @@ pub fn envelope_filename_legacy(intake_id: i64) -> String {
     format!("{intake_id}{ENVELOPE_FILE_SUFFIX}")
 }
 
+/// What an envelope's file name says about it: the inverse of
+/// [`envelope_filename`] and [`envelope_filename_legacy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvelopeName {
+    /// The kind the name's prefix carries; `None` for the unprefixed
+    /// legacy form, which does not record one.
+    pub kind: Option<ItemKind>,
+    /// The intake the envelope belongs to.
+    pub intake_id: i64,
+}
+
+/// Parse a file name in the opaque store as an envelope name. Returns
+/// `None` unless one of the two naming functions produces `name`
+/// exactly, so a stray file carrying the suffix is not mistaken for an
+/// envelope.
+pub fn parse_envelope_filename(name: &str) -> Option<EnvelopeName> {
+    let stem = name.strip_suffix(ENVELOPE_FILE_SUFFIX)?;
+    let prefixed = ItemKind::ALL.into_iter().find_map(|kind| {
+        let rest = stem.strip_prefix(kind.as_scope_str())?.strip_prefix('-')?;
+        Some((kind, rest))
+    });
+    let (kind, digits) = match prefixed {
+        Some((kind, rest)) => (Some(kind), rest),
+        None => (None, stem),
+    };
+    let intake_id: i64 = digits.parse().ok()?;
+    let rendered = match kind {
+        Some(kind) => envelope_filename(kind, intake_id),
+        None => envelope_filename_legacy(intake_id),
+    };
+    (rendered == name).then_some(EnvelopeName { kind, intake_id })
+}
+
 /// Read the envelope at `path`, tolerating the filename-prefix
 /// migration. When `path` is missing, retries the read against the
 /// basename's alternative form — a kinded `book-` / `paper-` basename
@@ -224,6 +257,41 @@ mod tests {
             envelope_filename_legacy(42),
             format!("42{ENVELOPE_FILE_SUFFIX}"),
         );
+    }
+
+    #[test]
+    fn a_parsed_envelope_name_is_what_the_naming_functions_wrote() {
+        for kind in ItemKind::ALL {
+            assert_eq!(
+                parse_envelope_filename(&envelope_filename(kind, 42)),
+                Some(EnvelopeName {
+                    kind: Some(kind),
+                    intake_id: 42
+                }),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            parse_envelope_filename(&envelope_filename_legacy(7)),
+            Some(EnvelopeName {
+                kind: None,
+                intake_id: 7
+            })
+        );
+        // Names neither function writes: another suffix, no id, an id
+        // spelled another way, an unknown prefix, a prefix without its
+        // separator.
+        for stray in [
+            "book-42.bookrack-extraction.json".to_string(),
+            format!("book-{ENVELOPE_FILE_SUFFIX}"),
+            format!("book-042{ENVELOPE_FILE_SUFFIX}"),
+            format!("+42{ENVELOPE_FILE_SUFFIX}"),
+            format!("draft-42{ENVELOPE_FILE_SUFFIX}"),
+            format!("book42{ENVELOPE_FILE_SUFFIX}"),
+            format!("book-42{ENVELOPE_FILE_SUFFIX}.tmp"),
+        ] {
+            assert_eq!(parse_envelope_filename(&stray), None, "{stray}");
+        }
     }
 
     #[test]

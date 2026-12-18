@@ -42,7 +42,8 @@ pub async fn run(runtime_dir: Option<PathBuf>) -> Result<()> {
 /// True when a finding says the library is damaged rather than empty.
 /// On either pipeline: a store that did not verify or could not be
 /// read, an unreadable vector sidecar, one store missing beside the
-/// other, or an intake row whose file is gone. Beside them: a
+/// other, an intake row whose file is gone, derived data whose intake
+/// row is gone, or an orphan check that could not run. Beside them: a
 /// `reference.db` that does not open at this build's schema version. A
 /// root with no database, a pipeline never used, a library that never
 /// built its vector index, and any amount of churn are not damage —
@@ -64,10 +65,15 @@ fn pipeline_is_damaged(findings: &PipelineFindings) -> bool {
         || findings.intake_scan_error.is_some()
         || findings.vectors_meta_error.is_some()
         || findings.catalog_missing != findings.corpus_missing
-        || findings
-            .missing_intake_files
-            .as_ref()
-            .is_some_and(|missing| !missing.is_empty())
+        || findings.orphan_scan_error.is_some()
+        || [
+            &findings.missing_intake_files,
+            &findings.orphan_corpus_partitions,
+            &findings.orphan_item_states,
+            &findings.orphan_envelopes,
+        ]
+        .into_iter()
+        .any(|ids| ids.as_ref().is_some_and(|ids| !ids.is_empty()))
 }
 
 /// The names one pipeline's stores and files are drawn under.
@@ -189,6 +195,7 @@ fn push_pipeline(out: &mut String, findings: &PipelineFindings, labels: &Labels)
             findings.corpus_schema_ok,
             findings.corpus_schema_error.as_deref(),
         );
+        push_orphans(out, findings, labels);
     }
 
     if has_vectors(findings) {
@@ -203,6 +210,55 @@ fn push_pipeline(out: &mut String, findings: &PipelineFindings, labels: &Labels)
         }
         if let Some(n) = findings.vectors_churn {
             let _ = writeln!(out, "  churn:           {n}");
+        }
+    }
+}
+
+/// Draw the derived data whose intake row is gone: a single line when
+/// every list came back empty, otherwise each non-empty list with its
+/// intake ids, and the reason when a list could not be built. Nothing
+/// is drawn when no list was built and nothing failed: the catalog is
+/// missing or did not open, which its own heading reports.
+fn push_orphans(out: &mut String, findings: &PipelineFindings, labels: &Labels) {
+    let lists = [
+        ("corpus partitions:", "", &findings.orphan_corpus_partitions),
+        ("state rows:", "", &findings.orphan_item_states),
+        ("envelopes:", labels.intake_root, &findings.orphan_envelopes),
+    ];
+    let built = lists.iter().any(|(_, _, ids)| ids.is_some());
+    if !built && findings.orphan_scan_error.is_none() {
+        return;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "orphans:");
+    if let Some(err) = &findings.orphan_scan_error {
+        let _ = writeln!(out, "  check:             unfinished");
+        push_reason(out, err);
+    }
+    let found = lists
+        .iter()
+        .any(|(_, _, ids)| ids.as_ref().is_some_and(|ids| !ids.is_empty()));
+    if !found {
+        if findings.orphan_scan_error.is_none() {
+            let _ = writeln!(
+                out,
+                "  none: every corpus partition, state row, and envelope has its intake"
+            );
+        }
+        return;
+    }
+    for (what, under, ids) in lists {
+        let Some(ids) = ids.as_ref().filter(|ids| !ids.is_empty()) else {
+            continue;
+        };
+        let place = if under.is_empty() {
+            String::new()
+        } else {
+            format!(" under {under}")
+        };
+        let _ = writeln!(out, "  {what:<18} {} with no intake{place}", ids.len());
+        for id in ids {
+            let _ = writeln!(out, "    intake {id}");
         }
     }
 }
@@ -257,6 +313,9 @@ mod tests {
             corpus_schema_ok: true,
             intake_count: Some(1),
             missing_intake_files: Some(vec![]),
+            orphan_corpus_partitions: Some(vec![]),
+            orphan_item_states: Some(vec![]),
+            orphan_envelopes: Some(vec![]),
             ..PipelineFindings::default()
         }
     }
@@ -337,7 +396,7 @@ mod tests {
     fn every_error_field_is_damage_on_either_side() {
         let reason = Some("boom".to_string());
         for side in SIDES {
-            let cases: [(&str, PipelineFindings); 4] = [
+            let cases: [(&str, PipelineFindings); 5] = [
                 (
                     "catalog_schema_error",
                     PipelineFindings {
@@ -367,6 +426,14 @@ mod tests {
                     "vectors_meta_error",
                     PipelineFindings {
                         vectors_meta_error: reason.clone(),
+                        ..whole_pipeline()
+                    },
+                ),
+                (
+                    "orphan_scan_error",
+                    PipelineFindings {
+                        orphan_envelopes: None,
+                        orphan_scan_error: reason.clone(),
                         ..whole_pipeline()
                     },
                 ),
@@ -434,6 +501,86 @@ mod tests {
                 "{side}"
             );
         }
+    }
+
+    #[test]
+    fn each_orphan_list_is_damage_on_either_side_and_empty_lists_are_not() {
+        type Field = fn(&mut PipelineFindings) -> &mut Option<Vec<i64>>;
+        let fields: [(&str, Field); 3] = [
+            ("orphan_corpus_partitions", |f| {
+                &mut f.orphan_corpus_partitions
+            }),
+            ("orphan_item_states", |f| &mut f.orphan_item_states),
+            ("orphan_envelopes", |f| &mut f.orphan_envelopes),
+        ];
+        for side in SIDES {
+            for (name, field) in fields {
+                let mut findings = whole_pipeline();
+                *field(&mut findings) = Some(vec![4]);
+                assert!(is_damaged(&with_side(side, findings)), "{side}: {name}");
+                // A list that could not be built is not damage by
+                // itself: the store that did not open is.
+                let mut findings = whole_pipeline();
+                *field(&mut findings) = None;
+                assert!(!is_damaged(&with_side(side, findings)), "{side}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_report_names_each_orphan_by_kind_and_id_and_says_when_there_are_none() {
+        let text = render(&whole(), None);
+        assert!(
+            text.contains(
+                "orphans:\n  none: every corpus partition, state row, and envelope has its intake\n"
+            ),
+            "{text}"
+        );
+
+        let text = render(
+            &VerifyReport {
+                books: PipelineFindings {
+                    orphan_corpus_partitions: Some(vec![4]),
+                    orphan_envelopes: Some(vec![4, 6]),
+                    ..whole_pipeline()
+                },
+                ..whole()
+            },
+            None,
+        );
+        assert!(
+            text.contains(
+                "orphans:\n  corpus partitions: 1 with no intake\n    intake 4\n  \
+                 envelopes:         2 with no intake under books/\n    intake 4\n    intake 6\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("state rows"),
+            "an empty list is drawn: {text}"
+        );
+
+        let text = render(
+            &VerifyReport {
+                books: PipelineFindings {
+                    orphan_envelopes: None,
+                    orphan_scan_error: Some("list envelopes under books: denied".into()),
+                    ..whole_pipeline()
+                },
+                ..whole()
+            },
+            None,
+        );
+        assert!(
+            text.contains(
+                "  check:             unfinished\n    list envelopes under books: denied\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("none: every"),
+            "an unfinished check reads clean: {text}"
+        );
     }
 
     #[test]
