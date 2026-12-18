@@ -1009,8 +1009,9 @@ release workflow extracts the matching section verbatim from this file.
   index-profile apply <profile>` with the profile the library is to
   use; for `chunk_version` or `normalize_version`, `bookrack vectors
   reset` or `bookrack papers vectors reset`. A failure met in an
-  `ingest` or `glean` job names that pipeline's command; elsewhere the
-  hint names both and points at `bookrack index-profile current` to
+  `ingest` or `glean` job, or a refusal by `stamps reconcile` or
+  `papers stamps reconcile`, names that pipeline's command; elsewhere
+  the hint names both and points at `bookrack index-profile current` to
   tell them apart. The hints for a vector store built at another
   dimension, a sidecar naming an unknown ANN kind, a corpus at another
   schema or without stamps, and a store too small for its index name the
