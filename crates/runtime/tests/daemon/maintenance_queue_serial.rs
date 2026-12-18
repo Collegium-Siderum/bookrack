@@ -730,8 +730,8 @@ async fn a_paper_reaudit_is_refused_busy_while_a_paper_vector_job_runs() -> Resu
 
 /// A search after a reset on the same model answers from the store the
 /// reset rebuilt, on the daemon that was serving before it, with no
-/// restart; rebinding the warm store when the job ends does not fail
-/// the job.
+/// restart: the job leaves the warm store bound as it was, and the
+/// warm store reads the table the reset rebuilt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_search_after_a_reset_reads_the_rebuilt_store_without_a_restart() -> Result<()> {
     with_daemon(|sock, root| async move {

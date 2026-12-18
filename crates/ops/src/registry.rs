@@ -38,7 +38,7 @@ use crate::write_session::{
     ChangeSet, ChangeSink, HostWrite, NoopChangeSink, PaperIntakeBusy, Region, SessionRunError,
     WriteBusy, WriteIntent, WriteSession,
 };
-use crate::{Caller, KindStores, Ops, OpsError, pipeline_runs};
+use crate::{Caller, Ops, OpsError, pipeline_runs};
 
 /// Why a registry operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -647,37 +647,16 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
                         ));
                     }
                 };
-                let changes = if self.warm_store_matches(kind) {
-                    ChangeSet::unchanged().with_refresh(kind)
-                } else {
-                    ChangeSet::unchanged()
-                };
-                Ok::<_, eyre::Report>((report, changes))
+                Ok::<_, eyre::Report>((report, ChangeSet::unchanged()))
             })
             .await
-            .map_err(|e| intake_failure(e, "refresh library store after a maintenance job"))
-    }
-
-    /// Whether `kind`'s warm vector store may be rebound to the store on
-    /// disk: the side's build stamps name the model its warm library
-    /// embeds queries with, or name none. A side with no warm library,
-    /// and a corpus that cannot be read, are left to the rebind, which
-    /// does nothing for the first and reports the second.
-    fn warm_store_matches(&self, kind: ItemKind) -> bool {
-        let warm = match kind {
-            ItemKind::Book => self.ops.library(),
-            ItemKind::Paper => self.ops.papers_library(),
-            ItemKind::Reference => None,
-        };
-        let (Some(warm), Some(stores)) = (warm, KindStores::from_config(&self.cfg, kind)) else {
-            return true;
-        };
-        match Corpus::open_read_only(&stores.corpus_db)
-            .and_then(|corpus| corpus.meta_get(bookrack_corpus::EMBED_MODEL_KEY))
-        {
-            Ok(Some(model)) => model == warm.embed_model(),
-            Ok(None) | Err(_) => true,
-        }
+            .map_err(|e| match e {
+                SessionRunError::Op(report) => report,
+                // The change set asks for no rebind, so this arm is never
+                // taken; it keeps the match whole.
+                SessionRunError::RefreshStore(err) => eyre::Report::new(err),
+                SessionRunError::Join(err) => eyre::Report::new(err),
+            })
     }
 
     /// Open an intake session for `kind` on this handle: wait for the
@@ -1261,13 +1240,13 @@ impl<E: Embedder + Send + Sync + 'static> LibraryRegistry<E> {
     /// operations that stamp or write vectors, and for a client only by
     /// those that call the embedder, when they reach that point.
     ///
-    /// The session rebinds the side's warm vector store before it ends,
-    /// so a search after the job reads the store the job left: a reset
-    /// drops the table it served from. A store whose build stamps name a
-    /// model other than the one the warm library embeds queries with —
-    /// one a reset rebuilt on a new model, and every job after it —
-    /// keeps the binding it has: its vectors are searched only after a
-    /// restart builds the library on that model.
+    /// The session leaves the side's warm vector store bound as it is:
+    /// the warm library resolves the latest version on disk at every
+    /// read, so a search after the job reads the store the job left, a
+    /// table a reset dropped and rebuilt included. A reset that rebuilt
+    /// the store on another model leaves the warm library embedding
+    /// queries with the model it was built on; that store is searched
+    /// as meant only after a restart builds the library on its model.
     ///
     /// An operation this method does not run — an ingest among them —
     /// is refused without writing anything.
