@@ -945,6 +945,14 @@ release workflow extracts the matching section verbatim from this file.
   `reembed` or `papers_reembed` row to `runs list`. An empty plan now
   returns zero counts without opening a store, reading the embedding
   configuration, or registering a run.
+- **A re-embed refused for a changed item registers no run.** When an
+  item the dry run of `vectors reembed` or `papers vectors reembed`
+  confirmed was removed, or was no longer embedded, by the time the
+  execute leg ran, the execute leg refused with `-32602` and wrote no
+  vector, but it read the embedding configuration and registered a run
+  first, so `runs list` showed a failed `reembed` or `papers_reembed`
+  row for a pass that never started. The execute leg now checks the
+  confirmed items first, as the one of `corpus rebuild` does.
 - **`papers dryrun` extracts with the library's overlays, as `glean`
   does.** A paper dry run extracted every file with the shipped audit
   profile and heading patterns, while a glean of the same file reads

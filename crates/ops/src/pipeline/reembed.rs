@@ -101,9 +101,12 @@ pub async fn plan_reembed(
 /// intake at [`IntakeStatus::Embedded`], else the pass aborts before it
 /// writes a vector.
 ///
-/// Opens the kind's catalog and corpus for writing, then calls `embed`
-/// once for the model and the client to embed with, then registers the
-/// pass in `pipeline_runs` and closes that row with the pass's outcome.
+/// Opens the kind's catalog and corpus for writing and checks the
+/// pinned set against the catalog. Only then does it call `embed` once
+/// for the model and the client to embed with, register the pass in
+/// `pipeline_runs`, and close that row with the pass's outcome: a
+/// pinned set the catalog refuses returns before `embed` is called and
+/// registers no run.
 ///
 /// An empty `pinned_ids` returns an empty report before any of that: no
 /// store is opened or created, `embed` is not called, and no run is
@@ -355,6 +358,7 @@ where
     let catalog = Catalog::open_for_write(&stores.catalog_db, &cfg.backup_dir())
         .context(K::LABELS.open_catalog)?;
     let corpus = Corpus::open_for_write(&stores.corpus_db).context(K::LABELS.open_corpus)?;
+    let targets = collect_pinned_targets::<K>(&catalog, pinned_ids).context(K::LABELS.pass)?;
     let (embed_cfg, embedder) = embed()?;
     let run = open_run(
         &catalog,
@@ -362,15 +366,13 @@ where
         K::LABELS.run_command,
         cfg.data_dir().to_str(),
     );
-    let result = pass::<K, E>(
+    let result = reembed_targets::<K, E>(
         &catalog,
         &corpus,
         &stores.lancedb_dir,
         &embed_cfg,
         &embedder,
-        None,
-        Some(pinned_ids),
-        false,
+        targets,
     )
     .await
     .context(K::LABELS.pass);
@@ -428,6 +430,19 @@ async fn pass<K: KindReembed, E: Embedder>(
     stale_only: bool,
 ) -> std::result::Result<ReembedReport, K> {
     let targets = targets::<K>(catalog, only, only_ids, stale_only)?;
+    reembed_targets::<K, E>(catalog, corpus, lancedb_dir, cfg, embedder, targets).await
+}
+
+/// Re-embed `targets` in order, under one run id, stopping at the first
+/// intake that fails once a trail row records it.
+async fn reembed_targets<K: KindReembed, E: Embedder>(
+    catalog: &Catalog,
+    corpus: &Corpus,
+    lancedb_dir: &Path,
+    cfg: &EmbedConfig,
+    embedder: &E,
+    targets: Vec<Intake>,
+) -> std::result::Result<ReembedReport, K> {
     let run_id = maintenance_run_id(K::TRAIL_ACTOR);
     let mut report = ReembedReport::default();
     for intake in targets {
@@ -1392,6 +1407,76 @@ mod tests {
             "{:?}: an empty reembed plan resolved an embedder",
             K::KIND,
         );
+    }
+
+    /// An execute leg whose pinned set no longer holds refuses before it
+    /// resolves an embedder or registers a run: an intake that left
+    /// `Embedded` after the plan, and an id the catalog does not hold,
+    /// each leave `pipeline_runs` and the vectors as they were.
+    #[tokio::test]
+    async fn a_reembed_execute_leg_refusing_its_pinned_set_registers_no_run() {
+        refusing_its_pinned_set_registers_no_run::<IngestError>().await;
+        refusing_its_pinned_set_registers_no_run::<GleanError>().await;
+    }
+
+    async fn refusing_its_pinned_set_registers_no_run<K: Fixture>() {
+        let (_tmp, cfg) = empty_root();
+        seed_library::<K>(&cfg).await;
+        let stores = KindStores::from_config(&cfg, K::KIND).expect("a kind with stores");
+        let pinned: Vec<i64> = plan_reembed(&cfg, K::KIND, None, false)
+            .await
+            .expect("plan")
+            .iter()
+            .map(|p| p.intake_id)
+            .collect();
+        assert_eq!(
+            pinned,
+            vec![1],
+            "{:?}: the seeded intake is planned",
+            K::KIND
+        );
+        Catalog::open_for_write_unbacked(&stores.catalog_db)
+            .expect("open catalog")
+            .set_intake_status(K::KIND, 1, IntakeStatus::Extracted)
+            .expect("move the planned intake out of Embedded");
+
+        for (ids, refused) in [(pinned.clone(), "left Embedded"), (vec![9_999], "unknown")] {
+            let resolved = std::cell::Cell::new(false);
+            let err = execute_reembed_from_plan(&cfg, K::KIND, &ids, || {
+                resolved.set(true);
+                Ok((embed_cfg("fake-1"), Fake { generation: 1 }))
+            })
+            .await
+            .expect_err("a pinned set that no longer holds is refused");
+            let cause = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<K>())
+                .unwrap_or_else(|| panic!("{:?}: no {:?} error in {err:?}", K::KIND, K::KIND));
+            let refused_id = cause.not_embedded_id().or(cause.unknown_id());
+            assert_eq!(
+                refused_id,
+                Some(ids[0]),
+                "{:?}: the {refused} intake is not the refusal: {err:?}",
+                K::KIND,
+            );
+            assert_eq!(
+                runs(&cfg, K::KIND),
+                Vec::<(String, Option<String>)>::new(),
+                "{:?}: refusing a pinned set whose intake is {refused} registered a run",
+                K::KIND,
+            );
+            assert!(
+                !resolved.get(),
+                "{:?}: refusing a pinned set whose intake is {refused} resolved an embedder",
+                K::KIND,
+            );
+            assert_eq!(
+                partition_tags(&stores.lancedb_dir, 1).await,
+                vec![0.0, 0.0],
+                "{:?}: refusing a pinned set whose intake is {refused} rewrote vectors",
+                K::KIND,
+            );
+        }
     }
 
     #[tokio::test]
