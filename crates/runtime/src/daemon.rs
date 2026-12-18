@@ -1434,7 +1434,7 @@ fn build_queue_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> IngestP
 }
 
 /// Run the maintenance job `job` on the library it names, through
-/// [`LibraryHandle::run_maintenance`], with the embedders the library's
+/// [`LibraryRegistry::run_maintenance`], with the embedders the library's
 /// configuration resolves to when the job runs. Its report becomes the
 /// job's `result` ([`crate::control::methods::maintenance::job_result`]);
 /// a failure is classified by
@@ -1456,8 +1456,8 @@ async fn run_maintenance_job(
         cfg: handle.cfg(),
         daemon,
     };
-    let report = handle
-        .run_maintenance(job.kind, &job.op, &embedders)
+    let report = registry
+        .run_maintenance(&handle, job.kind, &job.op, &embedders)
         .await
         .map_err(|e| queue::classify_maintenance_error(job, &e))?;
     let result = crate::control::methods::maintenance::job_result(&report, handle.name())

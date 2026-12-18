@@ -966,4 +966,153 @@ mod tests {
         assert!(session.holds_intake_lock(ItemKind::Paper));
         assert!(!session.holds_intake_lock(ItemKind::Book));
     }
+
+    /// How long a task that should be waiting is watched before the
+    /// test concludes it is.
+    const WAITING_FOR: Duration = Duration::from_millis(150);
+
+    /// An exclusive session a queued job waits for: it waits out a held
+    /// write rather than being refused, takes the side's intake lock only
+    /// once it has the mutex, and then holds both until it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waited_exclusive_session_queues_behind_a_held_write_and_holds_both_locks() {
+        let fx = fixture();
+        let held = begin(&fx).expect("the first session opens");
+        let region = Region::Item {
+            kind: ItemKind::Paper,
+            intake_id: 7,
+        };
+        let waiting = {
+            let (registry, alpha, region) = (
+                Arc::clone(&fx.registry),
+                Arc::clone(&fx.alpha),
+                region.clone(),
+            );
+            tokio::spawn(async move {
+                registry
+                    .wait_exclusive_write(&alpha, ItemKind::Paper, region, Caller::cli())
+                    .await
+            })
+        };
+        tokio::time::sleep(WAITING_FOR).await;
+        assert!(
+            !waiting.is_finished(),
+            "the session waits for the held write instead of opening beside it"
+        );
+        assert!(
+            !fx.alpha.intake_session_is_held(ItemKind::Paper),
+            "the intake lock is taken only once the mutex is"
+        );
+        drop(held);
+
+        let session = waiting.await.expect("the waiting session opens");
+        assert_eq!(session.intent().region, region);
+        assert!(session.holds_intake_lock(ItemKind::Paper));
+        assert!(
+            !session.holds_intake_lock(ItemKind::Book),
+            "the book intake lock is a different lock"
+        );
+        assert!(begin(&fx).is_err(), "the session holds the write mutex");
+        drop(session);
+        assert_eq!(
+            fx.sink.heard(),
+            [
+                "started alpha",
+                "ended alpha",
+                "started alpha",
+                "ended alpha"
+            ],
+        );
+        assert!(!fx.alpha.intake_session_is_held(ItemKind::Paper));
+        assert!(begin(&fx).is_ok(), "the session released the write mutex");
+    }
+
+    /// A maintenance host that refuses every embedder request: a job
+    /// that asks for one fails, and one that does not never notices.
+    struct NoEmbedders;
+
+    impl crate::pipeline::maintenance::MaintenanceEmbedders for NoEmbedders {
+        type Client = FakeEmbedder;
+
+        fn config(&self) -> eyre::Result<bookrack_config::EmbedConfig> {
+            Err(eyre::eyre!("no embedding configuration here"))
+        }
+
+        fn client(&self, _config: &bookrack_config::EmbedConfig) -> eyre::Result<FakeEmbedder> {
+            Err(eyre::eyre!("no embedder here"))
+        }
+
+        async fn resolve_checked(
+            &self,
+        ) -> eyre::Result<(bookrack_config::EmbedConfig, FakeEmbedder)> {
+            Err(eyre::eyre!("no embedder here"))
+        }
+    }
+
+    /// Run the maintenance job `op` on alpha's paper side on a blocking
+    /// task of its own, as the queue worker runs one.
+    fn spawn_job(
+        fx: &Fixture,
+        op: bookrack_core::queue::JobOp,
+    ) -> tokio::task::JoinHandle<eyre::Result<crate::pipeline::maintenance::MaintenanceReport>>
+    {
+        let (registry, alpha) = (Arc::clone(&fx.registry), Arc::clone(&fx.alpha));
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(registry.run_maintenance(
+                &alpha,
+                ItemKind::Paper,
+                &op,
+                &NoEmbedders,
+            ))
+        })
+    }
+
+    /// A removal job runs in an exclusive session: it waits for a held
+    /// write, and the sink hears its session start and end around the
+    /// removal, whether or not the removal goes through. A job of any
+    /// other kind runs beside the held write and tells the sink nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_removal_job_waits_for_the_write_mutex_and_pauses_the_sink() {
+        let fx = fixture();
+        let held = begin(&fx).expect("the first session opens");
+
+        let drop_job = spawn_job(&fx, bookrack_core::queue::JobOp::VectorsDrop);
+        let _ = tokio::time::timeout(Duration::from_secs(10), drop_job)
+            .await
+            .expect("a job other than a removal does not wait for the held write")
+            .expect("the job joins");
+        assert_eq!(fx.sink.heard(), ["started alpha"]);
+
+        let removal = spawn_job(
+            &fx,
+            bookrack_core::queue::JobOp::Remove(bookrack_core::queue::RemoveJob {
+                intake_id: 7,
+                expected_fingerprint: "unseen".to_string(),
+            }),
+        );
+        tokio::time::sleep(WAITING_FOR).await;
+        assert!(
+            !removal.is_finished(),
+            "a removal job waits for the held write"
+        );
+        drop(held);
+        let outcome = removal.await.expect("the removal joins");
+        assert!(
+            outcome.is_err(),
+            "a library with no catalog has nothing to remove: {outcome:?}"
+        );
+        assert_eq!(
+            fx.sink.heard(),
+            [
+                "started alpha",
+                "ended alpha",
+                "started alpha",
+                "ended alpha"
+            ],
+        );
+        assert!(
+            !fx.alpha.intake_session_is_held(ItemKind::Paper),
+            "the removal's session released the intake lock"
+        );
+    }
 }

@@ -328,10 +328,11 @@ onto.
   `CreateRefusal` — the root, the name, or the index profile, judged
   before anything is written; the scenarios are listed under
   `library.create`.
-- **A `remove` / `papers.remove` execute leg whose target moved since
-  the dry run** (`-32016`): `CmdInputError::TargetDrifted` — the
-  intake is gone, or its state no longer matches the fingerprint the
-  plan pinned. It is the one `CmdInputError` variant with its own
+- **A `remove` / `papers.remove` job whose target moved since the dry
+  run** (`-32016`): `CmdInputError::TargetDrifted` — the intake is
+  gone, or its state no longer matches the fingerprint the plan
+  pinned. The job fails with it, and its row carries the code in
+  `error_code`. It is the one `CmdInputError` variant with its own
   code, because a client recovers from it differently: by minting a
   fresh plan rather than by correcting a parameter.
 - **A store refusing what the caller passed** (`-32602`): five
@@ -1202,12 +1203,22 @@ entry.
   execute leg presents the `plan_id` returned by dry-run and the
   daemon rejects the call without `yes = true`. A selector that
   resolves to no intake, and a data root that holds no catalog at all,
-  are both `-32602`. The execute leg additionally answers `-32016
-  plan target drifted` when the plan resolved but its target moved
-  since the dry run — the intake is gone, or its state no longer
-  matches the fingerprint the plan pinned; the plan id is consumed
-  either way, so recovery is a fresh dry-run leg. `papers.remove` is
-  the paper-side peer, with the same three refusals.
+  are both `-32602`. The execute leg queues the removal as a
+  maintenance job on its side and answers as `vectors.*` do, with the
+  same refusal while the queue is paused. The job's `result`, beside
+  `library`, is `{ intake_id, source_sha256, intake_row_existed,
+  catalog_deleted }`: `intake_row_existed` is `false` when an earlier
+  removal that stopped part way had already deleted the `intake` row,
+  and `catalog_deleted` counts the catalog rows deleted, by table, with
+  their `total`. The job fails with `-32016 plan target drifted` when
+  the plan's target moved since the dry run — the intake is gone, or
+  its state no longer matches the fingerprint the plan pinned — and
+  deletes nothing; the plan id is consumed either way, so recovery is
+  a fresh dry-run leg. While the job runs it holds the write mutex, as
+  a control-plane write does: the curation writes sent meanwhile are
+  refused busy and MCP is paused, so none lands on the item while it
+  is part way removed. `papers.remove` is the paper-side peer, with
+  the same three refusals.
 - `dryrun` — `{ path, out?, stdout?, no_chunk?, audit_profile?,
   library }`.
   Writes the JSONL plus a summary sidecar under `<data_root>/dryruns/`.
@@ -1270,27 +1281,31 @@ crash reports, the daemon's listening address and state directory —
 and is the same whichever library is named. `diagnose.run` requires
 the library; `doctor.gather` reports the process alone without one.
 
-Every write command takes the runtime-wide write mutex on entry; a
-second concurrent write returns `-32001 busy`. The queue worker does
-not take the mutex: a write command runs alongside a queue job (see
-`working` under the `daemon.state` event). The vector writes —
-`vectors.*` and `papers.vectors_*` — the corpus rebuilds, and the
-stamps reconciles are queue jobs themselves: their execute calls take
-no mutex and answer once the job is queued. The dry-run legs — the
+Every write command that runs on the call takes the runtime-wide
+write mutex on entry; a second concurrent write returns `-32001 busy`.
+The maintenance writes — `vectors.*` and `papers.vectors_*`, the
+corpus rebuilds, the stamps reconciles, and the removals — are queue
+jobs instead: their execute calls take no mutex and answer once the
+job is queued, and the queue worker runs them one at a time with the
+ingests and gleans. A job leaves the mutex alone, so a write command
+runs alongside it (see `working` under the `daemon.state` event),
+except a removal, which waits for the mutex when its turn comes and
+holds it while it runs: a write sent meanwhile answers `-32001 busy`
+until the item is gone. The dry-run legs — the
 `dry_run` legs of `remove`, `papers.remove`, `corpus.rebuild`,
 `papers.corpus_rebuild`, `vectors.reembed` and
 `papers.vectors_reembed` — are reads and take no mutex: each answers
 while a write is in flight, pauses no MCP write tool, changes no
 library, and publishes no `library.changed`. Nothing holds a plan's
-target still between the two legs. The execute leg checks it again
-before it writes, and refuses one that moved:
+target still between the two legs, nor while the job waits its turn.
+The job checks it again before it writes, and refuses one that moved:
 
 - A removal (`remove`, `papers.remove`) derives the plan again and
   compares its fingerprint: the intake's status and source hash, its
   corpus nodes and vector rows, its envelope and whether it is on disk
   (a paper's source PDF too), and the count of every catalog row the
   removal deletes. An intake that is gone, or a fingerprint that moved,
-  is `-32016`, and nothing is deleted.
+  fails the job with `-32016`, and nothing is deleted.
 - A rebuild (`corpus.rebuild`, `papers.corpus_rebuild`) requires every
   pinned intake to be in the catalog still, at `extracted`,
   `dedup_hold`, or `embedded`, when its job runs. One that is not fails
@@ -1302,7 +1317,7 @@ before it writes, and refuses one that moved:
   that is not fails the job with `-32602`, and no vector is written.
 
 An intake registered after the dry run is not in the plan, and the
-execute leg leaves it alone. The dry runs `dryrun` and `papers.dryrun`
+job leaves it alone. The dry runs `dryrun` and `papers.dryrun`
 are reads too and take no mutex.
 
 Destructive methods that take a `yes` parameter — `corpus.rebuild`,
@@ -1717,12 +1732,12 @@ whether the write was refused or its answer was lost.
   `stopping`. The value is derived from independent activity sources
   rather than assigned directly, folded by precedence
   `stopping > writing > working > degraded > idle`:
-  - `writing` — an RPC write command holds the runtime-wide write
-    mutex; concurrent writers see `-32001 busy` and
-    `mcp.availability` is paused for the duration.
-  - `working` — the queue worker is executing a job (ingest or
-    glean). The write mutex is not held and MCP reads stay
-    available; queue-driven work can span hours.
+  - `writing` — an RPC write command, or a removal job, holds the
+    runtime-wide write mutex; concurrent writers see `-32001 busy`
+    and `mcp.availability` is paused for the duration.
+  - `working` — the queue worker is executing a job. Only a removal
+    holds the write mutex, and MCP reads stay available; queue-driven
+    work can span hours.
   - `degraded` — a persistent condition needs operator attention.
     Activity outranks it, so it surfaces once the daemon quiesces.
     Two causes exist, each cleared independently: the queue worker

@@ -563,36 +563,22 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
     }
 
     /// Run one maintenance job — `op`, on `kind`'s side of this library
-    /// — and return what it reported.
-    ///
-    /// Runs as an intake session of `kind`: it waits for the handle's
-    /// intake lock of that side, as an ingest or a glean of the same
-    /// side does, and leaves the registry's write mutex alone, so the
-    /// curation writes the mutex serializes keep answering while it
-    /// runs. `embedders` is asked for the embedding configuration only
-    /// by the operations that stamp or write vectors, and for a client
-    /// only by those that call the embedder, when they reach that
-    /// point.
-    ///
-    /// The session rebinds the side's warm vector store before it ends,
-    /// so a search after the job reads the store the job left: a reset
-    /// drops the table it served from. A store whose build stamps name a
-    /// model other than the one the warm library embeds queries with —
-    /// one a reset rebuilt on a new model, and every job after it —
-    /// keeps the binding it has: its vectors are searched only after a
-    /// restart builds the library on that model.
-    ///
-    /// An operation this method does not run — an ingest among them —
-    /// is refused without writing anything.
-    pub async fn run_maintenance<M: MaintenanceEmbedders>(
+    /// — in `session`, which holds this handle's intake lock for `kind`,
+    /// and return what it reported; the body of
+    /// [`LibraryRegistry::run_maintenance`], which chooses the session.
+    async fn run_maintenance_in<M: MaintenanceEmbedders>(
         self: &Arc<Self>,
+        session: WriteSession<E>,
         kind: ItemKind,
         op: &JobOp,
         embedders: &M,
     ) -> eyre::Result<MaintenanceReport> {
+        debug_assert!(
+            session.holds_intake_lock(kind),
+            "a maintenance job runs holding its side's intake lock"
+        );
         let cfg = self.cfg_arc();
-        self.intake_session(kind)
-            .await
+        session
             .run_inline(async |_session| {
                 let report = match op {
                     JobOp::VectorsRebuild(job) => MaintenanceReport::VectorsRebuild(
@@ -641,6 +627,17 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
                         crate::pipeline::common::stamps::reconcile_stamps(&cfg, kind, || {
                             embedders.resolve()
                         })
+                        .await?,
+                    ),
+                    JobOp::Remove(job) => MaintenanceReport::Remove(
+                        crate::pipeline::remove::execute_remove_from_plan(
+                            &cfg,
+                            kind,
+                            job.intake_id,
+                            crate::pipeline::remove::ExpectedFingerprint::Required(
+                                &job.expected_fingerprint,
+                            ),
+                        )
                         .await?,
                     ),
                     other => {
@@ -987,6 +984,40 @@ impl<E: Embedder> LibraryRegistry<E> {
         ))
     }
 
+    /// Open an exclusive session on `handle`'s library over `region`,
+    /// attributed to `caller`, that also holds the handle's intake lock
+    /// for `kind`.
+    ///
+    /// Takes the registry's write mutex and then the intake lock, the
+    /// order [`Self::begin_paper_reaudit`] takes them in, and waits for
+    /// each where that method refuses: its caller is a queued job whose
+    /// turn has come, and the writes that hold the mutex are short. The
+    /// sink hears the session start once both are held, and end before
+    /// either is released.
+    pub(crate) async fn wait_exclusive_write(
+        &self,
+        handle: &Arc<LibraryHandle<E>>,
+        kind: ItemKind,
+        region: Region,
+        caller: Caller,
+    ) -> WriteSession<E> {
+        let guard = self.write_guard.clone().lock_owned().await;
+        let intake_guard = handle.intake_lock(kind).clone().lock_owned().await;
+        let intent = WriteIntent {
+            library: handle.name().to_string(),
+            region,
+            caller,
+            reason: None,
+        };
+        WriteSession::exclusive_with_intake(
+            Arc::clone(handle),
+            intent,
+            Arc::clone(&self.sink),
+            intake_guard,
+            guard,
+        )
+    }
+
     /// Open an exclusive host session — a change to the set of served
     /// libraries, such as mounting, unmounting, or forking `library` —
     /// attributed to `caller`, with an optional note on why it runs.
@@ -1210,6 +1241,57 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// Whether the registry serves no library.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl<E: Embedder + Send + Sync + 'static> LibraryRegistry<E> {
+    /// Run one maintenance job — `op`, on `kind`'s side of `handle`'s
+    /// library — and return what it reported.
+    ///
+    /// Every job holds the handle's intake lock for `kind`, as an ingest
+    /// or a glean of the same side does. A removal also holds the write
+    /// mutex, in an exclusive session over the item
+    /// ([`Self::wait_exclusive_write`]): no curation write lands on the
+    /// item between the catalog rows it deletes first and the intake
+    /// row it deletes last, and the curation writes sent meanwhile are
+    /// refused busy. Every other job leaves the write mutex alone, so
+    /// the curation writes keep answering while it runs.
+    ///
+    /// `embedders` is asked for the embedding configuration only by the
+    /// operations that stamp or write vectors, and for a client only by
+    /// those that call the embedder, when they reach that point.
+    ///
+    /// The session rebinds the side's warm vector store before it ends,
+    /// so a search after the job reads the store the job left: a reset
+    /// drops the table it served from. A store whose build stamps name a
+    /// model other than the one the warm library embeds queries with —
+    /// one a reset rebuilt on a new model, and every job after it —
+    /// keeps the binding it has: its vectors are searched only after a
+    /// restart builds the library on that model.
+    ///
+    /// An operation this method does not run — an ingest among them —
+    /// is refused without writing anything.
+    pub async fn run_maintenance<M: MaintenanceEmbedders>(
+        &self,
+        handle: &Arc<LibraryHandle<E>>,
+        kind: ItemKind,
+        op: &JobOp,
+        embedders: &M,
+    ) -> eyre::Result<MaintenanceReport> {
+        let session = match op {
+            JobOp::Remove(job) => {
+                let region = Region::Item {
+                    kind,
+                    intake_id: job.intake_id,
+                };
+                self.wait_exclusive_write(handle, kind, region, Caller::control_plane())
+                    .await
+            }
+            _ => handle.intake_session(kind).await,
+        };
+        handle
+            .run_maintenance_in(session, kind, op, embedders)
+            .await
     }
 }
 

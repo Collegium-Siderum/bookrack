@@ -6,17 +6,17 @@
 //! their paper-side peers, called with `dry_run = true` — take no write
 //! session: each answers while another write holds the daemon's write
 //! mutex, pauses no MCP write tool, and publishes no `library.changed`.
-//! The execute leg minted from the same plan is the write, and it
-//! announces: a removal runs on the call and pauses MCP around itself,
-//! while a re-embed or a rebuild runs as a queue job, which pauses
-//! nothing.
+//! The execute leg minted from the same plan queues the write as a
+//! queue job, which announces the library once it has run: a removal
+//! pauses MCP around itself while it runs, a re-embed or a rebuild
+//! pauses nothing.
 //!
 //! Nothing holds a plan's target still between the two legs. What keeps
-//! an execute leg off a target that moved is its own check before it
-//! writes: a removal whose intake changed since the dry run is refused
-//! with `-32016`, and a re-embed or a rebuild whose pinned intake left
-//! the states it acts on fails its job with `-32602`. Either way the
-//! item stays where it was.
+//! a job off a target that moved is its own check before it writes: a
+//! removal whose intake changed since the dry run fails its job with
+//! `-32016`, and a re-embed or a rebuild whose pinned intake left the
+//! states it acts on fails its job with `-32602`. Either way the item
+//! stays where it was.
 //!
 //! The embedder probe daemon bring-up performs, and the ingests the
 //! drift test runs, are answered by `bookrack_test_support::EmbedStub`,

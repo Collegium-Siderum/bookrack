@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The maintenance writes — the vector writes, the corpus rebuild, and
-//! the stamps reconcile — run on the queue worker, one job at a time
-//! with the ingests and gleans it also runs.
+//! The maintenance writes — the vector writes, the corpus rebuild, the
+//! stamps reconcile, and the removal — run on the queue worker, one job
+//! at a time with the ingests and gleans it also runs.
 //!
 //! Each test holds the first write mid-embed on the shared stub's hold
 //! switch — its text carries `EmbedStub::HOLD_MARKER` — and sends the
@@ -19,10 +19,12 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bookrack_catalog::Catalog;
-use bookrack_core::ItemKind;
+use bookrack_core::{ItemKind, PartitionIdx};
 use bookrack_corpus::{
     CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
 };
@@ -407,25 +409,48 @@ async fn a_paused_queue_refuses_a_maintenance_write_and_keeps_its_plan() -> Resu
     .await
 }
 
-/// One pipeline's surface: the method that fills it and its two
-/// corpus maintenance writes.
+/// One pipeline's surface: the method that fills it, its two corpus
+/// maintenance writes, its removal and a curation write, and the stores
+/// they act on.
 #[derive(Clone, Copy)]
 struct Pipeline {
+    kind: ItemKind,
     submit: &'static str,
     rebuild: &'static str,
     reconcile: &'static str,
+    remove: &'static str,
+    set: &'static str,
+    /// The params key that names the intake on [`Self::set`].
+    set_key: &'static str,
+    catalog: &'static str,
+    corpus: &'static str,
+    lancedb: &'static str,
 }
 
 const BOOKS: Pipeline = Pipeline {
+    kind: ItemKind::Book,
     submit: "ingest.submit",
     rebuild: "corpus.rebuild",
     reconcile: "stamps.reconcile",
+    remove: "remove",
+    set: "metadata.set",
+    set_key: "book",
+    catalog: "catalog.db",
+    corpus: "corpus.db",
+    lancedb: "lancedb",
 };
 
 const PAPERS: Pipeline = Pipeline {
+    kind: ItemKind::Paper,
     submit: "glean.submit",
     rebuild: "papers.corpus_rebuild",
     reconcile: "papers.stamps_reconcile",
+    remove: "papers.remove",
+    set: "papers.metadata.set",
+    set_key: "intake_id",
+    catalog: "papers_catalog.db",
+    corpus: "papers_corpus.db",
+    lancedb: "lancedb_papers",
 };
 
 /// When a job started and when it finished, as its row reads.
@@ -740,6 +765,352 @@ async fn a_search_after_a_reset_reads_the_rebuilt_store_without_a_restart() -> R
             after["result"].as_array().map(Vec::len),
             before.as_array().map(Vec::len),
             "{after}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// What one intake still holds on a side's stores.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Holdings {
+    /// Whether the catalog still has its `intake` row.
+    intake_row: bool,
+    /// Its rows in the catalog tables a removal cascades through.
+    catalog_rows: u64,
+    /// Its nodes in the corpus.
+    corpus_nodes: u64,
+    /// Its rows in the vector store.
+    vector_rows: usize,
+}
+
+/// What `intake_id` holds on `side`'s stores under `root`.
+async fn holdings(root: &Path, side: Pipeline, intake_id: i64) -> Result<Holdings> {
+    let partition = PartitionIdx::new(intake_id);
+    let catalog = Catalog::open_read_only(&root.join(side.catalog))?;
+    let vector_rows = match ChunkReader::open(&root.join(side.lancedb)).await? {
+        Some(store) => store.scan_partition(partition).await?.len(),
+        None => 0,
+    };
+    Ok(Holdings {
+        intake_row: catalog.intake_by_id(intake_id)?.is_some(),
+        catalog_rows: catalog
+            .count_book_derived(intake_id, partition.root().get())?
+            .total(),
+        corpus_nodes: Corpus::open_read_only(&root.join(side.corpus))?
+            .count_book_nodes(partition.root())?,
+        vector_rows,
+    })
+}
+
+/// The intake `side`'s catalog under `root` registered for `source`.
+fn intake_of(root: &Path, side: Pipeline, source: &Path) -> Result<i64> {
+    Ok(Catalog::open_read_only(&root.join(side.catalog))?
+        .intake_by_sha(side.kind, &sha256_file(source)?)?
+        .with_context(|| format!("{}: {} is not registered", side.submit, source.display()))?
+        .intake_id)
+}
+
+/// The response the call that queued `job` would have answered with,
+/// once the job has ended: its `result`, or its failure as an `error`.
+async fn job_reply(reader: &mut Reader, w: &mut Writer, job: &str) -> Result<Value> {
+    let queued = json!({ "jsonrpc": "2.0", "id": 0, "result": { "job_ids": [job] } });
+    settle(reader, w, queued).await
+}
+
+/// The plan id a removal's dry run returns for `intake_id` on `side`.
+async fn removal_plan(
+    reader: &mut Reader,
+    w: &mut Writer,
+    id: u64,
+    side: Pipeline,
+    intake_id: i64,
+) -> Result<String> {
+    let plan = ok_result(
+        reader,
+        w,
+        id,
+        side.remove,
+        json!({ "library": LIBRARY, "intake_id": intake_id, "dry_run": true }),
+    )
+    .await?;
+    Ok(plan["plan_id"]
+        .as_str()
+        .with_context(|| format!("{}: the dry run returns a plan id: {plan}", side.remove))?
+        .to_string())
+}
+
+/// A removal of an item whose submit is held on the worker, its intake
+/// registered and its vectors not yet written, waits behind the submit.
+/// When its turn comes the item is whole or gone: refused as drifted
+/// with everything the submit wrote still there, or removed with nothing
+/// left behind in the catalog, the corpus, or the vector store.
+async fn a_removal_queues_behind_the_submit_of_its_item(
+    side: Pipeline,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let hold = EmbedStub::shared().hold_marked();
+    let source = write_source(&root, "removed", true)?;
+    let held = submit(&mut r, &mut w, 1, side.submit, &source, false).await?;
+    assert!(
+        parked(&hold, 1),
+        "{}: the submit never reached its embed",
+        side.submit
+    );
+    let intake_id = intake_of(&root, side, &source)?;
+    let plan_id = removal_plan(&mut r, &mut w, 2, side, intake_id).await?;
+
+    let removal = send_aside(
+        sock.clone(),
+        side.remove,
+        json!({ "library": LIBRARY, "plan_id": plan_id, "yes": true }),
+    );
+    let removal = queued_aside(removal, side.remove).await;
+    let kept = match &removal {
+        Ok(job) => stays_pending(&mut r, &mut w, job, "the submit of its item").await,
+        Err(_) => Ok(()),
+    };
+    drop(hold);
+    let removal = removal?;
+    kept?;
+
+    wait_done(&mut r, &mut w, &held).await?;
+    let reply = job_reply(&mut r, &mut w, &removal).await?;
+    let left = holdings(&root, side, intake_id).await?;
+    if reply["error"].is_null() {
+        assert_eq!(
+            left,
+            Holdings::default(),
+            "{}: the removal left part of the item behind: {reply}",
+            side.remove
+        );
+    } else {
+        assert_eq!(
+            reply["error"]["code"],
+            json!(-32016),
+            "{}: a removal whose item moved is refused as drifted: {reply}",
+            side.remove
+        );
+        assert!(
+            left.intake_row && left.corpus_nodes > 0 && left.vector_rows > 0,
+            "{}: a refused removal leaves the item the submit wrote whole: {left:?}",
+            side.remove
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_removal_queues_behind_the_ingest_of_its_book() -> Result<()> {
+    with_daemon(|sock, root| a_removal_queues_behind_the_submit_of_its_item(BOOKS, sock, root))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paper_removal_queues_behind_the_glean_of_its_paper() -> Result<()> {
+    with_daemon(|sock, root| a_removal_queues_behind_the_submit_of_its_item(PAPERS, sock, root))
+        .await
+}
+
+/// A removal waiting its turn behind a held submit holds nothing: a
+/// curation write on its item answers at once, and the removal, when it
+/// runs, finds the item moved and fails its job as drifted, leaving the
+/// item and the value the write set.
+async fn a_curation_write_while_a_removal_waits_fails_the_removal_as_drifted(
+    side: Pipeline,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let source = write_source(&root, "kept", false)?;
+    let first = submit(&mut r, &mut w, 1, side.submit, &source, false).await?;
+    wait_done(&mut r, &mut w, &first).await?;
+    let intake_id = intake_of(&root, side, &source)?;
+    let plan_id = removal_plan(&mut r, &mut w, 2, side, intake_id).await?;
+
+    let hold = EmbedStub::shared().hold_marked();
+    let held_source = write_source(&root, "held", true)?;
+    let held = submit(&mut r, &mut w, 3, side.submit, &held_source, false).await?;
+    assert!(
+        parked(&hold, 1),
+        "{}: the submit never reached its embed",
+        side.submit
+    );
+    let removal = send_aside(
+        sock.clone(),
+        side.remove,
+        json!({ "library": LIBRARY, "plan_id": plan_id, "yes": true }),
+    );
+    let removal = queued_aside(removal, side.remove).await;
+    let title = "A Title Set While The Removal Waits";
+    let set = match &removal {
+        Ok(_) => Some(
+            tokio::time::timeout(
+                ANSWER_WITHIN,
+                call_raw(
+                    &mut r,
+                    &mut w,
+                    4,
+                    side.set,
+                    json!({
+                        "library": LIBRARY,
+                        side.set_key: intake_id,
+                        "field": "title",
+                        "value": title,
+                    }),
+                ),
+            )
+            .await,
+        ),
+        Err(_) => None,
+    };
+    drop(hold);
+    let removal = removal?;
+    let set = set
+        .context("the removal was queued")?
+        .map_err(|_| eyre!("{}: waited on the queued removal", side.set))??;
+    assert!(
+        set["error"].is_null(),
+        "{}: a curation write goes through while a removal waits: {set}",
+        side.set
+    );
+
+    wait_done(&mut r, &mut w, &held).await?;
+    let reply = job_reply(&mut r, &mut w, &removal).await?;
+    assert_eq!(
+        reply["error"]["code"],
+        json!(-32016),
+        "{}: the item moved while the removal waited: {reply}",
+        side.remove
+    );
+    let left = holdings(&root, side, intake_id).await?;
+    assert!(
+        left.intake_row && left.corpus_nodes > 0 && left.vector_rows > 0,
+        "{}: a removal refused as drifted deletes nothing: {left:?}",
+        side.remove
+    );
+    let overrides = Catalog::open_read_only(&root.join(side.catalog))?
+        .overrides_for_address(intake_id, side.kind)?;
+    assert!(
+        overrides
+            .iter()
+            .any(|o| o.field == "title" && o.value.as_deref() == Some(title)),
+        "{}: the value set while the removal waited is kept: {overrides:?}",
+        side.set
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_curation_write_while_a_removal_waits_fails_the_removal_as_drifted() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_curation_write_while_a_removal_waits_fails_the_removal_as_drifted(BOOKS, sock, root)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paper_curation_write_while_a_removal_waits_fails_the_removal_as_drifted() -> Result<()> {
+    with_daemon(|sock, root| {
+        a_curation_write_while_a_removal_waits_fails_the_removal_as_drifted(PAPERS, sock, root)
+    })
+    .await
+}
+
+/// Paper re-audits and metadata writes sent over and over across a
+/// paper removal's turn on the worker each answer within the bound —
+/// done, busy, or refused for an intake that is gone — and the removal
+/// leaves no catalog row of the paper behind. Each write repeats one
+/// already made before the dry run, so none of them moves the plan's
+/// target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paper_curation_writes_across_a_paper_removal_neither_wait_nor_leave_rows() -> Result<()> {
+    with_daemon(|sock, root| async move {
+        let side = PAPERS;
+        let (mut r, mut w) = connect(&sock).await?;
+        let source = write_source(&root, "hammered", false)?;
+        let first = submit(&mut r, &mut w, 1, side.submit, &source, false).await?;
+        wait_done(&mut r, &mut w, &first).await?;
+        let paper = intake_of(&root, side, &source)?;
+        let set = json!({
+            "library": LIBRARY,
+            "intake_id": paper,
+            "field": "title",
+            "value": "A Title Set Over And Over",
+        });
+        let reaudit = json!({ "library": LIBRARY, "intake_id": paper });
+        ok_result(&mut r, &mut w, 2, side.set, set.clone()).await?;
+        ok_result(
+            &mut r,
+            &mut w,
+            3,
+            "papers.metadata.reaudit",
+            reaudit.clone(),
+        )
+        .await?;
+        let plan_id = removal_plan(&mut r, &mut w, 4, side, paper).await?;
+
+        let hold = EmbedStub::shared().hold_marked();
+        let held_source = write_source(&root, "held", true)?;
+        let held = submit(&mut r, &mut w, 5, side.submit, &held_source, false).await?;
+        assert!(parked(&hold, 1), "the glean never reached its embed");
+        let removal = send_aside(
+            sock.clone(),
+            side.remove,
+            json!({ "library": LIBRARY, "plan_id": plan_id, "yes": true }),
+        );
+        let removal = queued_aside(removal, side.remove).await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let hammer = {
+            let (sock, stop) = (sock.clone(), Arc::clone(&stop));
+            tokio::spawn(async move {
+                let (mut r, mut w) = connect(&sock).await?;
+                let mut id = 10_000;
+                let mut answered = 0usize;
+                while !stop.load(Ordering::SeqCst) {
+                    for (method, params) in [
+                        ("papers.metadata.reaudit", &reaudit),
+                        ("papers.metadata.set", &set),
+                    ] {
+                        id += 1;
+                        let resp = tokio::time::timeout(
+                            ANSWER_WITHIN,
+                            call_raw(&mut r, &mut w, id, method, params.clone()),
+                        )
+                        .await
+                        .map_err(|_| eyre!("{method} waited on the paper removal"))??;
+                        let code = resp["error"]["code"].as_i64();
+                        if !matches!(code, None | Some(-32001) | Some(-32602)) {
+                            return Err(eyre!("{method} answered neither done nor busy: {resp}"));
+                        }
+                        answered += 1;
+                    }
+                }
+                Ok::<usize, eyre::Report>(answered)
+            })
+        };
+
+        drop(hold);
+        let removal = removal?;
+        wait_done(&mut r, &mut w, &held).await?;
+        let reply = job_reply(&mut r, &mut w, &removal).await?;
+        stop.store(true, Ordering::SeqCst);
+        let answered = hammer.await??;
+        assert!(
+            answered > 0,
+            "no curation write was sent across the removal"
+        );
+        assert!(
+            reply["error"].is_null(),
+            "the repeated writes do not move the removal's target: {reply}"
+        );
+        assert_eq!(
+            holdings(&root, side, paper).await?,
+            Holdings::default(),
+            "the paper removal left rows behind"
         );
         Ok(())
     })

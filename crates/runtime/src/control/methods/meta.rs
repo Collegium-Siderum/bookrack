@@ -22,9 +22,9 @@ pub struct MethodSignature {
     /// files is [`Self::locations`].
     pub kind: &'static str,
     /// `true` iff a host that spawns no queue worker refuses the method
-    /// with `-32002 not_ready` before it runs. Not every such method
-    /// runs on the worker: some run synchronously on the control plane,
-    /// alongside whatever job the worker is running.
+    /// with `-32002 not_ready` before it runs. Each such method queues a
+    /// job for the worker or changes the jobs already queued; none
+    /// writes a library's stores on the call.
     pub queue_bound: bool,
     /// How an explicit library selection reaches the method:
     /// `"routed"` — it takes one, under [`Self::library_key`];

@@ -598,16 +598,21 @@ release workflow extracts the matching section verbatim from this file.
   document.
 - **The diagnose bundle manifest moves to schema 8**, because
   `queue/queue.json` inside it carries the schema 10 rows.
-- **The vector writes, the corpus rebuilds, and the stamps reconciles
-  run on the queue worker, one job at a time with the ingests and
-  gleans.** `vectors rebuild`, `vectors reembed`, `vectors reset`,
-  `vectors drop`, `corpus rebuild`, `stamps reconcile`, and their
-  `papers` peers ran on the control-plane call, beside whatever job
-  the worker was running: a re-embed of a book whose forced ingest was
-  running could store its chunks twice, and a reset sent while an
-  ingest embedded could fail both and leave the index without its
-  build stamps. Each now queues a maintenance job at normal priority
-  and runs when its turn comes. The control-plane methods answer
+- **The vector writes, the corpus rebuilds, the stamps reconciles, and
+  the removals run on the queue worker, one job at a time with the
+  ingests and gleans.** `vectors rebuild`, `vectors reembed`,
+  `vectors reset`, `vectors drop`, `corpus rebuild`,
+  `stamps reconcile`, `remove`, and their `papers` peers ran on the
+  control-plane call, beside whatever job the worker was running: a
+  re-embed of a book whose forced ingest was running could store its
+  chunks twice, a reset sent while an ingest embedded could fail both
+  and leave the index without its build stamps, and a removal sent
+  while its item was being ingested could leave the item's corpus
+  nodes and vectors behind with no intake. Each now queues a
+  maintenance job at normal priority and runs when its turn comes; a
+  removal also holds the write mutex while it runs, so a curation
+  write sent then answers busy rather than leaving catalog rows of an
+  item that no longer exists. The control-plane methods answer
   `{ job_ids: [id], library }` at once; the job's `result` is the
   report they used to answer with, and a failed job's row carries the
   error they would have answered with, in `problem` and the new

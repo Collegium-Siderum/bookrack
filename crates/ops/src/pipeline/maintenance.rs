@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Maintenance jobs: the writes to one side's derived layers that the
-//! queue worker runs through
-//! [`crate::registry::LibraryHandle::run_maintenance`], one job at a
-//! time beside the ingests and gleans it also runs.
+//! Maintenance jobs: the writes to one side's derived layers, and the
+//! removal of one item from all of them, that the queue worker runs
+//! through [`crate::registry::LibraryRegistry::run_maintenance`], one
+//! job at a time beside the ingests and gleans it also runs.
 //!
 //! A job is a [`bookrack_core::queue::JobOp`] other than an ingest. What
 //! it needs from its host is the library's embedding configuration and
@@ -19,6 +19,7 @@ use bookrack_embed::Embedder;
 use crate::pipeline::common::stamps::StampsReconcileReport;
 use crate::pipeline::rebuild::ExecuteRebuildOutcome;
 use crate::pipeline::reembed::ReembedReport;
+use crate::pipeline::remove::RemoveOutcome;
 use crate::pipeline::reset::VectorsResetReport;
 use crate::pipeline::vectors::{AnnDropReport, AnnRebuildReport};
 
@@ -69,4 +70,6 @@ pub enum MaintenanceReport {
     CorpusRebuild(ExecuteRebuildOutcome),
     /// [`crate::pipeline::common::stamps::reconcile_stamps`].
     StampsReconcile(StampsReconcileReport),
+    /// [`crate::pipeline::remove::execute_remove_from_plan`].
+    Remove(RemoveOutcome),
 }

@@ -771,6 +771,26 @@ by `source` or `actor_detail` matches both `cli` and `control_plane`.
 
 Nothing on disk goes stale and there is no refresh command.
 
+## Maintenance writes answer with a queued job
+
+The execute calls of the maintenance writes — `vectors.rebuild`,
+`vectors.reembed`, `vectors.reset`, `vectors.drop`, `corpus.rebuild`,
+`stamps.reconcile`, `remove`, and their `papers.*` peers — no longer
+run the write on the call. Each queues a maintenance job and answers
+`{ job_ids: [id], library }` at once; the queue worker runs the job in
+turn with the ingests and gleans. The `bookrack` commands wait for the
+job and print what they printed before. A client that calls these
+methods directly — `bookrack rpc call`, or a script on the control
+socket — reads the outcome off the job's `queue.list` row instead of
+the reply: once the row is `done`, `result` holds the reply the call
+used to give, and once it is `failed`, `problem` and `error_code` hold
+the error envelope it used to answer with. While the queue is paused
+the calls are refused with `-32018` and nothing is queued. A removal
+holds the write mutex while its job runs, so a curation write sent
+then answers `-32001` with `retryable: true` until the item is gone.
+
+Nothing on disk goes stale and there is no refresh command.
+
 ## Diagnose bundle schema 8
 
 `manifest.json` moved from 7 to 8 because the shape of one file

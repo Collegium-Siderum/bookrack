@@ -15,13 +15,12 @@
 //! ([`method_signatures`], [`library_key_for`], [`refuses_library`])
 //! reads both.
 //!
-//! Phase 1 carries `daemon.*`, `status`, `doctor.gather`,
-//! `queue.list`, `library.*`, and `events.snapshot`; Phase 2 layers
-//! `ingest.*`, `metadata.*`, `vectors.*`, `corpus.rebuild`,
-//! `stamps.reconcile`, and `remove` on top, each wrapped
-//! through [`run_write`] so the write mutex, daemon-state transitions,
-//! and broadcast notifications fire in the same order for every
-//! handler.
+//! No host method writes a library's stores on the call. The
+//! maintenance writes — `vectors.*`, `corpus.rebuild`,
+//! `stamps.reconcile`, `remove`, and their paper peers — queue a job
+//! the queue worker runs (the `maintenance` module); a change to the
+//! set of served libraries runs in a host session (the `host_session`
+//! module); the library-level writes are the ops table's.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -36,8 +35,7 @@ use bookrack_obs::stream::LogStreamHandle;
 use bookrack_ops::methods::dispatch::check_library_named;
 use bookrack_ops::methods::{LIBRARY_METHODS, MethodSpec, Selection, library_method};
 use bookrack_ops::registry::{LibraryHandle, LibraryRegistry};
-use bookrack_ops::write_session::{ChangeSet, Region, SessionRunError, WriteSession};
-use bookrack_ops::{Caller, OpsError};
+use bookrack_ops::write_session::SessionRunError;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
@@ -615,49 +613,6 @@ pub fn resolve_submit_target(ctx: &MethodContext, name: &str) -> Result<String, 
     Ok(select_library(ctx, name)?.name().to_string())
 }
 
-/// Run a write command on `handle`'s library in a write session opened
-/// through the registry, announcing `library.changed` on success so
-/// every subscriber refreshes what it believes about the library.
-///
-/// The registry's session takes the daemon's one write mutex without
-/// waiting, so a concurrent writer sees `-32001 busy` and may retry; it
-/// raises the RPC write source and pauses MCP through
-/// [`host_session::DaemonChangeSink`] for the session's duration. `op`
-/// runs on a blocking task with the session lent to it, so handler
-/// bodies can hold non-`Send` resources (the catalog and corpus handles
-/// use `RefCell` internally) across `await` points. The announcement and
-/// the release happen on that same task, so cancelling the dispatcher
-/// future or a panic inside `op` cannot leave MCP paused, the write
-/// source raised, or a committed write unannounced.
-///
-/// A success reply that is a JSON object names the library the write
-/// acted on: `library` is set to the handle's name unless `op` already
-/// put a `library` key there. A reply of any other shape, and every
-/// error, passes through unchanged.
-pub(crate) async fn run_write<F>(
-    ctx: &MethodContext,
-    handle: &Arc<LibraryHandle<OllamaEmbedClient>>,
-    op: F,
-) -> Result<Value, RpcError>
-where
-    F: AsyncFnOnce(&mut WriteSession<OllamaEmbedClient>) -> Result<Value, RpcError>
-        + Send
-        + 'static,
-{
-    let session = ctx
-        .registry
-        .begin_write(handle, Region::Library, Caller::control_plane())
-        .map_err(|busy| super::error_map::ops_err(OpsError::WriteBusy(busy)))?;
-    let library = handle.name().to_string();
-    session
-        .run_blocking(async move |s| {
-            let value = name_the_library(op(s).await?, &library);
-            Ok((value, ChangeSet::announced(library)))
-        })
-        .await
-        .map_err(session_failure)
-}
-
 /// Run the dry-run leg of a two-step destructive write: a read of
 /// `handle`'s library that plans the write and registers the plan.
 ///
@@ -670,7 +625,7 @@ where
 ///
 /// `op` runs on a blocking task, so it can hold non-`Send` store
 /// handles across `await` points. A success reply that is a JSON object
-/// names the library the leg planned against, as [`run_write`]'s does.
+/// names the library the leg planned against ([`name_the_library`]).
 pub(crate) async fn run_dry_run<F>(
     handle: &LibraryHandle<OllamaEmbedClient>,
     op: F,
@@ -722,8 +677,8 @@ pub(super) fn session_failure(e: SessionRunError<RpcError>) -> RpcError {
 }
 
 /// A write's success reply built from the report its command returned:
-/// the report's fields with `ok: true` beside them. [`run_write`] adds
-/// `library` on the way out.
+/// the report's fields with `ok: true` beside them.
+/// [`maintenance::job_result`] adds `library` on the way out.
 pub(crate) fn ok_reply<T: serde::Serialize>(report: &T) -> Result<Value, RpcError> {
     let mut value = serde_json::to_value(report).map_err(|e| {
         RpcError::new(
@@ -929,16 +884,6 @@ mod tests {
         assert!(saw_idle, "expected DaemonState::Idle after paused:false");
     }
 
-    /// Drive `op` through [`run_write`] on the handle of a
-    /// single-library context serving `alpha`, selected by name, so the
-    /// library name reaches `run_write` the way a handler hands it over.
-    async fn write_reply(reply: Result<Value, RpcError>) -> Result<Value, RpcError> {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = test_method_context(dir.path(), Some("alpha"));
-        let handle = select_library(&ctx, "alpha").expect("the served library resolves");
-        run_write(&ctx, &handle, async move |_session| reply).await
-    }
-
     /// Every event a session published, in order, as `channel` plus its
     /// serialized value, with the daemon state transitions left out.
     fn session_events(rx: &mut broadcast::Receiver<Event>) -> Vec<String> {
@@ -949,29 +894,6 @@ mod tests {
             }
         }
         seen
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_write_pauses_mcp_and_announces_the_library() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = test_method_context(dir.path(), Some("alpha"));
-        let mut rx = ctx.event_stream.subscribe();
-        let handle = select_library(&ctx, "alpha").expect("alpha resolves");
-
-        run_write(&ctx, &handle, async move |_session| Ok(json!({})))
-            .await
-            .unwrap();
-
-        let events = session_events(&mut rx);
-        assert_eq!(
-            events,
-            vec![
-                r#"mcp.availability {"paused":true}"#,
-                r#"library.changed {"library":"alpha"}"#,
-                r#"mcp.availability {"paused":false}"#,
-            ],
-            "{events:?}"
-        );
     }
 
     /// A dry-run leg runs while another session holds the write mutex,
@@ -998,47 +920,31 @@ mod tests {
         drop(held);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_write_names_the_library_on_a_bare_ok_reply() {
-        let reply = write_reply(Ok(serde_json::json!({ "ok": true })))
-            .await
-            .expect("the write succeeds");
-        assert_eq!(reply, serde_json::json!({ "ok": true, "library": "alpha" }));
+    #[test]
+    fn a_bare_ok_reply_is_named_after_the_library() {
+        assert_eq!(
+            name_the_library(json!({ "ok": true }), "alpha"),
+            json!({ "ok": true, "library": "alpha" })
+        );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_write_adds_library_beside_existing_fields() {
-        let reply = write_reply(Ok(serde_json::json!({ "name": "x" })))
-            .await
-            .expect("the write succeeds");
-        assert_eq!(reply["name"], "x", "{reply}");
-        assert_eq!(reply["library"], "alpha", "{reply}");
+    #[test]
+    fn the_library_is_added_beside_the_fields_a_reply_has() {
+        let reply = name_the_library(json!({ "name": "x" }), "alpha");
+        assert_eq!(reply, json!({ "name": "x", "library": "alpha" }));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_write_keeps_an_existing_library_key() {
-        let reply = write_reply(Ok(serde_json::json!({ "library": "keep" })))
-            .await
-            .expect("the write succeeds");
-        assert_eq!(reply, serde_json::json!({ "library": "keep" }));
+    #[test]
+    fn a_reply_that_names_a_library_keeps_it() {
+        assert_eq!(
+            name_the_library(json!({ "library": "keep" }), "alpha"),
+            json!({ "library": "keep" })
+        );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_write_leaves_a_non_object_reply_alone() {
-        let reply = write_reply(Ok(serde_json::json!([1, 2])))
-            .await
-            .expect("the write succeeds");
-        assert_eq!(reply, serde_json::json!([1, 2]));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_write_does_not_touch_an_error_reply() {
-        let err = write_reply(Err(RpcError::new(INVALID_PARAMS, "refused as given")))
-            .await
-            .expect_err("the write fails");
-        assert_eq!(err.code, INVALID_PARAMS);
-        assert_eq!(err.message, "refused as given");
-        assert!(err.data.is_none(), "{err:?}");
+    #[test]
+    fn a_reply_that_is_not_an_object_is_left_alone() {
+        assert_eq!(name_the_library(json!([1, 2]), "alpha"), json!([1, 2]));
     }
 
     /// The write sessions a registry opened, in order.
@@ -1079,10 +985,10 @@ mod tests {
             .kind
     }
 
-    /// Each kind of host write does what makes it one: a store write
-    /// opens one write session, a queue verb — a maintenance write's
-    /// execute leg among them — changes the persistent queue without
-    /// one, and the lifecycle write signals the shutdown.
+    /// Each kind of host write does what makes it one: a queue verb —
+    /// every maintenance write's execute leg among them — changes the
+    /// persistent queue without opening a write session, and the
+    /// lifecycle write signals the shutdown.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn host_write_categories_match_declared_write_kind() {
         let dir = tempfile::tempdir().unwrap();
@@ -1103,8 +1009,12 @@ mod tests {
             .await
             .expect("chunk table");
 
-        // The write's own outcome does not matter here: the session it
-        // runs in opens before the removal looks for the intake.
+        let queued = |ctx: &MethodContext| {
+            let state = ctx.queue_state.lock().unwrap();
+            (state.jobs.len(), state.paused)
+        };
+        // The removal's job is refused only when it runs: queueing it
+        // does not look for the intake.
         assert_eq!(kind_of("remove"), "write");
         let plan_id = ctx
             .plan_registry
@@ -1114,24 +1024,13 @@ mod tests {
                 &json!({ "intake_id": 1, "fingerprint": "unseen" }),
             )
             .expect("register a removal plan");
-        let remove = Request {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "remove".to_string(),
-            params: Some(json!({
-                "library": "alpha",
-                "plan_id": plan_id.as_str(),
-                "yes": true,
-            })),
-        };
-        let _ = dispatch(&remove, &ctx).await;
-        let started = sink.take_started();
-        assert_eq!(started.len(), 1, "remove opened {started:?}");
-
-        let queued = |ctx: &MethodContext| {
-            let state = ctx.queue_state.lock().unwrap();
-            (state.jobs.len(), state.paused)
-        };
+        call(
+            &ctx,
+            "remove",
+            json!({ "library": "alpha", "plan_id": plan_id.as_str(), "yes": true }),
+        )
+        .await;
+        assert_eq!(queued(&ctx), (1, false), "remove queues one job");
         assert_eq!(kind_of("vectors.drop"), "write");
         call(
             &ctx,
@@ -1139,13 +1038,13 @@ mod tests {
             json!({ "library": "alpha", "yes": true }),
         )
         .await;
-        assert_eq!(queued(&ctx), (1, false), "vectors.drop queues one job");
+        assert_eq!(queued(&ctx), (2, false), "vectors.drop queues one job");
         assert_eq!(kind_of("stamps.reconcile"), "write");
         call(&ctx, "stamps.reconcile", json!({ "library": "alpha" })).await;
-        assert_eq!(queued(&ctx), (2, false), "stamps.reconcile queues one job");
+        assert_eq!(queued(&ctx), (3, false), "stamps.reconcile queues one job");
         assert_eq!(kind_of("queue.pause"), "write");
         call(&ctx, "queue.pause", Value::Null).await;
-        assert_eq!(queued(&ctx), (2, true), "queue.pause pauses the queue");
+        assert_eq!(queued(&ctx), (3, true), "queue.pause pauses the queue");
         assert!(ctx.queue_paused.load(std::sync::atomic::Ordering::SeqCst));
         for (method, file) in [("ingest.submit", "book.txt"), ("glean.submit", "paper.pdf")] {
             assert_eq!(kind_of(method), "write");
