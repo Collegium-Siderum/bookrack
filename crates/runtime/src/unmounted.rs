@@ -200,6 +200,7 @@ impl QueueFailure<'_> {
         JobFailure {
             message: queue_failure_message(self.library),
             problem: Some(queue_failure_problem(self.library, self.repair, job)),
+            code: None,
         }
     }
 }
@@ -306,6 +307,7 @@ mod tests {
             finished_at: None,
             error: None,
             problem: None,
+            error_code: None,
             merged_into: None,
             result: None,
         }

@@ -767,12 +767,14 @@ impl DaemonRuntime {
             let events_for_loop = event_stream.clone();
             let events_for_runner = event_stream.clone();
             let queue_paused_worker = Arc::clone(&queue_paused);
+            let daemon_config_worker = Arc::clone(&daemon_config);
             Some(tokio::spawn(queue::worker_loop(
                 state_path,
                 state,
                 shutdown_rx,
                 move |job| {
                     let registry = Arc::clone(&registry);
+                    let daemon_config = Arc::clone(&daemon_config_worker);
                     let sink =
                         EventProgressSink::new(job.id.clone(), job.kind, events_for_runner.clone());
                     async move {
@@ -785,19 +787,17 @@ impl DaemonRuntime {
                             // retried after that still names none.
                             let library = job.library.clone();
                             let job_kind = job.kind;
-                            let queue::JobOp::Ingest(queue::IngestJob {
+                            let queue::IngestJob {
                                 path,
                                 force,
                                 audit_profile,
                                 input,
-                            }) = job.op.clone()
-                            else {
-                                return Err(queue::JobError::Book(queue::JobFailure::text(
-                                    format!(
-                                        "the queue worker does not run {} jobs",
-                                        job.op.op_name()
-                                    ),
-                                )));
+                            } = match job.op.clone() {
+                                queue::JobOp::Ingest(ingest) => ingest,
+                                _ => {
+                                    return runtime
+                                        .block_on(run_maintenance_job(&registry, &daemon_config, &job));
+                                }
                             };
                             runtime.block_on(async move {
                                 if library.is_empty() {
@@ -939,6 +939,7 @@ impl DaemonRuntime {
                                     }
                                 }
                             })
+                            .map(queue::JobSuccess::into_outcome)
                         })
                         .await
                         .map_err(|e| {
@@ -946,7 +947,6 @@ impl DaemonRuntime {
                                 "queue worker join: {e}"
                             )))
                         })?
-                        .map(queue::JobSuccess::into_outcome)
                     }
                 },
                 events_for_loop,
@@ -1431,6 +1431,40 @@ fn build_queue_params_template(cfg: &Config, embed_cfg: &EmbedConfig) -> IngestP
         heading_patterns: load_table(cfg),
         ..Default::default()
     }
+}
+
+/// Run the maintenance job `job` on the library it names, through
+/// [`LibraryHandle::run_maintenance`], with the embedders the library's
+/// configuration resolves to when the job runs. Its report becomes the
+/// job's `result` ([`crate::control::methods::maintenance::job_result`]);
+/// a failure is classified by
+/// [`queue::classify_maintenance_error`].
+async fn run_maintenance_job(
+    registry: &LibraryRegistry<OllamaEmbedClient>,
+    daemon: &DaemonConfig,
+    job: &queue::QueueJob,
+) -> std::result::Result<queue::JobOutcome, queue::JobError> {
+    if job.library.is_empty() {
+        return Err(queue::JobError::Book(queue::JobFailure::text(
+            queue::UNNAMED_JOB_FAILURE,
+        )));
+    }
+    let handle = registry
+        .get(&job.library)
+        .map_err(|e| queue::JobError::Book(queue::JobFailure::text(format!("registry: {e}"))))?;
+    let embedders = crate::embed_helpers::JobEmbedders {
+        cfg: handle.cfg(),
+        daemon,
+    };
+    let report = handle
+        .run_maintenance(job.kind, &job.op, &embedders)
+        .await
+        .map_err(|e| queue::classify_maintenance_error(job, &e))?;
+    let result = crate::control::methods::maintenance::job_result(&report, handle.name())
+        .map_err(|e| queue::JobError::Book(queue::JobFailure::text(e.message)))?;
+    Ok(queue::JobOutcome::Done {
+        result: Some(result),
+    })
 }
 
 /// Overlay the per-job overrides on top of the worker's startup

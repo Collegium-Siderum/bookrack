@@ -590,6 +590,7 @@ mod tests {
             finished_at: Some(at),
             error: None,
             problem: None,
+            error_code: None,
             merged_into: None,
             result: None,
         }

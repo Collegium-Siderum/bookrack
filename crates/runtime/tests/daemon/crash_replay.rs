@@ -243,6 +243,7 @@ async fn crash_recovery_requeues_a_running_ingest_and_fails_a_running_maintenanc
         finished_at: None,
         error: None,
         problem: None,
+        error_code: None,
         merged_into: None,
         result: None,
     };

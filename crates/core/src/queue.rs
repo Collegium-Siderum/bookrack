@@ -385,6 +385,13 @@ pub struct QueueJob {
     /// state.
     #[serde(default)]
     pub problem: Option<Problem>,
+    /// The control-plane error code of the failure: the JSON-RPC code
+    /// the same error carries when it fails a write RPC, so a client
+    /// waiting on the job can answer as that RPC would have. Recorded
+    /// beside `problem` when the daemon recognised the error's type;
+    /// `None` for every other failure and every non-failure state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<i32>,
     /// Intake id this job resolved to: the existing catalog row when the
     /// worker skipped the source as a duplicate (`SkippedDuplicate`), or
     /// the `needs_ocr` anchor the worker registered for a scan source
@@ -521,6 +528,7 @@ impl FlatQueueJob {
             finished_at: self.finished_at,
             error: self.error,
             problem: self.problem,
+            error_code: None,
             merged_into: self.merged_into,
             result: None,
         };
@@ -616,6 +624,7 @@ impl V8QueueJob {
             finished_at: self.finished_at,
             error: self.error,
             problem: self.problem,
+            error_code: None,
             merged_into: self.merged_into,
             result: None,
         };
@@ -890,6 +899,7 @@ mod tests {
             finished_at: None,
             error: None,
             problem: None,
+            error_code: None,
             merged_into: None,
             result: None,
         }
@@ -1003,6 +1013,7 @@ mod tests {
                     finished_at: Some(at("2026-01-02T03:04:07Z")),
                     error: None,
                     problem: None,
+                    error_code: None,
                     merged_into: Some(42),
                     result: None,
                 }

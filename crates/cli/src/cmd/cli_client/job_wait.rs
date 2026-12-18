@@ -236,6 +236,88 @@ pub(super) fn refused(problem: Problem) -> BookrackCliError {
     BookrackCliError::QueueWaitRefused { problem }
 }
 
+/// Wait on the maintenance job `id` a call to `method` queued, and
+/// answer as the call answered when it ran the write itself.
+///
+/// `rx` was subscribed before the queue is read here, so a job that
+/// ends after that read reaches the wait, and one that ended before it
+/// is in it. Once the wait ends the queue is read for the job's row:
+/// a job that ended `done` gives its `result`, the reply the write
+/// returned. One that `failed` gives the JSON-RPC error the call would
+/// have answered with — the row's `error_code`, or the internal-error
+/// code for a failure the daemon did not classify; its `problem`'s
+/// summary as the message and the three parts as `data` — under the
+/// same `<method> rpc` context, so it is classified and printed as that
+/// error was. A wait that is refused — no worker, a paused queue, a
+/// daemon gone — is that refusal, and a job cancelled before it ran is
+/// refused as such.
+pub(super) async fn maintenance_reply<S: WaitSource>(
+    source: &S,
+    rx: broadcast::Receiver<Event>,
+    method: &str,
+    id: &str,
+    surface: Box<dyn Surface>,
+    stall: Duration,
+) -> Result<Value> {
+    let ids = [id.to_string()];
+    if let WaitEnd::Refused { problem, .. } = wait_on_ids(source, rx, &ids, surface, stall).await? {
+        return Err(refused(problem).into());
+    }
+    let listing = Listing::parse(&source.list().await?)?;
+    let job = listing
+        .jobs
+        .iter()
+        .find(|job| job.id == id)
+        .ok_or_else(|| eyre!("queue.list carries no row for job {id}"))?;
+    match job.state {
+        JobState::Done => job
+            .result
+            .clone()
+            .ok_or_else(|| eyre!("{method}: job {id} is done without a result")),
+        JobState::Failed => {
+            Err(eyre::Report::from(failed_job_error(job)).wrap_err(format!("{method} rpc")))
+        }
+        JobState::Cancelled => Err(refused(cancelled(method, id)).into()),
+        other => Err(eyre!(
+            "{method}: job {id} ended {}, which a maintenance job does not end in",
+            other.as_wire_str()
+        )),
+    }
+}
+
+/// The JSON-RPC error a failed maintenance job `job` stands for.
+fn failed_job_error(job: &QueueJob) -> ControlError {
+    let (message, data) = match &job.problem {
+        Some(problem) => (problem.summary.clone(), problem.data.clone()),
+        None => (
+            job.error
+                .clone()
+                .unwrap_or_else(|| format!("job {} failed", job.id)),
+            bookrack_core::ProblemData {
+                detail: None,
+                hint: None,
+                retryable: false,
+            },
+        ),
+    };
+    ControlError::Rpc {
+        code: job
+            .error_code
+            .unwrap_or(bookrack_runtime::control::jsonrpc::INTERNAL_ERROR),
+        message,
+        data: serde_json::to_value(data).ok(),
+    }
+}
+
+fn cancelled(method: &str, id: &str) -> Problem {
+    Problem::new(format!("the {method} job was cancelled"))
+        .detail(format!("Job {id} ended cancelled."))
+        .hint(
+            "A job cancelled while it ran still runs to its end; `bookrack queue list` shows \
+             the jobs and how they ended.",
+        )
+}
+
 /// The outcome record an ended row reads as. `kind` and `finished_at`
 /// are copied from the row as the daemon sent them, the same spelling
 /// its `last_finished` event carries.
@@ -1465,6 +1547,151 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&from_row).unwrap(),
             serde_json::to_value(&from_event).unwrap()
+        );
+    }
+
+    /// A row for the maintenance job `id` that resets the book vectors,
+    /// in `state`, with `fields` set on it.
+    fn reset_row(id: &str, state: &str, fields: Value) -> Value {
+        let mut row = row(id, state);
+        row["op"] = serde_json::json!({ "type": "vectors_reset", "resume": false });
+        for (key, value) in fields.as_object().expect("fields are an object") {
+            row[key] = value.clone();
+        }
+        row
+    }
+
+    async fn reply_for(row: Value) -> Result<Value> {
+        let source = FakeSource::new(vec![row], false, Vec::new());
+        let rx = source.tx.subscribe();
+        tokio::time::timeout(
+            LIMIT,
+            maintenance_reply(&source, rx, "vectors.reset", R, hidden(), STALL),
+        )
+        .await
+        .expect("an ended job answers at once")
+    }
+
+    /// A job that ended done answers with its result, the reply the
+    /// write returned when the call ran it.
+    #[tokio::test]
+    async fn a_done_maintenance_job_answers_with_its_result() {
+        let result = serde_json::json!({
+            "ok": true, "library": "main", "resumed": false,
+            "intakes_reembedded": 2, "chunks_written": 9, "skipped_empty": [],
+        });
+        let reply = reply_for(reset_row(
+            R,
+            "done",
+            serde_json::json!({ "result": result }),
+        ))
+        .await
+        .expect("a done job answers");
+        assert_eq!(reply, result);
+    }
+
+    /// A failed job answers with the error its call answered with: the
+    /// row's code decides the exit, the problem's summary is the
+    /// message, its detail and hint reach the report, and the method's
+    /// own context frames it.
+    #[tokio::test]
+    async fn a_failed_maintenance_job_answers_with_its_calls_error() {
+        use bookrack_runtime::control::jsonrpc::{BACKEND_UNAVAILABLE, INVALID_PARAMS};
+
+        for (code, retryable, exit) in [(INVALID_PARAMS, false, 2), (BACKEND_UNAVAILABLE, true, 4)]
+        {
+            let err = reply_for(reset_row(
+                R,
+                "failed",
+                serde_json::json!({
+                    "error": "vectors.reset failed: chain",
+                    "error_code": code,
+                    "problem": {
+                        "summary": "cannot reset: the summary",
+                        "detail": "The detail.",
+                        "hint": "The hint.",
+                        "retryable": retryable,
+                    },
+                }),
+            ))
+            .await
+            .expect_err("a failed job is an error");
+            assert!(format!("{err:#}").contains("vectors.reset rpc"), "{err:#}");
+            let cause = classify_eyre(&err).expect("the error is the call's");
+            let cli = cause.as_cli();
+            assert_eq!(cli.exit_code(), exit, "{code}: {cli:?}");
+            let direct =
+                BookrackCliError::from_rpc(code, "cannot reset: the summary".to_string(), None);
+            assert_eq!(cli.to_string(), direct.to_string(), "{code}");
+            let data = cli
+                .problem_data()
+                .expect("the three parts reach the report");
+            assert_eq!(data.detail.as_deref(), Some("The detail."));
+            assert_eq!(data.hint.as_deref(), Some("The hint."));
+            assert_eq!(data.retryable, retryable);
+        }
+    }
+
+    /// A failure the daemon did not classify is the internal error its
+    /// call answered with, worded by the flattened text.
+    #[tokio::test]
+    async fn an_unclassified_maintenance_failure_is_the_calls_internal_error() {
+        let err = reply_for(reset_row(
+            R,
+            "failed",
+            serde_json::json!({ "error": "vectors.reset failed: boom" }),
+        ))
+        .await
+        .expect_err("a failed job is an error");
+        let cause = classify_eyre(&err).expect("the error is the call's");
+        assert_eq!(cause.as_cli().exit_code(), 1);
+        let direct = BookrackCliError::from_rpc(
+            bookrack_runtime::control::jsonrpc::INTERNAL_ERROR,
+            "vectors.reset failed: boom".to_string(),
+            None,
+        );
+        assert_eq!(cause.as_cli().to_string(), direct.to_string());
+    }
+
+    /// A job cancelled before it ran is refused as such, naming the job.
+    #[tokio::test]
+    async fn a_cancelled_maintenance_job_is_refused() {
+        let err = reply_for(reset_row(R, "cancelled", serde_json::json!({})))
+            .await
+            .expect_err("a cancelled job wrote nothing");
+        let cause = classify_eyre(&err).expect("a refusal");
+        let BookrackCliError::QueueWaitRefused { problem } = cause.as_cli() else {
+            panic!("a cancelled job is a refused wait: {:?}", cause.as_cli());
+        };
+        assert!(problem.summary.contains("vectors.reset"), "{problem:?}");
+        assert!(
+            problem
+                .data
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains(R)),
+            "{problem:?}"
+        );
+    }
+
+    /// A job still pending on a paused queue is refused when the wait
+    /// attaches, as any wait on it is.
+    #[tokio::test]
+    async fn a_maintenance_job_pending_on_a_paused_queue_is_refused() {
+        let source = FakeSource::new(
+            vec![reset_row(R, "pending", serde_json::json!({}))],
+            true,
+            Vec::new(),
+        );
+        let rx = source.tx.subscribe();
+        let err = maintenance_reply(&source, rx, "vectors.reset", R, hidden(), STALL)
+            .await
+            .expect_err("a paused queue runs nothing");
+        let cause = classify_eyre(&err).expect("a refusal");
+        assert!(
+            matches!(cause.as_cli(), BookrackCliError::QueueWaitRefused { .. }),
+            "{:?}",
+            cause.as_cli()
         );
     }
 }

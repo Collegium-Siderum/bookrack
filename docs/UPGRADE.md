@@ -256,8 +256,10 @@ they carry no runbook step:
   Version 10 lets `op` name a maintenance operation on a library's
   derived layers — `vectors_rebuild`, `vectors_drop`,
   `vectors_reembed`, `vectors_reset`, `corpus_rebuild`,
-  `stamps_reconcile`, `remove` — beside `ingest`, and gives a finished
-  maintenance job a `result`; a version 9 document loads unchanged. A
+  `stamps_reconcile`, `remove` — beside `ingest`, gives a finished
+  maintenance job a `result`, and gives a failed job whose error the
+  daemon classifies an `error_code`; a version 9 document loads
+  unchanged. A
   maintenance job the daemon was running when it stopped is marked
   `failed` at the next start instead of being run again, with a hint
   naming the command that finishes the work, and `bookrack queue
@@ -774,8 +776,9 @@ Nothing on disk goes stale and there is no refresh command.
 `manifest.json` moved from 7 to 8 because the shape of one file
 changed: `queue/queue.json` now holds each job in the version 10 shape
 of the queue document, whose `op` may name a maintenance operation
-instead of `ingest`, with no `path`, and whose finished maintenance
-jobs carry `result`. An ingest row is written as before. As with 7, the
+instead of `ingest`, with no `path`, whose finished maintenance
+jobs carry `result`, and whose failed jobs may carry `error_code`. An
+ingest row is written as before. As with 7, the
 rows are written in this build's shape whatever version wrote the
 document on disk, and `schema_version` inside the file stays the one
 found on disk. The scrubbing contract is unchanged.

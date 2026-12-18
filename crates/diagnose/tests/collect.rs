@@ -865,6 +865,7 @@ fn queue_document_with_one_job(data_dir: &Path) -> String {
             finished_at: None,
             error: None,
             problem: None,
+            error_code: None,
             merged_into: None,
             result: None,
         }],

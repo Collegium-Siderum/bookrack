@@ -396,6 +396,7 @@ fn finished_job_with(
         finished_at: Some(at),
         error: error.map(str::to_string),
         problem,
+        error_code: None,
         merged_into: None,
         result: None,
     }

@@ -598,6 +598,28 @@ release workflow extracts the matching section verbatim from this file.
   document.
 - **The diagnose bundle manifest moves to schema 8**, because
   `queue/queue.json` inside it carries the schema 10 rows.
+- **The vector writes run on the queue worker, one job at a time with
+  the ingests and gleans.** `vectors rebuild`, `vectors reembed`,
+  `vectors reset`, `vectors drop`, and their `papers vectors` peers
+  ran on the control-plane call, beside whatever job the worker was
+  running: a re-embed of a book whose forced ingest was running could
+  store its chunks twice, and a reset sent while an ingest embedded
+  could fail both and leave the index without its build stamps. Each
+  now queues a maintenance job at normal priority and runs when its
+  turn comes. The control-plane methods answer
+  `{ job_ids: [id], library }` at once; the job's `result` is the
+  report they used to answer with, and a failed job's row carries the
+  error they would have answered with, in `problem` and the new
+  `error_code`. The commands wait for the job and print what they
+  printed before, and fail with the same exit code. While the queue is
+  paused the methods are refused with `-32018`, and `index-profile
+  apply` is refused before it writes the declaration; on a busy queue
+  its note says where its actions queue, where it said they ran
+  alongside the jobs.
+  `papers.metadata.reaudit` answers busy while a paper vector job
+  runs, as while a glean runs. A search after one of these jobs reads
+  the store it left without a restart, unless a reset moved it to
+  another model. See [control-plane.md](docs/control-plane.md).
 - **A maintenance job the daemon was running when it stopped is not
   run again on its own.** At the next start the queue worker marks it
   `failed`, where a running ingest goes back to `pending`: a

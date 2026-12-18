@@ -977,6 +977,7 @@ fn failed_job() -> QueueJob {
             bookrack_core::Problem::new("cannot ingest: the extraction produced no body")
                 .hint("Check that the source is not image-only."),
         ),
+        error_code: None,
         merged_into: None,
         result: None,
     }

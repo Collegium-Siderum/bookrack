@@ -36,7 +36,7 @@ pub async fn run(action: WriteVectorsAction, runtime_dir: Option<PathBuf>) -> Re
                 }),
             )?;
             let client = helpers::connect(runtime_dir).await?;
-            let reply = helpers::call_with_progress_value(client, call).await?;
+            let reply = helpers::call_queued(client, call).await?;
             helpers::emit_outcome(&reply, rebuild_sentence(&reply));
             Ok(())
         }

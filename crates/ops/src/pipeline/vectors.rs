@@ -217,7 +217,7 @@ fn side(cfg: &Config, kind: ItemKind) -> Result<(KindStores, &'static Wording)> 
 /// new kind reaches this message without anyone remembering to add it.
 /// The parse's own error is dropped: its wording describes a
 /// `vectors_meta.json` this caller never named.
-fn parse_ann_kind(s: &str) -> Result<AnnKind> {
+pub fn parse_ann_kind(s: &str) -> Result<AnnKind> {
     s.parse().map_err(|_| {
         CmdInputError::BadArgument {
             arg: "kind",

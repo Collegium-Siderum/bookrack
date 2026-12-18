@@ -5,12 +5,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bookrack_cli::daemon_call::DEFAULT_CALL_TIMEOUT;
+use bookrack_cli::daemon_call::{DEFAULT_AWAIT_STALL_TIMEOUT, DEFAULT_CALL_TIMEOUT};
 use bookrack_cli::error::BookrackCliError;
 use bookrack_cli::library_param::PreparedCall;
 use bookrack_cli::render::confirm::{ConfirmMode, Confirmation};
 use bookrack_cli::render::human::short_id;
 use bookrack_cli::render::job_report::JobOutcomeReport;
+use bookrack_cli::render::progress::SurfaceKind;
 use bookrack_cli::render::{OutputMode, ctx};
 use bookrack_control_client::{ControlClient, ControlError};
 use bookrack_core::ProblemData;
@@ -20,6 +21,7 @@ use eyre::{Context, Result};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use super::job_wait;
 use super::progress_view::ProgressView;
 
 /// Discover the daemon and open a control-plane connection. Returns
@@ -275,15 +277,6 @@ pub async fn call_and_print(client: &ControlClient, call: PreparedCall) -> Resul
     Ok(())
 }
 
-/// Run a long-lived command: subscribe to the broadcast, kick off
-/// the call concurrently, render every event that arrives while the
-/// call is in flight, then print the final response.
-pub async fn call_with_progress(client: Arc<ControlClient>, call: PreparedCall) -> Result<()> {
-    let value = call_with_progress_value(client, call).await?;
-    print_value(&value);
-    Ok(())
-}
-
 /// Connect to the daemon and send `call` through
 /// [`call_with_progress_value`]. Taking the prepared call as an
 /// argument is what orders the two: a call the client refuses is
@@ -294,9 +287,18 @@ pub async fn send(runtime_dir: Option<&Path>, call: PreparedCall) -> Result<Valu
     call_with_progress_value(client, call).await
 }
 
-/// Variant of [`call_with_progress`] that returns the RPC result
-/// instead of printing it. Callers that want to render a structured
-/// response themselves use this.
+/// Connect to the daemon and send `call` through [`call_queued`]: a
+/// write the daemon may queue as a maintenance job, answered with the
+/// job's report. The call is prepared before the connection is opened,
+/// as for [`send`].
+pub async fn send_queued(runtime_dir: Option<&Path>, call: PreparedCall) -> Result<Value> {
+    let client = connect(runtime_dir).await?;
+    call_queued(client, call).await
+}
+
+/// Run a long-lived command and return its result: subscribe to the
+/// broadcast, kick off the call concurrently, and render every event
+/// that arrives while the call is in flight.
 ///
 /// The subscription comes after the call is prepared, so a call the
 /// client refuses never subscribes.
@@ -335,6 +337,45 @@ pub async fn call_with_progress_value(
         }
     };
     Ok(value)
+}
+
+/// Send a write's `call` as [`call_with_progress_value`] does and
+/// answer with the write's report, whether the daemon ran the write on
+/// the call or queued it.
+///
+/// A reply naming no job is the write's own report and is returned as
+/// it came. A reply naming one job is a maintenance write the daemon
+/// queued: the job is waited on, and the reply is what the job
+/// reported, or the error the call would have answered with
+/// ([`job_wait::maintenance_reply`]). The subscription that wait reads
+/// is made before the queue is first read, which is all the wait needs:
+/// a job that ended before that read is found in it.
+pub async fn call_queued(client: Arc<ControlClient>, call: PreparedCall) -> Result<Value> {
+    let method = call.method().to_string();
+    let reply = call_with_progress_value(Arc::clone(&client), call).await?;
+    let id = match extract_job_ids(&reply).as_slice() {
+        [] => return Ok(reply),
+        [id] => id.clone(),
+        many => {
+            return Err(eyre::eyre!(
+                "{method}: the daemon queued {} jobs for one write: {reply}",
+                many.len()
+            ));
+        }
+    };
+    let rx = client
+        .subscribe()
+        .await
+        .context("subscribe to control-plane events")?;
+    job_wait::maintenance_reply(
+        &job_wait::Daemon(&client),
+        rx,
+        &method,
+        &id,
+        SurfaceKind::from_context().build(),
+        DEFAULT_AWAIT_STALL_TIMEOUT,
+    )
+    .await
 }
 
 /// Extract `job_ids` (an array of strings) or `job_id` (a single
@@ -536,7 +577,7 @@ where
         "yes": true,
         "plan_id": plan_id,
     }));
-    let outcome = call_with_progress_value(client, execute).await?;
+    let outcome = call_queued(client, execute).await?;
     print_value(&outcome);
     Ok(())
 }
@@ -675,7 +716,7 @@ where
     }
 
     let call = call.with("yes", Value::Bool(true));
-    let reply = call_with_progress_value(client, call).await?;
+    let reply = call_queued(client, call).await?;
     emit_outcome(&reply, (prompt.outcome)(&reply));
     Ok(())
 }
@@ -1104,7 +1145,7 @@ mod destructive_wire_tests {
 
         /// Round-trip a sentinel request so the connection is drained,
         /// then return every request the stub saw, minus the sentinel
-        /// and the event subscription that `call_with_progress` opens.
+        /// and the event subscription that `call_with_progress_value` opens.
         /// Absence in the returned list therefore means "never sent",
         /// not "not yet arrived".
         async fn drain(&self, client: &ControlClient) -> Vec<(String, Value)> {

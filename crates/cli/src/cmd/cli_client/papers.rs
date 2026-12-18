@@ -378,7 +378,8 @@ async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> R
                 "refine_factor": refine_factor,
             });
             let reply =
-                helpers::send(runtime_dir, prepare("papers.vectors_rebuild", params)?).await?;
+                helpers::send_queued(runtime_dir, prepare("papers.vectors_rebuild", params)?)
+                    .await?;
             helpers::emit_outcome(&reply, super::vectors::rebuild_sentence(&reply));
             Ok(())
         }

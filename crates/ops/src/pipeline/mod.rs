@@ -5,6 +5,7 @@
 pub mod book;
 pub mod common;
 pub mod dryrun;
+pub mod maintenance;
 pub mod paper;
 pub mod reaudit;
 pub mod rebuild;

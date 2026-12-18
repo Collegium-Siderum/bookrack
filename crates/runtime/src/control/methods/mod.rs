@@ -78,6 +78,7 @@ pub mod ingest;
 pub mod libraries;
 mod library;
 pub mod logs;
+pub(crate) mod maintenance;
 pub mod meta;
 pub mod queue_writes;
 pub mod reads;
@@ -205,10 +206,11 @@ use verify::VerifyParams;
 ///    `daemon.methods` so clients can pick the right call surface.
 /// 2. `queue` — a host that spawns no queue worker refuses the method
 ///    with `-32002` before it runs. Some of these methods enqueue work
-///    for the worker (`ingest.submit`, `glean.submit`) or act on its
-///    jobs (`ingest.cancel`, `queue.retry`); the others run
-///    synchronously on the control plane, alongside whatever job the
-///    worker is running. `no_queue` methods are served on every host.
+///    for the worker (`ingest.submit`, `glean.submit`, and the execute
+///    legs of `vectors.*` and `papers.vectors_*`) or act on its jobs
+///    (`ingest.cancel`, `queue.retry`); the others run synchronously on
+///    the control plane, alongside whatever job the worker is running.
+///    `no_queue` methods are served on every host.
 /// 3. `shape` — handler signature: `sync` for `fn(_, _) -> Result`,
 ///    `async` for `async fn(_, _) -> Result`, `sidebar` for methods
 ///    intercepted before `dispatch_normal` (the handler is left to a
@@ -1078,8 +1080,9 @@ mod tests {
     }
 
     /// Each kind of host write does what makes it one: a store write
-    /// opens one write session, a queue verb changes the persistent
-    /// queue without one, and the lifecycle write signals the shutdown.
+    /// opens one write session, a queue verb — a maintenance write's
+    /// execute leg among them — changes the persistent queue without
+    /// one, and the lifecycle write signals the shutdown.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn host_write_categories_match_declared_write_kind() {
         let dir = tempfile::tempdir().unwrap();
@@ -1100,6 +1103,23 @@ mod tests {
             .await
             .expect("chunk table");
 
+        // The write's own outcome does not matter here: the session it
+        // runs in opens before the body asks for an embedder.
+        assert_eq!(kind_of("stamps.reconcile"), "write");
+        let reconcile = Request {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "stamps.reconcile".to_string(),
+            params: Some(json!({ "library": "alpha" })),
+        };
+        let _ = dispatch(&reconcile, &ctx).await;
+        let started = sink.take_started();
+        assert_eq!(started.len(), 1, "stamps.reconcile opened {started:?}");
+
+        let queued = |ctx: &MethodContext| {
+            let state = ctx.queue_state.lock().unwrap();
+            (state.jobs.len(), state.paused)
+        };
         assert_eq!(kind_of("vectors.drop"), "write");
         call(
             &ctx,
@@ -1107,16 +1127,10 @@ mod tests {
             json!({ "library": "alpha", "yes": true }),
         )
         .await;
-        let started = sink.take_started();
-        assert_eq!(started.len(), 1, "vectors.drop opened {started:?}");
-
-        let queued = |ctx: &MethodContext| {
-            let state = ctx.queue_state.lock().unwrap();
-            (state.jobs.len(), state.paused)
-        };
+        assert_eq!(queued(&ctx), (1, false), "vectors.drop queues one job");
         assert_eq!(kind_of("queue.pause"), "write");
         call(&ctx, "queue.pause", Value::Null).await;
-        assert_eq!(queued(&ctx), (0, true), "queue.pause pauses the queue");
+        assert_eq!(queued(&ctx), (1, true), "queue.pause pauses the queue");
         assert!(ctx.queue_paused.load(std::sync::atomic::Ordering::SeqCst));
         for (method, file) in [("ingest.submit", "book.txt"), ("glean.submit", "paper.pdf")] {
             assert_eq!(kind_of(method), "write");

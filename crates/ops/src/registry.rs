@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::pipeline::book::{IngestParams, IngestReport, RuleIngestParams};
 use crate::pipeline::common::embed::OnEmbedBatch;
+use crate::pipeline::maintenance::{MaintenanceEmbedders, MaintenanceReport};
 use crate::pipeline::paper::{GleanParams, GleanReport};
 use bookrack_catalog::Catalog;
 use bookrack_config::Config;
@@ -30,13 +31,14 @@ use eyre::WrapErr;
 use tokio::sync::Mutex as AsyncMutex;
 
 use bookrack_core::knob::KnobOrigin;
+use bookrack_core::queue::JobOp;
 use bookrack_core::{Explain, ItemKind, Problem};
 
 use crate::write_session::{
     ChangeSet, ChangeSink, HostWrite, NoopChangeSink, PaperIntakeBusy, Region, SessionRunError,
     WriteBusy, WriteIntent, WriteSession,
 };
-use crate::{Caller, Ops, OpsError, pipeline_runs};
+use crate::{Caller, KindStores, Ops, OpsError, pipeline_runs};
 
 /// Why a registry operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -558,6 +560,108 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
             })
             .await
             .map_err(|e| intake_failure(e, "refresh papers library store after glean"))
+    }
+
+    /// Run one maintenance job — `op`, on `kind`'s side of this library
+    /// — and return what it reported.
+    ///
+    /// Runs as an intake session of `kind`: it waits for the handle's
+    /// intake lock of that side, as an ingest or a glean of the same
+    /// side does, and leaves the registry's write mutex alone, so the
+    /// curation writes the mutex serializes keep answering while it
+    /// runs. `embedders` is asked for a client only by the operations
+    /// that write vectors, when they reach the point of embedding.
+    ///
+    /// The session rebinds the side's warm vector store before it ends,
+    /// so a search after the job reads the store the job left: a reset
+    /// drops the table it served from. A store whose build stamps name a
+    /// model other than the one the warm library embeds queries with —
+    /// one a reset rebuilt on a new model, and every job after it —
+    /// keeps the binding it has: its vectors are searched only after a
+    /// restart builds the library on that model.
+    ///
+    /// An operation this method does not run — an ingest among them —
+    /// is refused without writing anything.
+    pub async fn run_maintenance<M: MaintenanceEmbedders>(
+        self: &Arc<Self>,
+        kind: ItemKind,
+        op: &JobOp,
+        embedders: &M,
+    ) -> eyre::Result<MaintenanceReport> {
+        let cfg = self.cfg_arc();
+        self.intake_session(kind)
+            .await
+            .run_inline(async |_session| {
+                let report = match op {
+                    JobOp::VectorsRebuild(job) => MaintenanceReport::VectorsRebuild(
+                        crate::pipeline::vectors::rebuild_ann(
+                            &cfg,
+                            kind,
+                            job.index_kind.as_deref(),
+                            job.num_partitions,
+                            job.num_sub_vectors,
+                            job.num_bits,
+                            job.nprobes,
+                            job.refine_factor,
+                        )
+                        .await?,
+                    ),
+                    JobOp::VectorsDrop => MaintenanceReport::VectorsDrop(
+                        crate::pipeline::vectors::drop_ann(&cfg, kind).await?,
+                    ),
+                    JobOp::VectorsReembed(job) => MaintenanceReport::VectorsReembed(
+                        crate::pipeline::reembed::execute_reembed_from_plan(
+                            &cfg,
+                            kind,
+                            &job.pinned_ids,
+                            || embedders.resolve(),
+                        )
+                        .await?,
+                    ),
+                    JobOp::VectorsReset(job) => MaintenanceReport::VectorsReset(
+                        crate::pipeline::reset::execute_reset(&cfg, kind, job.resume, || {
+                            embedders.resolve_checked()
+                        })
+                        .await?,
+                    ),
+                    other => {
+                        return Err(eyre::eyre!(
+                            "the queue worker does not run {} jobs as maintenance",
+                            other.op_name()
+                        ));
+                    }
+                };
+                let changes = if self.warm_store_matches(kind) {
+                    ChangeSet::unchanged().with_refresh(kind)
+                } else {
+                    ChangeSet::unchanged()
+                };
+                Ok::<_, eyre::Report>((report, changes))
+            })
+            .await
+            .map_err(|e| intake_failure(e, "refresh library store after a maintenance job"))
+    }
+
+    /// Whether `kind`'s warm vector store may be rebound to the store on
+    /// disk: the side's build stamps name the model its warm library
+    /// embeds queries with, or name none. A side with no warm library,
+    /// and a corpus that cannot be read, are left to the rebind, which
+    /// does nothing for the first and reports the second.
+    fn warm_store_matches(&self, kind: ItemKind) -> bool {
+        let warm = match kind {
+            ItemKind::Book => self.ops.library(),
+            ItemKind::Paper => self.ops.papers_library(),
+            ItemKind::Reference => None,
+        };
+        let (Some(warm), Some(stores)) = (warm, KindStores::from_config(&self.cfg, kind)) else {
+            return true;
+        };
+        match Corpus::open_read_only(&stores.corpus_db)
+            .and_then(|corpus| corpus.meta_get(bookrack_corpus::EMBED_MODEL_KEY))
+        {
+            Ok(Some(model)) => model == warm.embed_model(),
+            Ok(None) | Err(_) => true,
+        }
     }
 
     /// Open an intake session for `kind` on this handle: wait for the

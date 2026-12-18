@@ -561,6 +561,7 @@ mod tests {
             fail_jobs_against(&mut state, "beta", |_| JobFailure {
                 message: crate::unmounted::queue_failure_message(&beta),
                 problem: Some(beta.reason().clone()),
+                code: None,
             });
             fail_jobs_against(&mut state, "gamma", |_| earlier.clone());
             ids

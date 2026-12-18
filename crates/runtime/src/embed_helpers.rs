@@ -60,6 +60,28 @@ pub async fn checked_embedder(
     Ok((embed_cfg, client))
 }
 
+/// The embedders a maintenance job on `cfg`'s library writes with:
+/// [`effective_embedder`] for a re-embed, [`checked_embedder`] for a
+/// reset, each resolved when the job asks for it.
+pub struct JobEmbedders<'a> {
+    /// The library the job runs on.
+    pub cfg: &'a Config,
+    /// The configuration the daemon was started with.
+    pub daemon: &'a DaemonConfig,
+}
+
+impl bookrack_ops::pipeline::maintenance::MaintenanceEmbedders for JobEmbedders<'_> {
+    type Client = OllamaEmbedClient;
+
+    fn resolve(&self) -> Result<(EmbedConfig, OllamaEmbedClient)> {
+        effective_embedder(self.cfg, self.daemon)
+    }
+
+    async fn resolve_checked(&self) -> Result<(EmbedConfig, OllamaEmbedClient)> {
+        checked_embedder(self.cfg, self.daemon).await
+    }
+}
+
 /// Refuse when the backend's output dimension for `model` differs from
 /// the one `declared` names. `None` — no profile in effect — has nothing
 /// to compare and passes.
@@ -354,6 +376,58 @@ mod tests {
                     "{bad:?} is a backend fault, not caller input: {err:?}"
                 );
             }
+        }
+    }
+
+    /// A reset job whose index profile declares a dimension the backend
+    /// does not produce is refused by the embedder the job resolves,
+    /// before any store is opened.
+    #[tokio::test]
+    async fn a_reset_job_refused_on_dimension_creates_no_store() {
+        use bookrack_ops::pipeline::maintenance::MaintenanceEmbedders;
+
+        for kind in [
+            bookrack_core::ItemKind::Book,
+            bookrack_core::ItemKind::Paper,
+        ] {
+            let stub = bookrack_test_support::EmbedStub::start();
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let cfg = Config::new(tmp.path().to_path_buf());
+            bookrack_config::set_manifest_index_profile(
+                tmp.path(),
+                Some(bookrack_index_profile::PROFILE_QWEN3_06B_DEFAULT),
+                bookrack_config::ManifestIdentitySeed {
+                    name: "lib",
+                    kind: &bookrack_config::LibraryKind::Test,
+                    description: None,
+                    registered_uuid: None,
+                },
+            )
+            .expect("write a manifest declaring a built-in profile");
+            let daemon = crate::cmd::test_fixtures::daemon_at(stub.url());
+            let embedders = JobEmbedders {
+                cfg: &cfg,
+                daemon: &daemon,
+            };
+
+            let err = bookrack_ops::pipeline::reset::execute_reset(&cfg, kind, false, || {
+                embedders.resolve_checked()
+            })
+            .await
+            .expect_err("the stub's width is not the profile's");
+
+            assert!(
+                err.chain().any(|cause| matches!(
+                    cause.downcast_ref::<CmdInputError>(),
+                    Some(CmdInputError::Refused { .. })
+                )),
+                "{kind:?}: {err:?}",
+            );
+            let left = crate::cmd::test_fixtures::store_files(tmp.path());
+            assert!(
+                left.is_empty(),
+                "{kind:?}: a refused reset created {left:?}"
+            );
         }
     }
 }

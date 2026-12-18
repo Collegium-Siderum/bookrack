@@ -69,6 +69,7 @@ fn pending_job(id: &str, library: &str) -> QueueJob {
         finished_at: None,
         error: None,
         problem: None,
+        error_code: None,
         merged_into: None,
         result: None,
     }

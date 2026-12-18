@@ -376,6 +376,7 @@ pub fn interrupted_maintenance(job: &QueueJob) -> JobFailure {
     JobFailure {
         message: MAINTENANCE_INTERRUPTED.to_string(),
         problem: Some(problem),
+        code: None,
     }
 }
 
@@ -418,9 +419,9 @@ pub fn fail_jobs_against(
 }
 
 /// Return a terminal row to `Pending` as a fresh submission: the state
-/// flips and the six fields a run writes — `started_at`,
-/// `finished_at`, `error`, `problem`, `merged_into`, `result` — are
-/// cleared. The id, position, `queued_at`, and every submit-time flag
+/// flips and the seven fields a run writes — `started_at`,
+/// `finished_at`, `error`, `problem`, `error_code`, `merged_into`,
+/// `result` — are cleared. The id, position, `queued_at`, and every submit-time flag
 /// stay.
 fn reset_for_retry(job: &mut QueueJob) {
     job.state = JobState::Pending;
@@ -428,6 +429,7 @@ fn reset_for_retry(job: &mut QueueJob) {
     job.finished_at = None;
     job.error = None;
     job.problem = None;
+    job.error_code = None;
     job.merged_into = None;
     job.result = None;
 }
@@ -538,6 +540,9 @@ pub struct JobFailure {
     /// The diagnostic the control plane's classifier renders for the
     /// same error, when it knows the error's type.
     pub problem: Option<Problem>,
+    /// The control-plane error code the classifier gives the same
+    /// error, when it knows the error's type.
+    pub code: Option<i32>,
 }
 
 impl JobFailure {
@@ -546,6 +551,20 @@ impl JobFailure {
         JobFailure {
             message: message.into(),
             problem: None,
+            code: None,
+        }
+    }
+
+    /// The failure `err` records under `message`: with the code and
+    /// diagnostic the control plane's classifier gives it, when the
+    /// chain carries a type the classifier knows
+    /// ([`crate::control::error_map::job_failure_envelope`]).
+    pub fn classified(message: String, err: &eyre::Report) -> Self {
+        let (code, problem) = crate::control::error_map::job_failure_envelope(err).unzip();
+        JobFailure {
+            message,
+            problem,
+            code,
         }
     }
 }
@@ -577,13 +596,42 @@ impl JobError {
 /// would fail the same way until the process gets descriptors back.
 /// The failure records the control plane's diagnostic for the error
 /// when the chain carries a type the control plane classifies
-/// ([`crate::control::error_map::job_failure_problem`]); the blast
+/// ([`JobFailure::classified`]); the blast
 /// radius is judged independently of it.
 pub fn classify_ingest_error(err: &eyre::Report) -> JobError {
-    let failure = JobFailure {
-        message: format!("ingest: {err:#}"),
-        problem: crate::control::error_map::job_failure_problem(err),
-    };
+    let failure = JobFailure::classified(format!("ingest: {err:#}"), err);
+    if is_fd_exhaustion(err) {
+        JobError::Process(failure)
+    } else {
+        JobError::Book(failure)
+    }
+}
+
+/// Classify a failed maintenance job `job` into a [`JobError`], judged
+/// as [`classify_ingest_error`] judges an ingest. The failure records
+/// what the control plane answered with when the same write ran as a
+/// call: the flattened text is the residual summary
+/// `<method> failed: <chain>`, and the code and diagnostic are the
+/// classified envelope's. A vector reset that stopped part way also
+/// gains the rerun the stage it stopped in calls for
+/// ([`bookrack_ops::error_class::reset_rerun_step`]), whether or not the
+/// error's type is known, as the call's envelope did.
+pub fn classify_maintenance_error(job: &QueueJob, err: &eyre::Report) -> JobError {
+    let message = format!("{} failed: {err:#}", job.display_target());
+    let mut failure = JobFailure::classified(message, err);
+    if matches!(job.op, JobOp::VectorsReset(_))
+        && let Some(step) = bookrack_ops::error_class::reset_rerun_step(err)
+    {
+        let summary = failure.message.clone();
+        let problem = failure.problem.get_or_insert_with(|| Problem::new(summary));
+        problem.data.hint = Some(match problem.data.hint.take() {
+            Some(hint) if !hint.is_empty() => format!("{hint} {step}"),
+            _ => step.to_string(),
+        });
+        failure
+            .code
+            .get_or_insert(crate::control::jsonrpc::INTERNAL_ERROR);
+    }
     if is_fd_exhaustion(err) {
         JobError::Process(failure)
     } else {
@@ -645,6 +693,7 @@ pub fn apply_outcome(state: &mut QueueState, id: &str, outcome: JobOutcome) {
     };
     job.finished_at = Some(Utc::now());
     job.result = None;
+    job.error_code = None;
     match outcome {
         JobOutcome::Done { result } => {
             job.state = JobState::Done;
@@ -669,6 +718,7 @@ pub fn apply_outcome(state: &mut QueueState, id: &str, outcome: JobOutcome) {
             job.state = JobState::Failed;
             job.error = Some(failure.message);
             job.problem = failure.problem;
+            job.error_code = failure.code;
             job.merged_into = None;
         }
     }
@@ -713,6 +763,7 @@ pub fn enqueue_files(
             finished_at: None,
             error: None,
             problem: None,
+            error_code: None,
             merged_into: None,
             result: None,
         });
@@ -759,6 +810,35 @@ pub fn enqueue_rule(
         finished_at: None,
         error: None,
         problem: None,
+        error_code: None,
+        merged_into: None,
+        result: None,
+    });
+    id
+}
+
+/// Append one maintenance job running `op` on `kind`'s side of
+/// `library`, at [`Priority::Normal`], and return its id.
+pub fn enqueue_maintenance(
+    state: &mut QueueState,
+    library: &str,
+    kind: ItemKind,
+    op: JobOp,
+) -> String {
+    let id = Uuid::now_v7().to_string();
+    state.jobs.push(QueueJob {
+        id: id.clone(),
+        library: library.to_string(),
+        kind,
+        priority: Priority::Normal,
+        op,
+        state: JobState::Pending,
+        queued_at: Utc::now(),
+        started_at: None,
+        finished_at: None,
+        error: None,
+        problem: None,
+        error_code: None,
         merged_into: None,
         result: None,
     });
@@ -1184,6 +1264,7 @@ mod tests {
             finished_at: None,
             error: None,
             problem: None,
+            error_code: None,
             merged_into: None,
             result: None,
         }
@@ -1571,6 +1652,7 @@ mod tests {
             finished_at: None,
             error: None,
             problem: None,
+            error_code: None,
             merged_into: None,
             result: None,
         }
@@ -2372,11 +2454,13 @@ mod tests {
             JobOutcome::Failed(JobFailure {
                 message: "boom".to_string(),
                 problem: Some(problem.clone()),
+                code: Some(-32602),
             }),
         );
         assert_eq!(state.jobs[0].state, JobState::Failed);
         assert_eq!(state.jobs[0].error.as_deref(), Some("boom"));
         assert_eq!(state.jobs[0].problem, Some(problem));
+        assert_eq!(state.jobs[0].error_code, Some(-32602));
     }
 
     /// Every success arm clears the diagnostic a previous run left, as
@@ -2395,9 +2479,14 @@ mod tests {
                 jobs: vec![job("xx", Priority::Normal, JobState::Running)],
             };
             state.jobs[0].problem = Some(Problem::new("stale"));
+            state.jobs[0].error_code = Some(-32602);
             let label = format!("{outcome:?}");
             apply_outcome(&mut state, "xx", outcome);
             assert!(state.jobs[0].problem.is_none(), "{label} keeps the problem");
+            assert!(
+                state.jobs[0].error_code.is_none(),
+                "{label} keeps the error code"
+            );
         }
     }
 
@@ -2406,10 +2495,12 @@ mod tests {
         let mut row = job("xx", Priority::Normal, JobState::Failed);
         row.error = Some("boom".to_string());
         row.problem = Some(Problem::new("cannot boom"));
+        row.error_code = Some(-32602);
         reset_for_retry(&mut row);
         assert_eq!(row.state, JobState::Pending);
         assert!(row.error.is_none());
         assert!(row.problem.is_none());
+        assert!(row.error_code.is_none());
     }
 
     /// A document an earlier binary wrote, written by this one after a
@@ -2447,6 +2538,7 @@ mod tests {
             JobOutcome::Failed(JobFailure {
                 message: "ingest: boom".to_string(),
                 problem: Some(problem.clone()),
+                code: None,
             }),
         );
         save_atomic(&mut state, &path).unwrap();
@@ -3265,6 +3357,176 @@ mod tests {
             classify_ingest_error(&eyre::eyre!("boom"));
         assert_eq!(failure.message, "ingest: boom");
         assert!(failure.problem.is_none());
+    }
+
+    /// A running maintenance job of `op` on `kind`'s side.
+    fn maintenance_job(kind: ItemKind, op: JobOp) -> QueueJob {
+        QueueJob {
+            kind,
+            op,
+            ..job("maint01", Priority::Normal, JobState::Running)
+        }
+    }
+
+    fn overloaded() -> bookrack_embed::EmbedError {
+        bookrack_embed::EmbedError::Overloaded {
+            status: 503,
+            body: "busy".to_string(),
+        }
+    }
+
+    /// The failure `err` records on `job`, with the envelope the same
+    /// error took when the call ran the write itself, through the
+    /// production classifier, beside it.
+    fn failure_and_envelope(
+        job: &QueueJob,
+        make: impl Fn() -> eyre::Report,
+    ) -> (JobFailure, crate::control::jsonrpc::RpcError) {
+        let (JobError::Book(failure) | JobError::Process(failure)) =
+            classify_maintenance_error(job, &make());
+        let rpc = crate::control::error_map::handler_err(&job.display_target(), make());
+        (failure, rpc)
+    }
+
+    /// A maintenance job records the code and the three parts of the
+    /// envelope its call answered with, under the call's own method,
+    /// whichever side it ran on.
+    #[test]
+    fn a_maintenance_failure_records_the_envelope_its_call_answered_with() {
+        for kind in [ItemKind::Book, ItemKind::Paper] {
+            let job = maintenance_job(
+                kind,
+                JobOp::VectorsReembed(bookrack_core::queue::VectorsReembedJob {
+                    pinned_ids: vec![7],
+                }),
+            );
+            let (failure, rpc) = failure_and_envelope(&job, || {
+                registry_wrapped(bookrack_ops::pipeline::book::IngestError::IntakeNotEmbedded(7))
+            });
+            let method = job.display_target();
+            assert!(
+                failure.message.starts_with(&format!("{method} failed: ")),
+                "{kind:?}: {}",
+                failure.message
+            );
+            assert_eq!(failure.code, Some(rpc.code), "{kind:?}");
+            let problem = failure.problem.expect("a known type records its problem");
+            assert_eq!(problem.summary, rpc.message, "{kind:?}");
+            let data: bookrack_core::ProblemData =
+                serde_json::from_value(rpc.data.expect("the envelope carries data"))
+                    .expect("the envelope data is a ProblemData");
+            assert_eq!(problem.data, data, "{kind:?}");
+        }
+    }
+
+    /// A failure of a type the classifier does not know keeps only its
+    /// text, worded as the call's residual summary was.
+    #[test]
+    fn an_unknown_maintenance_failure_records_the_calls_residual_summary_alone() {
+        let job = maintenance_job(ItemKind::Paper, JobOp::VectorsDrop);
+        let (failure, rpc) = failure_and_envelope(&job, || eyre::eyre!("boom"));
+        assert_eq!(failure.message, "papers.vectors_drop failed: boom");
+        assert_eq!(failure.message, rpc.message);
+        assert!(failure.problem.is_none(), "{:?}", failure.problem);
+        assert!(failure.code.is_none(), "{:?}", failure.code);
+    }
+
+    /// A reset that stopped while re-embedding keeps its leaf's code,
+    /// summary, detail, and retryable, and its hint gains the resumed
+    /// reset after the leaf's own.
+    #[test]
+    fn a_reset_stopped_while_rebuilding_gains_the_resume_step() {
+        use bookrack_ops::error_class::RESET_RESUME_STEP;
+        use bookrack_ops::pipeline::reset::ResetInterrupted;
+        use eyre::WrapErr;
+
+        let job = maintenance_job(
+            ItemKind::Book,
+            JobOp::VectorsReset(bookrack_core::queue::VectorsResetJob { resume: false }),
+        );
+        let (failure, bare) = failure_and_envelope(&job, || eyre::Report::new(overloaded()));
+        let (JobError::Book(marked) | JobError::Process(marked)) = classify_maintenance_error(
+            &job,
+            &Err::<(), _>(overloaded())
+                .wrap_err(ResetInterrupted::WhileRebuilding)
+                .unwrap_err(),
+        );
+        let leaf = failure.problem.expect("the leaf is a known type");
+        let problem = marked
+            .problem
+            .expect("a marked failure records its problem");
+        assert_eq!(marked.code, Some(bare.code));
+        assert_eq!(problem.summary, leaf.summary);
+        assert_eq!(problem.data.detail, leaf.data.detail);
+        assert_eq!(problem.data.retryable, leaf.data.retryable);
+        let leaf_hint = leaf.data.hint.expect("the leaf writes a hint");
+        assert_eq!(
+            problem.data.hint,
+            Some(format!("{leaf_hint} {RESET_RESUME_STEP}"))
+        );
+    }
+
+    /// A reset that stopped while clearing gains the whole reset again,
+    /// not the resume; so does one whose leaf the classifier does not
+    /// know, which then records the residual summary with that step as
+    /// its hint, under the internal-error code its call answered with.
+    #[test]
+    fn a_reset_stopped_while_clearing_gains_the_whole_reset_whatever_the_leaf() {
+        use bookrack_ops::error_class::RESET_RESTART_STEP;
+        use bookrack_ops::pipeline::reset::ResetInterrupted;
+        use eyre::WrapErr;
+
+        let job = maintenance_job(
+            ItemKind::Paper,
+            JobOp::VectorsReset(bookrack_core::queue::VectorsResetJob { resume: false }),
+        );
+        let (JobError::Book(known) | JobError::Process(known)) = classify_maintenance_error(
+            &job,
+            &Err::<(), _>(overloaded())
+                .wrap_err(ResetInterrupted::WhileClearing)
+                .unwrap_err(),
+        );
+        let hint = known.problem.and_then(|p| p.data.hint).expect("a hint");
+        assert!(hint.ends_with(RESET_RESTART_STEP), "{hint}");
+        assert!(!hint.contains("--resume"), "{hint}");
+
+        let (JobError::Book(unknown) | JobError::Process(unknown)) = classify_maintenance_error(
+            &job,
+            &eyre::eyre!("boom").wrap_err(ResetInterrupted::WhileClearing),
+        );
+        let problem = unknown.problem.expect("the step is recorded as a problem");
+        assert_eq!(problem.summary, unknown.message);
+        assert!(
+            problem.summary.starts_with("papers.vectors_reset failed: "),
+            "{problem:?}"
+        );
+        assert_eq!(problem.data.hint.as_deref(), Some(RESET_RESTART_STEP));
+        assert_eq!(unknown.code, Some(crate::control::jsonrpc::INTERNAL_ERROR));
+    }
+
+    /// A reset failure from before the pass began changed nothing: no
+    /// step is added to what the classifier made of it.
+    #[test]
+    fn a_reset_failure_ahead_of_the_pass_is_left_as_classified() {
+        let job = maintenance_job(
+            ItemKind::Book,
+            JobOp::VectorsReset(bookrack_core::queue::VectorsResetJob { resume: false }),
+        );
+        let (failure, bare) = failure_and_envelope(&job, || eyre::Report::new(overloaded()));
+        let problem = failure.problem.expect("a known type");
+        let data: bookrack_core::ProblemData =
+            serde_json::from_value(bare.data.expect("data")).expect("a ProblemData");
+        assert_eq!(problem.data, data);
+    }
+
+    #[test]
+    fn classify_maintenance_error_marks_fd_exhaustion_as_process_level() {
+        let job = maintenance_job(ItemKind::Book, JobOp::VectorsDrop);
+        let err = eyre::Report::new(std::io::Error::from_raw_os_error(24)).wrap_err("open store");
+        assert!(matches!(
+            classify_maintenance_error(&job, &err),
+            JobError::Process(_)
+        ));
     }
 
     #[test]

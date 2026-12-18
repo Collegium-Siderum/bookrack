@@ -913,9 +913,10 @@ pub fn render_apply_plan(plan: &ApplyPlan, queue_busy: Option<u32>) {
 fn queue_busy_note(busy: u32) -> Option<String> {
     (busy > 0).then(|| {
         format!(
-            "note: the daemon queue has {busy} job(s) pending or running; apply runs its \
-             actions now, alongside them, and both write the same stores. Wait for the \
-             queue to drain first (`bookrack queue wait`)."
+            "note: the daemon queue has {busy} job(s) pending or running; apply queues each \
+             index action at normal priority, after the running job and every pending high- \
+             or normal-priority one and ahead of the low-priority ones, and waits for it to \
+             finish. A stamps reconcile runs at once, alongside them."
         )
     })
 }
@@ -970,11 +971,12 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_queue_note_says_apply_runs_alongside_the_jobs() {
+    fn a_busy_queue_note_says_where_apply_queues_its_actions() {
         let note = queue_busy_note(3).expect("a busy queue adds a note");
         assert!(note.contains("3 job(s)"), "{note}");
-        assert!(note.contains("`bookrack queue wait`"), "{note}");
-        assert!(!note.contains("queue behind"), "{note}");
+        assert!(note.contains("at normal priority"), "{note}");
+        assert!(note.contains("ahead of the low-priority ones"), "{note}");
+        assert!(!note.contains("runs its actions now"), "{note}");
     }
 
     #[test]

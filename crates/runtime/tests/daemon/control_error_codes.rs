@@ -23,7 +23,7 @@ use eyre::{Result, eyre};
 use serde_json::{Value, json};
 
 use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send};
-use crate::common::{Reader, Writer};
+use crate::common::{Reader, Writer, settle};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 const INVALID_PARAMS: i64 = -32602;
@@ -66,7 +66,8 @@ async fn call(
 ) -> Result<Value> {
     let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
     send(writer, &frame.to_string()).await?;
-    recv(reader).await
+    let resp = recv(reader).await?;
+    settle(reader, writer, resp).await
 }
 
 /// Register one intake straight through the catalog API. Used to give

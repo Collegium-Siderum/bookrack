@@ -37,7 +37,7 @@ use bookrack_vectors::ChunkReader;
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{Reader, Writer, connect, join_with_deadline, recv, send};
+use crate::common::{Reader, Writer, connect, join_with_deadline, recv, send, settle};
 
 /// The library every call here names: the registry's second entry, so
 /// a leg that acted on another library than the one it was given would
@@ -83,7 +83,8 @@ async fn call(
 ) -> Result<Value> {
     let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
     send(writer, &req.to_string()).await?;
-    recv(reader).await
+    let resp = recv(reader).await?;
+    settle(reader, writer, resp).await
 }
 
 /// The `result` of a call that must succeed.

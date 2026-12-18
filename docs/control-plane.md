@@ -656,7 +656,8 @@ entry.
   `params.limit` optionally caps the jobs slice. Each `jobs` entry is
   the persisted row: `{ id, library, kind, priority, op,
   state, queued_at, started_at, finished_at, error, problem,
-  merged_into, result? }`. The persistent queue schema is `v10`.
+  error_code?, merged_into, result? }`. The persistent queue schema is
+  `v10`.
   `op` says what the job does and holds everything only that operation
   reads — `{ type: "ingest", path, force, audit_profile, input }` for
   an ingest — so a client reads the source
@@ -679,9 +680,17 @@ entry.
   document loads. A `failed` row carries `error`, the flattened cause
   chain, and `problem` — `{ summary, detail?, hint?, retryable }`, the
   diagnostic the error envelope's `message` and `data` make for the same
-  error on a write RPC — when the daemon recognised the failure's type;
-  `problem` is `null` otherwise, and on every row a document before
-  schema 7 wrote. A row the daemon left `running` when it stopped is
+  error on a write RPC — when the daemon recognised the failure's type,
+  with `error_code` beside it, the JSON-RPC code of that envelope;
+  `problem` is `null` and `error_code` absent otherwise, and `problem`
+  is `null` on every row a document before schema 7 wrote. A
+  maintenance job's `error` is the summary its write answered with for
+  a failure of a type the daemon does not know,
+  `<method> failed: <chain>`. A vector reset that stopped part way
+  carries the rerun its stage calls for in `problem.hint` whatever the
+  failure: one of an unknown type then has that summary as its
+  `problem` and `-32603` as its `error_code`, as the write's envelope
+  had. A row the daemon left `running` when it stopped is
   settled when the queue worker starts: an ingest goes back to
   `pending` and runs again, while a maintenance job is marked `failed`
   and is not run again on its own, since it may have stopped halfway
@@ -1007,8 +1016,25 @@ entry.
 - `vectors.rebuild` / `vectors.reembed` / `vectors.reset` /
   `vectors.drop` — mirror the matching `bookrack vectors` actions.
   `vectors.drop` takes `{ yes? }`; the daemon rejects the call
-  without `yes = true`. All four take `library`. Replies, beside
-  `library`:
+  without `yes = true`. All four take `library`. None of them runs the
+  write on the call: the execute call queues it as a maintenance job
+  on the library's book side, at normal priority, and answers
+  `{ job_ids: [id], library }`. The queue worker runs the job in turn
+  with every ingest and glean, one job at a time, so a write never runs
+  beside a job on the same store; it holds the side's intake lock, as
+  an ingest does, and leaves the write mutex free. The job's `result`
+  is the report below; a job that fails records on its row the error
+  envelope the call would carry for the same failure: `error_code`,
+  and `problem` for its `message` and `data` (see `queue.list`). While the queue is paused the
+  call is refused with `-32018` before anything is queued, and a
+  `plan_id` it presents stays registered for the call that follows a
+  `queue.resume`. A `vectors.rebuild` naming a `kind` outside the ANN
+  set is refused with `-32602` when it arrives. When the job ends, the
+  daemon's warm vector store rebinds to the store the job left, so a
+  search reads it with no restart, unless the store's build stamps name
+  a model other than the one the daemon embeds queries with: a reset to
+  a new model is searched once the daemon restarts. Reports, the job's
+  `result`, beside `library`:
   - `vectors.rebuild` → `{ ok: true, kind, num_partitions,
     num_sub_vectors?, num_bits?, nprobes, refine_factor? }`, the
     configuration the index was built with.
@@ -1028,7 +1054,7 @@ entry.
     chunks_written, skipped_empty }`, the counts of this pass alone:
     a resume reports what it picked up, not the library's totals, and
     a resume with nothing waiting at `Extracted` reports zeros. A
-    failure while the reset re-embeds appends to the error's hint the
+    failure while the reset re-embeds appends to the failure's hint the
     step to rerun with `resume = true`. A failure while it clears the
     library — the stamps, the vector table and its sidecar, the items
     it puts back to `Extracted` — leaves no item for a resume to pick
@@ -1060,8 +1086,9 @@ entry.
   `vectors.*` against `lancedb_papers`. Same param shapes; the
   reembed variant takes `paper?` instead of `book?`, and
   `papers.vectors_drop` takes `{ yes? }` with the same
-  `-32012` gate as `vectors.drop`. Each replies in the shape of its
-  book-side peer.
+  `-32012` gate as `vectors.drop`. Each queues its write as a
+  maintenance job on the paper side, answers as its book-side peer
+  does, and reports in the shape of its peer.
 - `papers.stamps_reconcile` — `{ library }`; peer of
   `stamps.reconcile` against `papers_corpus.db`, with the same
   refusal of a corpus stamped with other values, replying in the
@@ -1145,9 +1172,10 @@ entry.
   runs alongside a queue job on the same library; the two are
   serialized only by SQLite's write lock on the catalog they share.
   `papers.metadata.reaudit` is the exception: it also needs the
-  library's paper intake lock, which a glean job holds while it runs.
-  It takes that lock after the write mutex without waiting for either,
-  so while a glean runs on the library the re-audit answers `-32001`
+  library's paper intake lock, which a glean job and a paper vector job
+  hold while they run. It takes that lock after the write mutex
+  without waiting for either, so while either runs on the library the
+  re-audit answers `-32001`
   with `retryable: true` at once: it holds no mutex, pauses no MCP
   write tool, and writes nothing. It runs once the job has ended
   (`bookrack queue wait`).
@@ -1232,7 +1260,9 @@ the library; `doctor.gather` reports the process alone without one.
 Every write command takes the runtime-wide write mutex on entry; a
 second concurrent write returns `-32001 busy`. The queue worker does
 not take the mutex: a write command runs alongside a queue job (see
-`working` under the `daemon.state` event). The dry-run legs — the
+`working` under the `daemon.state` event). The vector writes —
+`vectors.*` and `papers.vectors_*` — are queue jobs themselves: their
+execute calls take no mutex and answer once the job is queued. The dry-run legs — the
 `dry_run` legs of `remove`, `papers.remove`, `corpus.rebuild`,
 `papers.corpus_rebuild`, `vectors.reembed` and
 `papers.vectors_reembed` — are reads and take no mutex: each answers
@@ -1254,8 +1284,8 @@ before it writes, and refuses one that moved:
   matches its source hash is reported in `missing_envelope` or
   `mismatched` instead.
 - A re-embed (`vectors.reembed`, `papers.vectors_reembed`) requires
-  every pinned intake to be at `embedded` still. One that is not is
-  `-32602`, and no vector is written.
+  every pinned intake to be at `embedded` still when its job runs. One
+  that is not fails the job with `-32602`, and no vector is written.
 
 An intake registered after the dry run is not in the plan, and the
 execute leg leaves it alone. The dry runs `dryrun` and `papers.dryrun`
