@@ -2,8 +2,9 @@
 
 //! Dispatch-level contract of a daemon running without a queue
 //! worker: queue-bound write methods short-circuit to `-32002
-//! not_ready` before their handler runs, while reads and non-queue
-//! writes still dispatch normally.
+//! not_ready` before their handler runs, the dry-run leg of a
+//! two-step write included, while reads and non-queue writes still
+//! dispatch normally.
 //!
 //! The embedder probe daemon bring-up performs is answered by
 //! `bookrack_test_support::EmbedStub`, so no Ollama daemon is
@@ -56,6 +57,32 @@ async fn queue_bound_writes_short_circuit_without_a_worker() -> Result<()> {
                     .as_str()
                     .is_some_and(|m| m.contains("queue worker")),
                 "the refusal must name the missing queue worker: {resp}"
+            );
+        }
+
+        // A two-step write's dry-run leg queues nothing, but it rides
+        // its method's row: the router refuses the method before it
+        // reads `dry_run`, so the dry run is refused too.
+        for (id, method) in [
+            (30, "remove"),
+            (31, "papers.remove"),
+            (32, "corpus.rebuild"),
+            (33, "papers.corpus_rebuild"),
+            (34, "vectors.reembed"),
+            (35, "papers.vectors_reembed"),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": {"dry_run": true},
+            });
+            send(&mut w, &req.to_string()).await?;
+            let resp = recv(&mut reader).await?;
+            assert_eq!(
+                resp["error"]["code"].as_i64(),
+                Some(QUEUE_WORKER_DISABLED),
+                "{method}'s dry run must be refused with its row: {resp}"
             );
         }
 

@@ -320,21 +320,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn papers_maintenance_methods_are_queue_bound() {
-        for name in [
-            "papers.corpus_rebuild",
-            "papers.vectors_rebuild",
-            "papers.vectors_reembed",
-            "papers.vectors_reset",
-            "papers.vectors_drop",
-            "papers.stamps_reconcile",
-        ] {
-            assert!(
-                super::super::is_queue_bound_method(name),
-                "{name} must be queue-bound so a host without a queue worker short-circuits it"
-            );
-        }
-    }
 }

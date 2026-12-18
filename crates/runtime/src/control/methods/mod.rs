@@ -1128,13 +1128,26 @@ mod tests {
         );
     }
 
+    /// The queue-bound rows, closed: the two submissions, the cancel
+    /// and the retry that change queued jobs, and the fourteen
+    /// maintenance writes, which the worker runs as jobs. A two-step
+    /// write's dry-run leg rides its row: it reads and queues nothing,
+    /// yet a host without a queue worker refuses it as it refuses the
+    /// execute leg, since the router judges the method name before it
+    /// reads `dry_run`. A row joins this set on purpose, here.
     #[test]
-    fn queue_bound_method_set_matches_dispatch_table() {
-        for name in [
+    fn the_queue_bound_methods_are_exactly_these() {
+        let mut bound: Vec<&str> = method_signatures()
+            .iter()
+            .filter(|sig| sig.queue_bound)
+            .map(|sig| sig.name)
+            .collect();
+        bound.sort_unstable();
+        let mut expected = [
             "ingest.submit",
+            "glean.submit",
             "ingest.cancel",
             "queue.retry",
-            "glean.submit",
             "vectors.rebuild",
             "vectors.reembed",
             "vectors.reset",
@@ -1143,8 +1156,20 @@ mod tests {
             "stamps.reconcile",
             "remove",
             "papers.remove",
-        ] {
-            assert!(is_queue_bound_method(name), "{name} should be queue-bound");
+            "papers.corpus_rebuild",
+            "papers.vectors_rebuild",
+            "papers.vectors_reembed",
+            "papers.vectors_reset",
+            "papers.vectors_drop",
+            "papers.stamps_reconcile",
+        ];
+        expected.sort_unstable();
+        assert_eq!(bound, expected);
+        for name in expected {
+            assert!(
+                is_queue_bound_method(name),
+                "{name} is not refused headless"
+            );
         }
     }
 
