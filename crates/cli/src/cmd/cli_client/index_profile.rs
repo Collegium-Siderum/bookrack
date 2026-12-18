@@ -32,7 +32,7 @@ use bookrack_runtime::profile::{Pipeline, PlannedAction, acknowledge_advice};
 use eyre::{Context, Result};
 use serde_json::{Value, json};
 
-use bookrack_cli::library_param::prepare;
+use bookrack_cli::library_param::{PreparedCall, prepare};
 
 use super::helpers;
 
@@ -101,6 +101,17 @@ pub async fn run(
             message: "queue worker unavailable: the daemon runs headless without one, so \
                       apply cannot execute any action; restart the daemon with a queue \
                       worker and re-run"
+                .to_string(),
+        }
+        .into());
+    }
+    // `status` does not carry the pause flag; a `queue.list` capped at
+    // no rows does, beside the summary.
+    let queue = helpers::dispatch(&client, prepare("queue.list", json!({ "limit": 0 }))?).await?;
+    if queue.get("paused").and_then(Value::as_bool) == Some(true) {
+        return Err(BookrackCliError::LocalUserError {
+            message: "queue paused: apply queues each action for the queue worker, which pulls \
+                      no job while the queue is paused; run `bookrack queue resume` and re-run"
                 .to_string(),
         }
         .into());
@@ -479,8 +490,8 @@ async fn execute_action(
     let method = method_for(pipeline, action);
     match action {
         PlannedAction::Reset => {
-            helpers::call_with_progress(
-                Arc::clone(client),
+            queued(
+                client,
                 prepare(
                     method,
                     with_library(plan_library(plan), json!({ "resume": false, "yes": true })),
@@ -490,8 +501,8 @@ async fn execute_action(
         }
         PlannedAction::Rebuild => {
             let ann = &plan.profile.ann;
-            helpers::call_with_progress(
-                Arc::clone(client),
+            queued(
+                client,
                 prepare(
                     method,
                     with_library(
@@ -510,8 +521,8 @@ async fn execute_action(
             .await
         }
         PlannedAction::DropIndex => {
-            helpers::call_with_progress(
-                Arc::clone(client),
+            queued(
+                client,
                 prepare(
                     method,
                     with_library(plan_library(plan), json!({ "yes": true })),
@@ -520,8 +531,8 @@ async fn execute_action(
             .await
         }
         PlannedAction::ReconcileStamps => {
-            helpers::call_with_progress(
-                Arc::clone(client),
+            queued(
+                client,
                 prepare(method, with_library(plan_library(plan), Value::Null))?,
             )
             .await
@@ -551,8 +562,8 @@ async fn execute_action(
                 .ok_or_else(|| {
                     eyre::eyre!("{method}: daemon dry-run response did not include a plan_id")
                 })?;
-            let outcome = helpers::call_with_progress_value(
-                Arc::clone(client),
+            queued(
+                client,
                 prepare(
                     method,
                     with_library(
@@ -561,11 +572,18 @@ async fn execute_action(
                     ),
                 )?,
             )
-            .await?;
-            helpers::print_value(&outcome);
-            Ok(())
+            .await
         }
     }
+}
+
+/// Send one action's write and print what it reported: the report of a
+/// write the daemon queued as a maintenance job once that job has run
+/// ([`helpers::call_queued`]), or the reply of one it ran on the call.
+async fn queued(client: &Arc<ControlClient>, call: PreparedCall) -> Result<()> {
+    let outcome = helpers::call_queued(Arc::clone(client), call).await?;
+    helpers::print_value(&outcome);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -13,11 +13,13 @@
 //!   `ingest.submit` persists the document when it answers rather
 //!   than at shutdown, and that a restarted runtime serves the dead
 //!   session's jobs.
-//! * `crash_recovery_resets_a_running_job_to_pending_on_restart` —
-//!   recovery path: the state directory is seeded with the document a
-//!   crash mid-job leaves behind (one `Running` row), and the
-//!   restarted worker must reset it to `Pending`, persist the reset,
-//!   and serve it over `events.snapshot`.
+//! * `crash_recovery_requeues_a_running_ingest_and_fails_a_running_maintenance_job`
+//!   — recovery path: the state directory is seeded with the document
+//!   a crash mid-job leaves behind (`Running` rows), and the restarted
+//!   worker must reset the ingest to `Pending` and fail the maintenance
+//!   job with the step that finishes it, persist both, serve them over
+//!   `events.snapshot`, and hold the failed maintenance job out of a
+//!   state-wide `queue.retry`.
 //!
 //! The embedder probe daemon bring-up performs is answered by
 //! `bookrack_test_support::EmbedStub`, so no Ollama daemon is
@@ -30,6 +32,7 @@ use std::time::Duration;
 use bookrack_core::ItemKind;
 use bookrack_core::queue::{
     IngestJob, JobOp, JobState, Priority, QUEUE_SCHEMA_VERSION, QueueJob, QueueState,
+    VectorsResetJob,
 };
 use eyre::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -213,37 +216,46 @@ async fn abrupt_termination_preserves_submitted_jobs_for_replay() -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn crash_recovery_resets_a_running_job_to_pending_on_restart() -> Result<()> {
+async fn crash_recovery_requeues_a_running_ingest_and_fails_a_running_maintenance_job() -> Result<()>
+{
     process_env(ProcessEnv::daemon());
     let state_dir = std::path::PathBuf::from(std::env::var("BOOKRACK_DAEMON_STATE_DIR")?);
     let data_root = tempfile::tempdir()?;
     let runtime_root = tempfile::tempdir()?;
 
-    // Seed the document a crash mid-job leaves behind: one row the
-    // dead session's worker had pulled to `Running`. The document is
+    // Seed the document a crash mid-job leaves behind: rows the dead
+    // session's worker had pulled to `Running`. The document is
     // paused so the restarted worker recovers the row without
     // immediately re-pulling it, which keeps the observed state
     // stable; a pause taken while a job is running is a reachable
     // pre-crash state, since pausing only stops further pulls.
     let queued_at =
         chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")?.with_timezone(&chrono::Utc);
+    let ingest = QueueJob {
+        id: "01890000-0000-7000-8000-000000000001".into(),
+        library: LIBRARY.into(),
+        priority: Priority::Normal,
+        kind: ItemKind::Book,
+        op: JobOp::Ingest(IngestJob::file("/tmp/crash-recovery-fixture.txt")),
+        state: JobState::Running,
+        queued_at,
+        started_at: Some(queued_at),
+        finished_at: None,
+        error: None,
+        problem: None,
+        error_code: None,
+        merged_into: None,
+        result: None,
+    };
+    let reset = QueueJob {
+        id: "01890000-0000-7000-8000-000000000002".into(),
+        op: JobOp::VectorsReset(VectorsResetJob { resume: false }),
+        ..ingest.clone()
+    };
     let seeded = QueueState {
         schema_version: QUEUE_SCHEMA_VERSION,
         paused: true,
-        jobs: vec![QueueJob {
-            id: "01890000-0000-7000-8000-000000000001".into(),
-            library: LIBRARY.into(),
-            priority: Priority::Normal,
-            kind: ItemKind::Book,
-            op: JobOp::Ingest(IngestJob::file("/tmp/crash-recovery-fixture.txt")),
-            state: JobState::Running,
-            queued_at,
-            started_at: Some(queued_at),
-            finished_at: None,
-            error: None,
-            problem: None,
-            merged_into: None,
-        }],
+        jobs: vec![ingest, reset],
     };
     let queue_path = state_dir.join("queue.json");
     std::fs::write(&queue_path, serde_json::to_vec_pretty(&seeded)?)?;
@@ -287,10 +299,34 @@ async fn crash_recovery_resets_a_running_job_to_pending_on_restart() -> Result<(
             Value::Null,
             "{recovered}"
         );
+        let reset = &recovered["jobs"][1];
+        assert_eq!(reset["state"], "failed", "{recovered}");
+        let hint = reset["problem"]["hint"].as_str().unwrap_or_default();
+        assert!(
+            hint.contains(&format!("`bookrack vectors reset --library {LIBRARY}`")),
+            "the interrupted reset must name the reset that finishes it: {recovered}"
+        );
 
         send(
             &mut w,
-            r#"{"jsonrpc":"2.0","id":2,"method":"daemon.shutdown"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"queue.retry","params":{"state":"failed"}}"#,
+        )
+        .await?;
+        let retried = recv(&mut reader).await?;
+        assert_eq!(retried["result"]["retried"], json!([]), "{retried}");
+        assert_eq!(
+            retried["result"]["held"],
+            json!([{
+                "id": "01890000-0000-7000-8000-000000000002",
+                "library": LIBRARY,
+                "reason": "maintenance",
+            }]),
+            "{retried}"
+        );
+
+        send(
+            &mut w,
+            r#"{"jsonrpc":"2.0","id":3,"method":"daemon.shutdown"}"#,
         )
         .await?;
         let _ = recv(&mut reader).await?;
@@ -298,12 +334,13 @@ async fn crash_recovery_resets_a_running_job_to_pending_on_restart() -> Result<(
     });
     join_with_deadline(runtime, repl_handle, driver).await?;
 
-    // The reset must be durable, so a session that crashes in turn
-    // still restarts from `Pending`.
+    // The recovery must be durable, so a session that crashes in turn
+    // still restarts from `Pending` and does not run the reset again.
     let on_disk: QueueState = serde_json::from_slice(&std::fs::read(&queue_path)?)
         .context("parse on-disk queue state")?;
     assert!(on_disk.paused);
     assert_eq!(on_disk.jobs[0].state, JobState::Pending);
     assert!(on_disk.jobs[0].started_at.is_none());
+    assert_eq!(on_disk.jobs[1].state, JobState::Failed);
     Ok(())
 }

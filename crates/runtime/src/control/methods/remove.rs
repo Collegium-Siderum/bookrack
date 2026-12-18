@@ -5,26 +5,31 @@
 //! Drives the two-step pinned protocol for item removal. The dry-run
 //! leg is a read that takes no write session: it computes the plan and
 //! registers the intake and the plan's fingerprint under a fresh
-//! `plan_id`. Nothing holds the intake still between the two RPCs. The
-//! execute leg presents the `plan_id`, derives the plan again against
-//! the stores as they are, and removes the intake only while the
-//! fingerprint still matches — the intake's status and source hash, its
-//! corpus nodes and vector rows, its envelope and whether it is on disk
-//! (a paper's source PDF too), and the count of every catalog row the
-//! removal deletes. An intake that is gone, or whose fingerprint moved,
-//! is refused with `PLAN_TARGET_DRIFTED` before anything is deleted.
+//! `plan_id`. The execute leg presents the `plan_id` and queues the
+//! removal as a maintenance job through
+//! [`super::maintenance::enqueue_maintenance_job`], answering with the
+//! job's id. Nothing holds the intake still between the two RPCs, nor
+//! while the job waits its turn. When the queue worker runs it, the job
+//! derives the plan again against the stores as they are, and removes
+//! the intake only while the fingerprint still matches — the intake's
+//! status and source hash, its corpus nodes and vector rows, its
+//! envelope and whether it is on disk (a paper's source PDF too), and
+//! the count of every catalog row the removal deletes. An intake that is
+//! gone, or whose fingerprint moved, fails the job with
+//! `PLAN_TARGET_DRIFTED` before anything is deleted. The job's `result`
+//! is [`execute_reply`].
 //!
 //! One body serves both kinds, given the [`ItemKind`] and the method
 //! name; both methods take the same params.
 
 use bookrack_core::ItemKind;
-use bookrack_ops::pipeline::remove::{
-    ExpectedFingerprint, ItemRemovalCounts, RemoveTarget, execute_remove_from_plan, plan_remove,
-};
+use bookrack_core::queue::{JobOp, RemoveJob};
+use bookrack_ops::pipeline::remove::{ItemRemovalCounts, RemoveOutcome, RemoveTarget, plan_remove};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{MethodContext, require_yes, run_dry_run, run_write};
+use super::maintenance::enqueue_maintenance_job;
+use super::{MethodContext, require_yes, run_dry_run};
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::control::plan_registry::PlanId;
@@ -170,30 +175,31 @@ async fn remove_execute_from_plan(
     // id to the library it was minted against, and that comparison is
     // only meaningful against the library this call names.
     let handle = ctx.registry.get(library).map_err(registry_err)?;
-    let cfg = handle.cfg_arc();
-    let payload = ctx
-        .plan_registry
-        .take(&PlanId::from(plan_id), method, handle.name())
-        .map_err(plan_lookup_err)?;
-    let plan: RegisteredRemovePlan = serde_json::from_slice(&payload)
-        .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("decode plan payload: {e}")))?;
-    run_write(ctx, &handle, async move |_session| {
-        let outcome = execute_remove_from_plan(
-            &cfg,
-            kind,
-            plan.intake_id,
-            ExpectedFingerprint::Required(&plan.fingerprint),
-        )
-        .await
-        .map_err(|e| handler_err(method, e))?;
-        Ok(json!({
-            "intake_id": outcome.intake_id,
-            "source_sha256": outcome.source_sha256,
-            "intake_row_existed": outcome.intake_row_existed,
-            "catalog_deleted": serialize_counts(&outcome.catalog_deleted),
+    enqueue_maintenance_job(ctx, handle.name(), kind, method, || {
+        let payload = ctx
+            .plan_registry
+            .take(&PlanId::from(plan_id), method, handle.name())
+            .map_err(plan_lookup_err)?;
+        let plan: RegisteredRemovePlan = serde_json::from_slice(&payload)
+            .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("decode plan payload: {e}")))?;
+        Ok(JobOp::Remove(RemoveJob {
+            intake_id: plan.intake_id,
+            expected_fingerprint: plan.fingerprint,
         }))
     })
-    .await
+}
+
+/// What a finished removal job records as its `result`, before the
+/// library is named: the intake it removed, its source hash, whether
+/// its `intake` row was still there to delete, and the catalog rows it
+/// deleted, by table.
+pub(super) fn execute_reply(outcome: &RemoveOutcome) -> Value {
+    json!({
+        "intake_id": outcome.intake_id,
+        "source_sha256": outcome.source_sha256,
+        "intake_row_existed": outcome.intake_row_existed,
+        "catalog_deleted": serialize_counts(&outcome.catalog_deleted),
+    })
 }
 
 fn serialize_counts(c: &ItemRemovalCounts) -> Value {

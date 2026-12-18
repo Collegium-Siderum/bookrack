@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `diagnose.run` — collect the diagnose bundle for one library. The
-//! runner mirrors `bookrack diagnose` but returns the bundle path +
-//! counts as JSON instead of printing.
+//! `diagnose.run` — collect the diagnose bundle for one library and
+//! return where it landed, how many files it holds, and which
+//! redactions it could not perform; rendering is the caller's.
 
 use bookrack_ops::methods::HostPath;
 use serde::Deserialize;
@@ -30,13 +30,14 @@ routed_params!(DiagnoseRunParams);
 bookrack_ops::located_params!(DiagnoseRunParams { out: write });
 
 fn default_days() -> u32 {
-    bookrack_diagnose::DEFAULT_DAYS
+    bookrack_ops::diagnose::DEFAULT_DAYS
 }
 
 pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: DiagnoseRunParams = match params {
-        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-            .map_err(|e| RpcError::new(INVALID_PARAMS, format!("diagnose.run params: {e}")))?,
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
+            RpcError::new(INVALID_PARAMS, format!("invalid diagnose.run params: {e}"))
+        })?,
         _ => DiagnoseRunParams {
             library: String::new(),
             out: None,
@@ -49,7 +50,8 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
     // handle's own configuration. The process-level half — logs and
     // crash reports — is read from the daemon state directory whatever
     // library was named, and may mention every library the daemon
-    // serves, so their roots are handed to the scrubber.
+    // serves, so their roots are handed to the scrubber. The state
+    // directory is the one the daemon resolved at start.
     let handle = super::select_library(ctx, parsed.library.as_str())?;
     let cfg = handle.cfg_arc();
     let library = handle.name().to_string();
@@ -61,18 +63,22 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
         .filter(|summary| summary.name != library)
         .map(|summary| summary.data_dir)
         .collect();
-    let scope = bookrack_diagnose::Scope {
+    let scope = bookrack_ops::diagnose::Scope {
         library: Some(library.clone()),
         other_roots,
+        state_dir: ctx
+            .daemon_config
+            .daemon_state_dir()
+            .map(std::path::Path::to_path_buf),
     };
-    let opts = bookrack_diagnose::Options {
+    let opts = bookrack_ops::diagnose::Options {
         days: parsed.days,
         scrub: !parsed.no_scrub,
         out: parsed.out.map(HostPath::into_path_buf),
         now: None,
     };
     let report =
-        tokio::task::spawn_blocking(move || bookrack_diagnose::collect(&cfg, &opts, &scope))
+        tokio::task::spawn_blocking(move || bookrack_ops::diagnose::collect(&cfg, &opts, &scope))
             .await
             .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("diagnose join: {e}")))?
             .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("diagnose collect: {e:#}")))?;

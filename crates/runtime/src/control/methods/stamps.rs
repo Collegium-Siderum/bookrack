@@ -2,19 +2,26 @@
 
 //! `stamps.reconcile` and `papers.stamps_reconcile` JSON-RPC handlers.
 //!
+//! The call does not run the reconcile: it queues it as a maintenance
+//! job on the library's side through
+//! [`super::maintenance::enqueue_maintenance_job`] and answers with the
+//! job's id. The queue worker runs the job in turn, and its `result` is
+//! the [`StampsReconcileReport`] the reconcile returned.
+//!
 //! One body serves both kinds, given the [`ItemKind`] and the method
 //! name; both methods take the same params.
+//!
+//! [`StampsReconcileReport`]: bookrack_ops::pipeline::common::stamps::StampsReconcileReport
 
 use bookrack_core::ItemKind;
-use bookrack_ops::pipeline::common::stamps::reconcile_stamps;
+use bookrack_core::queue::JobOp;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{MethodContext, ok_reply, parse_params, run_write};
-use crate::control::error_map::handler_err;
+use super::maintenance::enqueue_maintenance_job;
+use super::{MethodContext, parse_params};
 use crate::control::error_map::registry_err;
 use crate::control::jsonrpc::RpcError;
-use crate::embed_helpers::effective_embedder;
 
 /// Which library's stamps to reconcile.
 #[derive(Debug, Default, Deserialize)]
@@ -25,8 +32,7 @@ pub struct ReconcileParams {
 
 /// `stamps.reconcile`: the book corpus.
 pub async fn reconcile(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: ReconcileParams = parse_params(params, "stamps.reconcile")?;
-    reconcile_kind(ctx, ItemKind::Book, "stamps.reconcile", parsed.library).await
+    reconcile_kind(params, ctx, ItemKind::Book, "stamps.reconcile").await
 }
 
 /// `papers.stamps_reconcile`: the paper corpus.
@@ -34,32 +40,23 @@ pub async fn papers_reconcile(
     params: &Option<Value>,
     ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
-    let parsed: ReconcileParams = parse_params(params, "papers.stamps.reconcile")?;
-    reconcile_kind(
-        ctx,
-        ItemKind::Paper,
-        "papers.stamps_reconcile",
-        parsed.library,
-    )
-    .await
+    reconcile_kind(params, ctx, ItemKind::Paper, "papers.stamps_reconcile").await
 }
 
+/// The body both methods share. `method` is the name the call was
+/// served as; a params refusal and a refusal to queue are worded with
+/// it.
 async fn reconcile_kind(
+    params: &Option<Value>,
     ctx: &MethodContext,
     kind: ItemKind,
     method: &'static str,
-    library: String,
 ) -> Result<Value, RpcError> {
+    let ReconcileParams { library } = parse_params(params, method)?;
     let handle = ctx.registry.get(library.as_str()).map_err(registry_err)?;
-    let cfg = handle.cfg_arc();
-    let daemon = std::sync::Arc::clone(&ctx.daemon_config);
-    run_write(ctx, &handle, async move |_session| {
-        let report = reconcile_stamps(&cfg, kind, || effective_embedder(&cfg, &daemon))
-            .await
-            .map_err(|e| handler_err(method, e))?;
-        ok_reply(&report)
+    enqueue_maintenance_job(ctx, handle.name(), kind, method, || {
+        Ok(JobOp::StampsReconcile)
     })
-    .await
 }
 
 routed_params!(ReconcileParams);
@@ -71,10 +68,12 @@ mod tests {
     use bookrack_corpus::{
         CHUNK_VERSION_KEY, Corpus, EMBED_MODEL_KEY, NORMALIZE_VERSION_KEY, VECTOR_DIM_KEY,
     };
+    use bookrack_ops::pipeline::common::stamps::reconcile_stamps;
     use bookrack_ops::reads::view::KindStores;
     use bookrack_test_support::EmbedStub;
 
     use crate::cmd::test_fixtures::daemon_at;
+    use crate::embed_helpers::effective_embedder;
 
     /// The report is what landed on the kind's corpus: each field reads
     /// back from the stamp it names, and the width is the one the

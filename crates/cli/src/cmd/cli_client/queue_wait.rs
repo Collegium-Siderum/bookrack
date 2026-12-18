@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 
 use bookrack_cli::daemon_call::DEFAULT_AWAIT_STALL_TIMEOUT;
 use bookrack_cli::error::BookrackCliError;
-use bookrack_cli::render::human::basename_or_dash;
 use bookrack_cli::render::job_report::JobOutcomeReport;
 use bookrack_cli::render::progress::{Surface, SurfaceKind};
 use bookrack_cli::render::{OutputMode, ctx};
@@ -94,12 +93,7 @@ pub(super) async fn wait_on<S: WaitSource>(
         return Ok(WaitResult::Nothing);
     }
     let label = match selected.as_slice() {
-        [only] => basename_or_dash(
-            listing.jobs[*only]
-                .source_path()
-                .and_then(|path| path.to_str()),
-        )
-        .to_string(),
+        [only] => listing.jobs[*only].display_target(),
         _ => "jobs".to_string(),
     };
     let attached = job_wait::attach(&listing, &selected)?;

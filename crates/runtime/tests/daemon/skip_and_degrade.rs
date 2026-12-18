@@ -650,7 +650,9 @@ async fn no_library_coming_up_leaves_the_daemon_serving_none() -> Result<()> {
 
 /// Queued work against a skipped library is failed at bring-up with the
 /// reason, the mount and the retry in its problem's hint and not in its
-/// error; another library's rows are untouched; the file agrees.
+/// error; a maintenance job's retry names it, since a state retry leaves
+/// maintenance jobs where they are; another library's rows are
+/// untouched; the file agrees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jobs_against_a_skipped_library_fail_at_bring_up() -> Result<()> {
     let sandbox = world();
@@ -661,10 +663,14 @@ async fn jobs_against_a_skipped_library_fail_at_bring_up() -> Result<()> {
     let beta_pending = "0e000000-0000-7000-8000-000000000005";
     let beta_running = "0f000000-0000-7000-8000-000000000006";
     let alpha_pending = "10000000-0000-7000-8000-000000000007";
+    let beta_reset = "10000000-0000-7000-8000-000000000008";
+    let mut reset = unnamed_row(beta_reset, "beta", "running");
+    reset["op"] = json!({ "type": "vectors_reset", "resume": false });
     seed_queue(vec![
         unnamed_row(beta_pending, "beta", "pending"),
         unnamed_row(beta_running, "beta", "running"),
         unnamed_row(alpha_pending, "alpha", "pending"),
+        reset,
     ])?;
     let runtime_root = tempfile::tempdir()?;
 
@@ -701,10 +707,52 @@ async fn jobs_against_a_skipped_library_fail_at_bring_up() -> Result<()> {
                 "{id}: {hint}"
             );
         }
+        let reset = job(&state, beta_reset);
+        assert_eq!(reset.state, JobState::Failed);
+        let hint = reset
+            .problem
+            .as_ref()
+            .and_then(|problem| problem.data.hint.as_deref())
+            .unwrap_or("");
+        assert!(
+            hint.ends_with(&format!(
+                "Once it is mounted, run `bookrack queue retry --job {beta_reset}`."
+            )),
+            "a state retry holds a maintenance job, so its retry must name it: {hint}"
+        );
         assert_eq!(job(&state, alpha_pending).state, JobState::Pending);
     }
     let on_disk: QueueState = serde_json::from_str(&std::fs::read_to_string(queue_path()?)?)?;
     assert_eq!(job(&on_disk, beta_pending).state, JobState::Failed);
+    assert_eq!(job(&on_disk, alpha_pending).state, JobState::Pending);
+    stop(runtime).await
+}
+
+/// Bring-up saves the rows it failed against a skipped library itself,
+/// with no unnamed row failed beside them and no queue worker to save
+/// the document later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_failed_at_bring_up_are_saved_without_a_worker() -> Result<()> {
+    let sandbox = world();
+    let alpha = sandbox.data_root("alpha-root");
+    let beta = sandbox.data_root("beta-root");
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
+    break_catalog(&beta);
+    let beta_pending = "11000000-0000-7000-8000-000000000009";
+    let alpha_pending = "12000000-0000-7000-8000-00000000000a";
+    seed_queue(vec![
+        unnamed_row(beta_pending, "beta", "pending"),
+        unnamed_row(alpha_pending, "alpha", "pending"),
+    ])?;
+    let runtime_root = tempfile::tempdir()?;
+
+    let runtime = start(runtime_root.path(), false).await?;
+    let on_disk: QueueState = serde_json::from_str(&std::fs::read_to_string(queue_path()?)?)?;
+    assert_eq!(
+        job(&on_disk, beta_pending).state,
+        JobState::Failed,
+        "the failure bring-up recorded is saved"
+    );
     assert_eq!(job(&on_disk, alpha_pending).state, JobState::Pending);
     stop(runtime).await
 }
@@ -757,7 +805,7 @@ async fn a_retry_keeps_the_bring_up_failure_on_a_skipped_librarys_row() -> Resul
         assert_eq!(resp["result"]["retried"], json!([alpha_failed]), "{resp}");
         assert_eq!(
             resp["result"]["held"],
-            json!([{ "id": beta_pending, "library": "beta" }]),
+            json!([{ "id": beta_pending, "library": "beta", "reason": "library_not_mounted" }]),
             "{resp}"
         );
 

@@ -13,6 +13,7 @@ use bookrack_cli::library_param::prepare;
 use super::helpers;
 use super::helpers::DestructivePrompt;
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(action: WriteVectorsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     let runtime_dir = runtime_dir.as_deref();
     match action {
@@ -36,7 +37,7 @@ pub async fn run(action: WriteVectorsAction, runtime_dir: Option<PathBuf>) -> Re
                 }),
             )?;
             let client = helpers::connect(runtime_dir).await?;
-            let reply = helpers::call_with_progress_value(client, call).await?;
+            let reply = helpers::call_queued(client, call).await?;
             helpers::emit_outcome(&reply, rebuild_sentence(&reply));
             Ok(())
         }

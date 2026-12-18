@@ -85,7 +85,7 @@ pub async fn join_with_deadline(
 // unused remainder must not fail that binary's `-D warnings` build.
 #[allow(unused_imports)]
 #[cfg(unix)]
-pub use socket::{Reader, Writer, await_channel, connect, recv, send};
+pub use socket::{Reader, Writer, await_channel, connect, recv, send, settle};
 
 #[cfg(unix)]
 mod socket {
@@ -130,6 +130,97 @@ mod socket {
             .await?
             .ok_or_else(|| eyre!("connection closed before response"))?;
         Ok(serde_json::from_str(&line)?)
+    }
+
+    /// How long [`settle`] waits for a queued maintenance job to end.
+    const SETTLE_DEADLINE: Duration = Duration::from_secs(40);
+
+    /// The request ids [`settle`] polls `queue.list` under, clear of
+    /// the small sequential ids the tests number their own calls with.
+    const SETTLE_IDS: u64 = 1_000_000;
+
+    /// The frame `response` stands for once the maintenance job it
+    /// queued has ended, read back from the job's row as a client
+    /// waiting on the job reads it.
+    ///
+    /// A reply naming one queued job (`job_ids`) whose row is a
+    /// maintenance job is waited on by polling `queue.list` on this
+    /// connection. A job that ends `done` becomes a frame carrying its
+    /// `result`; one that ends `failed` becomes an `error` frame carrying
+    /// its `error_code`, the `problem`'s summary as the message and its
+    /// three parts as `data` — or, for a failure the daemon did not
+    /// classify, the internal-error code and the flattened `error`.
+    /// Every other frame, an ingest's reply among them, is returned as
+    /// it came.
+    pub async fn settle(reader: &mut Reader, w: &mut Writer, response: Value) -> Result<Value> {
+        let Some([job_id]) = response["result"]["job_ids"].as_array().map(Vec::as_slice) else {
+            return Ok(response);
+        };
+        let job_id = job_id
+            .as_str()
+            .ok_or_else(|| eyre!("a job id that is not a string: {response}"))?
+            .to_string();
+        let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
+        let mut poll = SETTLE_IDS;
+        let row = loop {
+            poll += 1;
+            let req = serde_json::json!({
+                "jsonrpc": "2.0", "id": poll, "method": "queue.list", "params": null,
+            });
+            send(w, &req.to_string()).await?;
+            let listed = loop {
+                let frame = recv(reader).await?;
+                if frame["id"].as_u64() == Some(poll) {
+                    break frame;
+                }
+            };
+            let row = listed["result"]["jobs"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(&job_id)))
+                .cloned()
+                .ok_or_else(|| eyre!("queue.list carries no row for job {job_id}: {listed}"))?;
+            if row["op"]["type"].as_str() == Some("ingest") {
+                return Ok(response);
+            }
+            if !matches!(row["state"].as_str(), Some("pending" | "running")) {
+                break row;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(eyre!("maintenance job {job_id} did not end: {row}"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let id = response["id"].clone();
+        match row["state"].as_str() {
+            Some("done") => Ok(serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "result": row["result"],
+            })),
+            Some("failed") => {
+                let (message, data) = match row.get("problem").filter(|p| !p.is_null()) {
+                    Some(problem) => {
+                        let mut data = problem.clone();
+                        let summary = data
+                            .as_object_mut()
+                            .and_then(|fields| fields.remove("summary"))
+                            .unwrap_or(Value::Null);
+                        (summary, data)
+                    }
+                    None => (
+                        row["error"].clone(),
+                        serde_json::json!({ "retryable": false }),
+                    ),
+                };
+                let code = row
+                    .get("error_code")
+                    .cloned()
+                    .unwrap_or(Value::from(-32603));
+                Ok(serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": { "code": code, "message": message, "data": data },
+                }))
+            }
+            other => Err(eyre!("maintenance job {job_id} ended {other:?}: {row}")),
+        }
     }
 
     /// Skip frames until a notification on `channel` arrives, bounded

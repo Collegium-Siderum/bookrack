@@ -7,7 +7,6 @@
 //! `crate::*`, not on each other.
 
 pub mod audit_profile;
-pub mod diagnose;
 pub mod index_profile;
 pub mod libraries;
 #[cfg(test)]

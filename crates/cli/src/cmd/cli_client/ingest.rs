@@ -34,6 +34,7 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).with_context(|| format!("make {} absolute", path.display()))
 }
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(
     args: IngestArgs,
     runtime_dir: Option<PathBuf>,

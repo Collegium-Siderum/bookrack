@@ -18,24 +18,23 @@ use crate::scrub::Scrubber;
 /// this build holds them in, whatever version wrote the document, and
 /// `schema_version` stays the one on disk. The document is daemon state rather
 /// than library state — one per daemon process, however many
-/// libraries it serves — so it is read from the state directory the
-/// daemon resolves, not from the data root.
+/// libraries it serves — so it is read from `state_dir`, the
+/// directory the caller resolved, not from the data root.
 ///
 /// An absent document is the normal state of a daemon nothing has
 /// been queued on and writes nothing. A document that cannot be read
 /// or parsed, or that a newer binary wrote — the state the daemon
 /// refuses to start on — writes `open-error.json` instead, naming the
-/// reason; a state directory that cannot be resolved at all writes
-/// the same file with the resolution failure.
-pub fn collect(bundle_dir: &Path, scrubber: &Scrubber) -> Result<()> {
+/// reason; a caller with no state directory writes the same file with
+/// the reason none could be resolved.
+pub fn collect(state_dir: Option<&Path>, bundle_dir: &Path, scrubber: &Scrubber) -> Result<()> {
     let dst = bundle_dir.join("queue");
     let document = Path::new("queue.json");
-    let dir = match bookrack_config::daemon_state_dir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            std::fs::create_dir_all(&dst)?;
-            return super::write_open_error(&dst, document, Some(&bookrack_core::error_chain(&e)));
-        }
+    let Some(dir) = state_dir else {
+        std::fs::create_dir_all(&dst)?;
+        let reason =
+            bookrack_core::error_chain(&bookrack_config::ConfigError::DaemonStateDirUnavailable);
+        return super::write_open_error(&dst, document, Some(&reason));
     };
     let path = dir.join(document);
     let bytes = match std::fs::read(&path) {

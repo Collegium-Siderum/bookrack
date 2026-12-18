@@ -54,6 +54,34 @@ fn drop_library(registry: &Path, name: &str) {
     std::fs::write(registry, kept.join("\n\n")).expect("write registry");
 }
 
+/// Lift the pause from the queue document under `golden` and drop the
+/// job left pending behind it, so a maintenance write sent to the next
+/// daemon runs and nothing else does. Returns the document as it was,
+/// for [`put_back_queue`].
+fn unpause_queue(golden: &Path) -> Vec<u8> {
+    let path = golden.join("daemon-state/queue.json");
+    let kept = std::fs::read(&path).expect("queue.json");
+    let mut doc: Value = serde_json::from_slice(&kept).expect("queue JSON");
+    assert_eq!(
+        doc["paused"],
+        Value::Bool(true),
+        "premise: the queue is paused"
+    );
+    doc["paused"] = Value::Bool(false);
+    doc["jobs"]
+        .as_array_mut()
+        .expect("jobs")
+        .retain(|job| job["state"] != "pending");
+    std::fs::write(&path, serde_json::to_vec_pretty(&doc).expect("encode")).expect("write");
+    kept
+}
+
+/// Write `kept`, the queue document [`unpause_queue`] returned, back
+/// under `golden`, so a check reads the queue the preset left.
+fn put_back_queue(golden: &Path, kept: &[u8]) {
+    std::fs::write(golden.join("daemon-state/queue.json"), kept).expect("put back queue.json");
+}
+
 async fn check(session: &mut Session) -> Vec<ShapeFinding> {
     session
         .check_shape()
@@ -219,7 +247,10 @@ async fn the_rich_preset_builds_and_its_check_finds_each_kind_of_damage() {
     );
 
     // 3. A book removed from beta through the daemon, then snapshotted.
+    //    The removal is a queue job, so it runs on an unpaused queue;
+    //    the snapshot gets the preset's queue back.
     reset_golden(&golden, &pristine);
+    let queue = unpause_queue(&golden);
     session
         .restore()
         .await
@@ -263,6 +294,7 @@ async fn the_rich_preset_builds_and_its_check_finds_each_kind_of_damage() {
         .snapshot()
         .await
         .unwrap_or_else(|o| panic!("snapshot: {o:?}"));
+    put_back_queue(&golden, &queue);
     assert_eq!(
         keys(&check(&mut session).await),
         set(&["list.beta.books"]),
@@ -364,7 +396,8 @@ async fn a_check_refuses_a_stub_that_is_not_topic() {
 
 /// A book removed from a served library after the build fails the
 /// acceptance check under every key that read it, and the call is
-/// recorded as refused.
+/// recorded as refused. The removal is a queue job, so it runs on an
+/// unpaused queue; the snapshot gets the preset's queue back.
 #[tokio::test]
 async fn a_golden_missing_a_book_fails_acceptance() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -372,6 +405,8 @@ async fn a_golden_missing_a_book_fails_acceptance() {
         .await
         .unwrap_or_else(|o| panic!("create: {o:?}"));
     let dir = session.paths().dir().to_path_buf();
+    let golden = dir.join("golden");
+    let queue = unpause_queue(&golden);
     session
         .restore()
         .await
@@ -415,6 +450,7 @@ async fn a_golden_missing_a_book_fails_acceptance() {
         .snapshot()
         .await
         .unwrap_or_else(|o| panic!("snapshot: {o:?}"));
+    put_back_queue(&golden, &queue);
 
     assert_eq!(
         keys(&accept(&mut session, false).await),

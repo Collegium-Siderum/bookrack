@@ -27,6 +27,7 @@ mod library_create;
 mod library_key_declaration;
 mod library_methods;
 mod library_required;
+mod maintenance_queue_serial;
 mod mcp_endpoint;
 mod metadata_write_reports;
 mod multi_library_params;

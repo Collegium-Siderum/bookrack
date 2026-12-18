@@ -46,7 +46,9 @@ use bookrack_vectors::ChunkReader;
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{
+    LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send, settle,
+};
 
 /// One pipeline's reset surface.
 #[derive(Clone, Copy)]
@@ -120,7 +122,8 @@ async fn call(
 ) -> Result<Value> {
     let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
     send(w, &req.to_string()).await?;
-    recv(reader).await
+    let resp = recv(reader).await?;
+    settle(reader, w, resp).await
 }
 
 /// The `error` of a call that must fail.
@@ -612,11 +615,10 @@ async fn a_rebuild_meeting_another_chunk_stamp_names_its_pipelines_reset(
 }
 
 /// A stamps reconcile finds the side's corpus stamped under another
-/// chunk version and refuses before it writes. The refusal reaches the
-/// classifier without a pipeline's wrapper, so its hint names the book
-/// reset with the paper one beside it; the reset of the corpus the call
-/// wrote to is among them, and the hint does not send the caller back
-/// to the reconcile that refused.
+/// chunk version and refuses before it writes. The refusal's hint names
+/// the reset of the pipeline the call wrote to, and not the other
+/// pipeline's, and does not send the caller back to the reconcile that
+/// refused.
 async fn a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(
     side: Side,
     sock: PathBuf,
@@ -636,14 +638,21 @@ async fn a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(
     )
     .await?;
 
+    assert_eq!(err["code"], json!(-32018), "{}: {err}", side.reconcile);
     let hint = err["data"]["hint"].as_str().unwrap_or_default();
-    let own = match side.kind {
-        bookrack_core::ItemKind::Paper => "`bookrack papers vectors reset --library <name>`",
-        _ => "`bookrack vectors reset --library <name>`",
+    let (own, other) = match side.kind {
+        bookrack_core::ItemKind::Paper => (
+            "`bookrack papers vectors reset --library <name>`",
+            "`bookrack vectors reset",
+        ),
+        _ => (
+            "`bookrack vectors reset --library <name>`",
+            "`bookrack papers vectors reset",
+        ),
     };
     assert!(
-        hint.contains(own),
-        "{}: the hint does not name this pipeline's reset: {err}",
+        hint.contains(own) && !hint.contains(other),
+        "{}: the hint names another pipeline's repair: {err}",
         side.reconcile
     );
     assert!(

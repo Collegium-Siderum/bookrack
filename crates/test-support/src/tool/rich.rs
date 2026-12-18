@@ -636,10 +636,28 @@ pub fn check_shape(readings: &Readings) -> Vec<ShapeFinding> {
                     || n.as_u64() == Some(0)
             })
         });
+        // Seven ingests and the three index writes, which run as
+        // maintenance jobs: two rebuilds and a drop.
         expect(
             "queue.summary",
-            count("done") == 7 && count("failed") == 1 && count("pending") == 1 && others_zero,
+            count("done") == 10 && count("failed") == 1 && count("pending") == 1 && others_zero,
             format!("summary is {summary}"),
+        );
+        let mut maintenance: Vec<String> = queue["jobs"]
+            .as_array()
+            .map(|jobs| {
+                jobs.iter()
+                    .filter_map(|j| j["op"]["type"].as_str())
+                    .filter(|op| *op != "ingest")
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        maintenance.sort();
+        expect(
+            "queue.maintenance",
+            maintenance == ["vectors_drop", "vectors_rebuild", "vectors_rebuild"],
+            format!("maintenance jobs {maintenance:?}"),
         );
         let path_of = |state: &str| -> Vec<String> {
             queue["jobs"]
@@ -2016,6 +2034,9 @@ mod tests {
             .iter()
             .map(|b| job(&format!("/h/inputs/{b}.txt"), "done"))
             .collect();
+        for op in ["vectors_rebuild", "vectors_rebuild", "vectors_drop"] {
+            jobs.push(json!({ "op": { "type": op }, "state": "done", "kind": "book" }));
+        }
         jobs.push(job("/h/inputs/broken.epub", "failed"));
         jobs.push(job("/h/inputs/b6.txt", "pending"));
         let mut readings = Readings::new();
@@ -2045,8 +2066,8 @@ mod tests {
         readings.insert(
             "queue".into(),
             json!({ "paused": true, "jobs": jobs, "summary": {
-                "cancelled": 0, "done": 7, "failed": 1, "needs_ocr": 0, "pending": 1,
-                "running": 0, "skipped_duplicate": 0, "total": 9 } }),
+                "cancelled": 0, "done": 10, "failed": 1, "needs_ocr": 0, "pending": 1,
+                "running": 0, "skipped_duplicate": 0, "total": 12 } }),
         );
         readings.insert("list.alpha".into(), list(2, 1));
         readings.insert("list.beta".into(), list(2, 0));
@@ -2108,12 +2129,15 @@ mod tests {
             ("queue.summary", |r| {
                 r.get_mut("queue").unwrap()["summary"]["done"] = json!(6)
             }),
+            ("queue.maintenance", |r| {
+                r.get_mut("queue").unwrap()["jobs"][9]["op"]["type"] = json!("vectors_rebuild");
+            }),
             ("queue.failed_path", |r| {
-                r.get_mut("queue").unwrap()["jobs"][7]["op"]["path"] =
+                r.get_mut("queue").unwrap()["jobs"][10]["op"]["path"] =
                     json!("/h/inputs/renamed.epub");
             }),
             ("queue.pending_path", |r| {
-                r.get_mut("queue").unwrap()["jobs"][8]["op"]["path"] = json!("/h/inputs/b7.txt");
+                r.get_mut("queue").unwrap()["jobs"][11]["op"]["path"] = json!("/h/inputs/b7.txt");
             }),
             ("list.alpha.books", |r| {
                 r.get_mut("list.alpha").unwrap()["pages"]["book"]["total"] = json!(3);

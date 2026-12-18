@@ -136,12 +136,10 @@ async fn read_papers_info<E: Embedder>(ops: &Ops<E>) -> Option<PapersInfo> {
 
 /// The status card's stamps and the reason they could not be read. An
 /// absent corpus carries no stamps and no reason.
-fn stamps_field(
-    health: StoreHealth<RawCorpusStamps, CorpusError>,
-) -> (CorpusStamps, Option<String>) {
+fn stamps_field(health: StoreHealth<Corpus, CorpusError>) -> (CorpusStamps, Option<String>) {
     match health {
         StoreHealth::Absent => (CorpusStamps::default(), None),
-        StoreHealth::Healthy(stamps) => (stamps.into(), None),
+        StoreHealth::Healthy(corpus) => (corpus.read_raw_stamps().into(), None),
         StoreHealth::Unreadable(e) => (
             CorpusStamps::default(),
             Some(bookrack_core::error_chain(&e)),
@@ -177,12 +175,15 @@ pub fn probe_catalog(catalog_db: &Path) -> StoreHealth<Catalog, CatalogError> {
     StoreHealth::probe(catalog_db, Catalog::open_read_only)
 }
 
+/// Probe a corpus through its read-only door.
+pub fn probe_corpus(corpus_db: &Path) -> StoreHealth<Corpus, CorpusError> {
+    StoreHealth::probe(corpus_db, Corpus::open_read_only)
+}
+
 /// Probe a corpus through its read-only door and read the stamps it
 /// records.
 pub fn probe_corpus_stamps(corpus_db: &Path) -> StoreHealth<RawCorpusStamps, CorpusError> {
-    StoreHealth::probe(corpus_db, |path| {
-        Ok(Corpus::open_read_only(path)?.read_raw_stamps())
-    })
+    probe_corpus(corpus_db).map(|corpus| corpus.read_raw_stamps())
 }
 
 /// Probe a vector store's metadata sidecar: absent when the vector
@@ -205,8 +206,8 @@ pub fn probe_reference(reference_db: &Path) -> StoreHealth<(), RefsError> {
 pub struct KindStoreHealth {
     /// The catalog.
     pub catalog: StoreHealth<Catalog, CatalogError>,
-    /// The corpus, with the stamps it records.
-    pub corpus: StoreHealth<RawCorpusStamps, CorpusError>,
+    /// The corpus.
+    pub corpus: StoreHealth<Corpus, CorpusError>,
     /// The vector store's metadata sidecar; see [`probe_vectors_meta`].
     pub vectors_meta: StoreHealth<Option<VectorsMeta>, VectorsError>,
 }
@@ -216,7 +217,7 @@ impl KindStoreHealth {
     pub fn probe(stores: &KindStores) -> Self {
         Self {
             catalog: probe_catalog(&stores.catalog_db),
-            corpus: probe_corpus_stamps(&stores.corpus_db),
+            corpus: probe_corpus(&stores.corpus_db),
             vectors_meta: probe_vectors_meta(&stores.lancedb_dir),
         }
     }
@@ -338,7 +339,7 @@ async fn read_store_facts(corpus_db: &Path, lancedb_dir: &Path) -> Result<StoreF
 /// reader-version refusal — is `(None, Some(reason))` rather than
 /// posing as missing. A count failure on an open store stays
 /// best-effort.
-async fn read_current_chunk_count(lancedb_dir: &Path) -> (Option<usize>, Option<String>) {
+pub async fn read_current_chunk_count(lancedb_dir: &Path) -> (Option<usize>, Option<String>) {
     match ChunkReader::open(lancedb_dir).await {
         Ok(Some(store)) => (store.count_rows().await.ok(), None),
         Ok(None) => (None, None),
@@ -494,9 +495,10 @@ mod tests {
             assert_eq!(kind_states(good), ["healthy"; 3], "{healthy:?} stores");
             assert_eq!(kind_states(bad), ["unreadable"; 3], "{unreadable:?} stores");
             assert!(
-                matches!(&good.corpus, StoreHealth::Healthy(stamps)
-                    if stamps.schema_version == Some(bookrack_corpus::SCHEMA_VERSION.to_string())),
-                "the corpus probe did not read the stamps of the store it opened"
+                matches!(&good.corpus, StoreHealth::Healthy(corpus)
+                    if corpus.read_raw_stamps().schema_version
+                        == Some(bookrack_corpus::SCHEMA_VERSION.to_string())),
+                "the corpus probe did not open the store it was pointed at"
             );
             assert!(
                 matches!(&good.vectors_meta, StoreHealth::Healthy(Some(meta)) if *meta == sidecar()),

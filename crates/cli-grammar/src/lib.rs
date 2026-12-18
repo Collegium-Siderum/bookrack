@@ -90,7 +90,9 @@ pub enum QueueAction {
     /// The id `queue list` prints, the full id, or any other part of it
     /// that no second pending or running job shares will do. An empty
     /// fragment is rejected; one that matches several jobs returns an
-    /// error without cancelling anything.
+    /// error without cancelling anything. A pending job does not run. A
+    /// running job is not interrupted: it runs to its end, and its row
+    /// then records how it ended instead of `cancelled`.
     #[command(after_long_help = crate::examples![
         "queue cancel a1b2c3d4",
         "queue cancel a1b2c3d4 --json",
@@ -108,6 +110,12 @@ pub enum QueueAction {
     /// The row keeps its id and place in the queue; `done` and
     /// `skipped-duplicate` rows are not retryable — re-ingest those
     /// with `ingest --force`.
+    ///
+    /// A state retry leaves maintenance jobs — a vector reset, a
+    /// removal, and the other operations on a library's derived
+    /// layers — as they are, and lists them as held. `--job` retries
+    /// one, without asking again for the confirmation the operation
+    /// took when it was queued.
     #[command(after_long_help = crate::examples![
         "queue retry",
         "queue retry --state needs-ocr",
@@ -233,6 +241,7 @@ impl std::fmt::Display for RetryStateFilter {
 ///
 /// Two forms share the command: a source file or directory named by
 /// `<PATH>`, or a rule file named by `--rule`. Exactly one is given.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 #[command(group(
     clap::ArgGroup::new("ingest_input")
@@ -784,6 +793,7 @@ pub enum WriteVectorsAction {
 }
 
 /// Corpus-side write commands.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum CorpusAction {
     /// Rebuild `corpus.db` from the v1 extraction envelopes.
@@ -852,6 +862,7 @@ pub enum RpcAction {
 ///
 /// Prefer `bookrack index-profile apply`; this namespace is the
 /// low-level escape hatch.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum StampsAction {
     /// Probe the embedder and stamp `corpus.db`'s `index_meta`.
@@ -932,7 +943,7 @@ pub enum PapersAction {
     /// Find papers by title substring, contributor, year, venue, or
     /// DOI.
     #[command(after_long_help = crate::examples![
-        "papers find --title \"Sample Title\" --library demo",
+        "papers find \"Sample Title\" --library demo",
         "papers find --contributor \"Doe, Jane\" --library demo",
     ])]
     Find(PapersFindArgs),
@@ -1230,6 +1241,7 @@ pub enum PapersMetadataAction {
 }
 
 /// Paper-side corpus write commands. Peer of [`CorpusAction`].
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum PapersCorpusAction {
     /// Rebuild `papers_corpus.db` from the v1 extraction envelopes
@@ -1371,6 +1383,7 @@ pub enum PapersVectorsAction {
 ///
 /// Prefer `bookrack index-profile apply`; this namespace is the
 /// low-level escape hatch.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum PapersStampsAction {
     /// Probe the embedder for its vector dimension and write the
@@ -1409,6 +1422,7 @@ pub struct PapersDryrunArgs {
 /// Positional + flag bundle for `glean`. Mirrors [`IngestArgs`] for the
 /// paper pipeline.
 /// `--priority` controls the queue priority of the resulting job.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct PapersIngestArgs {
     /// Source file, or a directory the ingest walks recursively (with
@@ -1469,6 +1483,7 @@ impl std::fmt::Display for Scope {
 }
 
 /// Side selection and pagination for `bookrack list`.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ListArgs {
     /// Which catalogs to browse.
@@ -1509,10 +1524,34 @@ pub struct SearchArgs {
     pub top_k: Option<usize>,
 }
 
+/// The title filter of `bookrack find` and `papers find`, written as
+/// the one positional argument or as `--title`.
+///
+/// The two spellings are one filter: passing both is a conflict, and
+/// [`TitleFilter::substring`] reads whichever was given.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct TitleFilter {
+    /// Substring match against the title: the same filter as
+    /// `--title`, written without the flag.
+    #[arg(id = "title_word", value_name = "TITLE", conflicts_with = "title")]
+    pub word: Option<String>,
+    /// Substring match against the title.
+    #[arg(long)]
+    pub title: Option<String>,
+}
+
+impl TitleFilter {
+    /// The title substring the invocation passed, in either spelling.
+    pub fn substring(&self) -> Option<&str> {
+        self.word.as_deref().or(self.title.as_deref())
+    }
+}
+
 /// Filters and pagination for `bookrack find`.
 ///
 /// The flags divide in two. The shared ones name a column both
-/// catalogs carry and are sent to whichever sides the scope reaches.
+/// catalogs carry and are sent to whichever sides the scope reaches;
+/// the title, the one filter also taken positionally, is among them.
 /// The side-specific ones — `--format` on the book side, `--year` /
 /// `--venue` / `--doi` on the paper side — name a column only one
 /// catalog has, so each requires `--scope`, and the verb refuses a
@@ -1521,14 +1560,14 @@ pub struct SearchArgs {
 /// `--categories` has no flag: the dimension is empty on every real
 /// library, and a filter that always matches nothing is worse in help
 /// than absent.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 pub struct FindArgs {
     /// Which catalogs to search. Defaults to both.
     #[arg(long, value_enum, default_value_t = Scope::All)]
     pub scope: Scope,
-    /// Substring match against the title.
-    #[arg(long)]
-    pub title: Option<String>,
+    #[command(flatten)]
+    pub title: TitleFilter,
     /// Exact-equality match against a contributor name.
     #[arg(long)]
     pub contributor: Option<String>,
@@ -1574,6 +1613,7 @@ pub struct FindArgs {
 }
 
 /// Pagination bundle for `papers list`.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 pub struct PapersListArgs {
     /// Maximum number of papers in this page. Server-side cap applies.
@@ -1585,12 +1625,13 @@ pub struct PapersListArgs {
 }
 
 /// Filter bundle for `papers find`. Each flag maps to one filter
-/// column on the paper catalog; pass any combination.
+/// column on the paper catalog; pass any combination. The title filter
+/// is also taken positionally.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 pub struct PapersFindArgs {
-    /// Substring match against the paper title.
-    #[arg(long)]
-    pub title: Option<String>,
+    #[command(flatten)]
+    pub title: TitleFilter,
     /// Exact-equality match against a contributor name.
     #[arg(long)]
     pub contributor: Option<String>,
@@ -2206,7 +2247,7 @@ mod tests {
         ]);
         match cmd {
             PapersAction::Find(args) => {
-                assert_eq!(args.title.as_deref(), Some("attention"));
+                assert_eq!(args.title.substring(), Some("attention"));
                 assert_eq!(args.year.as_deref(), Some("2017"));
                 assert_eq!(args.venue.as_deref(), Some("NeurIPS"));
                 assert!(args.doi.is_none());

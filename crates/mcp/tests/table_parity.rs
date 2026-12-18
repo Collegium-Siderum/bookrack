@@ -164,7 +164,7 @@ impl Fixture {
             .lock()
             .expect("queue state lock")
             .jobs
-            .push(failed_job());
+            .extend([failed_job(), maintenance_job()]);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -987,7 +987,23 @@ fn failed_job() -> QueueJob {
             bookrack_core::Problem::new("cannot ingest: the extraction produced no body")
                 .hint("Check that the source is not image-only."),
         ),
+        error_code: None,
         merged_into: None,
+        result: None,
+    }
+}
+
+/// A running maintenance job, which reads no file: its
+/// `session.queue_status` row carries an operation and no path.
+fn maintenance_job() -> QueueJob {
+    QueueJob {
+        id: "job-parity-reset".to_string(),
+        op: JobOp::VectorsReset(bookrack_core::queue::VectorsResetJob { resume: false }),
+        state: JobState::Running,
+        finished_at: None,
+        error: None,
+        problem: None,
+        ..failed_job()
     }
 }
 

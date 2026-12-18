@@ -6,7 +6,7 @@
 //! client through the `ingest.submit` → `queue.tick` event path while
 //! a second client observes the broadcast over `events.subscribe`,
 //! then exercises the `-32001 busy` error code by holding the
-//! runtime's write mutex across a `vectors.drop` and releasing it.
+//! runtime's write mutex across a `metadata.approve` and releasing it.
 //!
 //! The embedder probe daemon bring-up performs is answered by
 //! `bookrack_test_support::EmbedStub`, so no Ollama daemon is
@@ -132,20 +132,20 @@ async fn a_write_is_refused_while_another_holds_the_write_mutex() -> Result<()> 
     let driver = tokio::spawn(async move {
         let (mut reader, mut writer) = connect(&sock).await?;
 
-        // `vectors.drop` is the simplest write command in the surface.
-        // With the mutex held it must come back refused — and it must
-        // come back at all: the contract is to refuse a concurrent
-        // writer, not to queue it behind the holder.
-        let drop_vectors = |id: u64| {
+        // A curation write takes the write mutex on the call. With the
+        // mutex held it must come back refused — and it must come back
+        // at all: the contract is to refuse a concurrent writer, not to
+        // queue it behind the holder.
+        let approve = |id: u64| {
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "method": "vectors.drop",
-                "params": { "library": LIBRARY, "yes": true },
+                "method": "metadata.approve",
+                "params": { "library": LIBRARY, "book": 4242 },
             })
             .to_string()
         };
-        send(&mut writer, &drop_vectors(10)).await?;
+        send(&mut writer, &approve(10)).await?;
         let refused = recv(&mut reader).await?;
         assert_eq!(
             refused["error"]["code"].as_i64(),
@@ -160,13 +160,13 @@ async fn a_write_is_refused_while_another_holds_the_write_mutex() -> Result<()> 
             "a busy refusal is retryable: {refused}"
         );
 
-        // Releasing the mutex lets the same call reach the handler
+        // Releasing the mutex lets the same call reach the write's
         // body, so the refusal above is about the mutex rather than
-        // about the command. On a library with no chunks the body then
-        // refuses on its own terms — a different code, raised from
-        // inside `run_write` rather than at its gate.
+        // about the command. On a library holding no such book the body
+        // then refuses on its own terms — a different code, raised from
+        // inside the session rather than at its gate.
         drop(held);
-        send(&mut writer, &drop_vectors(11)).await?;
+        send(&mut writer, &approve(11)).await?;
         let admitted = recv(&mut reader).await?;
         assert_ne!(
             admitted["error"]["code"].as_i64(),
@@ -176,8 +176,8 @@ async fn a_write_is_refused_while_another_holds_the_write_mutex() -> Result<()> 
         assert!(
             admitted["error"]["message"]
                 .as_str()
-                .is_some_and(|m| m.contains("no ingested chunks")),
-            "the write reached the handler body: {admitted}"
+                .is_some_and(|m| m.contains("4242")),
+            "the write reached its body: {admitted}"
         );
 
         send(

@@ -32,8 +32,8 @@ use bookrack_config::Config;
 pub use options::{DEFAULT_DAYS, Options};
 pub use scrub::Scrubber;
 
-/// Which library a bundle describes, and what else the shared sources
-/// it copies may name.
+/// Which library a bundle describes, where the shared sources it
+/// copies live, and what else they may name.
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     /// The registry name of the library the bundle's `Config` belongs
@@ -44,6 +44,12 @@ pub struct Scope {
     /// carries that library's root into this bundle; the scrubber
     /// folds each named root to a placeholder.
     pub other_roots: Vec<PathBuf>,
+    /// The daemon state directory the caller resolved: its `logs/` is
+    /// read for log files and crash reports ahead of the data root's,
+    /// its `queue.json` is snapshotted, and the scrubber folds its path
+    /// to a placeholder. `None` when the caller has none; the queue
+    /// section then records that in place of a snapshot.
+    pub state_dir: Option<PathBuf>,
 }
 
 bookrack_core::fixed_settings! {
@@ -142,9 +148,11 @@ pub struct CollectReport {
 ///
 /// `cfg` is the library the bundle describes: its catalog, stores,
 /// audit overlay, and default landing place. The logs and crash
-/// reports are the process's, read from the daemon state directory
-/// first; `scope` names that library and the other roots those shared
-/// sources may mention.
+/// reports are the process's, read from `scope`'s daemon state
+/// directory first; `scope` also names that library and the other
+/// roots those shared sources may mention. Nothing here reads the
+/// process environment for the state directory: the caller passes the
+/// one it resolved.
 pub fn collect(cfg: &Config, opts: &Options, scope: &Scope) -> Result<CollectReport> {
     let now = opts.now.unwrap_or_else(SystemTime::now);
     let unix_ms = now
@@ -164,10 +172,7 @@ pub fn collect(cfg: &Config, opts: &Options, scope: &Scope) -> Result<CollectRep
             home.as_deref(),
             data.scrub_book_extensions,
         )
-        .with_shared_roots(
-            &scope.other_roots,
-            bookrack_config::daemon_state_dir().ok().as_deref(),
-        );
+        .with_shared_roots(&scope.other_roots, scope.state_dir.as_deref());
         (scrubber, Some(source), home)
     } else {
         (Scrubber::passthrough(), None, None)
@@ -185,14 +190,15 @@ pub fn collect(cfg: &Config, opts: &Options, scope: &Scope) -> Result<CollectRep
         &bundle_dir,
         &scrubber,
     )?;
-    collectors::crashes::collect(cfg, &bundle_dir, &scrubber)?;
-    collectors::logs::collect(cfg, opts, now, &bundle_dir, &scrubber)?;
+    let state_dir = scope.state_dir.as_deref();
+    collectors::crashes::collect(cfg, state_dir, &bundle_dir, &scrubber)?;
+    collectors::logs::collect(cfg, state_dir, opts, now, &bundle_dir, &scrubber)?;
     collectors::catalog::collect(cfg, &since, &bundle_dir, &scrubber)?;
     collectors::corpus::collect(cfg, &bundle_dir)?;
     collectors::vectors::collect(cfg, &bundle_dir)?;
     collectors::papers::collect(cfg, &since, &bundle_dir, &scrubber)?;
     collectors::refs::collect(cfg, &bundle_dir, &scrubber)?;
-    collectors::queue::collect(&bundle_dir, &scrubber)?;
+    collectors::queue::collect(state_dir, &bundle_dir, &scrubber)?;
 
     let manifest = manifest::build(opts, scope.library.clone(), &bundle_dir, now, gaps)?;
     let scrubbed = manifest.scrubbed;

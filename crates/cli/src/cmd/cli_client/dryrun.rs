@@ -12,6 +12,7 @@ use bookrack_ops::pipeline::dryrun::{DryrunOutcome, DryrunSummary};
 
 use super::helpers;
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(
     args: DryrunArgs,
     runtime_dir: Option<PathBuf>,

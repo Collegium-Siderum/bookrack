@@ -34,7 +34,9 @@ use bookrack_vectors::{ChunkReader, META_FILENAME};
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{
+    LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send, settle,
+};
 
 /// One pipeline's write surface and the stores it writes to.
 #[derive(Clone, Copy)]
@@ -113,7 +115,8 @@ async fn call(
 ) -> Result<Value> {
     let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
     send(w, &req.to_string()).await?;
-    recv(reader).await
+    let resp = recv(reader).await?;
+    settle(reader, w, resp).await
 }
 
 /// The `result` of a call that must succeed.

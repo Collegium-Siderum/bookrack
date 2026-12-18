@@ -20,7 +20,7 @@ use bookrack_test_support::{ProcessEnv, process_env};
 /// The index-profile section contributes rows only for a library that
 /// declares a profile, and the reranker section only for a profile that
 /// enables one; the built-in default does neither.
-const BARE_ROOT_LABELS: [&str; 21] = [
+const BARE_ROOT_LABELS: [&str; 22] = [
     "report by",
     "data root",
     "PDFium library",
@@ -34,6 +34,7 @@ const BARE_ROOT_LABELS: [&str; 21] = [
     "lancedb_papers/",
     "reference.db",
     "backup dir",
+    "orphaned data",
     "pipeline runs",
     "disk free",
     "daemon state",
@@ -60,7 +61,7 @@ const UNNAMED_LABELS: [&str; 8] = [
 
 /// The rows whose status is decided by the data root alone, so a bare
 /// root must not fail any of them whatever the host looks like.
-const STORE_LABELS: [&str; 10] = [
+const STORE_LABELS: [&str; 11] = [
     "catalog.db",
     "corpus.db",
     "lancedb/",
@@ -69,6 +70,7 @@ const STORE_LABELS: [&str; 10] = [
     "lancedb_papers/",
     "reference.db",
     "backup dir",
+    "orphaned data",
     "pipeline runs",
     "queue snapshot",
 ];

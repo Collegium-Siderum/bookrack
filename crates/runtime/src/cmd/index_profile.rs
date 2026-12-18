@@ -23,7 +23,7 @@ use bookrack_index_profile::{
     Advice, Finding, IndexProfile, ProfileOrigin, RerankerKind, Severity, builtin_toml, has_errors,
     list_profiles, resolve, validate,
 };
-use bookrack_vectors::ChunkReader;
+use bookrack_ops::reads::info::read_current_chunk_count;
 use eyre::{Result, bail};
 
 use crate::profile::{
@@ -812,8 +812,12 @@ pub async fn plan_apply(name: &str, library: &str, filter: PipelineFilter) -> Re
         let stamps_target = pipeline.target_stamps(&profile.embed.model, profile.embed.dim);
         let plan = derive_pipeline_plan(&profile, &stamps_target, &state);
         let reembed_chunks = match &plan {
+            // The plan's scale hint is best-effort: a store that cannot
+            // be read leaves the hint out rather than blocking the plan.
             PipelinePlan::Run(actions) if actions.contains(&PlannedAction::Reembed) => {
-                count_chunks(&pipeline.lancedb_dir(target.data_dir())).await
+                read_current_chunk_count(&pipeline.lancedb_dir(target.data_dir()))
+                    .await
+                    .0
             }
             _ => None,
         };
@@ -854,16 +858,6 @@ pub fn advice_line(advice: &Advice) -> String {
              '{embed_family}'; cross-family pairs are unverified"
         ),
     }
-}
-
-/// Best-effort chunk-row count for the plan's scale hint. Read-only:
-/// a store that was never built yields no count rather than being
-/// materialized by the probe, and any failure on one that exists (a
-/// locked store, a reader-version refusal) degrades to "no count"
-/// rather than blocking the plan.
-async fn count_chunks(lancedb_dir: &Path) -> Option<usize> {
-    let store = ChunkReader::open(lancedb_dir).await.ok().flatten()?;
-    store.count_rows().await.ok()
 }
 
 /// Print an apply plan, one section per pipeline. `queue_busy` carries
@@ -913,9 +907,10 @@ pub fn render_apply_plan(plan: &ApplyPlan, queue_busy: Option<u32>) {
 fn queue_busy_note(busy: u32) -> Option<String> {
     (busy > 0).then(|| {
         format!(
-            "note: the daemon queue has {busy} job(s) pending or running; apply runs its \
-             actions now, alongside them, and both write the same stores. Wait for the \
-             queue to drain first (`bookrack queue wait`)."
+            "note: the daemon queue has {busy} job(s) pending or running; apply queues each \
+             index action at normal priority, after the running job and every pending high- \
+             or normal-priority one and ahead of the low-priority ones, and waits for it to \
+             finish."
         )
     })
 }
@@ -970,11 +965,13 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_queue_note_says_apply_runs_alongside_the_jobs() {
+    fn a_busy_queue_note_says_where_apply_queues_its_actions() {
         let note = queue_busy_note(3).expect("a busy queue adds a note");
         assert!(note.contains("3 job(s)"), "{note}");
-        assert!(note.contains("`bookrack queue wait`"), "{note}");
-        assert!(!note.contains("queue behind"), "{note}");
+        assert!(note.contains("at normal priority"), "{note}");
+        assert!(note.contains("ahead of the low-priority ones"), "{note}");
+        assert!(!note.contains("runs its actions now"), "{note}");
+        assert!(!note.contains("at once"), "{note}");
     }
 
     #[test]

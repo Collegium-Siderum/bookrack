@@ -56,6 +56,7 @@ pub async fn run(
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn metadata(
     action: bookrack_cli_grammar::PapersMetadataAction,
     runtime_dir: Option<PathBuf>,
@@ -304,6 +305,7 @@ fn name_library(response: &Value, sentence: String) -> String {
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn dryrun(args: PapersDryrunArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let params = json!({
         "path": args.path,
@@ -316,6 +318,7 @@ async fn dryrun(args: PapersDryrunArgs, runtime_dir: Option<PathBuf>) -> Result<
     outcome.render(args.stdout)
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn corpus(action: PapersCorpusAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     match action {
         PapersCorpusAction::Rebuild {
@@ -358,6 +361,7 @@ async fn corpus(action: PapersCorpusAction, runtime_dir: Option<PathBuf>) -> Res
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     let runtime_dir = runtime_dir.as_deref();
     match action {
@@ -378,7 +382,8 @@ async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> R
                 "refine_factor": refine_factor,
             });
             let reply =
-                helpers::send(runtime_dir, prepare("papers.vectors_rebuild", params)?).await?;
+                helpers::send_queued(runtime_dir, prepare("papers.vectors_rebuild", params)?)
+                    .await?;
             helpers::emit_outcome(&reply, super::vectors::rebuild_sentence(&reply));
             Ok(())
         }
@@ -451,17 +456,19 @@ async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> R
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn stamps(action: PapersStampsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     match action {
         PapersStampsAction::Reconcile => {
             let call = prepare("papers.stamps_reconcile", json!({}))?;
-            let reply = helpers::send(runtime_dir.as_deref(), call).await?;
+            let reply = helpers::send_queued(runtime_dir.as_deref(), call).await?;
             helpers::emit_outcome(&reply, super::stamps::reconcile_sentence(&reply));
             Ok(())
         }
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn remove(args: PapersRemoveArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let call = prepare(
         "papers.remove",
@@ -483,6 +490,7 @@ async fn remove(args: PapersRemoveArgs, runtime_dir: Option<PathBuf>) -> Result<
     .await
 }
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn glean(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let label_owned = args
         .path
@@ -548,6 +556,7 @@ pub async fn glean(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Resu
     job_wait::finalize(end, "ingest", "Ingested", &label_owned)
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn list(args: PapersListArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let params = json!({
         "limit": args.limit,
@@ -560,9 +569,21 @@ async fn list(args: PapersListArgs, runtime_dir: Option<PathBuf>) -> Result<()> 
     Ok(())
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn find(args: PapersFindArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
+    let call = prepare("library.find_papers", find_params(&args))?;
+    let client = helpers::connect(runtime_dir.as_deref()).await?;
+    let response = helpers::dispatch(&client, call).await?;
+    emit_paper_list(&response);
+    Ok(())
+}
+
+/// The `library.find_papers` parameters one invocation of `papers
+/// find` sends.
+// Parallel implementation: cli-kind-verbs.
+fn find_params(args: &PapersFindArgs) -> Value {
     let mut params = json!({
-        "title_substring": args.title,
+        "title_substring": args.title.substring(),
         "contributor_name": args.contributor,
         "contributor_role": args.contributor_role,
         "year": args.year,
@@ -580,13 +601,10 @@ async fn find(args: PapersFindArgs, runtime_dir: Option<PathBuf>) -> Result<()> 
     if !args.status.is_empty() {
         params["statuses"] = Value::from(args.status.clone());
     }
-    let call = prepare("library.find_papers", params)?;
-    let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let response = helpers::dispatch(&client, call).await?;
-    emit_paper_list(&response);
-    Ok(())
+    params
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn show(intake_id: i64, runtime_dir: Option<PathBuf>) -> Result<()> {
     let call = prepare("library.show_paper", json!({ "intake_id": intake_id }))?;
     let library = call.library().map(String::from);
@@ -804,6 +822,46 @@ mod tests {
             "page_count": 14,
             "byte_size": 402_137,
         })
+    }
+
+    /// The `papers find` arguments one command line parses to, through
+    /// the binary's own grammar.
+    fn parse_find(argv: &[&str]) -> Result<PapersFindArgs, clap::Error> {
+        use clap::Parser;
+        let cli =
+            crate::Cli::try_parse_from(std::iter::once("bookrack").chain(argv.iter().copied()))?;
+        match cli.command {
+            crate::Command::Papers {
+                action: PapersAction::Find(args),
+            } => Ok(args),
+            _ => panic!("{argv:?} parsed as another command"),
+        }
+    }
+
+    /// A bare word after `papers find` is the title filter: the method
+    /// is sent exactly what `--title` with the same word sends it.
+    #[test]
+    fn a_bare_word_is_the_title_filter() {
+        let bare = parse_find(&["papers", "find", "attention"])
+            .expect("papers find takes the title as its positional argument");
+        let flagged =
+            parse_find(&["papers", "find", "--title", "attention"]).expect("--title parses");
+        let params = find_params(&bare);
+        assert_eq!(params["title_substring"], json!("attention"), "{params}");
+        assert_eq!(params, find_params(&flagged));
+    }
+
+    /// The bare word and `--title` together are refused as a conflict
+    /// rather than one silently winning over the other.
+    #[test]
+    fn a_bare_word_and_the_title_flag_conflict() {
+        let refused = parse_find(&["papers", "find", "attention", "--title", "sampler"])
+            .expect_err("two titles in one invocation");
+        assert_eq!(
+            refused.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{refused}"
+        );
     }
 
     #[test]

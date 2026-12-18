@@ -205,6 +205,22 @@ impl Catalog {
         count_as_u64(n)
     }
 
+    /// The intake id of every pipeline-state row that no intake row
+    /// carries, ascending. Removing an item deletes its state row before
+    /// its intake row, so a state row with no intake was written after
+    /// its item's removal had already deleted it.
+    pub fn item_states_without_intake(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.intake_id FROM item_state s \
+             WHERE NOT EXISTS (SELECT 1 FROM intake i WHERE i.intake_id = s.intake_id) \
+             ORDER BY s.intake_id",
+        )?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    }
+
     /// Fetch a book's pipeline state, or `None` if none is recorded.
     pub fn book_state(&self, book_root_id: i64) -> Result<Option<ItemState>> {
         let state = self
@@ -303,6 +319,49 @@ mod tests {
             .expect("record");
         assert!(!recorded);
         assert!(catalog.book_state(404).expect("read").is_none());
+    }
+
+    /// Only state rows whose intake row is gone are listed, whatever
+    /// kind the surviving intakes are.
+    #[test]
+    fn state_rows_without_an_intake_row_are_listed_and_the_rest_are_not() {
+        use bookrack_core::ItemKind;
+
+        let mut catalog = Catalog::open_in_memory().expect("open");
+        let mut register = |kind, sha| {
+            catalog
+                .register_intake(kind, &crate::NewIntake::new(sha))
+                .expect("register")
+                .into_intake()
+                .intake_id
+        };
+        let kept = register(ItemKind::Book, "kept");
+        let removed = register(ItemKind::Book, "removed");
+        let paper = register(ItemKind::Paper, "paper");
+        assert!(
+            catalog
+                .item_states_without_intake()
+                .expect("list")
+                .is_empty(),
+            "no state rows, nothing listed"
+        );
+        let never_registered = paper + 10;
+        for (root, intake_id) in [
+            (100_000_001, kept),
+            (100_000_002, removed),
+            (100_000_003, paper),
+            (100_000_004, never_registered),
+        ] {
+            catalog
+                .upsert_book_state(&NewItemState::new(root, intake_id, "embed"))
+                .expect("write a state row");
+        }
+        assert!(catalog.delete_intake(removed).expect("delete"));
+
+        assert_eq!(
+            catalog.item_states_without_intake().expect("list"),
+            [removed, never_registered]
+        );
     }
 
     #[test]

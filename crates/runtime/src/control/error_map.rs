@@ -185,12 +185,13 @@ fn classify(err: &Report) -> Option<RpcError> {
     None
 }
 
-/// The diagnostic a failed queue job records: the summary and data of
-/// the envelope [`handler_err`] would build for the same error, read
-/// back as one [`Problem`]. `None` when no type on the chain is known;
-/// the job then keeps only its flattened text.
-pub fn job_failure_problem(err: &Report) -> Option<Problem> {
+/// The diagnostic a failed queue job records: the code of the envelope
+/// [`handler_err`] would build for the same error, and its summary and
+/// data read back as one [`Problem`]. `None` when no type on the chain
+/// is known; the job then keeps only its flattened text.
+pub fn job_failure_envelope(err: &Report) -> Option<(i32, Problem)> {
     let rpc = classify(err)?;
+    let code = rpc.code;
     let data = match rpc.data {
         Some(data) => match serde_json::from_value::<ProblemData>(data) {
             Ok(data) => data,
@@ -212,10 +213,13 @@ pub fn job_failure_problem(err: &Report) -> Option<Problem> {
             retryable: false,
         },
     };
-    Some(Problem {
-        summary: rpc.message,
-        data,
-    })
+    Some((
+        code,
+        Problem {
+            summary: rpc.message,
+            data,
+        },
+    ))
 }
 
 /// Map a directly-held [`OpsError`] without an `eyre` round-trip: the

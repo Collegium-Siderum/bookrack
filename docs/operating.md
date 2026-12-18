@@ -242,6 +242,14 @@ the error it ended on: it lists such jobs under their library with the
 mount to run, and `--job` naming one is refused the same way. Mount the
 library, then retry again.
 
+Without `--job`, `queue retry` also leaves maintenance jobs — a vector
+reset, a removal, and the other operations on a library's derived
+layers — as they are, and lists them apart. Retry one by its id; it
+runs again without asking for the confirmation it took when it was
+queued. A maintenance job the daemon was running when it stopped is
+failed at the next start rather than run again, and its hint names the
+command that finishes the work.
+
 `queue wait` reads the queue once, when it attaches, and refuses up
 front when a selected job is pending on a paused queue or the daemon has
 no queue worker; `ingest` and `glean` make the same
@@ -482,7 +490,7 @@ Three verbs read across the pipelines rather than within one:
 
 ```sh
 bookrack --library <name> list
-bookrack --library <name> find --title "Sample Title"
+bookrack --library <name> find "Sample Title"
 bookrack --library <name> search "a sample phrase"
 ```
 
@@ -499,10 +507,13 @@ whole result set.
 
 Filters on `find` divide in two. The shared ones — `--title`,
 `--contributor`, `--contributor-role`, `--language`, `--status` — name
-a column both catalogs carry. The side-specific ones name a column only
-one has: `--format` on the book side, `--year` / `--venue` / `--doi` on
-the paper side. Each of those requires `--scope`, and a scope that
-reaches the other side is refused before anything is sent:
+a column both catalogs carry; the title is also taken as the one
+positional argument, so `find "Sample Title"` is
+`find --title "Sample Title"`, and passing both is refused. The
+side-specific ones name a column only one has: `--format` on the book
+side, `--year` / `--venue` / `--doi` on the paper side. Each of those
+requires `--scope`, and a scope that reaches the other side is refused
+before anything is sent:
 
 ```console
 $ bookrack find --year 2020 --scope all
@@ -648,15 +659,28 @@ counts, missing files, drift against a rebuild — is `bookrack verify`
 and, on a running daemon, `bookrack status`. `verify` covers the book
 and paper pipelines and `reference.db`, and judges what it finds: on
 either pipeline, a store that does not verify or cannot be read, one
-store missing beside the other, or an intake whose file is gone exits
-`1`, as does a `reference.db` that does not open at this build's schema
-version; an uninitialised root, a pipeline the library never used, or
-a library that never built its vector index exits `0` (the table is in
+store missing beside the other, an intake whose file is gone, or
+derived data whose intake is gone exits `1`, as does a `reference.db`
+that does not open at this build's schema version; an uninitialised
+root, a pipeline the library never used, or a library that never built
+its vector index exits `0` (the table is in
 `docs/control-plane.md`, under `verify.run`). One more row covers what
 those cannot:
 free space on the volume holding the data root, warned on below the floor
 `bookrack config fixed` reports, since a store that exists is not the same
 as a store that can grow.
+
+The `orphaned data` row is the one place the report looks at what a
+store holds: it reads `verify`'s lists of derived data whose intake row
+is gone — corpus
+partitions, pipeline-state rows, and envelopes, on either pipeline. A
+removal that ran alongside an ingest of the same item could leave
+them; every store holding them opens, no listing shows them, and no
+removal reaches them, so no other row reports them. Any of them is a
+`WARN` naming the side, the kind, and the intake ids; no command
+removes them yet. A check that could not run is a `WARN` with its
+reason, and one that ran only in part because a store did not open
+says so beside that store's own row.
 
 The `pipeline runs` row covers the registry's open rows — the ones
 still reading `running`. A command that dies between registering a run

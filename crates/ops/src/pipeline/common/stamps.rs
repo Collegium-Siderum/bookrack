@@ -5,13 +5,15 @@
 
 use bookrack_config::{Config, EmbedConfig};
 use bookrack_core::ItemKind;
-use bookrack_corpus::{Corpus, IndexIdentity, IndexStamps};
+use bookrack_corpus::{Corpus, CorpusError, IndexIdentity, IndexStamps};
 use bookrack_embed::{DIMENSION_PROBE_TEXT, Embedder};
 use bookrack_text::{CHUNK_VERSION, NORMALIZE_VERSION};
 use eyre::{Context, ContextCompat, Result};
 use serde::Serialize;
 
+use crate::pipeline::book::IngestError;
 use crate::pipeline::no_corpus;
+use crate::pipeline::paper::GleanError;
 use crate::reads::view::KindStores;
 
 /// The index stamps this binary builds an index with.
@@ -72,6 +74,10 @@ impl From<IndexStamps> for StampsReconcileReport {
 /// carries; a corpus stamped with other values fails with the stamp
 /// mismatch and is left as it was.
 ///
+/// A corpus failure is carried in `kind`'s pipeline error,
+/// [`IngestError`] or [`GleanError`], so its classification names the
+/// repair of that pipeline and not the other's.
+///
 /// `embed` is called once, first, for the model and the client to
 /// probe. The probe is the only network call; the corpus write is
 /// local.
@@ -100,9 +106,12 @@ where
         .map(Vec::len)
         .context("embedder returned no vector")?;
     let stamps = current_index_stamps(&embed_cfg.model, dim as u32);
-    let corpus = Corpus::open_for_write(&stores.corpus_db).context(wording.open_corpus)?;
+    let corpus = Corpus::open_for_write(&stores.corpus_db)
+        .map_err(wording.corpus_error)
+        .context(wording.open_corpus)?;
     corpus
         .reconcile_index_stamps(&stamps)
+        .map_err(wording.corpus_error)
         .context(wording.reconcile)?;
     Ok(StampsReconcileReport::from(stamps))
 }
@@ -115,18 +124,22 @@ struct Wording {
     open_corpus: &'static str,
     /// A failure to write or check the stamps.
     reconcile: &'static str,
+    /// The kind's pipeline error a corpus failure is carried in.
+    corpus_error: fn(CorpusError) -> eyre::Report,
 }
 
 const BOOK: Wording = Wording {
     probe: "probe embedding dimension",
     open_corpus: "open corpus",
     reconcile: "reconcile index stamps",
+    corpus_error: |e| IngestError::Corpus(e).into(),
 };
 
 const PAPER: Wording = Wording {
     probe: "probe papers embedding dimension",
     open_corpus: "open papers corpus",
     reconcile: "reconcile papers index stamps",
+    corpus_error: |e| GleanError::Corpus(e).into(),
 };
 
 #[cfg(test)]
@@ -279,6 +292,59 @@ mod tests {
                 "{kind:?}: a failed probe created {:?}",
                 store_files(tmp.path())
             );
+        }
+    }
+
+    /// A reconcile refused by the kind's corpus — stamped under another
+    /// chunk version, or written at another schema — is classified with
+    /// the repair of that kind's pipeline, and not the other kind's.
+    #[tokio::test]
+    async fn a_refused_reconcile_names_its_own_kinds_repair() {
+        for (kind, reset, other_reset, rebuild, other_rebuild) in [
+            (
+                ItemKind::Book,
+                "`bookrack vectors reset --library <name>`",
+                "`bookrack papers vectors reset",
+                "`bookrack corpus rebuild --library <name>`",
+                "`bookrack papers corpus rebuild",
+            ),
+            (
+                ItemKind::Paper,
+                "`bookrack papers vectors reset --library <name>`",
+                "`bookrack vectors reset",
+                "`bookrack papers corpus rebuild --library <name>`",
+                "`bookrack corpus rebuild",
+            ),
+        ] {
+            for (key, value, own, other) in [
+                (CHUNK_VERSION_KEY, "0", reset, other_reset),
+                ("schema_version", "999", rebuild, other_rebuild),
+            ] {
+                let (_tmp, cfg) = empty_root();
+                let fake = || Ok((embed_cfg("fake-1"), Fake { width: 4 }));
+                reconcile_stamps(&cfg, kind, fake)
+                    .await
+                    .expect("stamp the corpus");
+                let corpus_db = KindStores::from_config(&cfg, kind)
+                    .expect("stores")
+                    .corpus_db;
+                Corpus::open_for_write(&corpus_db)
+                    .expect("open the corpus")
+                    .meta_set(key, value)
+                    .expect("move the stamp");
+
+                let err = reconcile_stamps(&cfg, kind, fake)
+                    .await
+                    .expect_err("the corpus refuses the reconcile");
+
+                let classified = crate::error_class::classify_report(&err)
+                    .unwrap_or_else(|| panic!("{kind:?} {key}: unclassified: {err:#}"));
+                let hint = classified.problem.data.hint.unwrap_or_default();
+                assert!(
+                    hint.contains(own) && !hint.contains(other),
+                    "{kind:?} {key}: the hint names another kind's repair: {hint}"
+                );
+            }
         }
     }
 

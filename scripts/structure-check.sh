@@ -38,6 +38,14 @@
 #      A door named `*_for_write_unbacked` migrates without a snapshot
 #      and is for tests that build a store: a production call to one
 #      fails wherever it sits, listed or not.
+#      The control plane opens no store for writing and runs no derived
+#      write itself, it queues one: a production line under
+#      CONTROL_PLANE that takes a door fails, listed or not, and so
+#      does one that names a function of DERIVED_WRITES below.
+#      `run_maintenance`, through which the queue worker runs a
+#      maintenance job, is named in production code only where it is
+#      defined and in WORKER. A name on DERIVED_WRITES that ops no
+#      longer defines fails as stale.
 #      Exceptions: [[write_door]].
 #   6  paired names. Two production functions of one crate, or two
 #      source files of one directory, whose names differ only by kind
@@ -143,8 +151,23 @@ fn core book paper
 fn cli-grammar book_intake_id paper_intake_id
 file crates/extract/src/pdf.rs crates/extract/src/pdf_paper.rs
 '
+# The functions of ops that write a library's corpus or vectors, and the
+# registry methods through which the queue worker runs a job; the
+# control plane names none of them. The directory of the control plane,
+# and the file of the queue worker.
+DERIVED_WRITES='
+run_maintenance ingest_book ingest_book_with_progress ingest_rule
+glean_paper glean_paper_with_progress ingest_structure embed_chunks
+embed_chunks_with_progress reembed_item reembed_all
+execute_reembed_from_plan reset_and_rechunk execute_reset
+rebuild_from_intakes stamp_index_from_existing_chunks
+execute_rebuild_from_plan reconcile_stamps execute_remove_from_plan
+rebuild_ann drop_ann
+'
+CONTROL_PLANE=crates/runtime/src/control/
+WORKER=crates/runtime/src/daemon.rs
 REASONS='dependency-direction stamp-isolation compile-boundary wire-pin external-constraint transitional'
-export TIERS ALLOWED ONE_GROUP UNPAIRED LEGITIMATE
+export TIERS ALLOWED ONE_GROUP UNPAIRED LEGITIMATE DERIVED_WRITES
 
 for tool in cargo jq git awk; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -544,6 +567,58 @@ production $(cat "$tmp/door.sources") |
     END {
       for (site in access) if (!(site in hit)) {
         print "STRUCTURE: stale [[write_door]] " site ": it takes no write door, or is gone -- delete it"
+        bad = 1
+      }
+      exit bad
+    }
+  ' || fail=1
+
+# Check 5: derived writes stay with the queue worker.
+# shellcheck disable=SC2046
+production $(cat "$tmp/sources") |
+  awk -v control="$CONTROL_PLANE" -v worker="$WORKER" '
+    BEGIN {
+      n = split(ENVIRON["DERIVED_WRITES"], w, /[ \t\n]+/)
+      for (i = 1; i <= n; i++) if (w[i] != "") derived[w[i]] = 1
+      define = "^ *(pub(\\([^)]*\\))? )?(const )?(async )?(unsafe )?fn [A-Za-z0-9_]+"
+      door = "(^|[^A-Za-z0-9_])(open_for_bookkeeping|drop_chunks_table|[A-Za-z0-9_]*_for_write(_unbacked)?)([^A-Za-z0-9_]|$)"
+    }
+    {
+      file = $0; sub(/:.*/, "", file)
+      at = $0; sub(/^[^:]*:/, "", at); sub(/:.*/, "", at)
+      body = $0; sub(/^[^:]*:[^:]*:/, "", body)
+      gsub(/"([^"\\]|\\.)*"/, " ", body)
+      if (file ~ /^crates\/ops\// && match(body, define)) {
+        name = substr(body, RSTART, RLENGTH); sub(/^.*fn /, "", name)
+        defined[name] = file
+      }
+      in_control = index(file, control) == 1
+      if (in_control && match(body, door)) {
+        call = substr(body, RSTART, RLENGTH); gsub(/^[^A-Za-z0-9_]|[^A-Za-z0-9_]$/, "", call)
+        print "STRUCTURE: " file ":" at " takes a write door (" call "): the control plane writes through ops and the queue"
+        bad = 1
+      }
+      rest = body
+      while (match(rest, /[A-Za-z0-9_]+/)) {
+        word = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+        if (!(word in derived)) continue
+        if (in_control) {
+          print "STRUCTURE: " file ":" at " names " word ", a derived write the control plane leaves to the queue worker"
+          bad = 1
+        } else if (word == "run_maintenance" && file != worker) {
+          seen_outside[file ":" at] = 1
+        }
+      }
+    }
+    END {
+      for (name in derived) if (!(name in defined)) {
+        print "STRUCTURE: stale DERIVED_WRITES entry " name ": ops defines no such function -- update the list"
+        bad = 1
+      }
+      for (site in seen_outside) {
+        file = site; sub(/:.*/, "", file)
+        if (file == defined["run_maintenance"]) continue
+        print "STRUCTURE: " site " names run_maintenance outside the queue worker (" worker ")"
         bad = 1
       }
       exit bad

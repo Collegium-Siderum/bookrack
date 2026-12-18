@@ -16,7 +16,12 @@
 //!   from [`crate::registry::LibraryRegistry::begin_host_write`] — takes
 //!   the registry's shared write mutex without waiting, so a second
 //!   exclusive writer is refused with [`WriteBusy`] instead of queueing
-//!   behind the first. The sink hears it start and end.
+//!   behind the first. The sink hears it start and end. A paper
+//!   re-audit's session, from
+//!   [`crate::registry::LibraryRegistry::begin_paper_reaudit`], also
+//!   takes the library's paper intake lock without waiting, before the
+//!   sink hears anything: while a paper job holds that lock the answer
+//!   is [`PaperIntakeBusy`].
 //! * an **intake** session ([`Region::Intake`]) is opened by a library
 //!   handle's pipeline methods around one ingest or glean. It waits for
 //!   that handle's per-kind lock rather than the shared one, and tells
@@ -148,10 +153,25 @@ impl bookrack_core::Explain for WriteBusy {
     fn explain(&self) -> Problem {
         Problem::new(self.to_string())
             .detail("Another write or curation session is running on the daemon.")
-            .hint(
-                "Retry once the running write finishes. A paper re-audit can hold the \
-                 session while it waits for a glean job on the same library.",
+            .hint("Retry once the running write finishes.")
+            .retryable(true)
+    }
+}
+
+/// A paper re-audit was asked for while a paper job on the same
+/// library holds that library's paper intake lock.
+#[derive(Debug, thiserror::Error)]
+#[error("could not re-audit paper metadata: a paper job is running on the library")]
+pub struct PaperIntakeBusy;
+
+impl bookrack_core::Explain for PaperIntakeBusy {
+    fn explain(&self) -> Problem {
+        Problem::new(self.to_string())
+            .detail(
+                "A paper job on this library holds the paper side's pipeline lock until it \
+                 finishes.",
             )
+            .hint("Retry once the running paper job finishes (`bookrack queue wait`).")
             .retryable(true)
     }
 }
@@ -198,22 +218,27 @@ impl ChangeSink for NoopChangeSink {
     fn exclusive_write_ended(&self, _intent: &WriteIntent) {}
 }
 
-/// The part every session holds: its intent, its sink, and its lock.
+/// The part every session holds: its intent, its sink, and its locks.
 /// Dropping it ends the session — the sink hears an exclusive session
-/// end first, and the lock is released after.
+/// end first, then the intake lock an exclusive session may also hold
+/// is released, and the session's own lock last.
 struct SessionCore {
     intent: WriteIntent,
     sink: Arc<dyn ChangeSink>,
     exclusive: bool,
-    _guard: OwnedMutexGuard<()>,
+    // Fields drop in declaration order: the intake lock goes before
+    // the write mutex, the reverse of the order they were taken in.
+    intake_guard: Option<OwnedMutexGuard<()>>,
+    guard: OwnedMutexGuard<()>,
 }
 
 impl SessionCore {
-    /// An exclusive session over `guard`, already taken; tells the sink
-    /// it started.
+    /// An exclusive session over `guard`, already taken, also holding
+    /// `intake_guard` when given; tells the sink it started.
     fn exclusive(
         intent: WriteIntent,
         sink: Arc<dyn ChangeSink>,
+        intake_guard: Option<OwnedMutexGuard<()>>,
         guard: OwnedMutexGuard<()>,
     ) -> SessionCore {
         sink.exclusive_write_started(&intent);
@@ -221,8 +246,19 @@ impl SessionCore {
             intent,
             sink,
             exclusive: true,
-            _guard: guard,
+            intake_guard,
+            guard,
         }
+    }
+
+    /// Whether this session holds `lock`, as its own lock or as the
+    /// intake lock it took beside it.
+    fn holds(&self, lock: &Arc<tokio::sync::Mutex<()>>) -> bool {
+        Arc::ptr_eq(OwnedMutexGuard::mutex(&self.guard), lock)
+            || self
+                .intake_guard
+                .as_ref()
+                .is_some_and(|g| Arc::ptr_eq(OwnedMutexGuard::mutex(g), lock))
     }
 }
 
@@ -231,8 +267,8 @@ impl Drop for SessionCore {
         if self.exclusive {
             self.sink.exclusive_write_ended(&self.intent);
         }
-        // `_guard` releases the lock after this body returns, so the
-        // next session starts only once this one's end was heard.
+        // The locks are released after this body returns, so the next
+        // session starts only once this one's end was heard.
     }
 }
 
@@ -253,7 +289,24 @@ impl<E: Embedder> WriteSession<E> {
     ) -> WriteSession<E> {
         WriteSession {
             handle,
-            core: SessionCore::exclusive(intent, sink, guard),
+            core: SessionCore::exclusive(intent, sink, None, guard),
+        }
+    }
+
+    /// An exclusive session on `handle` over the registry's write
+    /// mutex, also holding one of the handle's intake locks, both
+    /// already taken. The intake lock is released before the write
+    /// mutex when the session ends.
+    pub(crate) fn exclusive_with_intake(
+        handle: Arc<LibraryHandle<E>>,
+        intent: WriteIntent,
+        sink: Arc<dyn ChangeSink>,
+        intake_guard: OwnedMutexGuard<()>,
+        guard: OwnedMutexGuard<()>,
+    ) -> WriteSession<E> {
+        WriteSession {
+            handle,
+            core: SessionCore::exclusive(intent, sink, Some(intake_guard), guard),
         }
     }
 
@@ -277,9 +330,17 @@ impl<E: Embedder> WriteSession<E> {
                 intent,
                 sink: Arc::new(NoopChangeSink),
                 exclusive: false,
-                _guard: guard,
+                intake_guard: None,
+                guard,
             },
         }
+    }
+
+    /// Whether this session holds its handle's intake lock for `kind`:
+    /// an intake session of that side, or an exclusive session opened
+    /// with that lock beside the write mutex.
+    pub(crate) fn holds_intake_lock(&self, kind: ItemKind) -> bool {
+        self.core.holds(self.handle.intake_lock(kind))
     }
 
     /// The handle of the library this session writes.
@@ -357,7 +418,7 @@ impl HostWrite {
         guard: OwnedMutexGuard<()>,
     ) -> HostWrite {
         HostWrite {
-            core: SessionCore::exclusive(intent, sink, guard),
+            core: SessionCore::exclusive(intent, sink, None, guard),
         }
     }
 
@@ -712,6 +773,7 @@ mod tests {
         let session = FailingRefresh(SessionCore::exclusive(
             intent,
             Arc::clone(&sink) as Arc<dyn ChangeSink>,
+            None,
             guard,
         ));
         let err = run_on_blocking_task(session, async |_s| {
@@ -774,6 +836,283 @@ mod tests {
             fx.sink.heard(),
             ["started alpha", "ended alpha"],
             "only the exclusive session was heard"
+        );
+    }
+
+    fn begin_paper_reaudit(fx: &Fixture) -> Result<WriteSession<FakeEmbedder>, crate::OpsError> {
+        fx.registry.begin_paper_reaudit(&fx.alpha, 7, Caller::cli())
+    }
+
+    /// While a paper job holds the paper intake lock, a paper re-audit
+    /// is refused busy before its session starts: the sink hears
+    /// nothing and the write mutex it took is free again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paper_reaudit_is_refused_busy_while_a_paper_job_holds_the_intake_lock() {
+        let fx = fixture();
+        let job = fx.alpha.intake_session(ItemKind::Paper).await;
+
+        let Err(refused) = begin_paper_reaudit(&fx) else {
+            panic!("a paper re-audit must be refused while a paper job holds the intake lock");
+        };
+        assert!(
+            matches!(refused, crate::OpsError::PaperIntakeBusy(_)),
+            "{refused:?}"
+        );
+        let problem = refused.explain();
+        assert_eq!(
+            problem.summary,
+            "could not re-audit paper metadata: a paper job is running on the library"
+        );
+        assert!(problem.data.retryable, "{problem:?}");
+        assert!(
+            fx.sink.heard().is_empty(),
+            "a refused re-audit tells the sink nothing: {:?}",
+            fx.sink.heard()
+        );
+        assert!(
+            begin(&fx).is_ok(),
+            "the refused re-audit released the write mutex it took"
+        );
+        drop(job);
+    }
+
+    /// While another exclusive session holds the write mutex, a paper
+    /// re-audit is refused busy without touching the intake lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paper_reaudit_is_refused_busy_while_another_write_holds_the_mutex() {
+        let fx = fixture();
+        let held = begin(&fx).expect("the first session opens");
+
+        let Err(refused) = begin_paper_reaudit(&fx) else {
+            panic!("a paper re-audit must be refused while another write holds the mutex");
+        };
+        assert!(
+            matches!(refused, crate::OpsError::WriteBusy(_)),
+            "{refused:?}"
+        );
+        assert!(
+            !fx.alpha.intake_session_is_held(ItemKind::Paper),
+            "the refused re-audit left the paper intake lock alone"
+        );
+        drop(held);
+        assert_eq!(fx.sink.heard(), ["started alpha", "ended alpha"]);
+    }
+
+    /// A paper re-audit's session holds the write mutex and the paper
+    /// intake lock, and releases both when it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paper_reaudit_session_holds_the_mutex_and_the_paper_intake_lock() {
+        let fx = fixture();
+        let session = begin_paper_reaudit(&fx).expect("the re-audit session opens");
+        assert_eq!(
+            session.intent().region,
+            Region::Curation {
+                kind: ItemKind::Paper,
+                intake_id: 7
+            }
+        );
+        assert!(session.holds_intake_lock(ItemKind::Paper));
+        assert!(
+            !session.holds_intake_lock(ItemKind::Book),
+            "the book intake lock is a different lock"
+        );
+        assert!(fx.alpha.intake_session_is_held(ItemKind::Paper));
+        assert!(begin(&fx).is_err(), "the session holds the write mutex");
+
+        drop(session);
+        assert!(!fx.alpha.intake_session_is_held(ItemKind::Paper));
+        assert!(begin(&fx).is_ok(), "the session released the write mutex");
+        assert_eq!(
+            fx.sink.heard(),
+            [
+                "started alpha",
+                "ended alpha",
+                "started alpha",
+                "ended alpha"
+            ],
+        );
+    }
+
+    /// A paper re-audit run in a session that does not hold the paper
+    /// intake lock takes it without waiting, so a paper job holding it
+    /// refuses the re-audit busy instead of holding up the session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paper_reaudit_in_a_plain_session_does_not_wait_for_a_paper_job() {
+        let fx = fixture();
+        let job = fx.alpha.intake_session(ItemKind::Paper).await;
+        let mut session = begin(&fx).expect("session");
+        assert!(!session.holds_intake_lock(ItemKind::Paper));
+
+        let refused = LibraryHandle::reaudit_paper(
+            &mut session,
+            7,
+            &bookrack_metadata::paper::PaperAuditProfile::default(),
+            &bookrack_metadata::paper::PaperAuditData::default(),
+        )
+        .expect_err("the paper job holds the intake lock");
+        assert!(
+            matches!(refused, crate::OpsError::PaperIntakeBusy(_)),
+            "{refused:?}"
+        );
+        drop(session);
+        drop(job);
+    }
+
+    /// An intake session holds its own side's intake lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_intake_session_holds_its_own_sides_intake_lock() {
+        let fx = fixture();
+        let session = fx.alpha.intake_session(ItemKind::Paper).await;
+        assert!(session.holds_intake_lock(ItemKind::Paper));
+        assert!(!session.holds_intake_lock(ItemKind::Book));
+    }
+
+    /// How long a task that should be waiting is watched before the
+    /// test concludes it is.
+    const WAITING_FOR: Duration = Duration::from_millis(150);
+
+    /// An exclusive session a queued job waits for: it waits out a held
+    /// write rather than being refused, takes the side's intake lock only
+    /// once it has the mutex, and then holds both until it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waited_exclusive_session_queues_behind_a_held_write_and_holds_both_locks() {
+        let fx = fixture();
+        let held = begin(&fx).expect("the first session opens");
+        let region = Region::Item {
+            kind: ItemKind::Paper,
+            intake_id: 7,
+        };
+        let waiting = {
+            let (registry, alpha, region) = (
+                Arc::clone(&fx.registry),
+                Arc::clone(&fx.alpha),
+                region.clone(),
+            );
+            tokio::spawn(async move {
+                registry
+                    .wait_exclusive_write(&alpha, ItemKind::Paper, region, Caller::cli())
+                    .await
+            })
+        };
+        tokio::time::sleep(WAITING_FOR).await;
+        assert!(
+            !waiting.is_finished(),
+            "the session waits for the held write instead of opening beside it"
+        );
+        assert!(
+            !fx.alpha.intake_session_is_held(ItemKind::Paper),
+            "the intake lock is taken only once the mutex is"
+        );
+        drop(held);
+
+        let session = waiting.await.expect("the waiting session opens");
+        assert_eq!(session.intent().region, region);
+        assert!(session.holds_intake_lock(ItemKind::Paper));
+        assert!(
+            !session.holds_intake_lock(ItemKind::Book),
+            "the book intake lock is a different lock"
+        );
+        assert!(begin(&fx).is_err(), "the session holds the write mutex");
+        drop(session);
+        assert_eq!(
+            fx.sink.heard(),
+            [
+                "started alpha",
+                "ended alpha",
+                "started alpha",
+                "ended alpha"
+            ],
+        );
+        assert!(!fx.alpha.intake_session_is_held(ItemKind::Paper));
+        assert!(begin(&fx).is_ok(), "the session released the write mutex");
+    }
+
+    /// A maintenance host that refuses every embedder request: a job
+    /// that asks for one fails, and one that does not never notices.
+    struct NoEmbedders;
+
+    impl crate::pipeline::maintenance::MaintenanceEmbedders for NoEmbedders {
+        type Client = FakeEmbedder;
+
+        fn config(&self) -> eyre::Result<bookrack_config::EmbedConfig> {
+            Err(eyre::eyre!("no embedding configuration here"))
+        }
+
+        fn client(&self, _config: &bookrack_config::EmbedConfig) -> eyre::Result<FakeEmbedder> {
+            Err(eyre::eyre!("no embedder here"))
+        }
+
+        async fn resolve_checked(
+            &self,
+        ) -> eyre::Result<(bookrack_config::EmbedConfig, FakeEmbedder)> {
+            Err(eyre::eyre!("no embedder here"))
+        }
+    }
+
+    /// Run the maintenance job `op` on alpha's paper side on a blocking
+    /// task of its own, as the queue worker runs one.
+    fn spawn_job(
+        fx: &Fixture,
+        op: bookrack_core::queue::JobOp,
+    ) -> tokio::task::JoinHandle<eyre::Result<crate::pipeline::maintenance::MaintenanceReport>>
+    {
+        let (registry, alpha) = (Arc::clone(&fx.registry), Arc::clone(&fx.alpha));
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(registry.run_maintenance(
+                &alpha,
+                ItemKind::Paper,
+                &op,
+                &NoEmbedders,
+            ))
+        })
+    }
+
+    /// A removal job runs in an exclusive session: it waits for a held
+    /// write, and the sink hears its session start and end around the
+    /// removal, whether or not the removal goes through. A job of any
+    /// other kind runs beside the held write and tells the sink nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_removal_job_waits_for_the_write_mutex_and_pauses_the_sink() {
+        let fx = fixture();
+        let held = begin(&fx).expect("the first session opens");
+
+        let drop_job = spawn_job(&fx, bookrack_core::queue::JobOp::VectorsDrop);
+        let _ = tokio::time::timeout(Duration::from_secs(10), drop_job)
+            .await
+            .expect("a job other than a removal does not wait for the held write")
+            .expect("the job joins");
+        assert_eq!(fx.sink.heard(), ["started alpha"]);
+
+        let removal = spawn_job(
+            &fx,
+            bookrack_core::queue::JobOp::Remove(bookrack_core::queue::RemoveJob {
+                intake_id: 7,
+                expected_fingerprint: "unseen".to_string(),
+            }),
+        );
+        tokio::time::sleep(WAITING_FOR).await;
+        assert!(
+            !removal.is_finished(),
+            "a removal job waits for the held write"
+        );
+        drop(held);
+        let outcome = removal.await.expect("the removal joins");
+        assert!(
+            outcome.is_err(),
+            "a library with no catalog has nothing to remove: {outcome:?}"
+        );
+        assert_eq!(
+            fx.sink.heard(),
+            [
+                "started alpha",
+                "ended alpha",
+                "started alpha",
+                "ended alpha"
+            ],
+        );
+        assert!(
+            !fx.alpha.intake_session_is_held(ItemKind::Paper),
+            "the removal's session released the intake lock"
         );
     }
 }

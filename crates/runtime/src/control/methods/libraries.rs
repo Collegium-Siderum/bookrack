@@ -53,8 +53,12 @@ pub async fn create(params: &Option<Value>, ctx: &MethodContext) -> Result<Value
     let raw = params
         .clone()
         .ok_or_else(|| RpcError::new(INVALID_PARAMS, "library.create: missing params"))?;
-    let parsed: LibraryCreateParams = serde_json::from_value(raw)
-        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("library.create params: {e}")))?;
+    let parsed: LibraryCreateParams = serde_json::from_value(raw).map_err(|e| {
+        RpcError::new(
+            INVALID_PARAMS,
+            format!("invalid library.create params: {e}"),
+        )
+    })?;
     let registry = registry_target_path().ok_or_else(|| {
         RpcError::new(
             INTERNAL_ERROR,
@@ -131,7 +135,7 @@ pub async fn fork(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, 
         .clone()
         .ok_or_else(|| RpcError::new(INVALID_PARAMS, "library.fork: missing params"))?;
     let parsed: LibraryForkParams = serde_json::from_value(raw)
-        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("library.fork params: {e}")))?;
+        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid library.fork params: {e}")))?;
     if !parsed.yes {
         return Err(RpcError::new(
             INVALID_PARAMS,
@@ -317,7 +321,7 @@ fn mount_target(method: &str, params: &Option<Value>) -> Result<String, RpcError
         .clone()
         .ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("{method}: missing params")))?;
     let parsed: LibraryMountParams = serde_json::from_value(raw)
-        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("{method} params: {e}")))?;
+        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid {method} params: {e}")))?;
     Ok(parsed.name)
 }
 
@@ -519,11 +523,9 @@ mod tests {
         let id = {
             let mut state = ctx.queue_state.lock().expect("queue lock");
             let id = enqueue_one(&mut state, "beta").remove(0);
-            crate::queue::fail_jobs_against(
-                &mut state,
-                "beta",
-                &crate::queue::JobFailure::text("earlier failure"),
-            );
+            crate::queue::fail_jobs_against(&mut state, "beta", |_| {
+                crate::queue::JobFailure::text("earlier failure")
+            });
             id
         };
 
@@ -556,7 +558,7 @@ mod tests {
         );
         assert_eq!(
             retried["held"],
-            serde_json::json!([{ "id": id, "library": "beta" }]),
+            serde_json::json!([{ "id": id, "library": "beta", "reason": "library_not_mounted" }]),
             "{retried}"
         );
     }

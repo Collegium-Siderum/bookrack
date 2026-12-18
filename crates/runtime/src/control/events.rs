@@ -341,8 +341,8 @@ impl EventStreamHandle {
         self.update_sources(|s| s.stopping = true);
     }
 
-    /// Flip the RPC write-session source. `true` while `run_write`
-    /// holds the runtime-wide write mutex.
+    /// Flip the RPC write-session source. `true` while an exclusive
+    /// write session holds the runtime-wide write mutex.
     pub fn set_rpc_write(&self, active: bool) {
         self.update_sources(|s| s.rpc_write = active);
     }

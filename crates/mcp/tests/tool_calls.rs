@@ -24,6 +24,8 @@
 //! * every recorded tool-call row carries `source = "mcp"`: the
 //!   shared `Ops` carries no caller, and the tool passes its own to
 //!   the read it runs;
+//! * a metadata write refused once it holds the write mutex is
+//!   logged as an `error` row, and one refused busy is not logged;
 //! * `library.info` for a selected library reports that library's
 //!   root and name, not the ones of the library the daemon came up
 //!   on;
@@ -33,8 +35,9 @@
 //! * `session.info` lists each mounted library with its own root, and
 //!   names no default;
 //! * `session.queue_status` filters `recent` on a state before capping
-//!   it, counts the whole queue, refuses a state no job can be in, and
-//!   carries a failure's cause as the job recorded it;
+//!   it, counts the whole queue, refuses a state no job can be in,
+//!   carries a failure's cause as the job recorded it, and names the
+//!   operation of each row, a maintenance job's without a path;
 //! * a client on protocol version 2026-07-28, served one request at a
 //!   time, receives a tool's `invalid_params` in band under HTTP 200,
 //!   and a request that neither initializes nor names a session is
@@ -613,7 +616,9 @@ fn finished_job_with(
         finished_at: Some(at),
         error: error.map(str::to_string),
         problem,
+        error_code: None,
         merged_into: None,
+        result: None,
     }
 }
 
@@ -1235,6 +1240,9 @@ async fn session_info_rows_carry_each_librarys_root_and_no_default() {
     fx.stop().await;
 }
 
+/// A field outside the editable set is `invalid_params`. The write
+/// judges it once it holds the mutex, so the refusal is logged as an
+/// `error` row.
 #[tokio::test]
 async fn metadata_set_with_an_unknown_field_is_invalid_params() {
     let fx = Fixture::start().await;
@@ -1259,6 +1267,19 @@ async fn metadata_set_with_an_unknown_field_is_invalid_params() {
         data.message.contains("not_a_field"),
         "the message must name the rejected field: {}",
         data.message
+    );
+    let calls = Catalog::open_for_write_unbacked(&fx.catalog_db)
+        .expect("reopen catalog")
+        .tool_calls_for_tool("library.metadata.set")
+        .expect("tool calls");
+    let logged: Vec<(&str, Option<&str>)> = calls
+        .iter()
+        .map(|c| (c.status.as_str(), c.error_type.as_deref()))
+        .collect();
+    assert_eq!(
+        logged,
+        [("error", Some("unknown_metadata_field"))],
+        "a field judged once the write holds the mutex is logged as an error"
     );
 
     let _ = client.cancel().await;
@@ -1878,6 +1899,40 @@ async fn queue_status_reports_a_failure_as_recorded() {
         body["recent"][0]["error"], "ingest: train failed: out of memory",
         "the newest job failed, and its cause must arrive as recorded: {body}"
     );
+
+    let _ = client.cancel().await;
+    fx.stop().await;
+}
+
+/// Each recent row names the operation its job runs; a maintenance
+/// job reads no file, so its row carries no `path`.
+#[tokio::test]
+async fn queue_status_names_each_jobs_operation() {
+    let fx = Fixture::start().await;
+    fx.seed_queue([
+        finished_job(0, JobState::Done, None),
+        QueueJob {
+            kind: ItemKind::Paper,
+            op: JobOp::Remove(bookrack_core::queue::RemoveJob {
+                intake_id: 7,
+                expected_fingerprint: "ab12".to_string(),
+            }),
+            ..finished_job(1, JobState::Failed, Some("remove: drifted"))
+        },
+    ]);
+    let client = fx.connect().await;
+
+    let body = body_json(
+        &client
+            .call_tool(call("session.queue_status", serde_json::json!({})))
+            .await
+            .expect("session.queue_status"),
+    );
+    let recent = &body["recent"];
+    assert_eq!(recent[0]["op"], "remove", "{body}");
+    assert!(recent[0].get("path").is_none(), "{body}");
+    assert_eq!(recent[1]["op"], "ingest", "{body}");
+    assert_eq!(recent[1]["path"], "/srv/books/00.epub", "{body}");
 
     let _ = client.cancel().await;
     fx.stop().await;

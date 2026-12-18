@@ -22,9 +22,9 @@ pub struct MethodSignature {
     /// files is [`Self::locations`].
     pub kind: &'static str,
     /// `true` iff a host that spawns no queue worker refuses the method
-    /// with `-32002 not_ready` before it runs. Not every such method
-    /// runs on the worker: some run synchronously on the control plane,
-    /// alongside whatever job the worker is running.
+    /// with `-32002 not_ready` before it runs. Each such method queues a
+    /// job for the worker or changes the jobs already queued; none
+    /// writes a library's stores on the call.
     pub queue_bound: bool,
     /// How an explicit library selection reaches the method:
     /// `"routed"` — it takes one, under [`Self::library_key`];
@@ -317,23 +317,6 @@ mod tests {
             assert_eq!(
                 entry.kind, "write",
                 "{name} should be classified as a write method"
-            );
-        }
-    }
-
-    #[test]
-    fn papers_maintenance_methods_are_queue_bound() {
-        for name in [
-            "papers.corpus_rebuild",
-            "papers.vectors_rebuild",
-            "papers.vectors_reembed",
-            "papers.vectors_reset",
-            "papers.vectors_drop",
-            "papers.stamps_reconcile",
-        ] {
-            assert!(
-                super::super::is_queue_bound_method(name),
-                "{name} must be queue-bound so a host without a queue worker short-circuits it"
             );
         }
     }

@@ -22,6 +22,8 @@ use bookrack_config::ConfigError;
 use bookrack_core::{Explain, Problem, error_chain};
 use bookrack_ops::registry::UnmountedLibrary;
 
+use crate::queue::{JobFailure, QueueJob};
+
 /// A start the daemon refuses before it mounts anything: the registry
 /// it mounts from cannot be read, or `--library` names a library the
 /// registry does not carry.
@@ -169,15 +171,37 @@ impl Skips {
         self.0.iter()
     }
 
-    /// Each record with the problem to write onto a queued job against
-    /// its library, in skip order.
-    pub(crate) fn queue_failures(&self) -> impl Iterator<Item = (&UnmountedLibrary, Problem)> {
-        self.0.iter().map(|skip| {
-            (
-                &skip.library,
-                queue_failure_problem(&skip.library, skip.repair),
-            )
+    /// Each record with what a queued job against its library is failed
+    /// with, in skip order.
+    pub(crate) fn queue_failures(&self) -> impl Iterator<Item = QueueFailure<'_>> {
+        self.0.iter().map(|skip| QueueFailure {
+            library: &skip.library,
+            repair: skip.repair,
         })
+    }
+}
+
+/// What a queued job against a library the start did not mount is
+/// failed with.
+pub(crate) struct QueueFailure<'a> {
+    library: &'a UnmountedLibrary,
+    repair: Repair,
+}
+
+impl QueueFailure<'_> {
+    /// The library the start did not mount.
+    pub(crate) fn library(&self) -> &UnmountedLibrary {
+        self.library
+    }
+
+    /// The failure written onto `job`: [`queue_failure_message`] and
+    /// [`queue_failure_problem`].
+    pub(crate) fn on(&self, job: &QueueJob) -> JobFailure {
+        JobFailure {
+            message: queue_failure_message(self.library),
+            problem: Some(queue_failure_problem(self.library, self.repair, job)),
+            code: None,
+        }
     }
 }
 
@@ -236,19 +260,27 @@ pub(crate) fn queue_failure_message(library: &UnmountedLibrary) -> String {
     )
 }
 
-/// The problem written onto such a job: the skip's record, its hint
+/// The problem written onto `job`: the skip's record, its hint
 /// followed by the retry to run once the library is mounted. A record
 /// without a hint gets the mount and the retry as the whole hint; one
 /// whose hint is a [`Repair::Replacement`] is written as it is.
-fn queue_failure_problem(library: &UnmountedLibrary, repair: Repair) -> Problem {
+///
+/// The retry is a state retry for an ingest, and names the job for a
+/// maintenance job, which a state retry leaves where it is.
+fn queue_failure_problem(library: &UnmountedLibrary, repair: Repair, job: &QueueJob) -> Problem {
     let mut problem = library.reason().clone();
     if repair == Repair::Replacement {
         return problem;
     }
+    let retry = if job.op.is_maintenance() {
+        format!("`bookrack queue retry --job {}`", job.id)
+    } else {
+        String::from("`bookrack queue retry`")
+    };
     problem.data.hint = Some(match problem.data.hint.take() {
-        Some(hint) => format!("{hint} Once it is mounted, run `bookrack queue retry`."),
+        Some(hint) => format!("{hint} Once it is mounted, run {retry}."),
         None => format!(
-            "Run `bookrack libraries mount {}`, then `bookrack queue retry`.",
+            "Run `bookrack libraries mount {}`, then {retry}.",
             library.name()
         ),
     });
@@ -258,6 +290,32 @@ fn queue_failure_problem(library: &UnmountedLibrary, repair: Repair) -> Problem 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bookrack_core::ItemKind;
+    use bookrack_core::queue::{IngestJob, JobOp, JobState, Priority};
+
+    /// A pending job running `op` against beta.
+    fn queued(op: JobOp) -> QueueJob {
+        QueueJob {
+            id: String::from("0f000000-0000-7000-8000-000000000001"),
+            library: String::from("beta"),
+            kind: ItemKind::Book,
+            priority: Priority::Normal,
+            op,
+            state: JobState::Pending,
+            queued_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp"),
+            started_at: None,
+            finished_at: None,
+            error: None,
+            problem: None,
+            error_code: None,
+            merged_into: None,
+            result: None,
+        }
+    }
+
+    fn ingest() -> QueueJob {
+        queued(JobOp::Ingest(IngestJob::file("/disk/inbox/book.epub")))
+    }
 
     fn skipped(name: &str, summary: &str, hint: Option<&str>, retryable: bool) -> UnmountedLibrary {
         let mut problem = Problem::new(String::from(summary)).retryable(retryable);
@@ -359,7 +417,7 @@ mod tests {
         );
         let on_jobs: Vec<Option<String>> = skips
             .queue_failures()
-            .map(|(_, problem)| problem.data.hint)
+            .map(|failure| failure.on(&ingest()).problem.and_then(|p| p.data.hint))
             .collect();
         assert_eq!(on_jobs[0].as_deref(), Some(hint));
         assert!(
@@ -394,7 +452,9 @@ mod tests {
             "/disk/library/alpha",
             mounted_only("alpha", "beta"),
         );
-        let (record, problem) = skips.queue_failures().next().expect("alpha's row");
+        let failure = skips.queue_failures().next().expect("alpha's row");
+        let record = failure.library();
+        let problem = failure.on(&ingest()).problem.expect("a problem");
         assert_eq!(
             record.reason().data.hint.as_deref(),
             Some("Run `bookrack libraries mount alpha`.")
@@ -529,7 +589,7 @@ mod tests {
             message,
             "library \"beta\" was not mounted at bring-up: schema too new"
         );
-        let problem = queue_failure_problem(&record, Repair::InPlace);
+        let problem = queue_failure_problem(&record, Repair::InPlace, &ingest());
         assert_eq!(problem.summary, "schema too new");
         assert_eq!(
             problem.data.hint.as_deref(),
@@ -541,11 +601,45 @@ mod tests {
 
         let bare = skipped("beta", "beta failed: disk on fire", None, false);
         assert_eq!(
-            queue_failure_problem(&bare, Repair::InPlace)
+            queue_failure_problem(&bare, Repair::InPlace, &ingest())
                 .data
                 .hint
                 .as_deref(),
             Some("Run `bookrack libraries mount beta`, then `bookrack queue retry`.")
+        );
+    }
+
+    /// A state retry leaves a maintenance job where it is, so the retry
+    /// a maintenance job's failure names is the one by its id.
+    #[test]
+    fn a_maintenance_jobs_failure_names_the_retry_by_id() {
+        let reset = queued(JobOp::VectorsDrop);
+        let record = skipped(
+            "beta",
+            "schema too new",
+            Some("Upgrade bookrack. Then run `bookrack libraries mount beta`."),
+            false,
+        );
+        assert_eq!(
+            queue_failure_problem(&record, Repair::InPlace, &reset)
+                .data
+                .hint
+                .as_deref(),
+            Some(
+                "Upgrade bookrack. Then run `bookrack libraries mount beta`. Once it is \
+                 mounted, run `bookrack queue retry --job 0f000000-0000-7000-8000-000000000001`."
+            )
+        );
+        let bare = skipped("beta", "beta failed: disk on fire", None, false);
+        assert_eq!(
+            queue_failure_problem(&bare, Repair::InPlace, &reset)
+                .data
+                .hint
+                .as_deref(),
+            Some(
+                "Run `bookrack libraries mount beta`, then \
+                 `bookrack queue retry --job 0f000000-0000-7000-8000-000000000001`."
+            )
         );
     }
 }

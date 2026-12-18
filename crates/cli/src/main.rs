@@ -202,7 +202,7 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
         /// Time window for recent logs and audit rows, in days.
-        #[arg(long, default_value_t = bookrack_diagnose::DEFAULT_DAYS)]
+        #[arg(long, default_value_t = bookrack_ops::diagnose::DEFAULT_DAYS)]
         days: u32,
         /// Skip the scrubber so paths and book titles ride through
         /// verbatim. Appropriate only for bundles kept locally.
@@ -393,7 +393,7 @@ enum Command {
     /// side and `--year` / `--venue` / `--doi` the paper side, so each
     /// of those requires `--scope` naming the side that has it.
     #[command(after_long_help = bookrack_cli_grammar::examples![
-        "find --title \"Sample Title\" --library demo",
+        "find \"Sample Title\" --library demo",
         "find --year 2020 --scope paper --library demo",
         "find --scope book --awaiting-text --library demo",
     ])]
@@ -2511,17 +2511,6 @@ mod tests {
         };
         assert_eq!(days, 7);
         assert!(!no_scrub);
-    }
-
-    #[test]
-    fn diagnose_emits_a_bundle_at_the_explicit_out_path() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let data_dir = tmp.path().to_path_buf();
-        std::fs::create_dir_all(data_dir.join("logs")).unwrap();
-        let cfg = Config::new(data_dir);
-        let out = tmp.path().join("custom.tar.gz");
-        bookrack_runtime::cmd::diagnose::run(&cfg, Some(out.clone()), 7, false).expect("collect");
-        assert!(out.exists());
     }
 
     /// The hand-written "Accepted keys" enumeration in the `libraries

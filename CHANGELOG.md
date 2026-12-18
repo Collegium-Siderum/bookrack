@@ -166,6 +166,23 @@ release workflow extracts the matching section verbatim from this file.
   the translation store's canonical location beside the other
   per-library databases; no new environment knob.
 
+- **`bookrack verify` and `bookrack doctor` report derived data whose
+  intake is gone.** A removal that ran alongside an ingest of the same
+  item could leave its corpus partition, its pipeline-state row, and its
+  envelope behind after the intake row was deleted: no listing showed
+  them, no removal reached them, and every store still opened, so
+  nothing reported them. `verify.run` gains `orphan_corpus_partitions`,
+  `orphan_item_states`, and `orphan_envelopes` on each pipeline — the
+  intake ids, ascending — with `orphan_scan_error` when a list could not
+  be built; `bookrack verify` draws them under an `orphans:` heading and
+  exits `1` when any is non-empty. `bookrack doctor` gains an
+  `orphaned data` row, a `WARN` naming each side, kind, and id. No
+  command removes such data yet. See
+  [control-plane.md](docs/control-plane.md).
+- **`bookrack find` and `bookrack papers find` take the title as a
+  positional argument.** `bookrack find "Sample Title"` is `bookrack
+  find --title "Sample Title"`: the two spellings are one filter, and an
+  invocation passing both is refused.
 - **The control plane's `metadata.reopen` returns a book's review row
   to `pending`.** The paper side's `papers.metadata.reopen` had no book
   counterpart: a book once acknowledged, approved, or rejected could
@@ -358,6 +375,13 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Changed
 
+- **`papers.metadata.reaudit` answers busy while a glean runs on the
+  library.** It used to take the daemon's write mutex and then wait for
+  the running glean to end, which paused MCP and refused every other
+  write for as long as the glean took. It now answers `-32001` with
+  `retryable: true` at once, holding nothing and pausing nothing, and
+  runs once the glean has ended; `bookrack papers metadata reaudit`
+  exits `4`. See [control-plane.md](docs/control-plane.md).
 - **An id that names no item is refused in one wording, with a hint
   that lists the side's items.** A control-plane method or MCP tool
   that refuses a book or paper id the catalog does not hold answers
@@ -627,10 +651,9 @@ release workflow extracts the matching section verbatim from this file.
   overlay is on disk. Each call now leaves a row in the tool-call log,
   as the other write tools do, attributed to `mcp`.
 - **The MCP `library.metadata.*` write tools take the daemon's write
-  mutex.** While another write holds it — a control-plane write, a
-  `papers.metadata.reaudit` waiting for a glean job, or another write
-  tool — the tool answers `-32001` with `retryable: true` and writes
-  nothing, instead of writing alongside it. A write that lands pauses
+  mutex.** While another write holds it — a control-plane write or
+  another write tool — the tool answers `-32001` with `retryable: true`
+  and writes nothing, instead of writing alongside it. A write that lands pauses
   MCP for its duration and announces `library.changed` for its
   library, as a control-plane write does.
 - **Calls over the control socket are recorded as the control
@@ -641,7 +664,9 @@ release workflow extracts the matching section verbatim from this file.
   are read back as written. See [UPGRADE.md](docs/UPGRADE.md).
 - **A busy refusal says it is retryable.** The `-32001` a write gets
   while another holds the write mutex carries `retryable: true` in
-  `data`, with a detail and a hint, instead of a bare message.
+  `data`, with a detail and a hint, instead of a bare message. The CLI
+  stacks the detail and the hint under the summary on stderr, and its
+  `--json` error object carries them with `retryable: true`.
 - **`library.fork` announces the clone it mounted.** Beside the source
   library, the fork now publishes `library.changed` for the clone when
   it is served on the same call, so a subscriber sees the library set
@@ -726,19 +751,67 @@ release workflow extracts the matching section verbatim from this file.
   `bookrack libraries remove <name> --purge`, since nothing repairs
   the catalog in place. [UPGRADE.md](docs/UPGRADE.md) gives the two
   ways forward.
-- **The queue document moves to schema 9, and a job row holds its
+- **The queue document moves to schema 10, and a job row holds its
   operation under `op`.** `path`, `force` and `audit_profile` moved
   from the row into `op`, beside an `input` that says whether the path
   is a source file or a rule file; `hold_for_metadata` is not part of
-  it. `queue.list` and `bookrack queue list --json` report the row in
-  that shape. An earlier document is converted as it loads. A job
+  it. Beside `ingest`, `op` can name a maintenance operation on a
+  library's derived layers, which reads no file, and a finished
+  maintenance job carries `result`. `queue.list` and `bookrack queue
+  list --json` report the row in that shape. An earlier document is
+  converted as it loads. A job
   queued by `bookrack intake ocr` that had not finished loads as
   `failed`, with a hint naming `bookrack ingest --rule`, and so does a
   pending or running job queued with the metadata hold, with a hint
-  naming `bookrack queue retry`. An earlier release refuses a schema 9
+  naming `bookrack queue retry`. An earlier release refuses a schema 10
   document.
-- **The diagnose bundle manifest moves to schema 7**, because
-  `queue/queue.json` inside it carries the schema 9 rows.
+- **The diagnose bundle manifest moves to schema 8**, because
+  `queue/queue.json` inside it carries the schema 10 rows.
+- **The vector writes, the corpus rebuilds, the stamps reconciles, and
+  the removals run on the queue worker, one job at a time with the
+  ingests and gleans.** `vectors rebuild`, `vectors reembed`,
+  `vectors reset`, `vectors drop`, `corpus rebuild`,
+  `stamps reconcile`, `remove`, and their `papers` peers ran on the
+  control-plane call, beside whatever job the worker was running: a
+  re-embed of a book whose forced ingest was running could store its
+  chunks twice, a reset sent while an ingest embedded could fail both
+  and leave the index without its build stamps, and a removal sent
+  while its item was being ingested could leave the item's corpus
+  nodes and vectors behind with no intake. Each now queues a
+  maintenance job at normal priority and runs when its turn comes; a
+  removal also holds the write mutex while it runs, so a curation
+  write sent then answers busy rather than leaving catalog rows of an
+  item that no longer exists. The control-plane methods answer
+  `{ job_ids: [id], library }` at once; the job's `result` is the
+  report they used to answer with, and a failed job's row carries the
+  error they would have answered with, in `problem` and the new
+  `error_code`. The commands wait for the job and print what they
+  printed before, and fail with the same exit code. While the queue is
+  paused the methods are refused with `-32018`, and `index-profile
+  apply` is refused before it writes the declaration; on a busy queue
+  its note says where its actions queue, where it said they ran
+  alongside the jobs.
+  `papers.metadata.reaudit` answers busy while a paper maintenance
+  job runs, as while a glean runs. A search after one of these jobs reads
+  the store it left without a restart, unless a reset moved it to
+  another model. See [control-plane.md](docs/control-plane.md).
+- **A maintenance job the daemon was running when it stopped is not
+  run again on its own.** At the next start the queue worker marks it
+  `failed`, where a running ingest goes back to `pending`: a
+  maintenance job may have stopped halfway through dropping or
+  rewriting a store. The hint names the step that finishes the work —
+  a fresh `vectors reset` on that side, a fresh `remove` of the same
+  item, or `bookrack queue retry --job <id>` for the rest.
+- **`bookrack queue retry` without `--job` leaves maintenance jobs as
+  they are.** They are listed as held, apart from the rows held for a
+  library that is not mounted, with the retry by id that runs each;
+  `queue.retry` gives each held row a `reason`, `maintenance` or
+  `library_not_mounted`. A maintenance job failed at bring-up because
+  its library was not mounted names that retry in its hint.
+- **A queue row names what its job works on.** `bookrack queue list`
+  heads its last column `target`, the source file name of an ingest
+  or the method a maintenance job runs, and the rows of MCP
+  `session.queue_status` carry `op`, the operation's name.
 - **A dependency's source location is shown as the dependency printed
   it.** A LanceDB error names the source file it was raised in by its
   absolute path on the machine that built the binary. Since 0.13.0
@@ -1030,6 +1103,20 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **`bookrack diagnose` warns about a partially redacted bundle.** The
+  stderr warning for a `home_dir` or `home_dir_unverified` gap, which
+  0.11.0 describes, sat in an in-process runner the command had stopped
+  calling once it went through the daemon: the command printed the
+  `diagnose.run` reply, `scrub_gaps` included, and nothing on stderr.
+  It now prints the warning after the reply whenever the reply names a
+  gap.
+- **A control-plane call with params it cannot read names the method
+  called.** The `-32602` refusal read `invalid papers.stamps.reconcile
+  params` for `papers.stamps_reconcile` and `invalid verify params` for
+  `verify.run`, and `library.create`, `library.fork`, `library.mount`,
+  `library.unmount`, and `diagnose.run` dropped the word `invalid`.
+  Every method now answers `invalid <method> params: ...` with its own
+  name.
 - **A paper's failures leave the trace a book's do.** Three paper paths
   recorded less than their book counterparts. A `papers vectors
   reembed` or `papers vectors reset` that failed on a paper wrote an
@@ -1069,6 +1156,14 @@ release workflow extracts the matching section verbatim from this file.
   `reembed` or `papers_reembed` row to `runs list`. An empty plan now
   returns zero counts without opening a store, reading the embedding
   configuration, or registering a run.
+- **A re-embed refused for a changed item registers no run.** When an
+  item the dry run of `vectors reembed` or `papers vectors reembed`
+  confirmed was removed, or was no longer embedded, by the time the
+  execute leg ran, the execute leg refused with `-32602` and wrote no
+  vector, but it read the embedding configuration and registered a run
+  first, so `runs list` showed a failed `reembed` or `papers_reembed`
+  row for a pass that never started. The execute leg now checks the
+  confirmed items first, as the one of `corpus rebuild` does.
 - **`papers dryrun` extracts with the library's overlays, as `glean`
   does.** A paper dry run extracted every file with the shipped audit
   profile and heading patterns, while a glean of the same file reads
@@ -1103,8 +1198,9 @@ release workflow extracts the matching section verbatim from this file.
   index-profile apply <profile>` with the profile the library is to
   use; for `chunk_version` or `normalize_version`, `bookrack vectors
   reset` or `bookrack papers vectors reset`. A failure met in an
-  `ingest` or `glean` job names that pipeline's command; elsewhere the
-  hint names both and points at `bookrack index-profile current` to
+  `ingest` or `glean` job, or a refusal by `stamps reconcile` or
+  `papers stamps reconcile`, names that pipeline's command; elsewhere
+  the hint names both and points at `bookrack index-profile current` to
   tell them apart. The hints for a vector store built at another
   dimension, a sidecar naming an unknown ANN kind, a corpus at another
   schema or without stamps, and a store too small for its index name the

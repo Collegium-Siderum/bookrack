@@ -172,6 +172,19 @@ impl Corpus {
         Ok(partition)
     }
 
+    /// The intake id of every allocated partition, ascending. A
+    /// partition is keyed by its intake id, so this is also the list of
+    /// partitions the store holds.
+    pub fn list_partition_intake_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT intake_id FROM node_id_partitions ORDER BY intake_id")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    }
+
     /// Reserve `count` consecutive node ids in `partition` and return
     /// them in ascending order.
     ///
@@ -396,6 +409,24 @@ mod tests {
             .allocate_node_ids(p, NODE_CAPACITY as u32)
             .expect_err("must overflow");
         assert!(matches!(err, CorpusError::PartitionExhausted { .. }));
+    }
+
+    #[test]
+    fn the_partition_list_names_every_allocated_intake_in_ascending_order() {
+        let mut corpus = Corpus::open_in_memory().expect("open");
+        assert!(
+            corpus.list_partition_intake_ids().expect("list").is_empty(),
+            "an empty store lists no partition"
+        );
+        // Allocated out of order, one of them dropped again: the list
+        // follows the table, not the allocation history.
+        for id in [9, 2, 5] {
+            corpus.allocate_partition(id).expect("allocate");
+        }
+        corpus
+            .drop_partition(PartitionIdx::new(5))
+            .expect("drop one");
+        assert_eq!(corpus.list_partition_intake_ids().expect("list"), [2, 9]);
     }
 
     #[test]

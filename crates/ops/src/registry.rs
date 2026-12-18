@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::pipeline::book::{IngestParams, IngestReport, RuleIngestParams};
 use crate::pipeline::common::embed::OnEmbedBatch;
+use crate::pipeline::maintenance::{MaintenanceEmbedders, MaintenanceReport};
 use crate::pipeline::paper::{GleanParams, GleanReport};
 use bookrack_catalog::Catalog;
 use bookrack_config::Config;
@@ -30,11 +31,12 @@ use eyre::WrapErr;
 use tokio::sync::Mutex as AsyncMutex;
 
 use bookrack_core::knob::KnobOrigin;
+use bookrack_core::queue::JobOp;
 use bookrack_core::{Explain, ItemKind, Problem};
 
 use crate::write_session::{
-    ChangeSet, ChangeSink, HostWrite, NoopChangeSink, Region, SessionRunError, WriteBusy,
-    WriteIntent, WriteSession,
+    ChangeSet, ChangeSink, HostWrite, NoopChangeSink, PaperIntakeBusy, Region, SessionRunError,
+    WriteBusy, WriteIntent, WriteSession,
 };
 use crate::{Caller, Ops, OpsError, pipeline_runs};
 
@@ -174,9 +176,12 @@ impl<E: Embedder> Mounted<E> {
 /// papers — that its intake sessions wait on. Read ops keep going
 /// through the shared `Arc<Ops>` without contention; only
 /// [`LibraryHandle::ingest_book`], [`LibraryHandle::ingest_rule`], and
-/// [`LibraryHandle::glean_paper`] take them, so two queue workers —
+/// [`LibraryHandle::glean_paper`] wait for them, so two queue workers —
 /// current and hypothetical — never run one side's catalog/corpus write
-/// path in parallel against the same library.
+/// path in parallel against the same library. A paper re-audit takes
+/// the paper lock without waiting
+/// ([`LibraryRegistry::begin_paper_reaudit`]), and is refused while a
+/// paper job holds it.
 ///
 /// The handle also carries an opaque [`MountGuard`]. The runtime puts
 /// the data root's exclusive lock there, so the lock outlives every
@@ -329,6 +334,15 @@ impl<E: Embedder> LibraryHandle<E> {
     /// underlying ops is never moved or reopened.
     pub fn ops_arc(&self) -> Arc<Ops<E>> {
         Arc::clone(&self.ops)
+    }
+
+    /// The intake lock for `kind`: the book side's for a book or a
+    /// reference book, the paper side's for a paper.
+    pub(crate) fn intake_lock(&self, kind: ItemKind) -> &Arc<AsyncMutex<()>> {
+        match kind {
+            ItemKind::Book | ItemKind::Reference => &self.ingest_lock,
+            ItemKind::Paper => &self.glean_lock,
+        }
     }
 }
 
@@ -548,6 +562,103 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
             .map_err(|e| intake_failure(e, "refresh papers library store after glean"))
     }
 
+    /// Run one maintenance job — `op`, on `kind`'s side of this library
+    /// — in `session`, which holds this handle's intake lock for `kind`,
+    /// and return what it reported; the body of
+    /// [`LibraryRegistry::run_maintenance`], which chooses the session.
+    async fn run_maintenance_in<M: MaintenanceEmbedders>(
+        self: &Arc<Self>,
+        session: WriteSession<E>,
+        kind: ItemKind,
+        op: &JobOp,
+        embedders: &M,
+    ) -> eyre::Result<MaintenanceReport> {
+        debug_assert!(
+            session.holds_intake_lock(kind),
+            "a maintenance job runs holding its side's intake lock"
+        );
+        let cfg = self.cfg_arc();
+        session
+            .run_inline(async |_session| {
+                let report = match op {
+                    JobOp::VectorsRebuild(job) => MaintenanceReport::VectorsRebuild(
+                        crate::pipeline::vectors::rebuild_ann(
+                            &cfg,
+                            kind,
+                            job.index_kind.as_deref(),
+                            job.num_partitions,
+                            job.num_sub_vectors,
+                            job.num_bits,
+                            job.nprobes,
+                            job.refine_factor,
+                        )
+                        .await?,
+                    ),
+                    JobOp::VectorsDrop => MaintenanceReport::VectorsDrop(
+                        crate::pipeline::vectors::drop_ann(&cfg, kind).await?,
+                    ),
+                    JobOp::VectorsReembed(job) => MaintenanceReport::VectorsReembed(
+                        crate::pipeline::reembed::execute_reembed_from_plan(
+                            &cfg,
+                            kind,
+                            &job.pinned_ids,
+                            || embedders.resolve(),
+                        )
+                        .await?,
+                    ),
+                    JobOp::VectorsReset(job) => MaintenanceReport::VectorsReset(
+                        crate::pipeline::reset::execute_reset(&cfg, kind, job.resume, || {
+                            embedders.resolve_checked()
+                        })
+                        .await?,
+                    ),
+                    JobOp::CorpusRebuild(job) => MaintenanceReport::CorpusRebuild(
+                        crate::pipeline::rebuild::execute_rebuild_from_plan(
+                            &cfg,
+                            kind,
+                            &job.pinned_ids,
+                            job.include_vectors,
+                            || embedders.config(),
+                            |config| embedders.client(config),
+                        )
+                        .await?,
+                    ),
+                    JobOp::StampsReconcile => MaintenanceReport::StampsReconcile(
+                        crate::pipeline::common::stamps::reconcile_stamps(&cfg, kind, || {
+                            embedders.resolve()
+                        })
+                        .await?,
+                    ),
+                    JobOp::Remove(job) => MaintenanceReport::Remove(
+                        crate::pipeline::remove::execute_remove_from_plan(
+                            &cfg,
+                            kind,
+                            job.intake_id,
+                            crate::pipeline::remove::ExpectedFingerprint::Required(
+                                &job.expected_fingerprint,
+                            ),
+                        )
+                        .await?,
+                    ),
+                    other => {
+                        return Err(eyre::eyre!(
+                            "the queue worker does not run {} jobs as maintenance",
+                            other.op_name()
+                        ));
+                    }
+                };
+                Ok::<_, eyre::Report>((report, ChangeSet::unchanged()))
+            })
+            .await
+            .map_err(|e| match e {
+                SessionRunError::Op(report) => report,
+                // The change set asks for no rebind, so this arm is never
+                // taken; it keeps the match whole.
+                SessionRunError::RefreshStore(err) => eyre::Report::new(err),
+                SessionRunError::Join(err) => eyre::Report::new(err),
+            })
+    }
+
     /// Open an intake session for `kind` on this handle: wait for the
     /// handle's own intake lock for that side, not the registry's write
     /// mutex, and attribute the session to the pipeline. No caller opens
@@ -555,13 +666,6 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
     pub(crate) async fn intake_session(self: &Arc<Self>, kind: ItemKind) -> WriteSession<E> {
         let guard = self.intake_lock(kind).clone().lock_owned().await;
         WriteSession::intake(Arc::clone(self), kind, pipeline_caller(), guard)
-    }
-
-    fn intake_lock(&self, kind: ItemKind) -> &Arc<AsyncMutex<()>> {
-        match kind {
-            ItemKind::Book | ItemKind::Reference => &self.ingest_lock,
-            ItemKind::Paper => &self.glean_lock,
-        }
     }
 
     /// Whether an intake session for `kind` holds this handle's lock.
@@ -576,17 +680,24 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
     /// confidence pair.
     ///
     /// The audit itself is [`crate::writes::metadata::reaudit_metadata`],
-    /// run in `session`; what this wrapper adds is the glean lock of the
-    /// session's library, which serializes the re-audit against an
-    /// ingest writing the same catalog.
-    pub async fn reaudit_paper(
+    /// run in `session`; what this wrapper adds is the paper intake
+    /// lock of the session's library, which serializes the re-audit
+    /// against a glean writing the same catalog. A session from
+    /// [`LibraryRegistry::begin_paper_reaudit`] already holds it; any
+    /// other session takes it here without waiting, and a paper job
+    /// holding it is [`OpsError::PaperIntakeBusy`].
+    pub fn reaudit_paper(
         session: &mut WriteSession<E>,
         intake_id: i64,
         profile: &bookrack_metadata::paper::PaperAuditProfile,
         data: &bookrack_metadata::paper::PaperAuditData,
     ) -> std::result::Result<crate::dto::writes::ReauditOutcome, OpsError> {
-        let glean_lock = Arc::clone(&session.handle().glean_lock);
-        let _guard = glean_lock.lock().await;
+        let _taken_here = if session.holds_intake_lock(ItemKind::Paper) {
+            None
+        } else {
+            let lock = Arc::clone(session.handle().intake_lock(ItemKind::Paper));
+            Some(lock.try_lock_owned().map_err(|_| PaperIntakeBusy)?)
+        };
         crate::writes::metadata::reaudit_metadata(
             session,
             crate::dto::writes::ReauditMetadataRequest { intake_id },
@@ -805,6 +916,85 @@ impl<E: Embedder> LibraryRegistry<E> {
             Arc::clone(&self.sink),
             guard,
         ))
+    }
+
+    /// Open the exclusive session a paper re-audit of `intake_id` on
+    /// `handle`'s library runs in, over [`Region::Curation`] on that
+    /// paper, attributed to `caller`.
+    ///
+    /// The session holds the registry's write mutex and the handle's
+    /// paper intake lock, taken in that order and neither waited for:
+    /// while another exclusive session holds the mutex the answer is
+    /// [`OpsError::WriteBusy`], and while a paper job holds the intake
+    /// lock it is [`OpsError::PaperIntakeBusy`]. Both are taken before
+    /// the sink hears anything, so a refused re-audit pauses no one;
+    /// the mutex it took is released on the way out.
+    pub fn begin_paper_reaudit(
+        &self,
+        handle: &Arc<LibraryHandle<E>>,
+        intake_id: i64,
+        caller: Caller,
+    ) -> std::result::Result<WriteSession<E>, OpsError> {
+        let guard = self
+            .write_guard
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| WriteBusy)?;
+        let intake_guard = handle
+            .intake_lock(ItemKind::Paper)
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| PaperIntakeBusy)?;
+        let intent = WriteIntent {
+            library: handle.name().to_string(),
+            region: Region::Curation {
+                kind: ItemKind::Paper,
+                intake_id,
+            },
+            caller,
+            reason: None,
+        };
+        Ok(WriteSession::exclusive_with_intake(
+            Arc::clone(handle),
+            intent,
+            Arc::clone(&self.sink),
+            intake_guard,
+            guard,
+        ))
+    }
+
+    /// Open an exclusive session on `handle`'s library over `region`,
+    /// attributed to `caller`, that also holds the handle's intake lock
+    /// for `kind`.
+    ///
+    /// Takes the registry's write mutex and then the intake lock, the
+    /// order [`Self::begin_paper_reaudit`] takes them in, and waits for
+    /// each where that method refuses: its caller is a queued job whose
+    /// turn has come, and the writes that hold the mutex are short. The
+    /// sink hears the session start once both are held, and end before
+    /// either is released.
+    pub(crate) async fn wait_exclusive_write(
+        &self,
+        handle: &Arc<LibraryHandle<E>>,
+        kind: ItemKind,
+        region: Region,
+        caller: Caller,
+    ) -> WriteSession<E> {
+        let guard = self.write_guard.clone().lock_owned().await;
+        let intake_guard = handle.intake_lock(kind).clone().lock_owned().await;
+        let intent = WriteIntent {
+            library: handle.name().to_string(),
+            region,
+            caller,
+            reason: None,
+        };
+        WriteSession::exclusive_with_intake(
+            Arc::clone(handle),
+            intent,
+            Arc::clone(&self.sink),
+            intake_guard,
+            guard,
+        )
     }
 
     /// Open an exclusive host session — a change to the set of served
@@ -1030,6 +1220,57 @@ impl<E: Embedder> LibraryRegistry<E> {
     /// Whether the registry serves no library.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl<E: Embedder + Send + Sync + 'static> LibraryRegistry<E> {
+    /// Run one maintenance job — `op`, on `kind`'s side of `handle`'s
+    /// library — and return what it reported.
+    ///
+    /// Every job holds the handle's intake lock for `kind`, as an ingest
+    /// or a glean of the same side does. A removal also holds the write
+    /// mutex, in an exclusive session over the item
+    /// ([`Self::wait_exclusive_write`]): no curation write lands on the
+    /// item between the catalog rows it deletes first and the intake
+    /// row it deletes last, and the curation writes sent meanwhile are
+    /// refused busy. Every other job leaves the write mutex alone, so
+    /// the curation writes keep answering while it runs.
+    ///
+    /// `embedders` is asked for the embedding configuration only by the
+    /// operations that stamp or write vectors, and for a client only by
+    /// those that call the embedder, when they reach that point.
+    ///
+    /// The session leaves the side's warm vector store bound as it is:
+    /// the warm library resolves the latest version on disk at every
+    /// read, so a search after the job reads the store the job left, a
+    /// table a reset dropped and rebuilt included. A reset that rebuilt
+    /// the store on another model leaves the warm library embedding
+    /// queries with the model it was built on; that store is searched
+    /// as meant only after a restart builds the library on its model.
+    ///
+    /// An operation this method does not run — an ingest among them —
+    /// is refused without writing anything.
+    pub async fn run_maintenance<M: MaintenanceEmbedders>(
+        &self,
+        handle: &Arc<LibraryHandle<E>>,
+        kind: ItemKind,
+        op: &JobOp,
+        embedders: &M,
+    ) -> eyre::Result<MaintenanceReport> {
+        let session = match op {
+            JobOp::Remove(job) => {
+                let region = Region::Item {
+                    kind,
+                    intake_id: job.intake_id,
+                };
+                self.wait_exclusive_write(handle, kind, region, Caller::control_plane())
+                    .await
+            }
+            _ => handle.intake_session(kind).await,
+        };
+        handle
+            .run_maintenance_in(session, kind, op, embedders)
+            .await
     }
 }
 

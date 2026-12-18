@@ -4,8 +4,8 @@
 //! library. The queue worker does not take the daemon's write mutex,
 //! so a curation write issued while an ingest or a glean is embedding
 //! returns at once; the one exception is `papers.metadata.reaudit`,
-//! which also takes the library's glean lock and so waits for a
-//! running glean to end.
+//! which also needs the library's glean lock and so is refused busy
+//! while a glean holds it.
 //!
 //! The job is held mid-embed by the shared stub's hold switch: its
 //! source carries `EmbedStub::HOLD_MARKER` in every paragraph, so the
@@ -22,18 +22,21 @@ use std::time::Duration;
 
 use bookrack_catalog::{Catalog, NewIntake};
 use bookrack_core::ItemKind;
+use bookrack_test_support::tool::sig::sha256_file;
 use bookrack_test_support::{EmbedStub, ProcessEnv, process_env};
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
-use crate::common::{LIBRARY, Reader, Writer, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{
+    LIBRARY, Reader, Writer, await_channel, build_opts, connect, join_with_deadline, recv, send,
+};
 
 /// How long a test waits for the held job's embed request to park.
 const PARK_WITHIN: Duration = Duration::from_secs(30);
 
-/// How long `papers.metadata.reaudit` must stay unanswered while the
-/// glean it waits on is held.
-const STILL_WAITING: Duration = Duration::from_secs(2);
+/// How long a `papers.metadata.reaudit` refused for a held glean may
+/// take to answer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 
 async fn call(
     reader: &mut Reader,
@@ -235,11 +238,14 @@ async fn a_book_metadata_write_returns_while_an_ingest_is_embedding() -> Result<
 
 /// A paper-side metadata write returns while a glean job on the same
 /// library is held mid-embed, writing the paper catalog that glean is
-/// writing; `papers.metadata.reaudit` alone waits for the glean, on the
-/// library's glean lock, and holds the write mutex while it waits.
+/// writing. `papers.metadata.reaudit` needs the library's glean lock
+/// as well, so while the glean holds it the re-audit is refused busy
+/// at once: it neither waits nor holds the write mutex, and pauses
+/// nothing on the event stream. Once the glean ends, the same call
+/// runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_paper_metadata_write_returns_while_a_glean_is_embedding_and_reaudit_waits() -> Result<()>
-{
+async fn a_paper_metadata_write_returns_while_a_glean_is_embedding_and_reaudit_refuses_busy()
+-> Result<()> {
     with_seeded_daemon(
         |root| {
             seed_intake(
@@ -250,17 +256,58 @@ async fn a_paper_metadata_write_returns_while_a_glean_is_embedding_and_reaudit_w
             )
         },
         |sock, root, paper| async move {
-            let (mut ra, mut wa) = connect(&sock).await?;
+            let (mut observer, mut subscriber) = connect(&sock).await?;
+            send(
+                &mut subscriber,
+                r#"{"jsonrpc":"2.0","id":1,"method":"events.subscribe"}"#,
+            )
+            .await?;
+            let _ = recv(&mut observer).await?;
+            await_channel(&mut observer, "daemon.version", PARK_WITHIN).await?;
+            let (mut r, mut w) = connect(&sock).await?;
             let hold = EmbedStub::shared().hold_marked();
             let source = write_held_source(&root, "paper")?;
-            let job = submit(&mut ra, &mut wa, 1, "glean.submit", &source).await?;
+            let job = submit(&mut r, &mut w, 1, "glean.submit", &source).await?;
             assert!(parked(&hold, 1), "the glean never reached its embed");
-            assert_eq!(job_state(&mut ra, &mut wa, 2, &job).await?, "running");
+            assert_eq!(job_state(&mut r, &mut w, 2, &job).await?, "running");
+
+            let reaudit = tokio::time::timeout(
+                ANSWER_WITHIN,
+                call(
+                    &mut r,
+                    &mut w,
+                    3,
+                    "papers.metadata.reaudit",
+                    json!({ "library": LIBRARY, "intake_id": paper }),
+                ),
+            )
+            .await
+            .map_err(|_| {
+                eyre!(
+                    "papers.metadata.reaudit waited on the running glean instead of refusing busy"
+                )
+            })??;
+            assert_eq!(
+                reaudit["error"]["code"].as_i64(),
+                Some(-32001),
+                "a re-audit while a glean holds the glean lock must be refused busy: {reaudit}"
+            );
+            assert_eq!(
+                reaudit["error"]["data"]["retryable"],
+                json!(true),
+                "{reaudit}"
+            );
+            assert_eq!(
+                reaudit["error"]["message"],
+                json!("could not re-audit paper metadata: a paper job is running on the library"),
+                "the refusal names the running paper job, not another write: {reaudit}"
+            );
+            assert_eq!(job_state(&mut r, &mut w, 4, &job).await?, "running");
 
             let set = call(
-                &mut ra,
-                &mut wa,
-                3,
+                &mut r,
+                &mut w,
+                5,
                 "papers.metadata.set",
                 json!({
                     "library": LIBRARY,
@@ -272,59 +319,69 @@ async fn a_paper_metadata_write_returns_while_a_glean_is_embedding_and_reaudit_w
             .await?;
             assert!(
                 set["error"].is_null(),
-                "a paper metadata write must not wait for or refuse on a running glean: {set}"
+                "a paper metadata write must not wait for or refuse on a running glean, nor \
+                 on a re-audit refused before it: {set}"
             );
             assert_eq!(
-                job_state(&mut ra, &mut wa, 4, &job).await?,
+                job_state(&mut r, &mut w, 6, &job).await?,
                 "running",
                 "the write returned only after the glean left its embed"
             );
 
-            // A connection answers its requests in order, so the
-            // re-audit goes out on a second one: stuck on the glean
-            // lock, it would hold up a `queue.list` behind it.
-            let (mut rb, mut wb) = connect(&sock).await?;
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "papers.metadata.reaudit",
-                "params": { "library": LIBRARY, "intake_id": paper },
-            });
-            send(&mut wb, &req.to_string()).await?;
-            let early = tokio::time::timeout(STILL_WAITING, recv(&mut rb)).await;
-            assert!(
-                early.is_err(),
-                "papers.metadata.reaudit answered while the glean held its lock: {early:?}"
-            );
-            assert_eq!(job_state(&mut ra, &mut wa, 6, &job).await?, "running");
-
-            // The waiting re-audit holds the write mutex, so another
-            // write is refused rather than queued behind it.
-            let busy = call(
-                &mut ra,
-                &mut wa,
-                7,
-                "papers.metadata.set",
-                json!({
-                    "library": LIBRARY,
-                    "intake_id": paper,
-                    "field": "title",
-                    "value": "Edited While Waiting",
-                }),
-            )
-            .await?;
+            // The first `library.changed` is the write's; every
+            // `mcp.availability` frame before it is that write's own
+            // pause, so the refused re-audit paused nothing.
+            let deadline = tokio::time::sleep(Duration::from_secs(20));
+            tokio::pin!(deadline);
+            let mut availability: Vec<bool> = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => {
+                        return Err(eyre!(
+                            "no library.changed after the write; mcp.availability so far: \
+                             {availability:?}"
+                        ));
+                    }
+                    frame = recv(&mut observer) => {
+                        let frame = frame?;
+                        match frame["params"]["channel"].as_str() {
+                            Some("mcp.availability") => availability.push(
+                                frame["params"]["value"]["paused"]
+                                    .as_bool()
+                                    .context("mcp.availability carries paused")?,
+                            ),
+                            Some("library.changed") => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
             assert_eq!(
-                busy["error"]["code"].as_i64(),
-                Some(-32001),
-                "a write while the re-audit waits on the glean lock must be refused busy: {busy}"
+                availability,
+                vec![true],
+                "the refused re-audit must not pause MCP; the frames before the write's \
+                 library.changed were {availability:?}"
             );
 
             drop(hold);
-            let reaudit = tokio::time::timeout(Duration::from_secs(30), recv(&mut rb))
-                .await
-                .map_err(|_| eyre!("papers.metadata.reaudit never answered after the release"))??;
-            assert_eq!(reaudit["id"].as_u64(), Some(5), "{reaudit}");
-            wait_done(&mut ra, &mut wa, &job).await
+            wait_done(&mut r, &mut w, &job).await?;
+            let gleaned = Catalog::open_read_only(&root.join("papers_catalog.db"))?
+                .intake_by_sha(ItemKind::Paper, &sha256_file(&source)?)?
+                .context("the glean registered its source")?
+                .intake_id;
+            let after = call(
+                &mut r,
+                &mut w,
+                7,
+                "papers.metadata.reaudit",
+                json!({ "library": LIBRARY, "intake_id": gleaned }),
+            )
+            .await?;
+            assert!(
+                after["error"].is_null(),
+                "the re-audit runs once the glean has ended: {after}"
+            );
+            Ok(())
         },
     )
     .await
