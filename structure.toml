@@ -36,12 +36,6 @@ reason = "transitional"
 exit = "the distill build runs in the daemon's worker"
 
 [[edge]]
-from = "cli"
-to = "diagnose"
-reason = "transitional"
-exit = "diagnose is called through ops"
-
-[[edge]]
 from = "runtime"
 to = "catalog"
 reason = "transitional"
@@ -50,12 +44,6 @@ exit = "command bodies live in ops, and store facts are read through ops"
 [[edge]]
 from = "runtime"
 to = "corpus"
-reason = "transitional"
-exit = "command bodies live in ops, and store facts are read through ops"
-
-[[edge]]
-from = "runtime"
-to = "vectors"
 reason = "transitional"
 exit = "command bodies live in ops, and store facts are read through ops"
 
@@ -74,12 +62,6 @@ exit = "command bodies live in ops, and store facts are read through ops"
 [[edge]]
 from = "runtime"
 to = "query"
-reason = "transitional"
-exit = "command bodies live in ops, and store facts are read through ops"
-
-[[edge]]
-from = "runtime"
-to = "diagnose"
 reason = "transitional"
 exit = "command bodies live in ops, and store facts are read through ops"
 
@@ -108,26 +90,10 @@ exit = "the distill build runs in the daemon's worker"
 
 [[file]]
 paths = [
-  "crates/cli/src/cmd/cli_client/diagnose.rs",
-  "crates/cli/src/main.rs",
-]
-reason = "transitional"
-exit = "diagnose is called through ops"
-
-[[file]]
-paths = [
-  "crates/runtime/src/cmd/index_profile.rs",
   "crates/runtime/src/cmd/libraries.rs",
 ]
 reason = "transitional"
-exit = "command bodies live in ops"
-
-[[file]]
-paths = [
-  "crates/runtime/src/control/methods/diagnose.rs",
-]
-reason = "transitional"
-exit = "handlers call ops methods and map ops errors only"
+exit = "command bodies live in ops and their rendering in cli"
 
 [[file]]
 paths = [

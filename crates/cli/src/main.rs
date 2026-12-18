@@ -202,7 +202,7 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
         /// Time window for recent logs and audit rows, in days.
-        #[arg(long, default_value_t = bookrack_diagnose::DEFAULT_DAYS)]
+        #[arg(long, default_value_t = bookrack_ops::diagnose::DEFAULT_DAYS)]
         days: u32,
         /// Skip the scrubber so paths and book titles ride through
         /// verbatim. Appropriate only for bundles kept locally.

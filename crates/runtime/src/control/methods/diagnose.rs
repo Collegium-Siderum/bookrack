@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `diagnose.run` — collect the diagnose bundle for one library. The
-//! runner mirrors `bookrack diagnose` but returns the bundle path +
-//! counts as JSON instead of printing.
+//! `diagnose.run` — collect the diagnose bundle for one library and
+//! return where it landed, how many files it holds, and which
+//! redactions it could not perform; rendering is the caller's.
 
 use bookrack_ops::methods::HostPath;
 use serde::Deserialize;
@@ -30,7 +30,7 @@ routed_params!(DiagnoseRunParams);
 bookrack_ops::located_params!(DiagnoseRunParams { out: write });
 
 fn default_days() -> u32 {
-    bookrack_diagnose::DEFAULT_DAYS
+    bookrack_ops::diagnose::DEFAULT_DAYS
 }
 
 pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
@@ -62,18 +62,18 @@ pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, R
         .filter(|summary| summary.name != library)
         .map(|summary| summary.data_dir)
         .collect();
-    let scope = bookrack_diagnose::Scope {
+    let scope = bookrack_ops::diagnose::Scope {
         library: Some(library.clone()),
         other_roots,
     };
-    let opts = bookrack_diagnose::Options {
+    let opts = bookrack_ops::diagnose::Options {
         days: parsed.days,
         scrub: !parsed.no_scrub,
         out: parsed.out.map(HostPath::into_path_buf),
         now: None,
     };
     let report =
-        tokio::task::spawn_blocking(move || bookrack_diagnose::collect(&cfg, &opts, &scope))
+        tokio::task::spawn_blocking(move || bookrack_ops::diagnose::collect(&cfg, &opts, &scope))
             .await
             .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("diagnose join: {e}")))?
             .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("diagnose collect: {e:#}")))?;

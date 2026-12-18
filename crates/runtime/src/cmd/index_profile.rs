@@ -23,7 +23,7 @@ use bookrack_index_profile::{
     Advice, Finding, IndexProfile, ProfileOrigin, RerankerKind, Severity, builtin_toml, has_errors,
     list_profiles, resolve, validate,
 };
-use bookrack_vectors::ChunkReader;
+use bookrack_ops::reads::info::read_current_chunk_count;
 use eyre::{Result, bail};
 
 use crate::profile::{
@@ -812,8 +812,12 @@ pub async fn plan_apply(name: &str, library: &str, filter: PipelineFilter) -> Re
         let stamps_target = pipeline.target_stamps(&profile.embed.model, profile.embed.dim);
         let plan = derive_pipeline_plan(&profile, &stamps_target, &state);
         let reembed_chunks = match &plan {
+            // The plan's scale hint is best-effort: a store that cannot
+            // be read leaves the hint out rather than blocking the plan.
             PipelinePlan::Run(actions) if actions.contains(&PlannedAction::Reembed) => {
-                count_chunks(&pipeline.lancedb_dir(target.data_dir())).await
+                read_current_chunk_count(&pipeline.lancedb_dir(target.data_dir()))
+                    .await
+                    .0
             }
             _ => None,
         };
@@ -854,16 +858,6 @@ pub fn advice_line(advice: &Advice) -> String {
              '{embed_family}'; cross-family pairs are unverified"
         ),
     }
-}
-
-/// Best-effort chunk-row count for the plan's scale hint. Read-only:
-/// a store that was never built yields no count rather than being
-/// materialized by the probe, and any failure on one that exists (a
-/// locked store, a reader-version refusal) degrades to "no count"
-/// rather than blocking the plan.
-async fn count_chunks(lancedb_dir: &Path) -> Option<usize> {
-    let store = ChunkReader::open(lancedb_dir).await.ok().flatten()?;
-    store.count_rows().await.ok()
 }
 
 /// Print an apply plan, one section per pipeline. `queue_busy` carries

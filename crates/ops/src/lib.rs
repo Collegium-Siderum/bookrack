@@ -26,6 +26,7 @@
 //! surface.
 
 pub mod audit_overlay;
+pub mod diagnose;
 pub mod dto;
 pub mod error_class;
 pub mod input_error;

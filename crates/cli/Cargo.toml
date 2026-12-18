@@ -14,7 +14,6 @@ bookrack-config = { path = "../config" }
 bookrack-audit-profile.workspace = true
 bookrack-control-client = { path = "../control-client" }
 bookrack-core = { path = "../core" }
-bookrack-diagnose = { path = "../diagnose" }
 bookrack-mcp = { path = "../mcp" }
 bookrack-obs = { path = "../obs" }
 bookrack-ops = { path = "../ops" }

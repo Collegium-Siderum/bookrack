@@ -15,7 +15,6 @@ bookrack-control-client = { path = "../control-client" }
 bookrack-core = { path = "../core", features = ["schema"] }
 bookrack-corpus = { path = "../corpus" }
 bookrack-dbkit = { path = "../dbkit" }
-bookrack-diagnose = { path = "../diagnose" }
 bookrack-embed = { path = "../embed" }
 bookrack-rerank = { path = "../rerank" }
 bookrack-index-profile = { path = "../index-profile" }
@@ -26,7 +25,6 @@ bookrack-query = { path = "../query" }
 bookrack-cli-grammar = { path = "../cli-grammar" }
 bookrack-refs = { workspace = true }
 bookrack-session = { path = "../session" }
-bookrack-vectors = { path = "../vectors" }
 eyre.workspace = true
 # `wizard::WizardDriver` exposes async methods behind a dyn-safe trait.
 async-trait.workspace = true
@@ -80,6 +78,9 @@ bookrack-extract = { path = "../extract" }
 # Audit a fixture paper the way glean does, to seed a reviewable row.
 bookrack-metadata = { path = "../metadata" }
 bookrack-test-support.workspace = true
+# Open, fill, and read back fixture vector stores, and name the ANN
+# kinds and errors the profile checks report.
+bookrack-vectors = { path = "../vectors" }
 tempfile.workspace = true
 # Install a capturing subscriber around the error classifier, to assert
 # which of its exits leave a record on the daemon side.

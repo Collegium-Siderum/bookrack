@@ -339,7 +339,7 @@ async fn read_store_facts(corpus_db: &Path, lancedb_dir: &Path) -> Result<StoreF
 /// reader-version refusal — is `(None, Some(reason))` rather than
 /// posing as missing. A count failure on an open store stays
 /// best-effort.
-async fn read_current_chunk_count(lancedb_dir: &Path) -> (Option<usize>, Option<String>) {
+pub async fn read_current_chunk_count(lancedb_dir: &Path) -> (Option<usize>, Option<String>) {
     match ChunkReader::open(lancedb_dir).await {
         Ok(Some(store)) => (store.count_rows().await.ok(), None),
         Ok(None) => (None, None),
