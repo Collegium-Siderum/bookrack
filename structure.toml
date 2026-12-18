@@ -397,6 +397,38 @@ agreement = "divergent"
 exit = "one renderer takes the kind"
 
 [[parallel]]
+id = "cli-kind-verbs"
+summary = "command-line client bodies of the verbs served once per kind"
+sites = [
+  "crates/cli/src/cmd/cli_client/corpus.rs::run",
+  "crates/cli/src/cmd/cli_client/papers.rs::corpus",
+  "crates/cli/src/cmd/cli_client/vectors.rs::run",
+  "crates/cli/src/cmd/cli_client/papers.rs::vectors",
+  "crates/cli/src/cmd/cli_client/stamps.rs::run",
+  "crates/cli/src/cmd/cli_client/papers.rs::stamps",
+  "crates/cli/src/cmd/cli_client/remove.rs::run",
+  "crates/cli/src/cmd/cli_client/papers.rs::remove",
+  "crates/cli/src/cmd/cli_client/dryrun.rs::run",
+  "crates/cli/src/cmd/cli_client/papers.rs::dryrun",
+  "crates/cli/src/cmd/cli_client/metadata.rs::run",
+  "crates/cli/src/cmd/cli_client/papers.rs::metadata",
+  "crates/cli/src/cmd/cli_client/listing.rs::list",
+  "crates/cli/src/cmd/cli_client/papers.rs::list",
+  "crates/cli/src/cmd/cli_client/listing.rs::find",
+  "crates/cli/src/cmd/cli_client/papers.rs::find",
+  "crates/cli/src/cmd/cli_client/listing.rs::find_params",
+  "crates/cli/src/cmd/cli_client/papers.rs::find_params",
+  "crates/cli/src/cmd/cli_client/show.rs::run",
+  "crates/cli/src/cmd/cli_client/papers.rs::show",
+  "crates/cli/src/cmd/cli_client/ingest.rs::run",
+  "crates/cli/src/cmd/cli_client/papers.rs::glean",
+]
+reason = "transitional"
+detail = "the book-side list and find read either catalog under --scope, and show takes a typed id of any kind, where the paper verbs read papers alone; ingest hands a directory to the daemon to walk, glean walks it on the client and keeps .pdf files only"
+agreement = "divergent"
+exit = "the command surface takes the kind as an argument"
+
+[[parallel]]
 id = "pipeline-body-sample"
 summary = "body sample handed to the metadata audit"
 sites = [
@@ -548,6 +580,16 @@ sites = [
   "crates/cli-grammar/src/lib.rs::PapersVectorsAction",
   "crates/cli-grammar/src/lib.rs::WriteMetadataAction",
   "crates/cli-grammar/src/lib.rs::PapersMetadataAction",
+  "crates/cli-grammar/src/lib.rs::CorpusAction",
+  "crates/cli-grammar/src/lib.rs::PapersCorpusAction",
+  "crates/cli-grammar/src/lib.rs::StampsAction",
+  "crates/cli-grammar/src/lib.rs::PapersStampsAction",
+  "crates/cli-grammar/src/lib.rs::ListArgs",
+  "crates/cli-grammar/src/lib.rs::PapersListArgs",
+  "crates/cli-grammar/src/lib.rs::FindArgs",
+  "crates/cli-grammar/src/lib.rs::PapersFindArgs",
+  "crates/cli-grammar/src/lib.rs::IngestArgs",
+  "crates/cli-grammar/src/lib.rs::PapersIngestArgs",
 ]
 reason = "transitional"
 agreement = "unverified"

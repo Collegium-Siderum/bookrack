@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use super::helpers;
 use super::papers::format_paper_detail;
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(id: String, runtime_dir: Option<PathBuf>) -> Result<()> {
     let id = TypedItemId::from_str(&id).map_err(|err| BookrackCliError::ItemIdUnusable {
         problem: err.explain(),

@@ -11,6 +11,7 @@ use bookrack_cli::library_param::prepare;
 use super::helpers;
 use super::vectors::library_of;
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(action: StampsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     let StampsAction::Reconcile = action;
     let call = prepare("stamps.reconcile", Value::Null)?;

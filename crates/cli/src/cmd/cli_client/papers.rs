@@ -56,6 +56,7 @@ pub async fn run(
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn metadata(
     action: bookrack_cli_grammar::PapersMetadataAction,
     runtime_dir: Option<PathBuf>,
@@ -304,6 +305,7 @@ fn name_library(response: &Value, sentence: String) -> String {
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn dryrun(args: PapersDryrunArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let params = json!({
         "path": args.path,
@@ -316,6 +318,7 @@ async fn dryrun(args: PapersDryrunArgs, runtime_dir: Option<PathBuf>) -> Result<
     outcome.render(args.stdout)
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn corpus(action: PapersCorpusAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     match action {
         PapersCorpusAction::Rebuild {
@@ -358,6 +361,7 @@ async fn corpus(action: PapersCorpusAction, runtime_dir: Option<PathBuf>) -> Res
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     let runtime_dir = runtime_dir.as_deref();
     match action {
@@ -452,6 +456,7 @@ async fn vectors(action: PapersVectorsAction, runtime_dir: Option<PathBuf>) -> R
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn stamps(action: PapersStampsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     match action {
         PapersStampsAction::Reconcile => {
@@ -463,6 +468,7 @@ async fn stamps(action: PapersStampsAction, runtime_dir: Option<PathBuf>) -> Res
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn remove(args: PapersRemoveArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let call = prepare(
         "papers.remove",
@@ -484,6 +490,7 @@ async fn remove(args: PapersRemoveArgs, runtime_dir: Option<PathBuf>) -> Result<
     .await
 }
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn glean(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let label_owned = args
         .path
@@ -549,6 +556,7 @@ pub async fn glean(args: PapersIngestArgs, runtime_dir: Option<PathBuf>) -> Resu
     job_wait::finalize(end, "ingest", "Ingested", &label_owned)
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn list(args: PapersListArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let params = json!({
         "limit": args.limit,
@@ -561,6 +569,7 @@ async fn list(args: PapersListArgs, runtime_dir: Option<PathBuf>) -> Result<()> 
     Ok(())
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn find(args: PapersFindArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let call = prepare("library.find_papers", find_params(&args))?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
@@ -571,6 +580,7 @@ async fn find(args: PapersFindArgs, runtime_dir: Option<PathBuf>) -> Result<()> 
 
 /// The `library.find_papers` parameters one invocation of `papers
 /// find` sends.
+// Parallel implementation: cli-kind-verbs.
 fn find_params(args: &PapersFindArgs) -> Value {
     let mut params = json!({
         "title_substring": args.title.substring(),
@@ -594,6 +604,7 @@ fn find_params(args: &PapersFindArgs) -> Value {
     params
 }
 
+// Parallel implementation: cli-kind-verbs.
 async fn show(intake_id: i64, runtime_dir: Option<PathBuf>) -> Result<()> {
     let call = prepare("library.show_paper", json!({ "intake_id": intake_id }))?;
     let library = call.library().map(String::from);

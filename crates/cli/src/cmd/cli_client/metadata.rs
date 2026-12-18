@@ -13,6 +13,7 @@ use bookrack_cli::library_param::prepare;
 use super::helpers;
 use super::vectors::library_of;
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(
     action: WriteMetadataAction,
     runtime_dir: Option<PathBuf>,

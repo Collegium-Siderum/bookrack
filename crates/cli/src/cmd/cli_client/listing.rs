@@ -80,6 +80,7 @@ fn sides(scope: Scope) -> &'static [Side] {
     }
 }
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn list(args: ListArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let params = page_params(args.limit, args.offset);
     let mut calls: Vec<(&Side, PreparedCall)> = Vec::new();
@@ -89,6 +90,7 @@ pub async fn list(args: ListArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     read_sides(calls, runtime_dir).await
 }
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn find(args: FindArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let scope = args.scope;
     // Before the connection, not merely before the call: an invocation
@@ -323,6 +325,7 @@ fn refuse_filters_off_their_side(scope: Scope, args: &FindArgs) -> Result<(), Bo
 /// means a side would silently ignore a field it does not carry, and
 /// the invocation would come back with an unfiltered page rather than
 /// an error.
+// Parallel implementation: cli-kind-verbs.
 fn find_params(kind: ItemKind, args: &FindArgs) -> Value {
     let mut params = Map::new();
     let mut put = |key: &str, value: Option<&str>| {

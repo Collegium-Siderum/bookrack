@@ -16,6 +16,7 @@ use bookrack_cli::library_param::prepare;
 
 use super::helpers;
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(action: CorpusAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     let CorpusAction::Rebuild {
         include_vectors,

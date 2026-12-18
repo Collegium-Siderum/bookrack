@@ -13,6 +13,7 @@ use bookrack_cli::library_param::prepare;
 use super::helpers;
 use super::helpers::DestructivePrompt;
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(action: WriteVectorsAction, runtime_dir: Option<PathBuf>) -> Result<()> {
     let runtime_dir = runtime_dir.as_deref();
     match action {

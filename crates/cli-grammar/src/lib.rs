@@ -241,6 +241,7 @@ impl std::fmt::Display for RetryStateFilter {
 ///
 /// Two forms share the command: a source file or directory named by
 /// `<PATH>`, or a rule file named by `--rule`. Exactly one is given.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 #[command(group(
     clap::ArgGroup::new("ingest_input")
@@ -792,6 +793,7 @@ pub enum WriteVectorsAction {
 }
 
 /// Corpus-side write commands.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum CorpusAction {
     /// Rebuild `corpus.db` from the v1 extraction envelopes.
@@ -860,6 +862,7 @@ pub enum RpcAction {
 ///
 /// Prefer `bookrack index-profile apply`; this namespace is the
 /// low-level escape hatch.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum StampsAction {
     /// Probe the embedder and stamp `corpus.db`'s `index_meta`.
@@ -1238,6 +1241,7 @@ pub enum PapersMetadataAction {
 }
 
 /// Paper-side corpus write commands. Peer of [`CorpusAction`].
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum PapersCorpusAction {
     /// Rebuild `papers_corpus.db` from the v1 extraction envelopes
@@ -1379,6 +1383,7 @@ pub enum PapersVectorsAction {
 ///
 /// Prefer `bookrack index-profile apply`; this namespace is the
 /// low-level escape hatch.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Subcommand, Debug)]
 pub enum PapersStampsAction {
     /// Probe the embedder for its vector dimension and write the
@@ -1417,6 +1422,7 @@ pub struct PapersDryrunArgs {
 /// Positional + flag bundle for `glean`. Mirrors [`IngestArgs`] for the
 /// paper pipeline.
 /// `--priority` controls the queue priority of the resulting job.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct PapersIngestArgs {
     /// Source file, or a directory the ingest walks recursively (with
@@ -1477,6 +1483,7 @@ impl std::fmt::Display for Scope {
 }
 
 /// Side selection and pagination for `bookrack list`.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ListArgs {
     /// Which catalogs to browse.
@@ -1553,6 +1560,7 @@ impl TitleFilter {
 /// `--categories` has no flag: the dimension is empty on every real
 /// library, and a filter that always matches nothing is worse in help
 /// than absent.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 pub struct FindArgs {
     /// Which catalogs to search. Defaults to both.
@@ -1605,6 +1613,7 @@ pub struct FindArgs {
 }
 
 /// Pagination bundle for `papers list`.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 pub struct PapersListArgs {
     /// Maximum number of papers in this page. Server-side cap applies.
@@ -1618,6 +1627,7 @@ pub struct PapersListArgs {
 /// Filter bundle for `papers find`. Each flag maps to one filter
 /// column on the paper catalog; pass any combination. The title filter
 /// is also taken positionally.
+// Parallel implementation: clap-paired-args.
 #[derive(clap::Args, Debug, Clone)]
 pub struct PapersFindArgs {
     #[command(flatten)]

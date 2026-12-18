@@ -16,6 +16,7 @@ use bookrack_cli::library_param::prepare;
 
 use super::helpers;
 
+// Parallel implementation: cli-kind-verbs.
 pub async fn run(args: RemoveArgs, runtime_dir: Option<PathBuf>) -> Result<()> {
     let call = prepare(
         "remove",
