@@ -25,8 +25,7 @@ pub struct ReconcileParams {
 
 /// `stamps.reconcile`: the book corpus.
 pub async fn reconcile(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: ReconcileParams = parse_params(params, "stamps.reconcile")?;
-    reconcile_kind(ctx, ItemKind::Book, "stamps.reconcile", parsed.library).await
+    reconcile_kind(params, ctx, ItemKind::Book, "stamps.reconcile").await
 }
 
 /// `papers.stamps_reconcile`: the paper corpus.
@@ -34,22 +33,18 @@ pub async fn papers_reconcile(
     params: &Option<Value>,
     ctx: &MethodContext,
 ) -> Result<Value, RpcError> {
-    let parsed: ReconcileParams = parse_params(params, "papers.stamps.reconcile")?;
-    reconcile_kind(
-        ctx,
-        ItemKind::Paper,
-        "papers.stamps_reconcile",
-        parsed.library,
-    )
-    .await
+    reconcile_kind(params, ctx, ItemKind::Paper, "papers.stamps_reconcile").await
 }
 
+/// The body both methods share. `method` is the name the call was
+/// served as; a params refusal and a failure are worded with it.
 async fn reconcile_kind(
+    params: &Option<Value>,
     ctx: &MethodContext,
     kind: ItemKind,
     method: &'static str,
-    library: String,
 ) -> Result<Value, RpcError> {
+    let ReconcileParams { library } = parse_params(params, method)?;
     let handle = ctx.registry.get(library.as_str()).map_err(registry_err)?;
     let cfg = handle.cfg_arc();
     let daemon = std::sync::Arc::clone(&ctx.daemon_config);

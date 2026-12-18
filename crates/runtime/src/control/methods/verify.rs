@@ -45,15 +45,7 @@ pub struct VerifyParams {
 
 /// Adapter to the uniform dispatch signature.
 pub async fn run_rpc(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
-    let parsed: VerifyParams = match params {
-        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
-            RpcError::new(
-                crate::control::jsonrpc::INVALID_PARAMS,
-                format!("invalid verify params: {e}"),
-            )
-        })?,
-        _ => VerifyParams::default(),
-    };
+    let parsed: VerifyParams = super::parse_params(params, "verify.run")?;
     run(parsed.library.as_str(), ctx).await
 }
 

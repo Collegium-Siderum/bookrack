@@ -1155,6 +1155,65 @@ mod tests {
         assert!(sink.take_started().is_empty());
     }
 
+    /// Params a method cannot read are refused as invalid params under
+    /// the name the method was served as. A routed method is sent its
+    /// library named by a number, which the routing check lets through to
+    /// the method's own parse; every other method is sent a string, and a
+    /// method that reads no params answers it and is passed over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unreadable_params_are_refused_under_the_served_method_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_method_context_with(
+            dir.path(),
+            Some("alpha"),
+            Arc::new(RecordingSink::default()),
+            true,
+        );
+        let mut misnamed = Vec::new();
+        let mut refused = 0;
+        for sig in method_signatures() {
+            let routed = sig.selection == "routed";
+            let params = match sig.library_key.filter(|_| routed) {
+                Some(key) => {
+                    let mut params = serde_json::Map::new();
+                    params.insert(key.to_string(), json!(5));
+                    Value::Object(params)
+                }
+                None if routed => panic!("{}: a routed method takes a library", sig.name),
+                None => json!("unreadable"),
+            };
+            let req = Request {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: sig.name.to_string(),
+                params: Some(params),
+            };
+
+            let err = match dispatch(&req, &ctx).await {
+                Err(err) => err,
+                Ok(_) if routed => panic!("{}: a library named by a number was accepted", sig.name),
+                Ok(_) => continue,
+            };
+            if !routed && err.code != INVALID_PARAMS {
+                continue;
+            }
+            refused += 1;
+            if err.code != INVALID_PARAMS
+                || !err
+                    .message
+                    .starts_with(&format!("invalid {} params:", sig.name))
+            {
+                misnamed.push(format!("{}: {} {}", sig.name, err.code, err.message));
+            }
+        }
+        assert!(refused > 0, "no method refused its params");
+        assert!(
+            misnamed.is_empty(),
+            "refused under another name or code:\n{}",
+            misnamed.join("\n")
+        );
+    }
+
     #[test]
     fn queue_bound_method_set_matches_dispatch_table() {
         for name in [

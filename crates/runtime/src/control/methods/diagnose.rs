@@ -35,8 +35,9 @@ fn default_days() -> u32 {
 
 pub async fn run(params: &Option<Value>, ctx: &MethodContext) -> Result<Value, RpcError> {
     let parsed: DiagnoseRunParams = match params {
-        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-            .map_err(|e| RpcError::new(INVALID_PARAMS, format!("diagnose.run params: {e}")))?,
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
+            RpcError::new(INVALID_PARAMS, format!("invalid diagnose.run params: {e}"))
+        })?,
         _ => DiagnoseRunParams {
             library: String::new(),
             out: None,

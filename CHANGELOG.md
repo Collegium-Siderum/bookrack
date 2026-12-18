@@ -928,6 +928,13 @@ release workflow extracts the matching section verbatim from this file.
 
 ### Fixed
 
+- **A control-plane call with params it cannot read names the method
+  called.** The `-32602` refusal read `invalid papers.stamps.reconcile
+  params` for `papers.stamps_reconcile` and `invalid verify params` for
+  `verify.run`, and `library.create`, `library.fork`, `library.mount`,
+  `library.unmount`, and `diagnose.run` dropped the word `invalid`.
+  Every method now answers `invalid <method> params: ...` with its own
+  name.
 - **A paper's failures leave the trace a book's do.** Three paper paths
   recorded less than their book counterparts. A `papers vectors
   reembed` or `papers vectors reset` that failed on a paper wrote an
