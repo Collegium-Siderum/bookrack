@@ -728,6 +728,35 @@ async fn jobs_against_a_skipped_library_fail_at_bring_up() -> Result<()> {
     stop(runtime).await
 }
 
+/// Bring-up saves the rows it failed against a skipped library itself,
+/// with no unnamed row failed beside them and no queue worker to save
+/// the document later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_failed_at_bring_up_are_saved_without_a_worker() -> Result<()> {
+    let sandbox = world();
+    let alpha = sandbox.data_root("alpha-root");
+    let beta = sandbox.data_root("beta-root");
+    sandbox.write_registry_entries(&[("alpha", alpha.as_path()), ("beta", beta.as_path())]);
+    break_catalog(&beta);
+    let beta_pending = "11000000-0000-7000-8000-000000000009";
+    let alpha_pending = "12000000-0000-7000-8000-00000000000a";
+    seed_queue(vec![
+        unnamed_row(beta_pending, "beta", "pending"),
+        unnamed_row(alpha_pending, "alpha", "pending"),
+    ])?;
+    let runtime_root = tempfile::tempdir()?;
+
+    let runtime = start(runtime_root.path(), false).await?;
+    let on_disk: QueueState = serde_json::from_str(&std::fs::read_to_string(queue_path()?)?)?;
+    assert_eq!(
+        job(&on_disk, beta_pending).state,
+        JobState::Failed,
+        "the failure bring-up recorded is saved"
+    );
+    assert_eq!(job(&on_disk, alpha_pending).state, JobState::Pending);
+    stop(runtime).await
+}
+
 /// A retry leaves a row bring-up failed against a skipped library as
 /// bring-up wrote it: a state retry holds it and says so, and a retry
 /// naming it is refused with the mount step, while a row against a

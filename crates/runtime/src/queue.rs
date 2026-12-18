@@ -2644,6 +2644,87 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 
+    /// Each job the worker finishes leaves one INFO event on the log
+    /// stream, the channel `logs --follow` reads: the job's short id,
+    /// its file, and how it ended, with a failure's message.
+    #[tokio::test]
+    async fn worker_loop_logs_one_outcome_line_per_job() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let logs = bookrack_obs::LogStreamHandle::new(64, 64);
+        let subscriber = tracing_subscriber::Registry::default()
+            .with(bookrack_obs::BroadcastLayer::new(logs.clone()));
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut initial = QueueState::default();
+        let ids = enqueue_files(
+            &mut initial,
+            &[
+                PathBuf::from("/tmp/kept.epub"),
+                PathBuf::from("/tmp/broken.epub"),
+            ],
+            "default",
+            ItemKind::Book,
+            Priority::Normal,
+            false,
+            None,
+        );
+        let state = Arc::new(Mutex::new(initial));
+        let (tx, rx) = broadcast::channel::<()>(2);
+        let handle = tokio::spawn(worker_loop(
+            path,
+            Arc::clone(&state),
+            rx,
+            |job: QueueJob| async move {
+                if job.source_path() == Some(Path::new("/tmp/broken.epub")) {
+                    Err(JobError::Book(JobFailure::text("no body blocks")))
+                } else {
+                    Ok::<JobOutcome, JobError>(JobSuccess::done().into_outcome())
+                }
+            },
+            EventStreamHandle::default(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let finished = {
+                let guard = state.lock().unwrap();
+                guard.jobs.iter().all(|j| j.finished_at.is_some())
+            };
+            if finished {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker did not finish both jobs within 3 s"
+            );
+        }
+        tx.send(()).expect("send shutdown");
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+
+        let lines: Vec<_> = logs
+            .tail(64)
+            .into_iter()
+            .filter(|event| event.message.starts_with("queue: "))
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (id, file, ending) in [
+            (&ids[0], "kept.epub", "done"),
+            (&ids[1], "broken.epub", "failed: no body blocks"),
+        ] {
+            let line = lines
+                .iter()
+                .find(|event| event.message.contains(file))
+                .unwrap_or_else(|| panic!("no outcome line for {file}: {lines:?}"));
+            let short: String = id.chars().take(8).collect();
+            assert_eq!(line.level, "INFO", "{line:?}");
+            assert!(line.message.contains(&short), "{line:?}");
+            assert!(line.message.ends_with(ending), "{line:?}");
+        }
+    }
+
     #[tokio::test]
     async fn worker_loop_publishes_no_tick_when_persist_fails() {
         use crate::control::events::{DaemonState, DaemonStateFlag};
