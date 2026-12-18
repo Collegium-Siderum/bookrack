@@ -638,6 +638,7 @@ async fn a_reconcile_meeting_another_chunk_stamp_names_its_pipelines_reset(
     )
     .await?;
 
+    assert_eq!(err["code"], json!(-32018), "{}: {err}", side.reconcile);
     let hint = err["data"]["hint"].as_str().unwrap_or_default();
     let (own, other) = match side.kind {
         bookrack_core::ItemKind::Paper => (

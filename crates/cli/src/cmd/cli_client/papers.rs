@@ -456,7 +456,7 @@ async fn stamps(action: PapersStampsAction, runtime_dir: Option<PathBuf>) -> Res
     match action {
         PapersStampsAction::Reconcile => {
             let call = prepare("papers.stamps_reconcile", json!({}))?;
-            let reply = helpers::send(runtime_dir.as_deref(), call).await?;
+            let reply = helpers::send_queued(runtime_dir.as_deref(), call).await?;
             helpers::emit_outcome(&reply, super::stamps::reconcile_sentence(&reply));
             Ok(())
         }

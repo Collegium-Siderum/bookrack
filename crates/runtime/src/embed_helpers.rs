@@ -61,8 +61,11 @@ pub async fn checked_embedder(
 }
 
 /// The embedders a maintenance job on `cfg`'s library writes with:
-/// [`effective_embedder`] for a re-embed, [`checked_embedder`] for a
-/// reset, each resolved when the job asks for it.
+/// the configuration [`crate::profile::effective_embed_config`] reads
+/// and a client from [`embedder`] — together, [`effective_embedder`] —
+/// for a re-embed, a corpus rebuild, and a stamps reconcile, and
+/// [`checked_embedder`] for a reset, each resolved when the job asks
+/// for it.
 pub struct JobEmbedders<'a> {
     /// The library the job runs on.
     pub cfg: &'a Config,
@@ -73,8 +76,12 @@ pub struct JobEmbedders<'a> {
 impl bookrack_ops::pipeline::maintenance::MaintenanceEmbedders for JobEmbedders<'_> {
     type Client = OllamaEmbedClient;
 
-    fn resolve(&self) -> Result<(EmbedConfig, OllamaEmbedClient)> {
-        effective_embedder(self.cfg, self.daemon)
+    fn config(&self) -> Result<EmbedConfig> {
+        crate::profile::effective_embed_config(self.cfg, self.daemon)
+    }
+
+    fn client(&self, config: &EmbedConfig) -> Result<OllamaEmbedClient> {
+        embedder(config)
     }
 
     async fn resolve_checked(&self) -> Result<(EmbedConfig, OllamaEmbedClient)> {

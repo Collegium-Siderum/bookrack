@@ -92,6 +92,8 @@ pub(crate) fn job_result(report: &MaintenanceReport, library: &str) -> Result<Va
                 "skipped_empty": report.skipped_empty,
             })
         }
+        MaintenanceReport::CorpusRebuild(outcome) => super::corpus::execute_reply(outcome),
+        MaintenanceReport::StampsReconcile(report) => ok_reply(report)?,
     };
     Ok(name_the_library(reply, library))
 }

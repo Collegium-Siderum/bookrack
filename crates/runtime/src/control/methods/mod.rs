@@ -1104,17 +1104,29 @@ mod tests {
             .expect("chunk table");
 
         // The write's own outcome does not matter here: the session it
-        // runs in opens before the body asks for an embedder.
-        assert_eq!(kind_of("stamps.reconcile"), "write");
-        let reconcile = Request {
+        // runs in opens before the removal looks for the intake.
+        assert_eq!(kind_of("remove"), "write");
+        let plan_id = ctx
+            .plan_registry
+            .register(
+                "remove",
+                "alpha",
+                &json!({ "intake_id": 1, "fingerprint": "unseen" }),
+            )
+            .expect("register a removal plan");
+        let remove = Request {
             jsonrpc: "2.0".to_string(),
             id: Some(json!(1)),
-            method: "stamps.reconcile".to_string(),
-            params: Some(json!({ "library": "alpha" })),
+            method: "remove".to_string(),
+            params: Some(json!({
+                "library": "alpha",
+                "plan_id": plan_id.as_str(),
+                "yes": true,
+            })),
         };
-        let _ = dispatch(&reconcile, &ctx).await;
+        let _ = dispatch(&remove, &ctx).await;
         let started = sink.take_started();
-        assert_eq!(started.len(), 1, "stamps.reconcile opened {started:?}");
+        assert_eq!(started.len(), 1, "remove opened {started:?}");
 
         let queued = |ctx: &MethodContext| {
             let state = ctx.queue_state.lock().unwrap();
@@ -1128,9 +1140,12 @@ mod tests {
         )
         .await;
         assert_eq!(queued(&ctx), (1, false), "vectors.drop queues one job");
+        assert_eq!(kind_of("stamps.reconcile"), "write");
+        call(&ctx, "stamps.reconcile", json!({ "library": "alpha" })).await;
+        assert_eq!(queued(&ctx), (2, false), "stamps.reconcile queues one job");
         assert_eq!(kind_of("queue.pause"), "write");
         call(&ctx, "queue.pause", Value::Null).await;
-        assert_eq!(queued(&ctx), (1, true), "queue.pause pauses the queue");
+        assert_eq!(queued(&ctx), (2, true), "queue.pause pauses the queue");
         assert!(ctx.queue_paused.load(std::sync::atomic::Ordering::SeqCst));
         for (method, file) in [("ingest.submit", "book.txt"), ("glean.submit", "paper.pdf")] {
             assert_eq!(kind_of(method), "write");

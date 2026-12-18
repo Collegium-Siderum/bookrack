@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use eyre::{Result, eyre};
 use serde_json::json;
 
-use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send};
+use crate::common::{LIBRARY, build_opts, connect, join_with_deadline, recv, send, settle};
 use bookrack_test_support::{ProcessEnv, process_env};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -159,6 +159,7 @@ async fn papers_maintenance_methods_are_dispatched_and_callable_on_empty_library
         });
         send(&mut w, &serde_json::to_string(&req)?).await?;
         let resp = recv(&mut reader).await?;
+        let resp = settle(&mut reader, &mut w, resp).await?;
         assert_eq!(
             resp["result"]["rebuilt"],
             json!([]),

@@ -6,15 +6,17 @@
 //! their paper-side peers, called with `dry_run = true` — take no write
 //! session: each answers while another write holds the daemon's write
 //! mutex, pauses no MCP write tool, and publishes no `library.changed`.
-//! The execute leg minted from the same plan is the write, and it still
-//! pauses MCP and announces.
+//! The execute leg minted from the same plan is the write, and it
+//! announces: a removal runs on the call and pauses MCP around itself,
+//! while a re-embed or a rebuild runs as a queue job, which pauses
+//! nothing.
 //!
 //! Nothing holds a plan's target still between the two legs. What keeps
 //! an execute leg off a target that moved is its own check before it
 //! writes: a removal whose intake changed since the dry run is refused
 //! with `-32016`, and a re-embed or a rebuild whose pinned intake left
-//! the states it acts on is refused with `-32602`. Either way the item
-//! stays where it was.
+//! the states it acts on fails its job with `-32602`. Either way the
+//! item stays where it was.
 //!
 //! The embedder probe daemon bring-up performs, and the ingests the
 //! drift test runs, are answered by `bookrack_test_support::EmbedStub`,
@@ -232,8 +234,9 @@ async fn the_dry_run_legs_answer_while_a_write_holds_the_mutex() -> Result<()> {
 
 /// The six dry-run legs, then the execute leg of the empty rebuild plan
 /// one of them minted. On the event stream the dry runs leave nothing:
-/// the first `library.changed` belongs to the execute leg, and the only
-/// `mcp.availability` frame before it is the execute leg's own pause.
+/// the first `library.changed` belongs to the job the execute leg
+/// queued, and no `mcp.availability` frame comes before it, since the
+/// job pauses nothing either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dry_run_leg_pauses_nothing_and_announces_no_change() -> Result<()> {
     let roots = world();
@@ -298,10 +301,10 @@ async fn a_dry_run_leg_pauses_nothing_and_announces_no_change() -> Result<()> {
         };
         assert_eq!(
             availability,
-            vec![true],
+            Vec::<bool>::new(),
             "no dry-run leg may pause MCP, and the first library.changed must belong to \
-             the execute leg; the mcp.availability frames before it were {availability:?} \
-             and the event carried {changed}",
+             the execute leg's job; the mcp.availability frames before it were \
+             {availability:?} and the event carried {changed}",
         );
         assert_eq!(changed["library"], json!(LIBRARY), "{changed}");
 

@@ -6,15 +6,18 @@
 //! time beside the ingests and gleans it also runs.
 //!
 //! A job is a [`bookrack_core::queue::JobOp`] other than an ingest. What
-//! it needs from its host is an embedder for the operations that write
-//! vectors ([`MaintenanceEmbedders`]); what it gives back is the report
-//! of the pipeline entry it ran ([`MaintenanceReport`]).
+//! it needs from its host is the library's embedding configuration and
+//! an embedder for the operations that stamp or write vectors
+//! ([`MaintenanceEmbedders`]); what it gives back is the report of the
+//! pipeline entry it ran ([`MaintenanceReport`]).
 
 use std::future::Future;
 
 use bookrack_config::EmbedConfig;
 use bookrack_embed::Embedder;
 
+use crate::pipeline::common::stamps::StampsReconcileReport;
+use crate::pipeline::rebuild::ExecuteRebuildOutcome;
 use crate::pipeline::reembed::ReembedReport;
 use crate::pipeline::reset::VectorsResetReport;
 use crate::pipeline::vectors::{AnnDropReport, AnnRebuildReport};
@@ -29,9 +32,20 @@ pub trait MaintenanceEmbedders {
     /// The client the embedder resolves to.
     type Client: Embedder;
 
+    /// The embedding configuration the library declares: what a corpus
+    /// rebuild stamps the corpus with.
+    fn config(&self) -> eyre::Result<EmbedConfig>;
+
+    /// A client for `config`.
+    fn client(&self, config: &EmbedConfig) -> eyre::Result<Self::Client>;
+
     /// The embedding configuration and a client for it: what a
-    /// re-embed writes with.
-    fn resolve(&self) -> eyre::Result<(EmbedConfig, Self::Client)>;
+    /// re-embed writes with, and what a stamps reconcile probes.
+    fn resolve(&self) -> eyre::Result<(EmbedConfig, Self::Client)> {
+        let config = self.config()?;
+        let client = self.client(&config)?;
+        Ok((config, client))
+    }
 
     /// The embedding configuration and a client for it, once the
     /// backend's output dimension has been checked against the one the
@@ -51,4 +65,8 @@ pub enum MaintenanceReport {
     VectorsReembed(ReembedReport),
     /// [`crate::pipeline::reset::execute_reset`].
     VectorsReset(VectorsResetReport),
+    /// [`crate::pipeline::rebuild::execute_rebuild_from_plan`].
+    CorpusRebuild(ExecuteRebuildOutcome),
+    /// [`crate::pipeline::common::stamps::reconcile_stamps`].
+    StampsReconcile(StampsReconcileReport),
 }

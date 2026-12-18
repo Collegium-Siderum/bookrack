@@ -1069,18 +1069,30 @@ entry.
     model that goes missing mid-pass is `-32602` too — only the rerun
     step in the hint does.
 - `corpus.rebuild` — `{ include_vectors?, book?, stale_only?, dry_run?,
-  yes?, library }`.
-- `stamps.reconcile` — `{ library }` → `{ ok: true, embed_model,
-  vector_dim, chunk_version, normalize_version, library }`; stamps a
-  corpus that carries no index stamps with this build's values, or
-  confirms the ones it carries, and reports them. A corpus stamped
-  with other values is refused with the `-32018` of the mismatch and
-  left as it was: the stamps are not rewritten.
+  yes?, library }`. The execute leg queues the rebuild as a
+  maintenance job on the book side and answers as `vectors.*` do, with
+  the same refusal while the queue is paused. The job's `result`,
+  beside `library`, is `{ rebuilt, missing_envelope, mismatched,
+  failed }`, the intakes of the plan by what became of them (`failed`
+  as `{ intake_id, error }`), then the step that followed: without
+  `include_vectors`, `stamped_from_existing_chunks`, whether the corpus
+  was stamped from the chunks the vector store holds; with it,
+  `reembedded_intakes` and `reembedded_chunks`.
+- `stamps.reconcile` — `{ library }`, queued as a maintenance job on
+  the book side like `vectors.*`; the job's `result` is `{ ok: true,
+  embed_model, vector_dim, chunk_version, normalize_version, library }`.
+  It stamps a corpus that carries no index stamps with this build's
+  values, or confirms the ones it carries, and reports them. A corpus
+  stamped with other values fails the job with the `-32018` of the
+  mismatch, whose hint names the book side's repair, and is left as
+  it was: the stamps are not rewritten.
 - `papers.corpus_rebuild` —
   `{ include_vectors?, paper?, stale_only?, dry_run?, yes? }`. Peer of
   `corpus.rebuild` for the paper pipeline; reconstructs
   `papers_corpus.db` from envelopes in `papers_dir` and reseats each
-  abstract leaf from `node_publication_attrs`.
+  abstract leaf from `node_publication_attrs`. Its execute leg queues
+  a maintenance job on the paper side and reports in the shape of its
+  peer.
 - `papers.vectors_rebuild` / `papers.vectors_reembed` /
   `papers.vectors_reset` / `papers.vectors_drop` — peers of
   `vectors.*` against `lancedb_papers`. Same param shapes; the
@@ -1090,9 +1102,10 @@ entry.
   maintenance job on the paper side, answers as its book-side peer
   does, and reports in the shape of its peer.
 - `papers.stamps_reconcile` — `{ library }`; peer of
-  `stamps.reconcile` against `papers_corpus.db`, with the same
-  refusal of a corpus stamped with other values, replying in the
-  shape of `stamps.reconcile`.
+  `stamps.reconcile` against `papers_corpus.db`, queued on the paper
+  side, with the same refusal of a corpus stamped with other values,
+  whose hint names the paper side's repair, and reporting in the shape
+  of `stamps.reconcile`.
 - `papers.dryrun` — `{ path, out?, no_chunk?, library }`. Peer of `dryrun` for
   the paper pipeline; writes a paper-shaped JSONL plus a summary
   sidecar under `<data_root>/dryruns/dryrun-paper-...`. Reports
@@ -1261,8 +1274,9 @@ Every write command takes the runtime-wide write mutex on entry; a
 second concurrent write returns `-32001 busy`. The queue worker does
 not take the mutex: a write command runs alongside a queue job (see
 `working` under the `daemon.state` event). The vector writes —
-`vectors.*` and `papers.vectors_*` — are queue jobs themselves: their
-execute calls take no mutex and answer once the job is queued. The dry-run legs — the
+`vectors.*` and `papers.vectors_*` — the corpus rebuilds, and the
+stamps reconciles are queue jobs themselves: their execute calls take
+no mutex and answer once the job is queued. The dry-run legs — the
 `dry_run` legs of `remove`, `papers.remove`, `corpus.rebuild`,
 `papers.corpus_rebuild`, `vectors.reembed` and
 `papers.vectors_reembed` — are reads and take no mutex: each answers
@@ -1279,10 +1293,10 @@ before it writes, and refuses one that moved:
   is `-32016`, and nothing is deleted.
 - A rebuild (`corpus.rebuild`, `papers.corpus_rebuild`) requires every
   pinned intake to be in the catalog still, at `extracted`,
-  `dedup_hold`, or `embedded`. One that is not is `-32602`, and nothing
-  is rebuilt. An intake whose envelope went missing or no longer
-  matches its source hash is reported in `missing_envelope` or
-  `mismatched` instead.
+  `dedup_hold`, or `embedded`, when its job runs. One that is not fails
+  the job with `-32602`, and nothing is rebuilt. An intake whose
+  envelope went missing or no longer matches its source hash is
+  reported in `missing_envelope` or `mismatched` instead.
 - A re-embed (`vectors.reembed`, `papers.vectors_reembed`) requires
   every pinned intake to be at `embedded` still when its job runs. One
   that is not fails the job with `-32602`, and no vector is written.

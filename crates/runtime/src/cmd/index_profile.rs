@@ -916,7 +916,7 @@ fn queue_busy_note(busy: u32) -> Option<String> {
             "note: the daemon queue has {busy} job(s) pending or running; apply queues each \
              index action at normal priority, after the running job and every pending high- \
              or normal-priority one and ahead of the low-priority ones, and waits for it to \
-             finish. A stamps reconcile runs at once, alongside them."
+             finish."
         )
     })
 }
@@ -977,6 +977,7 @@ mod tests {
         assert!(note.contains("at normal priority"), "{note}");
         assert!(note.contains("ahead of the low-priority ones"), "{note}");
         assert!(!note.contains("runs its actions now"), "{note}");
+        assert!(!note.contains("at once"), "{note}");
     }
 
     #[test]

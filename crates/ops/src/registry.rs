@@ -569,8 +569,10 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
     /// intake lock of that side, as an ingest or a glean of the same
     /// side does, and leaves the registry's write mutex alone, so the
     /// curation writes the mutex serializes keep answering while it
-    /// runs. `embedders` is asked for a client only by the operations
-    /// that write vectors, when they reach the point of embedding.
+    /// runs. `embedders` is asked for the embedding configuration only
+    /// by the operations that stamp or write vectors, and for a client
+    /// only by those that call the embedder, when they reach that
+    /// point.
     ///
     /// The session rebinds the side's warm vector store before it ends,
     /// so a search after the job reads the store the job left: a reset
@@ -621,6 +623,23 @@ impl<E: Embedder + Send + Sync + 'static> LibraryHandle<E> {
                     JobOp::VectorsReset(job) => MaintenanceReport::VectorsReset(
                         crate::pipeline::reset::execute_reset(&cfg, kind, job.resume, || {
                             embedders.resolve_checked()
+                        })
+                        .await?,
+                    ),
+                    JobOp::CorpusRebuild(job) => MaintenanceReport::CorpusRebuild(
+                        crate::pipeline::rebuild::execute_rebuild_from_plan(
+                            &cfg,
+                            kind,
+                            &job.pinned_ids,
+                            job.include_vectors,
+                            || embedders.config(),
+                            |config| embedders.client(config),
+                        )
+                        .await?,
+                    ),
+                    JobOp::StampsReconcile => MaintenanceReport::StampsReconcile(
+                        crate::pipeline::common::stamps::reconcile_stamps(&cfg, kind, || {
+                            embedders.resolve()
                         })
                         .await?,
                     ),

@@ -15,7 +15,7 @@ pub async fn run(action: StampsAction, runtime_dir: Option<PathBuf>) -> Result<(
     let StampsAction::Reconcile = action;
     let call = prepare("stamps.reconcile", Value::Null)?;
     let client = helpers::connect(runtime_dir.as_deref()).await?;
-    let reply = helpers::call_with_progress_value(client, call).await?;
+    let reply = helpers::call_queued(client, call).await?;
     helpers::emit_outcome(&reply, reconcile_sentence(&reply));
     Ok(())
 }

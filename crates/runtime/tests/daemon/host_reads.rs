@@ -7,12 +7,12 @@
 //! `mcp.availability` pair for every session the daemon opens. Every
 //! row of the host table declared `read` is called on a live daemon,
 //! and one write closes the walk: a dry run, which opens no session
-//! either, and the execute leg of the plan it mints, whose
-//! `library.changed` marks the end. The only `mcp.availability` frame
-//! before it must be that execute leg's own pause. The
-//! queue as `queue.list` reports it before the walk must equal the
-//! queue after it. The one `stream` row is the subscription the
-//! observer itself holds.
+//! either, and the execute leg of the plan it mints, which queues a
+//! job whose `library.changed` marks the end. The job runs in an intake
+//! session, which pauses nothing, so no `mcp.availability` frame may
+//! come before it. The queue as `queue.list` reports it before the walk
+//! must equal the queue after it. The one `stream` row is the
+//! subscription the observer itself holds.
 //!
 //! The diagnostics among the reads gather the registry and the daemon's
 //! state directory, which `ProcessEnv::daemon()` points into the
@@ -186,9 +186,8 @@ async fn every_host_read_opens_no_write_session_and_leaves_the_queue() -> Result
         }
         assert_eq!(
             availability,
-            vec![true],
-            "the closing write's execute leg is the only session; a read among {reads:?} \
-             or the dry run before it opened another",
+            Vec::<bool>::new(),
+            "a read among {reads:?} or the dry run before the closing write opened a session",
         );
 
         send(

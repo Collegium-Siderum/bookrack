@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The vector maintenance writes run on the queue worker, one job at a
-//! time with the ingests and gleans it also runs.
+//! The maintenance writes — the vector writes, the corpus rebuild, and
+//! the stamps reconcile — run on the queue worker, one job at a time
+//! with the ingests and gleans it also runs.
 //!
 //! Each test holds the first write mid-embed on the shared stub's hold
 //! switch — its text carries `EmbedStub::HOLD_MARKER` — and sends the
@@ -28,6 +29,7 @@ use bookrack_corpus::{
 use bookrack_test_support::tool::sig::sha256_file;
 use bookrack_test_support::{EmbedStub, HeldEmbeds, ProcessEnv, process_env};
 use bookrack_vectors::ChunkReader;
+use chrono::{DateTime, Utc};
 use eyre::{ContextCompat, Result, eyre};
 use serde_json::{Value, json};
 
@@ -401,6 +403,181 @@ async fn a_paused_queue_refuses_a_maintenance_write_and_keeps_its_plan() -> Resu
         let done = ok_result(&mut r, &mut w, 8, "vectors.reembed", execute).await?;
         assert_eq!(done["reembedded_intakes"], json!(1), "{done}");
         Ok(())
+    })
+    .await
+}
+
+/// One pipeline's surface: the method that fills it and its two
+/// corpus maintenance writes.
+#[derive(Clone, Copy)]
+struct Pipeline {
+    submit: &'static str,
+    rebuild: &'static str,
+    reconcile: &'static str,
+}
+
+const BOOKS: Pipeline = Pipeline {
+    submit: "ingest.submit",
+    rebuild: "corpus.rebuild",
+    reconcile: "stamps.reconcile",
+};
+
+const PAPERS: Pipeline = Pipeline {
+    submit: "glean.submit",
+    rebuild: "papers.corpus_rebuild",
+    reconcile: "papers.stamps_reconcile",
+};
+
+/// When a job started and when it finished, as its row reads.
+fn run_window(row: &Value) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let at = |field: &str| -> Result<DateTime<Utc>> {
+        let text = row[field]
+            .as_str()
+            .with_context(|| format!("no {field}: {row}"))?;
+        Ok(DateTime::parse_from_rfc3339(text)?.with_timezone(&Utc))
+    };
+    Ok((at("started_at")?, at("finished_at")?))
+}
+
+/// The job a write sent aside queued, or the reason it did not: it
+/// answered without one, having run on the call, or did not answer in
+/// time, running on the call beside the held job.
+async fn queued_aside(
+    reply: tokio::task::JoinHandle<Result<Value>>,
+    method: &str,
+) -> Result<String> {
+    match tokio::time::timeout(ANSWER_WITHIN, reply).await {
+        Ok(reply) => queued_job(&reply??, method),
+        Err(_) => Err(eyre!(
+            "{method} ran on the call while the job it should queue behind was held"
+        )),
+    }
+}
+
+/// A corpus rebuild and a stamps reconcile sent while a submit is held
+/// on the worker, with a low-priority submit pending behind it, are
+/// queued at normal priority: each answers with its job at once and
+/// stays pending while the held job runs, and both run after it and
+/// before the low-priority job.
+async fn rebuild_and_reconcile_queue_behind_a_running_job_and_ahead_of_low_priority(
+    side: Pipeline,
+    sock: PathBuf,
+    root: PathBuf,
+) -> Result<()> {
+    let (mut r, mut w) = connect(&sock).await?;
+    let base = write_source(&root, "base", false)?;
+    let first = submit(&mut r, &mut w, 1, side.submit, &base, false).await?;
+    wait_done(&mut r, &mut w, &first).await?;
+
+    let hold = EmbedStub::shared().hold_marked();
+    let held_source = write_source(&root, "held", true)?;
+    let held = submit(&mut r, &mut w, 2, side.submit, &held_source, false).await?;
+    assert!(
+        parked(&hold, 1),
+        "{}: the submit never reached its embed",
+        side.submit
+    );
+    let low_source = write_source(&root, "low", false)?;
+    let low = ok_result(
+        &mut r,
+        &mut w,
+        3,
+        side.submit,
+        json!({ "library": LIBRARY, "paths": [low_source], "priority": "low" }),
+    )
+    .await?["job_ids"][0]
+        .as_str()
+        .context("the low-priority submit queued a job")?
+        .to_string();
+    let plan = ok_result(
+        &mut r,
+        &mut w,
+        4,
+        side.rebuild,
+        json!({ "library": LIBRARY, "dry_run": true }),
+    )
+    .await?;
+    let plan_id = plan["plan_id"].as_str().context("a plan id")?.to_string();
+
+    let rebuild = send_aside(
+        sock.clone(),
+        side.rebuild,
+        json!({ "library": LIBRARY, "plan_id": plan_id, "yes": true }),
+    );
+    let reconcile = send_aside(sock.clone(), side.reconcile, json!({ "library": LIBRARY }));
+    let rebuild = queued_aside(rebuild, side.rebuild).await;
+    let reconcile = queued_aside(reconcile, side.reconcile).await;
+    let mut kept = Ok(());
+    for job in [&rebuild, &reconcile].into_iter().flatten() {
+        if kept.is_ok() {
+            kept = stays_pending(&mut r, &mut w, job, "the held submit").await;
+        }
+    }
+    drop(hold);
+    let (rebuild, reconcile) = (rebuild?, reconcile?);
+    kept?;
+
+    let (_, held_end) = run_window(&wait_done(&mut r, &mut w, &held).await?)?;
+    let rebuilt = wait_done(&mut r, &mut w, &rebuild).await?;
+    let reconciled = wait_done(&mut r, &mut w, &reconcile).await?;
+    let (low_start, _) = run_window(&wait_done(&mut r, &mut w, &low).await?)?;
+    for (method, row) in [(side.rebuild, &rebuilt), (side.reconcile, &reconciled)] {
+        let (start, end) = run_window(row)?;
+        assert!(
+            held_end <= start,
+            "{method} started before the job it queued behind finished: {row}"
+        );
+        assert!(
+            end <= low_start,
+            "{method} finished after the low-priority job started: {row}"
+        );
+    }
+    assert_eq!(rebuilt["result"]["library"], json!(LIBRARY), "{rebuilt}");
+    assert!(
+        rebuilt["result"]["rebuilt"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty()),
+        "{}: the rebuild reports what it rebuilt: {rebuilt}",
+        side.rebuild
+    );
+    assert_eq!(
+        rebuilt["result"]["stamped_from_existing_chunks"],
+        json!(true),
+        "{}: a rebuild without vectors stamps from the stored chunks: {rebuilt}",
+        side.rebuild
+    );
+    assert_eq!(reconciled["result"]["ok"], json!(true), "{reconciled}");
+    assert_eq!(
+        reconciled["result"]["library"],
+        json!(LIBRARY),
+        "{reconciled}"
+    );
+    assert!(
+        reconciled["result"]["embed_model"].is_string(),
+        "{}: the reconcile reports the stamps: {reconciled}",
+        side.reconcile
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_rebuild_and_reconcile_queue_behind_a_running_ingest_and_ahead_of_low_priority()
+-> Result<()> {
+    with_daemon(|sock, root| {
+        rebuild_and_reconcile_queue_behind_a_running_job_and_ahead_of_low_priority(
+            BOOKS, sock, root,
+        )
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paper_rebuild_and_reconcile_queue_behind_a_running_glean_and_ahead_of_low_priority()
+-> Result<()> {
+    with_daemon(|sock, root| {
+        rebuild_and_reconcile_queue_behind_a_running_job_and_ahead_of_low_priority(
+            PAPERS, sock, root,
+        )
     })
     .await
 }

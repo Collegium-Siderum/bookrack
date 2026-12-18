@@ -8,31 +8,35 @@
 //! under a freshly minted `plan_id`, and returns the id together
 //! with the plan classification; the second carries `yes = true`
 //! and `plan_id = <id>`, the daemon consumes the registered plan,
-//! and the execute leg acts on the exact pinned target set.
+//! and queues a rebuild of the exact pinned target set as a
+//! maintenance job through
+//! [`super::maintenance::enqueue_maintenance_job`], answering with the
+//! job's id. The queue worker runs the job in turn; its `result` is
+//! [`execute_reply`].
 //!
 //! The dry-run leg is a read that takes no write session, and nothing
-//! holds the pinned set still between the two RPCs. The execute leg
-//! checks it again before it writes: every pinned intake must still be
-//! in the catalog at a rebuildable status, or the call is refused whole
-//! with nothing written, and an intake whose envelope is missing or no
-//! longer matches its source hash is reported in `missing_envelope` or
-//! `mismatched` instead of rebuilt. An intake registered after the dry
-//! run is not in the set and is left alone.
+//! holds the pinned set still between the two RPCs, nor while the job
+//! waits its turn. The job checks it again before it writes: every
+//! pinned intake must still be in the catalog at a rebuildable status,
+//! or the job fails whole with nothing written, and an intake whose
+//! envelope is missing or no longer matches its source hash is reported
+//! in `missing_envelope` or `mismatched` instead of rebuilt. An intake
+//! registered after the dry run is not in the set and is left alone.
 //!
 //! Each method keeps its own params type; one body serves both kinds,
 //! given the [`ItemKind`] and the method name.
 
 use bookrack_core::ItemKind;
+use bookrack_core::queue::{CorpusRebuildJob, JobOp};
 use bookrack_ops::pipeline::rebuild::{self, ExecuteRebuildOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{MethodContext, parse_params, require_yes, run_dry_run, run_write};
+use super::maintenance::enqueue_maintenance_job;
+use super::{MethodContext, parse_params, require_yes, run_dry_run};
 use crate::control::error_map::{handler_err, plan_lookup_err, registry_err};
 use crate::control::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use crate::control::plan_registry::PlanId;
-use crate::embed_helpers::embedder;
-use crate::profile::effective_embed_config;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct CorpusRebuildParams {
@@ -207,31 +211,24 @@ async fn run_execute_from_plan(
     // id to the library it was minted against, and that comparison is
     // only meaningful against the library this call names.
     let handle = ctx.registry.get(library).map_err(registry_err)?;
-    let cfg = handle.cfg_arc();
-    let payload = ctx
-        .plan_registry
-        .take(&PlanId::from(plan_id), method, handle.name())
-        .map_err(plan_lookup_err)?;
-    let plan: RegisteredRebuildPlan = serde_json::from_slice(&payload)
-        .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("decode plan payload: {e}")))?;
-    let daemon = std::sync::Arc::clone(&ctx.daemon_config);
-    run_write(ctx, &handle, async move |_session| {
-        let outcome = rebuild::execute_rebuild_from_plan(
-            &cfg,
-            kind,
-            &plan.pinned_ids,
-            plan.include_vectors,
-            || effective_embed_config(&cfg, &daemon),
-            embedder,
-        )
-        .await
-        .map_err(|e| handler_err(method, e))?;
-        Ok(serialize_execute_outcome(&outcome))
+    enqueue_maintenance_job(ctx, handle.name(), kind, method, || {
+        let payload = ctx
+            .plan_registry
+            .take(&PlanId::from(plan_id), method, handle.name())
+            .map_err(plan_lookup_err)?;
+        let plan: RegisteredRebuildPlan = serde_json::from_slice(&payload)
+            .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("decode plan payload: {e}")))?;
+        Ok(JobOp::CorpusRebuild(CorpusRebuildJob {
+            pinned_ids: plan.pinned_ids,
+            include_vectors: plan.include_vectors,
+        }))
     })
-    .await
 }
 
-fn serialize_execute_outcome(o: &ExecuteRebuildOutcome) -> Value {
+/// The report of a rebuild's execute leg, as its job's `result` reads:
+/// the plan's classification, and the stamp or the re-embed that
+/// followed it.
+pub(super) fn execute_reply(o: &ExecuteRebuildOutcome) -> Value {
     let mut v = json!({
         "rebuilt": o.report.rebuilt,
         "missing_envelope": o.report.missing_envelope,
@@ -306,6 +303,48 @@ mod tests {
             serde_json::from_value(json!({ "library": "alpha" })).unwrap();
         assert!(!parsed.dry_run);
         assert!(parsed.plan_id.is_none());
+    }
+
+    /// The execute leg's report carries the plan's buckets, then the
+    /// stamp written from the stored chunks or, with `include_vectors`,
+    /// the re-embed's counts, and never both.
+    #[test]
+    fn an_execute_reply_carries_the_stamp_or_the_reembed_that_followed() {
+        let report = rebuild::RebuildReport {
+            rebuilt: vec![1, 2],
+            missing_envelope: vec![3],
+            mismatched: vec![4],
+            failed: vec![(5, "unreadable".to_string())],
+        };
+        let stamped = execute_reply(&ExecuteRebuildOutcome {
+            report: report.clone(),
+            stamped_from_existing_chunks: Some(true),
+            reembed: None,
+        });
+        assert_eq!(
+            stamped,
+            json!({
+                "rebuilt": [1, 2],
+                "missing_envelope": [3],
+                "mismatched": [4],
+                "failed": [{ "intake_id": 5, "error": "unreadable" }],
+                "stamped_from_existing_chunks": true,
+            })
+        );
+        let reembedded = execute_reply(&ExecuteRebuildOutcome {
+            report,
+            stamped_from_existing_chunks: None,
+            reembed: Some(rebuild::ReembedSummary {
+                intakes: 2,
+                chunks_written: 9,
+            }),
+        });
+        assert_eq!(reembedded["reembedded_intakes"], json!(2), "{reembedded}");
+        assert_eq!(reembedded["reembedded_chunks"], json!(9), "{reembedded}");
+        assert!(
+            reembedded.get("stamped_from_existing_chunks").is_none(),
+            "{reembedded}"
+        );
     }
 
     #[test]
